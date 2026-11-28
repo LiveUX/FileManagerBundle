@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Bridge\Doctrine;
 use DateTimeImmutable;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\TableExistsException;
+use Doctrine\DBAL\Exception\TableNotFoundException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
@@ -15,6 +16,7 @@ use Doctrine\DBAL\Schema\Table;
 use Doctrine\Persistence\ManagerRegistry;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
+use Psr\Container\ContainerInterface;
 use RuntimeException;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
@@ -55,6 +57,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         private readonly ?Connection $fallbackConnection = null,
         private readonly ?Connection $defaultConnection = null,
         private readonly bool $resolveViaEntityManager = false,
+        private readonly ?ContainerInterface $fallbackLocator = null,
     ) {
         $cleanTable = trim($tableName);
         if (preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/', $cleanTable) !== 1) {
@@ -76,13 +79,22 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
+        $this->ensureTableBeforeActiveTransaction($conn);
 
         $quotedTable = $conn->quoteIdentifier($this->tableName);
-        $rawPayload = $conn->fetchOne(
-            sprintf('SELECT payload FROM %s WHERE key_hash = :hash', $quotedTable),
-            ['hash' => self::hashKey($canonicalKey)],
-        );
+        try {
+            $rawPayload = $conn->fetchOne(
+                sprintf('SELECT payload FROM %s WHERE key_hash = :hash', $quotedTable),
+                ['hash' => self::hashKey($canonicalKey)],
+            );
+            $this->tableVerified = true;
+        } catch (TableNotFoundException $e) {
+            if (!$this->autoCreateTable || $conn->isTransactionActive()) {
+                throw $e;
+            }
+            $this->ensureTable($conn);
+            $rawPayload = false;
+        }
 
         $resolved = new FolderMetadata();
         if (is_string($rawPayload) && $rawPayload !== '') {
@@ -126,16 +138,32 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
+        $this->ensureTableBeforeActiveTransaction($conn);
         $quotedTable = $conn->quoteIdentifier($this->tableName);
 
         foreach (array_chunk($missingByHash, 400, true) as $chunk) {
             $hashes = array_keys($chunk);
             $placeholders = implode(', ', array_fill(0, count($hashes), '?'));
-            $rows = $conn->fetchAllAssociative(
-                sprintf('SELECT key_hash, payload FROM %s WHERE key_hash IN (%s)', $quotedTable, $placeholders),
-                $hashes,
-            );
+            try {
+                $rows = $conn->fetchAllAssociative(
+                    sprintf('SELECT key_hash, payload FROM %s WHERE key_hash IN (%s)', $quotedTable, $placeholders),
+                    $hashes,
+                );
+                $this->tableVerified = true;
+            } catch (TableNotFoundException $e) {
+                if (!$this->autoCreateTable || $conn->isTransactionActive()) {
+                    throw $e;
+                }
+                $this->ensureTable($conn);
+                foreach ($missingByHash as $canonicalKey) {
+                    $this->itemCache[$canonicalKey] = new FolderMetadata();
+                }
+                if (count($this->itemCache) > self::MAX_ITEM_CACHE_ENTRIES) {
+                    $this->itemCache = array_slice($this->itemCache, -self::ITEM_CACHE_TRIM_KEEP, null, true);
+                }
+
+                return;
+            }
 
             $foundHashes = [];
             foreach ($rows as $row) {
@@ -187,13 +215,23 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
+        $this->ensureTableBeforeActiveTransaction($conn);
         $quotedTable = $conn->quoteIdentifier($this->tableName);
         [$prefixClause, $prefixParams] = $this->buildPrefixWhere($conn, $canonicalPrefix);
-        $rows = $conn->fetchAllAssociative(
-            sprintf('SELECT canonical_key, payload FROM %s WHERE %s', $quotedTable, $prefixClause),
-            $prefixParams,
-        );
+        try {
+            $rows = $conn->fetchAllAssociative(
+                sprintf('SELECT canonical_key, payload FROM %s WHERE %s', $quotedTable, $prefixClause),
+                $prefixParams,
+            );
+            $this->tableVerified = true;
+        } catch (TableNotFoundException $e) {
+            if (!$this->autoCreateTable || $conn->isTransactionActive()) {
+                throw $e;
+            }
+            $this->ensureTable($conn);
+
+            return [];
+        }
 
         $result = [];
         foreach ($rows as $row) {
@@ -222,10 +260,21 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
+        $this->ensureTableBeforeActiveTransaction($conn);
 
         $quotedTable = $conn->quoteIdentifier($this->tableName);
-        $rows = $conn->fetchAllAssociative(sprintf('SELECT canonical_key, payload FROM %s', $quotedTable));
+        try {
+            $rows = $conn->fetchAllAssociative(sprintf('SELECT canonical_key, payload FROM %s', $quotedTable));
+            $this->tableVerified = true;
+        } catch (TableNotFoundException $e) {
+            if (!$this->autoCreateTable || $conn->isTransactionActive()) {
+                throw $e;
+            }
+            $this->ensureTable($conn);
+            $this->memoryCache = [];
+
+            return [];
+        }
 
         $result = [];
         foreach ($rows as $row) {
@@ -250,12 +299,12 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
     {
         $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
-
         $keyHash = self::hashKey($canonicalKey);
 
         if ($metadata->isEmpty()) {
-            $conn->delete($this->tableName, ['key_hash' => $keyHash]);
+            $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($keyHash): void {
+                $c->delete($this->tableName, ['key_hash' => $keyHash]);
+            });
             if (count($this->itemCache) >= self::MAX_ITEM_CACHE_ENTRIES) {
                 $this->itemCache = array_slice($this->itemCache, -self::ITEM_CACHE_TRIM_KEEP, null, true);
             }
@@ -274,7 +323,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
         $quotedTable = $conn->quoteIdentifier($this->tableName);
-        $this->upsertRow($conn, $quotedTable, $keyHash, $canonicalKey, $json, $now);
+        $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($quotedTable, $keyHash, $canonicalKey, $json, $now): void {
+            $this->upsertRow($c, $quotedTable, $keyHash, $canonicalKey, $json, $now);
+        });
 
         if (count($this->itemCache) >= self::MAX_ITEM_CACHE_ENTRIES) {
             $this->itemCache = array_slice($this->itemCache, -self::ITEM_CACHE_TRIM_KEEP, null, true);
@@ -298,8 +349,6 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
-
         $quotedTable = $conn->quoteIdentifier($this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
         $normalized = [];
@@ -308,23 +357,51 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             $normalized[$nfcKey] = $meta;
         }
 
-        $conn->transactional(function (Connection $tx) use ($normalized, $quotedTable, $now): void {
-            $hashesToDelete = [];
-            foreach ($normalized as $canonicalKey => $meta) {
-                $keyHash = self::hashKey($canonicalKey);
-                if ($meta->isEmpty()) {
-                    $hashesToDelete[] = $keyHash;
-                    continue;
-                }
-                $json = json_encode($meta->toArray(), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-                if (!is_string($json)) {
-                    continue;
-                }
-                $this->upsertRow($tx, $quotedTable, $keyHash, $canonicalKey, $json, $now);
+        $hashesToDelete = [];
+        $rowsToUpsert = [];
+        foreach ($normalized as $canonicalKey => $meta) {
+            $keyHash = self::hashKey($canonicalKey);
+            if ($meta->isEmpty()) {
+                $hashesToDelete[] = $keyHash;
+                continue;
             }
-            if ($hashesToDelete !== []) {
-                $this->deleteKeyHashesBatch($tx, $hashesToDelete);
+            $json = json_encode($meta->toArray(), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if (!is_string($json)) {
+                continue;
             }
+            $rowsToUpsert[] = [
+                'key_hash' => $keyHash,
+                'canonical_key' => $canonicalKey,
+                'payload' => $json,
+                'updated_at' => $now,
+            ];
+        }
+
+        $platform = $conn->getDatabasePlatform();
+        $supportsMultiRowUpsert = $platform instanceof PostgreSQLPlatform
+            || $platform instanceof SQLitePlatform
+            || $platform instanceof AbstractMySQLPlatform;
+        $singleStatement = (($rowsToUpsert !== [] ? 1 : 0) + ($hashesToDelete !== [] ? 1 : 0)) <= 1
+            && (count($rowsToUpsert) <= 1 || ($supportsMultiRowUpsert && count($rowsToUpsert) <= 100))
+            && count($hashesToDelete) <= 400;
+
+        $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($rowsToUpsert, $hashesToDelete, $quotedTable, $singleStatement): void {
+            $apply = function (Connection $tx) use ($rowsToUpsert, $hashesToDelete, $quotedTable): void {
+                if ($rowsToUpsert !== []) {
+                    $this->upsertRowsBatch($tx, $quotedTable, $rowsToUpsert);
+                }
+                if ($hashesToDelete !== []) {
+                    $this->deleteKeyHashesBatch($tx, $hashesToDelete);
+                }
+            };
+
+            if ($singleStatement) {
+                $apply($c);
+
+                return;
+            }
+
+            $c->transactional($apply);
         });
 
         foreach ($normalized as $canonicalKey => $meta) {
@@ -342,6 +419,61 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                     $this->memoryCache[$canonicalKey] = $meta;
                 }
             }
+        }
+    }
+
+    /**
+     * Batches upserts into multi-row SQL statements (chunks of 100) on PostgreSQL, SQLite, and MySQL.
+     *
+     * @param list<array{key_hash: string, canonical_key: string, payload: string, updated_at: string}> $rows
+     */
+    private function upsertRowsBatch(Connection $conn, string $quotedTable, array $rows): void
+    {
+        if (count($rows) === 1) {
+            $row = $rows[0];
+            $this->upsertRow($conn, $quotedTable, $row['key_hash'], $row['canonical_key'], $row['payload'], $row['updated_at']);
+
+            return;
+        }
+
+        $platform = $conn->getDatabasePlatform();
+        $isPgOrSqlite = $platform instanceof PostgreSQLPlatform || $platform instanceof SQLitePlatform;
+        $isMysql = $platform instanceof AbstractMySQLPlatform;
+
+        if (!$isPgOrSqlite && !$isMysql) {
+            foreach ($rows as $row) {
+                $this->upsertRow($conn, $quotedTable, $row['key_hash'], $row['canonical_key'], $row['payload'], $row['updated_at']);
+            }
+
+            return;
+        }
+
+        $isMariaDb = $isMysql && str_contains(strtolower($platform::class), 'mariadb');
+        $conflictClause = $isPgOrSqlite
+            ? 'ON CONFLICT (key_hash) DO UPDATE SET canonical_key = EXCLUDED.canonical_key, payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at'
+            : ($isMariaDb
+                ? 'ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)'
+                : 'AS new_row ON DUPLICATE KEY UPDATE canonical_key = new_row.canonical_key, payload = new_row.payload, updated_at = new_row.updated_at');
+
+        foreach (array_chunk($rows, 100) as $chunk) {
+            $tuples = [];
+            $params = [];
+            foreach ($chunk as $row) {
+                $tuples[] = '(?, ?, ?, ?)';
+                $params[] = $row['key_hash'];
+                $params[] = $row['canonical_key'];
+                $params[] = $row['payload'];
+                $params[] = $row['updated_at'];
+            }
+            $conn->executeStatement(
+                sprintf(
+                    'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES %s %s',
+                    $quotedTable,
+                    implode(', ', $tuples),
+                    $conflictClause,
+                ),
+                $params,
+            );
         }
     }
 
@@ -372,11 +504,12 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         if ($platform instanceof AbstractMySQLPlatform) {
+            $isMariaDb = str_contains(strtolower($platform::class), 'mariadb');
+            $sql = $isMariaDb
+                ? 'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)'
+                : 'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) AS new_row ON DUPLICATE KEY UPDATE canonical_key = new_row.canonical_key, payload = new_row.payload, updated_at = new_row.updated_at';
             $conn->executeStatement(
-                sprintf(
-                    'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)',
-                    $quotedTable,
-                ),
+                sprintf($sql, $quotedTable),
                 [
                     'hash' => $keyHash,
                     'canonical_key' => $canonicalKey,
@@ -432,42 +565,143 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
     public function delete(string $canonicalKey): void
     {
-        $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
+        $this->deleteMany([$canonicalKey]);
+    }
+
+    /**
+     * Atomically deletes one or more canonical keys (and their descendant prefixes)
+     * inside a single DBAL transaction. Exact single-file keys use primary-key `key_hash IN (...)`
+     * lookup to avoid multi-OR `LIKE` table scans on MySQL/SQLite.
+     *
+     * @param list<string> $canonicalKeys
+     * @param list<string> $exactCanonicalKeys
+     */
+    public function deleteMany(array $canonicalKeys, array $exactCanonicalKeys = []): void
+    {
+        $targets = [];
+        foreach ($canonicalKeys as $rawKey) {
+            $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            if ($nfc !== '') {
+                $targets[$nfc] = self::buildChildPrefix($nfc);
+            }
+        }
+        $exactTargets = [];
+        foreach ($exactCanonicalKeys as $rawKey) {
+            $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            if ($nfc !== '' && !isset($targets[$nfc])) {
+                $exactTargets[$nfc] = self::hashKey($nfc);
+            }
+        }
+        if ($targets === [] && $exactTargets === []) {
+            return;
+        }
+
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
-
         $quotedTable = $conn->quoteIdentifier($this->tableName);
-        $prefix = self::buildChildPrefix($canonicalKey);
 
-        $conn->transactional(function (Connection $tx) use ($canonicalKey, $quotedTable, $prefix): void {
-            [$prefixClause, $prefixParams] = $this->buildPrefixWhere($tx, $canonicalKey);
-            $rows = $tx->fetchAllAssociative(
-                sprintf('SELECT key_hash, canonical_key FROM %s WHERE %s', $quotedTable, $prefixClause),
-                $prefixParams,
-            );
+        $singleExactDelete = $targets === [] && count($exactTargets) <= 400;
+
+        $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($targets, $exactTargets, $quotedTable, $singleExactDelete): void {
+            if ($singleExactDelete) {
+                $this->deleteKeyHashesBatch($c, array_values($exactTargets));
+
+                return;
+            }
 
             $hashesToDelete = [];
-            foreach ($rows as $row) {
-                $rowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) ($row['canonical_key'] ?? ''));
-                $rowHash = (string) ($row['key_hash'] ?? '');
-                if ($rowHash !== '' && ($rowKey === $canonicalKey || str_starts_with($rowKey, $prefix))) {
-                    $hashesToDelete[] = $rowHash;
+            foreach ($exactTargets as $hash) {
+                $hashesToDelete[$hash] = true;
+            }
+
+            $targetEntries = [];
+            foreach ($targets as $canonicalKey => $prefix) {
+                $targetEntries[] = ['canonical' => $canonicalKey, 'prefix' => $prefix];
+            }
+
+            foreach (array_chunk($targetEntries, 25) as $chunk) {
+                $clauses = [];
+                $params = [];
+                foreach ($chunk as $idx => $item) {
+                    [$clause, $cParams] = $this->buildPrefixWhere($c, $item['canonical']);
+                    $renamedClause = str_replace(
+                        [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
+                        [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
+                        $clause,
+                    );
+                    $clauses[] = '(' . $renamedClause . ')';
+                    foreach ($cParams as $pk => $pv) {
+                        $newKey = match ($pk) {
+                            'hash' => 'h' . $idx,
+                            'prefix191' => 'p191_' . $idx,
+                            'rangeStart' => 'rs_' . $idx,
+                            'rangeEnd' => 're_' . $idx,
+                            'prefix' => 'p' . $idx,
+                            default => $pk . '_' . $idx,
+                        };
+                        $params[$newKey] = $pv;
+                    }
+                }
+
+                $rows = $c->fetchAllAssociative(
+                    sprintf('SELECT key_hash, canonical_key FROM %s WHERE %s', $quotedTable, implode(' OR ', $clauses)),
+                    $params,
+                );
+
+                foreach ($rows as $row) {
+                    $rowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) ($row['canonical_key'] ?? ''));
+                    $rowHash = (string) ($row['key_hash'] ?? '');
+                    if ($rowHash === '') {
+                        continue;
+                    }
+                    foreach ($chunk as $item) {
+                        if ($rowKey === $item['canonical'] || str_starts_with($rowKey, $item['prefix'])) {
+                            $hashesToDelete[$rowHash] = true;
+                            break;
+                        }
+                    }
                 }
             }
 
-            $this->deleteKeyHashesBatch($tx, $hashesToDelete);
+            if ($hashesToDelete === []) {
+                return;
+            }
+
+            $hashList = array_keys($hashesToDelete);
+            if (count($hashList) <= 400) {
+                $this->deleteKeyHashesBatch($c, $hashList);
+
+                return;
+            }
+
+            $c->transactional(function (Connection $tx) use ($hashList): void {
+                $this->deleteKeyHashesBatch($tx, $hashList);
+            });
         });
 
         foreach (array_keys($this->itemCache) as $cachedKey) {
-            if ($cachedKey === $canonicalKey || str_starts_with($cachedKey, $prefix)) {
+            if (isset($exactTargets[$cachedKey])) {
                 unset($this->itemCache[$cachedKey]);
+                continue;
+            }
+            foreach ($targets as $canonicalKey => $prefix) {
+                if ($cachedKey === $canonicalKey || str_starts_with($cachedKey, $prefix)) {
+                    unset($this->itemCache[$cachedKey]);
+                    break;
+                }
             }
         }
 
         if ($this->memoryCache !== null) {
             foreach (array_keys($this->memoryCache) as $key) {
-                if ($key === $canonicalKey || str_starts_with($key, $prefix)) {
+                if (isset($exactTargets[$key])) {
                     unset($this->memoryCache[$key]);
+                    continue;
+                }
+                foreach ($targets as $canonicalKey => $prefix) {
+                    if ($key === $canonicalKey || str_starts_with($key, $prefix)) {
+                        unset($this->memoryCache[$key]);
+                        break;
+                    }
                 }
             }
         }
@@ -475,89 +709,156 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
     public function relocatePrefix(string $oldCanonicalPrefix, string $newCanonicalPrefix): void
     {
-        $oldCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($oldCanonicalPrefix);
-        $newCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($newCanonicalPrefix);
-        if ($oldCanonicalPrefix === $newCanonicalPrefix) {
+        $this->relocatePrefixes([['old' => $oldCanonicalPrefix, 'new' => $newCanonicalPrefix]]);
+    }
+
+    /**
+     * Atomically relocates multiple canonical prefix pairs inside a single DBAL transaction,
+     * collapsing bulk move / bulk soft-delete metadata sync from N transactions into 1.
+     * Single-file pairs marked `exact: true` use PK `key_hash IN (...)` lookups instead of `LIKE` scans.
+     *
+     * @param list<array{old: string, new: string, exact?: bool}|array{0: string, 1: string}> $prefixPairs
+     */
+    public function relocatePrefixes(array $prefixPairs): void
+    {
+        $normalizedPairs = [];
+        foreach ($prefixPairs as $pair) {
+            $rawOld = (string) ($pair['old'] ?? $pair[0] ?? '');
+            $rawNew = (string) ($pair['new'] ?? $pair[1] ?? '');
+            $old = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawOld);
+            $new = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawNew);
+            if ($old !== '' && $new !== '' && $old !== $new) {
+                $normalizedPairs[] = [
+                    'old' => $old,
+                    'oldSlash' => self::buildChildPrefix($old),
+                    'new' => $new,
+                    'newSlash' => self::buildChildPrefix($new),
+                    'exact' => ($pair['exact'] ?? false) === true,
+                ];
+            }
+        }
+        if ($normalizedPairs === []) {
             return;
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
-
         $quotedTable = $conn->quoteIdentifier($this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
-        $conn->transactional(function (Connection $tx) use ($oldCanonicalPrefix, $newCanonicalPrefix, $quotedTable, $now): void {
-            [$oldClause, $oldParams] = $this->buildPrefixWhere($tx, $oldCanonicalPrefix);
-            $rows = $tx->fetchAllAssociative(
-                sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, $oldClause),
-                $oldParams,
-            );
-
-            $oldSlash = self::buildChildPrefix($oldCanonicalPrefix);
-            $matched = [];
-            foreach ($rows as $row) {
-                if (!is_string($row['canonical_key'] ?? null)) {
-                    continue;
-                }
-                $rawKey = $row['canonical_key'];
-                $nfcRowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
-                if ($nfcRowKey === $oldCanonicalPrefix || str_starts_with($nfcRowKey, $oldSlash)) {
-                    $row['canonical_key'] = $nfcRowKey;
-                    $row['_isExactNfc'] = $rawKey === $nfcRowKey;
-                    $matched[] = $row;
-                }
+        $prefixQueries = [];
+        $exactHashQueries = [];
+        foreach ($normalizedPairs as $pair) {
+            if ($pair['exact']) {
+                $exactHashQueries[self::hashKey($pair['old'])] = true;
+                $exactHashQueries[self::hashKey($pair['new'])] = true;
+            } else {
+                $prefixQueries[$pair['old']] = true;
+                $prefixQueries[$pair['new']] = true;
             }
+        }
 
-            [$newClause, $newParams] = $this->buildPrefixWhere($tx, $newCanonicalPrefix);
-            $staleTargetRows = $tx->fetchAllAssociative(
-                sprintf('SELECT key_hash, canonical_key FROM %s WHERE %s', $quotedTable, $newClause),
-                $newParams,
-            );
-            $newSlash = self::buildChildPrefix($newCanonicalPrefix);
-            $hashesToDelete = [];
-            foreach ($staleTargetRows as $sr) {
-                $sk = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) ($sr['canonical_key'] ?? ''));
-                $sh = (string) ($sr['key_hash'] ?? '');
-                if ($sh !== '' && ($sk === $newCanonicalPrefix || str_starts_with($sk, $newSlash))) {
-                    $hashesToDelete[] = $sh;
-                }
-            }
-
-            if ($matched === [] && $hashesToDelete === []) {
+        $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($normalizedPairs, $prefixQueries, $exactHashQueries, $quotedTable, $now): void {
+            // Query once before opening a transaction so metadata-free moves skip BEGIN/COMMIT
+            // AND annotated moves reuse the already-fetched rows without a redundant second SELECT.
+            $fetchedByHash = $this->fetchRelocationRows($c, $quotedTable, $exactHashQueries, $prefixQueries);
+            if ($fetchedByHash === []) {
                 return;
             }
 
-            $inserts = [];
-            $exactNfcSelected = [];
-            foreach ($matched as $row) {
-                $oldHash = (string) ($row['key_hash'] ?? '');
-                if ($oldHash !== '') {
-                    $hashesToDelete[] = $oldHash;
-                }
-                $oldKey = (string) $row['canonical_key'];
-                $payload = (string) ($row['payload'] ?? '{}');
-                $newKey = $oldKey === $oldCanonicalPrefix
-                    ? $newCanonicalPrefix
-                    : $newSlash . substr($oldKey, strlen($oldSlash));
-                $newHash = self::hashKey($newKey);
-                $hashesToDelete[] = $newHash;
-                $isExactNfc = ($row['_isExactNfc'] ?? false) === true;
-                if (!isset($inserts[$newHash]) || $isExactNfc || !($exactNfcSelected[$newHash] ?? false)) {
-                    $inserts[$newHash] = [
-                        'key_hash' => $newHash,
-                        'canonical_key' => $newKey,
-                        'payload' => $payload,
-                        'updated_at' => $now,
-                    ];
-                    if ($isExactNfc) {
-                        $exactNfcSelected[$newHash] = true;
+            $c->transactional(function (Connection $tx) use ($normalizedPairs, $fetchedByHash, $now): void {
+                /** @var array<string, array{nfcKey: string, payload: string, isExactNfc: bool, mutated: bool, originalHashes: list<string>}> $state */
+                $state = [];
+                foreach ($fetchedByHash as $row) {
+                    $rawKey = (string) $row['canonical_key'];
+                    $nfcKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+                    $rowHash = (string) $row['key_hash'];
+                    $isExactNfc = $rawKey === $nfcKey;
+                    if (!isset($state[$nfcKey])) {
+                        $state[$nfcKey] = [
+                            'nfcKey' => $nfcKey,
+                            'payload' => (string) ($row['payload'] ?? '{}'),
+                            'isExactNfc' => $isExactNfc,
+                            'mutated' => false,
+                            'originalHashes' => [$rowHash],
+                        ];
+                    } else {
+                        $state[$nfcKey]['originalHashes'][] = $rowHash;
+                        if ($isExactNfc && !$state[$nfcKey]['isExactNfc']) {
+                            $state[$nfcKey]['payload'] = (string) ($row['payload'] ?? '{}');
+                            $state[$nfcKey]['isExactNfc'] = true;
+                        }
                     }
                 }
-            }
 
-            $this->deleteKeyHashesBatch($tx, array_values(array_unique($hashesToDelete)));
-            $this->insertRowsBatch($tx, array_values($inserts));
+                $hashesToDelete = [];
+                $changed = false;
+
+                foreach ($normalizedPairs as $pair) {
+                    $oldPrefix = $pair['old'];
+                    $oldSlash = $pair['oldSlash'];
+                    $newPrefix = $pair['new'];
+                    $newSlash = $pair['newSlash'];
+                    $isExact = $pair['exact'];
+
+                    $next = [];
+                    $pairChanged = false;
+                    foreach ($state as $nfcKey => $entry) {
+                        if ($nfcKey === $oldPrefix || (!$isExact && str_starts_with($nfcKey, $oldSlash))) {
+                            foreach ($entry['originalHashes'] as $origHash) {
+                                $hashesToDelete[] = $origHash;
+                            }
+                            $newKey = $nfcKey === $oldPrefix
+                                ? $newPrefix
+                                : $newSlash . substr($nfcKey, strlen($oldSlash));
+                            $next[$newKey] = [
+                                'nfcKey' => $newKey,
+                                'payload' => $entry['payload'],
+                                'isExactNfc' => true,
+                                'mutated' => true,
+                                'originalHashes' => [],
+                            ];
+                            $pairChanged = true;
+                        } elseif ($nfcKey === $newPrefix || (!$isExact && str_starts_with($nfcKey, $newSlash))) {
+                            foreach ($entry['originalHashes'] as $origHash) {
+                                $hashesToDelete[] = $origHash;
+                            }
+                            $pairChanged = true;
+                        } elseif (!isset($next[$nfcKey])) {
+                            $next[$nfcKey] = $entry;
+                        }
+                    }
+                    if ($pairChanged) {
+                        $state = $next;
+                        $changed = true;
+                    }
+                }
+
+                if (!$changed) {
+                    return;
+                }
+
+                $inserts = [];
+                foreach ($state as $entry) {
+                    if (!$entry['mutated']) {
+                        continue;
+                    }
+                    $newHash = self::hashKey($entry['nfcKey']);
+                    $hashesToDelete[] = $newHash;
+                    $inserts[$newHash] = [
+                        'key_hash' => $newHash,
+                        'canonical_key' => $entry['nfcKey'],
+                        'payload' => $entry['payload'],
+                        'updated_at' => $now,
+                    ];
+                }
+
+                if ($hashesToDelete === [] && $inserts === []) {
+                    return;
+                }
+
+                $this->deleteKeyHashesBatch($tx, array_values(array_unique($hashesToDelete)));
+                $this->insertRowsBatch($tx, array_values($inserts));
+            });
         });
 
         $this->memoryCache = null;
@@ -573,78 +874,69 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $this->ensureTable($conn);
-
         $quotedTable = $conn->quoteIdentifier($this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
-        $conn->transactional(function (Connection $tx) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
-            [$srcClause, $srcParams] = $this->buildPrefixWhere($tx, $sourceCanonicalPrefix);
-            $rows = $tx->fetchAllAssociative(
-                sprintf('SELECT canonical_key, payload FROM %s WHERE %s', $quotedTable, $srcClause),
-                $srcParams,
-            );
-
-            $sourceSlash = self::buildChildPrefix($sourceCanonicalPrefix);
-            $matched = [];
-            foreach ($rows as $row) {
-                if (!is_string($row['canonical_key'] ?? null)) {
-                    continue;
-                }
-                $rawKey = $row['canonical_key'];
-                $nfcRowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
-                if ($nfcRowKey === $sourceCanonicalPrefix || str_starts_with($nfcRowKey, $sourceSlash)) {
-                    $row['canonical_key'] = $nfcRowKey;
-                    $row['_isExactNfc'] = $rawKey === $nfcRowKey;
-                    $matched[] = $row;
-                }
-            }
-
-            [$tgtClause, $tgtParams] = $this->buildPrefixWhere($tx, $targetCanonicalPrefix);
-            $staleTargetRows = $tx->fetchAllAssociative(
-                sprintf('SELECT key_hash, canonical_key FROM %s WHERE %s', $quotedTable, $tgtClause),
-                $tgtParams,
-            );
-            $targetSlash = self::buildChildPrefix($targetCanonicalPrefix);
-            $hashesToDelete = [];
-            foreach ($staleTargetRows as $sr) {
-                $sk = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) ($sr['canonical_key'] ?? ''));
-                $sh = (string) ($sr['key_hash'] ?? '');
-                if ($sh !== '' && ($sk === $targetCanonicalPrefix || str_starts_with($sk, $targetSlash))) {
-                    $hashesToDelete[] = $sh;
-                }
-            }
-
-            if ($matched === [] && $hashesToDelete === []) {
+        $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
+            // Combine source + target lookup into 1 SELECT, skip BEGIN/COMMIT on 0 rows, and reuse rows inside tx.
+            $rows = $this->fetchCopyPrefixRows($c, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix);
+            if ($rows === []) {
                 return;
             }
 
-            $inserts = [];
-            $exactNfcSelected = [];
-            foreach ($matched as $row) {
-                $srcKey = (string) $row['canonical_key'];
-                $payload = (string) ($row['payload'] ?? '{}');
-                $dstKey = $srcKey === $sourceCanonicalPrefix
-                    ? $targetCanonicalPrefix
-                    : $targetSlash . substr($srcKey, strlen($sourceSlash));
-                $dstHash = self::hashKey($dstKey);
-                $hashesToDelete[] = $dstHash;
-                $isExactNfc = ($row['_isExactNfc'] ?? false) === true;
-                if (!isset($inserts[$dstHash]) || $isExactNfc || !($exactNfcSelected[$dstHash] ?? false)) {
-                    $inserts[$dstHash] = [
-                        'key_hash' => $dstHash,
-                        'canonical_key' => $dstKey,
-                        'payload' => $payload,
-                        'updated_at' => $now,
-                    ];
-                    if ($isExactNfc) {
-                        $exactNfcSelected[$dstHash] = true;
+            $c->transactional(function (Connection $tx) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $rows, $now): void {
+                $sourceSlash = self::buildChildPrefix($sourceCanonicalPrefix);
+                $targetSlash = self::buildChildPrefix($targetCanonicalPrefix);
+                $matched = [];
+                $hashesToDelete = [];
+                foreach ($rows as $row) {
+                    if (!is_string($row['canonical_key'] ?? null)) {
+                        continue;
+                    }
+                    $rawKey = $row['canonical_key'];
+                    $nfcRowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+                    if ($nfcRowKey === $sourceCanonicalPrefix || str_starts_with($nfcRowKey, $sourceSlash)) {
+                        $row['canonical_key'] = $nfcRowKey;
+                        $row['_isExactNfc'] = $rawKey === $nfcRowKey;
+                        $matched[] = $row;
+                    }
+                    $rowHash = (string) ($row['key_hash'] ?? '');
+                    if ($rowHash !== '' && ($nfcRowKey === $targetCanonicalPrefix || str_starts_with($nfcRowKey, $targetSlash))) {
+                        $hashesToDelete[] = $rowHash;
                     }
                 }
-            }
 
-            $this->deleteKeyHashesBatch($tx, $hashesToDelete);
-            $this->insertRowsBatch($tx, array_values($inserts));
+                if ($matched === [] && $hashesToDelete === []) {
+                    return;
+                }
+
+                $inserts = [];
+                $exactNfcSelected = [];
+                foreach ($matched as $row) {
+                    $srcKey = (string) $row['canonical_key'];
+                    $payload = (string) ($row['payload'] ?? '{}');
+                    $dstKey = $srcKey === $sourceCanonicalPrefix
+                        ? $targetCanonicalPrefix
+                        : $targetSlash . substr($srcKey, strlen($sourceSlash));
+                    $dstHash = self::hashKey($dstKey);
+                    $hashesToDelete[] = $dstHash;
+                    $isExactNfc = ($row['_isExactNfc'] ?? false) === true;
+                    if (!isset($inserts[$dstHash]) || $isExactNfc || !($exactNfcSelected[$dstHash] ?? false)) {
+                        $inserts[$dstHash] = [
+                            'key_hash' => $dstHash,
+                            'canonical_key' => $dstKey,
+                            'payload' => $payload,
+                            'updated_at' => $now,
+                        ];
+                        if ($isExactNfc) {
+                            $exactNfcSelected[$dstHash] = true;
+                        }
+                    }
+                }
+
+                $this->deleteKeyHashesBatch($tx, $hashesToDelete);
+                $this->insertRowsBatch($tx, array_values($inserts));
+            });
         });
 
         $this->memoryCache = null;
@@ -697,7 +989,173 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             return $this->defaultConnection;
         }
 
+        if ($this->fallbackLocator !== null) {
+            foreach (['fallback', 'default'] as $locatorKey) {
+                if ($this->fallbackLocator->has($locatorKey)) {
+                    $located = $this->fallbackLocator->get($locatorKey);
+                    if ($located instanceof Connection) {
+                        return $located;
+                    }
+                }
+            }
+        }
+
         throw new RuntimeException('Doctrine DBAL connection is unavailable. Install doctrine/doctrine-bundle or doctrine/dbal to use metadata.driver="doctrine".');
+    }
+
+    /**
+     * @param array<string, true> $exactHashQueries
+     * @param array<string, true> $prefixQueries
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function fetchRelocationRows(
+        Connection $conn,
+        string $quotedTable,
+        array $exactHashQueries,
+        array $prefixQueries,
+    ): array {
+        $fetchedByHash = [];
+        if ($exactHashQueries !== []) {
+            foreach (array_chunk(array_keys($exactHashQueries), 200) as $hashChunk) {
+                $placeholders = implode(', ', array_fill(0, count($hashChunk), '?'));
+                $rows = $conn->fetchAllAssociative(
+                    sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE key_hash IN (%s)', $quotedTable, $placeholders),
+                    $hashChunk,
+                );
+                foreach ($rows as $row) {
+                    $h = (string) ($row['key_hash'] ?? '');
+                    if ($h !== '' && is_string($row['canonical_key'] ?? null)) {
+                        $fetchedByHash[$h] = $row;
+                    }
+                }
+            }
+        }
+
+        foreach (array_chunk(array_keys($prefixQueries), 25) as $chunk) {
+            $clauses = [];
+            $params = [];
+            foreach ($chunk as $idx => $prefix) {
+                [$clause, $cParams] = $this->buildPrefixWhere($conn, $prefix);
+                $renamedClause = str_replace(
+                    [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
+                    [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
+                    $clause,
+                );
+                $clauses[] = '(' . $renamedClause . ')';
+                foreach ($cParams as $pk => $pv) {
+                    $newKey = match ($pk) {
+                        'hash' => 'h' . $idx,
+                        'prefix191' => 'p191_' . $idx,
+                        'rangeStart' => 'rs_' . $idx,
+                        'rangeEnd' => 're_' . $idx,
+                        'prefix' => 'p' . $idx,
+                        default => $pk . '_' . $idx,
+                    };
+                    $params[$newKey] = $pv;
+                }
+            }
+
+            $rows = $conn->fetchAllAssociative(
+                sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, implode(' OR ', $clauses)),
+                $params,
+            );
+            foreach ($rows as $row) {
+                $h = (string) ($row['key_hash'] ?? '');
+                if ($h !== '' && is_string($row['canonical_key'] ?? null)) {
+                    $fetchedByHash[$h] = $row;
+                }
+            }
+        }
+
+        return $fetchedByHash;
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function fetchCopyPrefixRows(
+        Connection $conn,
+        string $quotedTable,
+        string $sourceCanonicalPrefix,
+        string $targetCanonicalPrefix,
+    ): array {
+        [$srcClause, $srcParams] = $this->buildPrefixWhere($conn, $sourceCanonicalPrefix);
+        [$tgtClause, $tgtParams] = $this->buildPrefixWhere($conn, $targetCanonicalPrefix);
+
+        $renamedSrc = str_replace(
+            [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
+            [':s_h', ':s_p191', ':s_rs', ':s_re', ':s_p'],
+            $srcClause,
+        );
+        $renamedTgt = str_replace(
+            [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
+            [':t_h', ':t_p191', ':t_rs', ':t_re', ':t_p'],
+            $tgtClause,
+        );
+
+        $params = [];
+        foreach ([['s_', $srcParams], ['t_', $tgtParams]] as [$prefixTag, $rawParams]) {
+            foreach ($rawParams as $pk => $pv) {
+                $newKey = match ($pk) {
+                    'hash' => $prefixTag . 'h',
+                    'prefix191' => $prefixTag . 'p191',
+                    'rangeStart' => $prefixTag . 'rs',
+                    'rangeEnd' => $prefixTag . 're',
+                    'prefix' => $prefixTag . 'p',
+                    default => $prefixTag . $pk,
+                };
+                $params[$newKey] = $pv;
+            }
+        }
+
+        return $conn->fetchAllAssociative(
+            sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE (%s) OR (%s)', $quotedTable, $renamedSrc, $renamedTgt),
+            $params,
+        );
+    }
+
+    /**
+     * Executes a write operation optimistically without `SHOW FULL TABLES` / `pg_tables` schema introspection
+     * on steady-state PHP-FPM requests, lazily creating the table only on `TableNotFoundException`
+     * (while preserving PostgreSQL 25P02 safety whenever an outer transaction is already active).
+     *
+     * @param callable(Connection): void $writeFn
+     */
+    private function executeWriteWithAutoTable(Connection $conn, callable $writeFn): void
+    {
+        if ($this->tableVerified || !$this->autoCreateTable) {
+            $this->tableVerified = true;
+            $writeFn($conn);
+
+            return;
+        }
+
+        if ($conn->isTransactionActive()) {
+            $this->ensureTable($conn);
+            $writeFn($conn);
+
+            return;
+        }
+
+        try {
+            $writeFn($conn);
+            $this->tableVerified = true;
+        } catch (TableNotFoundException) {
+            $this->ensureTable($conn);
+            $writeFn($conn);
+        }
+    }
+
+    /**
+     * Avoids catching TableNotFoundException inside an active transaction (which aborts PostgreSQL
+     * transactions with SQLSTATE 25P02), while keeping non-transactional reads free of schema checks.
+     */
+    private function ensureTableBeforeActiveTransaction(Connection $conn): void
+    {
+        if (!$this->tableVerified && $this->autoCreateTable && $conn->isTransactionActive()) {
+            $this->ensureTable($conn);
+        }
     }
 
     private function ensureTable(Connection $conn): void

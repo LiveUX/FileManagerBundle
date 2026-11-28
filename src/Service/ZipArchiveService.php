@@ -8,6 +8,7 @@ use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Event\FileUploadedEvent;
 use LiveUX\FileManagerBundle\Event\FolderCreatedEvent;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
@@ -17,6 +18,8 @@ use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Security\SvgSanitizer;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
+use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 use LiveUX\FileManagerBundle\Util\UnicodeHelper;
@@ -33,6 +36,14 @@ use ZipArchive;
  */
 final readonly class ZipArchiveService
 {
+    private const array PRECOMPRESSED_EXTENSIONS = [
+        'jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'heic', 'heif',
+        'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi',
+        'mp3', 'aac', 'm4a', 'ogg', 'flac', 'opus',
+        'zip', 'gz', 'bz2', 'xz', '7z', 'rar', 'zst', 'br',
+        'pdf', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'woff2',
+    ];
+
     private FileManagerAuthorizer $authorizer;
 
     public function __construct(
@@ -46,8 +57,10 @@ final readonly class ZipArchiveService
         private ImageOptimizer $imageOptimizer = new ImageOptimizer(),
         private ?DuplicateDetector $duplicateDetector = null,
         private ?AssetUsageGuardService $usageGuard = null,
+        private ?FlysystemStorageFactory $storageFactory = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
     public function isZipArchiveAvailable(): bool
@@ -89,7 +102,7 @@ final readonly class ZipArchiveService
 
         $entriesToZip = $this->expandPathsForZip($filesystem, $profile, $volume->name, $paths, $maxFiles);
 
-        $tempFile = tempnam(sys_get_temp_dir(), 'liveux_fm_');
+        $tempFile = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_');
         if ($tempFile === false) {
             throw new FileManagerException('Unable to allocate temporary file for ZIP archive.', 'errors.zip_create_failed');
         }
@@ -105,16 +118,61 @@ final readonly class ZipArchiveService
         $usedNames = [];
         $stagedTemps = [];
         $closed = false;
+        $isManagedLocal = $this->volumeRegistry->isManagedLocalFilesystem($volume, $filesystem);
+        $resolvedLocalRoot = $isManagedLocal && $volume->path !== null
+            ? PathNormalizer::resolveConfinedLocalDirectory($volume->path, '')
+            : null;
+
         try {
+            $prefetchedCloud = $this->prefetchCloudZipEntries(
+                $volume,
+                $filesystem,
+                $entriesToZip,
+                $maxBytes,
+                $stagedTemps,
+            );
+
             foreach ($entriesToZip as $item) {
                 $cleanPath = $item['storagePath'];
+                $entryName = $this->deduplicateName($item['zipPath'], $usedNames);
+                $preResolvedLocal = $item['localFile'] ?? null;
+                $localFile = $preResolvedLocal ?? ($isManagedLocal
+                    ? $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $cleanPath, $resolvedLocalRoot)
+                    : null);
+
+                if ($localFile !== null && is_readable($localFile)) {
+                    if ($preResolvedLocal !== null && $item['size'] !== null) {
+                        $actualBytes = $item['size'];
+                    } else {
+                        $fileBytes = @filesize($localFile);
+                        $actualBytes = is_int($fileBytes) ? $fileBytes : ($item['size'] ?? $filesystem->fileSize($cleanPath));
+                    }
+                    if ($maxBytes > 0 && ($totalBytes + $actualBytes) > $maxBytes) {
+                        throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
+                    }
+                    $totalBytes += $actualBytes;
+                    $this->addArchiveEntry($zip, $localFile, $entryName);
+                    ++$addedCount;
+                    continue;
+                }
+
+                if (isset($prefetchedCloud[$cleanPath])) {
+                    $pre = $prefetchedCloud[$cleanPath];
+                    if ($maxBytes > 0 && ($totalBytes + $pre['bytes']) > $maxBytes) {
+                        throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
+                    }
+                    $totalBytes += $pre['bytes'];
+                    $this->addArchiveEntry($zip, $pre['path'], $entryName);
+                    ++$addedCount;
+                    continue;
+                }
+
                 $declaredSize = $item['size'] ?? $filesystem->fileSize($cleanPath);
                 if ($maxBytes > 0 && ($totalBytes + $declaredSize) > $maxBytes) {
                     throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
                 }
 
                 $remainingBudget = $maxBytes > 0 ? max(1, $maxBytes - $totalBytes) : 262144000;
-                $entryName = $this->deduplicateName($item['zipPath'], $usedNames);
                 $staged = $this->stageFileToTemp($filesystem, $cleanPath, $remainingBudget);
                 $entryTemp = $staged['path'];
                 $stagedTemps[] = $entryTemp;
@@ -122,9 +180,7 @@ final readonly class ZipArchiveService
                 if ($maxBytes > 0 && $totalBytes > $maxBytes) {
                     throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
                 }
-                if (!$zip->addFile($entryTemp, $entryName)) {
-                    throw new FileManagerException('Unable to add file to ZIP archive.', 'errors.zip_create_failed');
-                }
+                $this->addArchiveEntry($zip, $entryTemp, $entryName);
                 ++$addedCount;
             }
             $closedOk = $zip->close();
@@ -156,12 +212,94 @@ final readonly class ZipArchiveService
         return $tempFile;
     }
 
+    private function addArchiveEntry(ZipArchive $zip, string $sourceFilePath, string $entryName): void
+    {
+        if (!$zip->addFile($sourceFilePath, $entryName)) {
+            throw new FileManagerException('Unable to add file to ZIP archive.', 'errors.zip_create_failed');
+        }
+        if (in_array(PathNormalizer::extensionUtf8($entryName), self::PRECOMPRESSED_EXTENSIONS, true)) {
+            $zip->setCompressionName($entryName, ZipArchive::CM_STORE);
+        }
+    }
+
+    /**
+     * Pre-downloads cloud S3 entries concurrently via `Aws\CommandPool` (concurrency 6) so multi-file
+     * cloud ZIP builds avoid sequential GetObject latency while honoring max_total_size bounds.
+     *
+     * @param list<array{storagePath: string, zipPath: string, size: ?int}> $entries
+     * @param list<string>                                                  $stagedTemps
+     *
+     * @return array<string, array{path: string, bytes: int}>
+     */
+    private function prefetchCloudZipEntries(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        array $entries,
+        int $maxBytes,
+        array &$stagedTemps,
+    ): array {
+        if (
+            $this->storageFactory === null
+            || count($entries) < 2
+            || !$this->storageFactory->canRunS3CommandPool($volume, $filesystem)
+        ) {
+            return [];
+        }
+
+        $targets = [];
+        $tempMap = [];
+        $plannedTotal = 0;
+        $perFileBudget = $maxBytes > 0 ? $maxBytes : 262144000;
+
+        foreach ($entries as $item) {
+            $path = $item['storagePath'];
+            if (isset($tempMap[$path])) {
+                continue;
+            }
+            if ($item['size'] !== null) {
+                $plannedTotal += $item['size'];
+                if ($maxBytes > 0 && $plannedTotal > $maxBytes) {
+                    throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
+                }
+            }
+            $entryTemp = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_zipitem_');
+            if ($entryTemp === false) {
+                return [];
+            }
+            $stagedTemps[] = $entryTemp;
+            $tempMap[$path] = $entryTemp;
+            $targets[] = [
+                'path' => $path,
+                'tempFile' => $entryTemp,
+                'maxBytes' => $perFileBudget,
+            ];
+        }
+
+        if (count($targets) < 2) {
+            return [];
+        }
+
+        $batch = $this->storageFactory->batchDownloadS3ObjectsToTemp($volume, $targets, $filesystem, 6, $maxBytes);
+        if ($batch['exceededTotal'] || $batch['oversized'] !== []) {
+            throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
+        }
+
+        $prefetched = [];
+        foreach ($batch['files'] as $path => $bytes) {
+            if (isset($tempMap[$path]) && is_file($tempMap[$path])) {
+                $prefetched[$path] = ['path' => $tempMap[$path], 'bytes' => $bytes];
+            }
+        }
+
+        return $prefetched;
+    }
+
     /**
      * @return array{path: string, bytes: int}
      */
     private function stageFileToTemp(FilesystemOperator $filesystem, string $cleanPath, int $maxBytes): array
     {
-        $entryTemp = tempnam(sys_get_temp_dir(), 'liveux_fm_zipitem_');
+        $entryTemp = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_zipitem_');
         if ($entryTemp === false) {
             throw new FileManagerException('Unable to allocate temporary file for ZIP archive.', 'errors.zip_create_failed');
         }
@@ -231,18 +369,29 @@ final readonly class ZipArchiveService
         array $paths,
         int $maxFiles,
     ): array {
+        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $isRemote = !$volume->isLocalFilesystem();
         $entries = [];
         $seenStorage = [];
         $iterations = 0;
 
+        $normalizedPaths = [];
         foreach ($paths as $rawPath) {
             $cleanPath = $this->pathNormalizer->normalize($rawPath);
             $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-            if ($cleanPath === '') {
-                continue;
+            if ($cleanPath !== '') {
+                $normalizedPaths[] = $cleanPath;
             }
+        }
 
-            if ($filesystem->fileExists($cleanPath)) {
+        $prefetchedHeads = ($isRemote && count($normalizedPaths) >= 2 && $this->storageFactory !== null)
+            ? $this->storageFactory->batchHeadS3Objects($volume, $normalizedPaths, $filesystem, 6)
+            : [];
+
+        foreach ($normalizedPaths as $cleanPath) {
+            $s3Head = $prefetchedHeads[$cleanPath] ?? ($isRemote ? $this->storageFactory?->headS3Object($volume, $cleanPath, $filesystem) : null);
+            $isFile = $s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($cleanPath);
+            if ($isFile) {
                 $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
                 $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volumeName);
                 $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DOWNLOAD_ZIP, $cleanPath, $volumeName);
@@ -253,7 +402,7 @@ final readonly class ZipArchiveService
                 $entries[] = [
                     'storagePath' => $cleanPath,
                     'zipPath' => $this->sanitizeZipSegment(PathNormalizer::basenameUtf8($cleanPath)),
-                    'size' => null,
+                    'size' => $s3Head !== null ? $s3Head['size'] : null,
                 ];
                 if (count($entries) > $maxFiles) {
                     throw new FileManagerException(sprintf('Maximum %d files can be zipped at once.', $maxFiles), 'errors.zip_max_files', ['%max%' => $maxFiles]);
@@ -261,7 +410,7 @@ final readonly class ZipArchiveService
                 continue;
             }
 
-            if (!$filesystem->directoryExists($cleanPath)) {
+            if ($s3Head === null && !$filesystem->directoryExists($cleanPath)) {
                 continue;
             }
 
@@ -269,6 +418,76 @@ final readonly class ZipArchiveService
             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DOWNLOAD_ZIP, $cleanPath, $volumeName);
 
             $rootSeg = $this->sanitizeZipSegment(PathNormalizer::basenameUtf8($cleanPath));
+            $capHit = false;
+            $handledLocal = ManagedLocalScanner::walk(
+                $this->volumeRegistry,
+                $this->pathNormalizer,
+                $volume,
+                $filesystem,
+                $cleanPath,
+                fn (string $relPath, string $name): bool => $this->fileSecurityGuard->isChildSegmentIgnored($relPath, $name, $profile),
+                function (string $childPath, string $name, bool $isDir, int $size, int $mtime, string $childAbs) use (
+                    &$iterations,
+                    &$seenStorage,
+                    &$entries,
+                    &$capHit,
+                    $profile,
+                    $volumeName,
+                    $cleanPath,
+                    $rootSeg,
+                    $maxFiles,
+                ): bool {
+                    unset($mtime);
+                    if (++$iterations > self::MAX_SCAN_ITERATIONS) {
+                        $capHit = true;
+
+                        return false;
+                    }
+                    if ($isDir) {
+                        return true;
+                    }
+                    try {
+                        $this->fileSecurityGuard->assertSafeFilename($name);
+                    } catch (FileManagerException) {
+                        return true;
+                    }
+                    if (
+                        !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $childPath, $volumeName)
+                        || !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::DOWNLOAD_ZIP, $childPath, $volumeName)
+                    ) {
+                        return true;
+                    }
+                    if (isset($seenStorage[$childPath])) {
+                        return true;
+                    }
+                    $rel = ltrim(substr($childPath, strlen($cleanPath)), '/');
+                    if ($rel === '') {
+                        return true;
+                    }
+                    $safeParts = array_map($this->sanitizeZipSegment(...), explode('/', $rel));
+                    $seenStorage[$childPath] = true;
+                    $entries[] = [
+                        'storagePath' => $childPath,
+                        'zipPath' => $rootSeg . '/' . implode('/', $safeParts),
+                        'size' => $size,
+                        'localFile' => $childAbs,
+                    ];
+                    if (count($entries) > $maxFiles) {
+                        throw new FileManagerException(sprintf('Maximum %d files can be zipped at once.', $maxFiles), 'errors.zip_max_files', ['%max%' => $maxFiles]);
+                    }
+
+                    return true;
+                },
+                self::MAX_SCAN_ITERATIONS * 2,
+                $capHit,
+            );
+            if ($handledLocal) {
+                if ($capHit) {
+                    break;
+                }
+                continue;
+            }
+
             foreach ($filesystem->listContents($cleanPath, true) as $attr) {
                 if (++$iterations > self::MAX_SCAN_ITERATIONS) {
                     break 2;
@@ -366,14 +585,21 @@ final readonly class ZipArchiveService
         $destBase = $this->resolveExtractDestination($cleanArchive, $targetDir, $profile);
         $this->assertExtractGranted($profile, $destBase, $volume->name);
         $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $destBase, $volume->name);
-        $this->assertNoAncestorFileCollision($filesystem, $destBase);
-        $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $destBase, $volume->name);
+        /** @var array<string, true> $verifiedAncestorDirs */
+        $verifiedAncestorDirs = [];
+        /** @var array<string, true> $verifiedCreatableSubdirs */
+        $verifiedCreatableSubdirs = [];
+        $this->assertNoAncestorFileCollision($filesystem, $destBase, $verifiedAncestorDirs);
+        $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $destBase, $volume->name, $verifiedCreatableSubdirs);
         $maxExtractTotal = ByteSizeParser::parse((string) ($profile->zip['max_extract_size'] ?? '100M'));
-        $tempZip = $this->copyArchiveToTemp($filesystem, $cleanArchive, $maxExtractTotal > 0 ? $maxExtractTotal : 104857600);
+        $maxArchiveBytes = $maxExtractTotal > 0 ? $maxExtractTotal : 104857600;
+        [$archivePathOnDisk, $cleanupArchiveTemp] = $this->resolveArchiveForExtraction($volume, $filesystem, $cleanArchive, $maxArchiveBytes);
 
         $zip = new ZipArchive();
-        if ($zip->open($tempZip, ZipArchive::RDONLY) !== true) {
-            @unlink($tempZip);
+        if ($zip->open($archivePathOnDisk, ZipArchive::RDONLY) !== true) {
+            if ($cleanupArchiveTemp) {
+                @unlink($archivePathOnDisk);
+            }
             throw new FileManagerException('Unable to open ZIP archive.', 'errors.zip_invalid_archive');
         }
 
@@ -399,16 +625,34 @@ final readonly class ZipArchiveService
                 &$extracted,
                 &$createdDirs,
                 &$pendingUploadEvents,
+                &$verifiedAncestorDirs,
+                &$verifiedCreatableSubdirs,
             ): array {
+                // Re-verify ancestor collision & creation permissions inside the lock so concurrent
+                // file creation between pre-check and lock acquisition cannot bypass confinement.
+                $verifiedAncestorDirs = [];
+                $verifiedCreatableSubdirs = [];
+                $this->assertNoAncestorFileCollision($filesystem, $destBase, $verifiedAncestorDirs);
+                $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $destBase, $volume->name, $verifiedCreatableSubdirs);
+
                 $maxTotalBytes = $maxExtractTotal;
-                $maxSingleFileBytes = ByteSizeParser::parse($profile->uploadMaxSize);
+                $effectiveMaxLabel = ($volume->uploadMaxSize !== null && trim($volume->uploadMaxSize) !== '')
+                    ? trim($volume->uploadMaxSize)
+                    : $profile->uploadMaxSize;
+                $maxSingleFileBytes = ByteSizeParser::parse($effectiveMaxLabel);
                 $maxRatio = max(1, (int) ($profile->zip['max_compression_ratio'] ?? 100));
 
+                // Fail closed on capped quota scans (MAX_SCANNED_ITEMS) and already-exceeded volumes.
                 $this->quotaChecker?->assertHasQuota($profile, $volume->name, 0);
                 $quotaSummary = $this->quotaChecker?->getQuotaSummary($profile, $volume->name);
                 $quotaEnabled = ($quotaSummary['enabled'] ?? false) === true;
                 $initialUsedBytes = (int) ($quotaSummary['usedBytes'] ?? 0);
                 $maxQuotaBytes = (int) ($quotaSummary['maxBytes'] ?? 0);
+                if ($quotaEnabled && $maxQuotaBytes > 0 && $initialUsedBytes > $maxQuotaBytes) {
+                    $limitLabel = $profile->storageQuota ?? (string) ($quotaSummary['maxFormatted'] ?? $maxQuotaBytes);
+
+                    throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
+                }
 
                 $skipped = 0;
                 $cumulativeBytes = 0;
@@ -420,6 +664,119 @@ final readonly class ZipArchiveService
                     && $this->duplicateDetector->getPolicy($profile) === 'reject';
                 $volumeSizeIndex = $dupCheckEnabled ? $this->duplicateDetector->snapshotSizeIndex($profile, $volume->name) : [];
                 $volumePathHashes = [];
+                $destSnapshot = !$volume->isLocalFilesystem()
+                    ? $this->snapshotExtractDestination($filesystem, $destBase)
+                    : null;
+                $storageFactory = $this->storageFactory;
+                // Only buffer cloud writes in batches when we hold a complete destination snapshot so same-batch
+                // overwrite/ancestor/DELETE-voter/UsageGuard checks are guaranteed never to miss buffered paths.
+                $canBatchCloudWrites = $destSnapshot !== null
+                    && !$volume->isLocalFilesystem()
+                    && $storageFactory !== null
+                    && $storageFactory->canRunS3CommandPool($volume, $filesystem);
+                /** @var list<array{path: string, tempFile: string, contentType: string, canonical: string, finalBytes: int, entryHash: ?string}> $pendingCloudWrites */
+                $pendingCloudWrites = [];
+                /** @var array<string, true> $pendingCloudPaths */
+                $pendingCloudPaths = [];
+                /** @var list<string> $deferredCloudDirs */
+                $deferredCloudDirs = [];
+                /** @var array<string, true> $nonEmptyCloudDirs */
+                $nonEmptyCloudDirs = [];
+
+                $reserveInMemoryIndexes = static function (string $reservedPath, int $reservedBytes, ?string $reservedHash) use (
+                    &$destSnapshot,
+                    &$seenArchiveHashes,
+                    &$volumeSizeIndex,
+                    &$volumePathHashes,
+                    $destBase,
+                    $dupCheckEnabled,
+                ): void {
+                    if ($destSnapshot !== null) {
+                        $destSnapshot['files'][$reservedPath] = $reservedBytes;
+                        $ancestorCursor = PathNormalizer::dirnameUtf8($reservedPath);
+                        while ($ancestorCursor !== '' && $ancestorCursor !== $destBase && !isset($destSnapshot['dirs'][$ancestorCursor])) {
+                            $destSnapshot['dirs'][$ancestorCursor] = true;
+                            $nextAnc = PathNormalizer::dirnameUtf8($ancestorCursor);
+                            if ($nextAnc === $ancestorCursor) {
+                                break;
+                            }
+                            $ancestorCursor = $nextAnc;
+                        }
+                    }
+                    if ($dupCheckEnabled && $reservedHash !== null) {
+                        $seenArchiveHashes[$reservedHash] = $reservedPath;
+                        $volumeSizeIndex[$reservedBytes][] = $reservedPath;
+                        $volumePathHashes[$reservedPath] = $reservedHash;
+                    }
+                };
+
+                $recordPersistedEntry = static function (string $persistedPath, string $canonical, int $persistedBytes, string $persistedMime) use (
+                    &$pendingUploadEvents,
+                    &$extracted,
+                    $profile,
+                    $volume,
+                ): void {
+                    $pendingUploadEvents[] = new FileUploadedEvent($profile, $volume, $persistedPath, $canonical, $persistedBytes, $persistedMime, true);
+                    ++$extracted;
+                };
+
+                $flushPendingCloudWrites = static function () use (
+                    &$pendingCloudWrites,
+                    &$pendingCloudPaths,
+                    $storageFactory,
+                    $volume,
+                    $filesystem,
+                    $recordPersistedEntry,
+                ): void {
+                    if ($pendingCloudWrites === []) {
+                        return;
+                    }
+                    $batch = $pendingCloudWrites;
+                    $pendingCloudWrites = [];
+                    $pendingCloudPaths = [];
+                    try {
+                        $written = [];
+                        if ($storageFactory !== null && count($batch) >= 2) {
+                            $objects = [];
+                            foreach ($batch as $entry) {
+                                $objects[] = [
+                                    'path' => $entry['path'],
+                                    'sourceFile' => $entry['tempFile'],
+                                    'contentType' => $entry['contentType'],
+                                ];
+                            }
+                            $written = $storageFactory->batchWriteS3Objects($volume, $objects, $filesystem, 6);
+                        }
+                        // Record EVERY entry already persisted by batchWriteS3Objects() BEFORE running sequential
+                        // fallbacks so a fallback exception never drops events/cache invalidation for written objects.
+                        foreach ($batch as $entry) {
+                            if (isset($written[$entry['path']])) {
+                                $recordPersistedEntry($entry['path'], $entry['canonical'], $entry['finalBytes'], $entry['contentType']);
+                            }
+                        }
+                        foreach ($batch as $entry) {
+                            if (isset($written[$entry['path']])) {
+                                continue;
+                            }
+                            $stream = fopen($entry['tempFile'], 'rb');
+                            if ($stream === false) {
+                                throw new FileManagerException('Unable to read extracted entry.', 'errors.upload_stream_unreadable');
+                            }
+                            try {
+                                $filesystem->writeStream($entry['path'], $stream);
+                            } finally {
+                                if (is_resource($stream)) {
+                                    fclose($stream);
+                                }
+                            }
+                            $recordPersistedEntry($entry['path'], $entry['canonical'], $entry['finalBytes'], $entry['contentType']);
+                        }
+                    } finally {
+                        foreach ($batch as $entry) {
+                            @unlink($entry['tempFile']);
+                        }
+                    }
+                };
 
                 try {
                     for ($i = 0; $i < $zip->numFiles; ++$i) {
@@ -443,16 +800,21 @@ final readonly class ZipArchiveService
                                 $dirTarget = $this->pathNormalizer->join($destBase, $cleanRelDir);
                                 $this->fileSecurityGuard->assertAccessiblePath($dirTarget, $profile);
                                 $this->assertExtractGranted($profile, $dirTarget, $volume->name);
-                                $this->assertNoAncestorFileCollision($filesystem, $dirTarget);
-                                $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $dirTarget, $volume->name);
+                                $this->assertNoAncestorFileCollision($filesystem, $dirTarget, $verifiedAncestorDirs, $destSnapshot);
+                                $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $dirTarget, $volume->name, $verifiedCreatableSubdirs, $destSnapshot);
                                 if ($volume->isLocalFilesystem()) {
                                     $filesystem->createDirectory($dirTarget);
+                                } elseif ($canBatchCloudWrites) {
+                                    $deferredCloudDirs[] = $dirTarget;
                                 } else {
                                     try {
                                         $filesystem->createDirectory($dirTarget);
                                     } catch (FilesystemException) {
                                         // Best-effort directory marker on MIME-restricted cloud buckets.
                                     }
+                                }
+                                if ($destSnapshot !== null) {
+                                    $destSnapshot['dirs'][$dirTarget] = true;
                                 }
                                 ++$createdDirs;
                             }
@@ -466,12 +828,11 @@ final readonly class ZipArchiveService
                         if ($fileParentDir !== $destBase) {
                             $this->assertExtractGranted($profile, $fileParentDir, $volume->name);
                             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $fileParentDir, $volume->name);
-                            $this->assertNoAncestorFileCollision($filesystem, $fileParentDir);
-                            $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $fileParentDir, $volume->name);
+                            $this->assertNoAncestorFileCollision($filesystem, $fileParentDir, $verifiedAncestorDirs, $destSnapshot);
+                            $this->assertArchiveSubdirCreationAllowed($filesystem, $profile, $fileParentDir, $volume->name, $verifiedCreatableSubdirs, $destSnapshot);
                         }
-                        $destPath = $this->resolveExtractFileCollision($filesystem, $rawDestPath, $profile->overwritePolicy);
+                        [$destPath, $isOverwriting, $preKnownExistingSize] = $this->resolveExtractFileCollision($filesystem, $rawDestPath, $profile->overwritePolicy, $destSnapshot);
                         $this->fileSecurityGuard->assertAccessiblePath($destPath, $profile);
-                        $isOverwriting = $profile->overwritePolicy === 'overwrite' && $filesystem->fileExists($destPath);
                         if ($isOverwriting) {
                             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $destPath, $volume->name);
                             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $destPath, $volume->name);
@@ -489,14 +850,14 @@ final readonly class ZipArchiveService
                             $cumulativeBytes,
                         );
 
+                        $handedToBatch = false;
                         try {
                             $preOptDestPath = $destPath;
                             $entryBase = PathNormalizer::basenameUtf8($destPath);
                             [$mime, $postOptDestPath, $entryHash] = $this->validateOptimizeAndConstrainExtractedFile($entryTemp, $entryBase, $destPath, $profile, $volume->name, $seenArchiveHashes, $volumeSizeIndex, $volumePathHashes);
                             if ($postOptDestPath !== $preOptDestPath) {
-                                $destPath = $this->resolveExtractFileCollision($filesystem, $postOptDestPath, $profile->overwritePolicy);
+                                [$destPath, $isOverwriting, $preKnownExistingSize] = $this->resolveExtractFileCollision($filesystem, $postOptDestPath, $profile->overwritePolicy, $destSnapshot);
                                 $this->fileSecurityGuard->assertAccessiblePath($destPath, $profile);
-                                $isOverwriting = $profile->overwritePolicy === 'overwrite' && $filesystem->fileExists($destPath);
                                 if ($isOverwriting) {
                                     $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $destPath, $volume->name);
                                     $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $destPath, $volume->name);
@@ -509,13 +870,20 @@ final readonly class ZipArchiveService
                             $finalBytes = (int) filesize($entryTemp);
                             if ($maxSingleFileBytes > 0 && $finalBytes > $maxSingleFileBytes) {
                                 $errName = PathNormalizer::basenameUtf8($destPath);
-                                throw new UploadValidationException(sprintf('File "%s" exceeds maximum allowed size (%s).', $errName, $profile->uploadMaxSize), 'errors.upload_too_large', ['%name%' => $errName, '%max%' => $profile->uploadMaxSize]);
+                                throw new UploadValidationException(sprintf('File "%s" exceeds maximum allowed size (%s).', $errName, $effectiveMaxLabel), 'errors.upload_too_large', ['%name%' => $errName, '%max%' => $effectiveMaxLabel]);
                             }
                             $cumulativeFinalBytes += $finalBytes;
                             if ($maxTotalBytes > 0 && $cumulativeFinalBytes > $maxTotalBytes) {
                                 throw new FileManagerException('Extracted archive exceeds maximum allowed size.', 'errors.zip_extract_too_large');
                             }
-                            $existingBytes = ($isOverwriting && $filesystem->fileExists($destPath)) ? $filesystem->fileSize($destPath) : 0;
+                            $existingBytes = 0;
+                            if ($isOverwriting) {
+                                if ($preKnownExistingSize !== null) {
+                                    $existingBytes = $preKnownExistingSize;
+                                } elseif ($filesystem->fileExists($destPath)) {
+                                    $existingBytes = $filesystem->fileSize($destPath);
+                                }
+                            }
                             $netDelta = $finalBytes - $existingBytes;
                             $cumulativeNetDelta += $netDelta;
                             if ($quotaEnabled && $maxQuotaBytes > 0 && $netDelta > 0 && ($initialUsedBytes + $cumulativeNetDelta) > $maxQuotaBytes) {
@@ -523,26 +891,67 @@ final readonly class ZipArchiveService
                                 throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
                             }
 
-                            $stream = fopen($entryTemp, 'rb');
-                            if ($stream === false) {
-                                throw new FileManagerException('Unable to read extracted entry.', 'errors.upload_stream_unreadable');
-                            }
-                            try {
-                                $filesystem->writeStream($destPath, $stream);
-                            } finally {
-                                fclose($stream);
-                            }
-
                             $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $destPath, $profile->basePath);
-                            if ($dupCheckEnabled && $entryHash !== null) {
-                                $seenArchiveHashes[$entryHash] = $destPath;
-                                $volumeSizeIndex[$finalBytes][] = $destPath;
-                                $volumePathHashes[$destPath] = $entryHash;
+                            if ($canBatchCloudWrites) {
+                                if (isset($pendingCloudPaths[$destPath])) {
+                                    $flushPendingCloudWrites();
+                                }
+                                $pendingCloudWrites[] = [
+                                    'path' => $destPath,
+                                    'tempFile' => $entryTemp,
+                                    'contentType' => $mime,
+                                    'canonical' => $canonical,
+                                    'finalBytes' => $finalBytes,
+                                    'entryHash' => $entryHash,
+                                ];
+                                $pendingCloudPaths[$destPath] = true;
+                                $handedToBatch = true;
+                                // Update in-memory collision, ancestor, and duplicate-hash indexes immediately so
+                                // subsequent entries inside the same 12-item cloud batch honor overwrite/duplicate rules.
+                                $reserveInMemoryIndexes($destPath, $finalBytes, $entryHash);
+                                if (count($pendingCloudWrites) >= 12) {
+                                    $flushPendingCloudWrites();
+                                }
+                                $dirMark = PathNormalizer::dirnameUtf8($destPath);
+                                while ($dirMark !== '' && !isset($nonEmptyCloudDirs[$dirMark])) {
+                                    $nonEmptyCloudDirs[$dirMark] = true;
+                                    $nextMark = PathNormalizer::dirnameUtf8($dirMark);
+                                    if ($nextMark === $dirMark) {
+                                        break;
+                                    }
+                                    $dirMark = $nextMark;
+                                }
+                            } else {
+                                $stream = fopen($entryTemp, 'rb');
+                                if ($stream === false) {
+                                    throw new FileManagerException('Unable to read extracted entry.', 'errors.upload_stream_unreadable');
+                                }
+                                try {
+                                    $filesystem->writeStream($destPath, $stream);
+                                } finally {
+                                    if (is_resource($stream)) {
+                                        fclose($stream);
+                                    }
+                                }
+                                $reserveInMemoryIndexes($destPath, $finalBytes, $entryHash);
+                                $recordPersistedEntry($destPath, $canonical, $finalBytes, $mime);
                             }
-                            $pendingUploadEvents[] = new FileUploadedEvent($profile, $volume, $destPath, $canonical, $finalBytes, $mime, true);
-                            ++$extracted;
                         } finally {
-                            @unlink($entryTemp);
+                            if (!$handedToBatch) {
+                                @unlink($entryTemp);
+                            }
+                        }
+                    }
+
+                    $flushPendingCloudWrites();
+                    foreach ($deferredCloudDirs as $dirTarget) {
+                        if (isset($nonEmptyCloudDirs[$dirTarget])) {
+                            continue;
+                        }
+                        try {
+                            $filesystem->createDirectory($dirTarget);
+                        } catch (FilesystemException) {
+                            // Best-effort directory marker on MIME-restricted cloud buckets.
                         }
                     }
 
@@ -552,6 +961,9 @@ final readonly class ZipArchiveService
                         'targetDir' => $destBase,
                     ];
                 } finally {
+                    foreach ($pendingCloudWrites as $staged) {
+                        @unlink($staged['tempFile']);
+                    }
                     if ($extracted > 0 || $createdDirs > 0) {
                         $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
                     }
@@ -559,7 +971,7 @@ final readonly class ZipArchiveService
             };
 
             return $this->quotaChecker !== null
-                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock)
+                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock, true, $destBase)
                 : $extractUnderLock();
         } finally {
             // Dispatch file/folder events AFTER releasing the exclusive quota lock so host listeners cannot block or deadlock the lock.
@@ -574,18 +986,87 @@ final readonly class ZipArchiveService
                 $this->eventDispatcher?->dispatch(new FolderCreatedEvent($profile, $volume, $destBase, $destCanonical, true));
             }
             $zip->close();
-            @unlink($tempZip);
+            if ($cleanupArchiveTemp) {
+                @unlink($archivePathOnDisk);
+            }
         }
     }
 
-    private function resolveExtractFileCollision(FilesystemOperator $filesystem, string $candidate, string $policy): string
+    /**
+     * Snapshots existing files/sizes/dirs under `$destBase` in a single recursive listing on remote volumes
+     * to collapse 4–200×N per-entry S3 existence/size/collision probes into 0–1 `ListObjectsV2` call.
+     *
+     * @return array{files: array<string, int>, dirs: array<string, true>}|null
+     */
+    private function snapshotExtractDestination(FilesystemOperator $filesystem, string $destBase): ?array
     {
-        if ($filesystem->directoryExists($candidate)) {
+        try {
+            $files = [];
+            $dirs = [];
+            $count = 0;
+            foreach ($filesystem->listContents($destBase, true) as $attr) {
+                if (++$count > 10000) {
+                    return null;
+                }
+                try {
+                    $norm = $this->pathNormalizer->normalize($attr->path());
+                } catch (Throwable) {
+                    continue;
+                }
+                if ($norm === '') {
+                    continue;
+                }
+                if ($attr instanceof FileAttributes) {
+                    $files[$norm] = max(0, (int) ($attr->fileSize() ?? 0));
+                    $anc = PathNormalizer::dirnameUtf8($norm);
+                    while ($anc !== '' && $anc !== $destBase && !isset($dirs[$anc])) {
+                        $dirs[$anc] = true;
+                        $nextAnc = PathNormalizer::dirnameUtf8($anc);
+                        if ($nextAnc === $anc) {
+                            break;
+                        }
+                        $anc = $nextAnc;
+                    }
+                } else {
+                    $dirs[$norm] = true;
+                }
+            }
+
+            return ['files' => $files, 'dirs' => $dirs];
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * @param array{files: array<string, int>, dirs: array<string, true>}|null $destSnapshot
+     *
+     * @return array{0: string, 1: bool, 2: ?int} [resolvedPath, isOverwriting, knownExistingSize]
+     */
+    private function resolveExtractFileCollision(
+        FilesystemOperator $filesystem,
+        string $candidate,
+        string $policy,
+        ?array $destSnapshot = null,
+    ): array {
+        $dirExists = $destSnapshot !== null
+            ? isset($destSnapshot['dirs'][$candidate])
+            : $filesystem->directoryExists($candidate);
+        if ($dirExists) {
             throw new FileManagerException(sprintf('Cannot overwrite existing folder "%s" with extracted file.', $candidate), 'errors.destination_exists', ['%name%' => PathNormalizer::basenameUtf8($candidate)]);
         }
 
-        if (!$filesystem->fileExists($candidate) || $policy === 'overwrite') {
-            return $candidate;
+        $fileExists = $destSnapshot !== null
+            ? array_key_exists($candidate, $destSnapshot['files'])
+            : $filesystem->fileExists($candidate);
+        if (!$fileExists) {
+            return [$candidate, false, null];
+        }
+
+        if ($policy === 'overwrite') {
+            $knownSize = $destSnapshot !== null ? $destSnapshot['files'][$candidate] : null;
+
+            return [$candidate, true, $knownSize];
         }
 
         $filename = PathNormalizer::basenameUtf8($candidate);
@@ -602,37 +1083,61 @@ final readonly class ZipArchiveService
         }
         $counter = 1;
 
+        $existsCheck = static fn (string $path): bool => $destSnapshot !== null
+            ? (array_key_exists($path, $destSnapshot['files']) || isset($destSnapshot['dirs'][$path]))
+            : ($filesystem->fileExists($path) || $filesystem->directoryExists($path));
+
         do {
             $nextName = $ext !== '' ? sprintf('%s-%d.%s', $base, $counter, $ext) : sprintf('%s-%d', $base, $counter);
             $next = $this->pathNormalizer->join($dir, $nextName);
             ++$counter;
-        } while ($counter <= 100 && ($filesystem->fileExists($next) || $filesystem->directoryExists($next)));
+        } while ($counter <= 100 && $existsCheck($next));
 
-        if ($filesystem->fileExists($next) || $filesystem->directoryExists($next)) {
+        if ($existsCheck($next)) {
             $suffix = bin2hex(random_bytes(4));
             $fallbackName = $ext !== '' ? sprintf('%s-%s.%s', $base, $suffix, $ext) : sprintf('%s-%s', $base, $suffix);
             $next = $this->pathNormalizer->join($dir, $fallbackName);
         }
 
-        return $next;
+        return [$next, false, null];
     }
 
-    private function assertNoAncestorFileCollision(FilesystemOperator $filesystem, string $dirPath): void
-    {
+    /**
+     * @param array<string, true>                                              $verifiedDirs
+     * @param array{files: array<string, int>, dirs: array<string, true>}|null $destSnapshot
+     */
+    private function assertNoAncestorFileCollision(
+        FilesystemOperator $filesystem,
+        string $dirPath,
+        array &$verifiedDirs = [],
+        ?array $destSnapshot = null,
+    ): void {
         if ($dirPath === '') {
             return;
         }
 
         $cursor = $dirPath;
+        $checked = [];
         while ($cursor !== '') {
-            if ($filesystem->fileExists($cursor)) {
+            if (isset($verifiedDirs[$cursor])) {
+                break;
+            }
+            $isFile = $destSnapshot !== null
+                ? array_key_exists($cursor, $destSnapshot['files'])
+                : $filesystem->fileExists($cursor);
+            if ($isFile) {
                 throw new FileManagerException(sprintf('Target "%s" already exists in destination.', PathNormalizer::basenameUtf8($cursor)), 'errors.target_exists', ['%name%' => PathNormalizer::basenameUtf8($cursor)]);
             }
+            $checked[] = $cursor;
             $next = PathNormalizer::dirnameUtf8($cursor);
             if ($next === $cursor) {
                 break;
             }
             $cursor = $next;
+        }
+
+        foreach ($checked as $verified) {
+            $verifiedDirs[$verified] = true;
         }
     }
 
@@ -642,19 +1147,45 @@ final readonly class ZipArchiveService
         $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::EXTRACT_ZIP, $cleanArchive, $volumeName);
     }
 
+    /**
+     * @param array<string, true>                                              $verifiedDirs
+     * @param array{files: array<string, int>, dirs: array<string, true>}|null $destSnapshot
+     */
     private function assertArchiveSubdirCreationAllowed(
         FilesystemOperator $filesystem,
         ProfileConfig $profile,
         string $targetDir,
         string $volumeName,
+        array &$verifiedDirs = [],
+        ?array $destSnapshot = null,
     ): void {
-        if ($targetDir === '' || $filesystem->directoryExists($targetDir)) {
+        if ($targetDir === '' || isset($verifiedDirs[$targetDir])) {
             return;
         }
 
         $immediateParent = PathNormalizer::dirnameUtf8($targetDir);
+        if (
+            $destSnapshot === null
+            && $this->authorizer->isGranted($profile, FileManagerPermissions::CREATE_FOLDER, '', $volumeName)
+            && ($immediateParent === '' || $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $immediateParent, $volumeName))
+        ) {
+            $verifiedDirs[$targetDir] = true;
+
+            return;
+        }
+
+        $dirExists = static fn (string $dir): bool => $destSnapshot !== null
+            ? isset($destSnapshot['dirs'][$dir])
+            : $filesystem->directoryExists($dir);
+
+        if ($dirExists($targetDir)) {
+            $verifiedDirs[$targetDir] = true;
+
+            return;
+        }
+
         $existingAncestor = $immediateParent;
-        while ($existingAncestor !== '' && !$filesystem->directoryExists($existingAncestor)) {
+        while ($existingAncestor !== '' && !isset($verifiedDirs[$existingAncestor]) && !$dirExists($existingAncestor)) {
             $existingAncestor = PathNormalizer::dirnameUtf8($existingAncestor);
         }
 
@@ -662,6 +1193,7 @@ final readonly class ZipArchiveService
         if ($immediateParent !== $existingAncestor) {
             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $immediateParent, $volumeName);
         }
+        $verifiedDirs[$targetDir] = true;
     }
 
     private function resolveExtractDestination(string $cleanArchive, ?string $targetDir, ProfileConfig $profile): string
@@ -695,9 +1227,37 @@ final readonly class ZipArchiveService
         return $dest;
     }
 
+    /**
+     * Resolves an archive path for read-only extraction, opening verified local archives directly
+     * without temp-file duplication and falling back to bounded temp staging for cloud volumes.
+     *
+     * @return array{0: string, 1: bool} [pathOnDisk, shouldUnlinkAfterClose]
+     */
+    private function resolveArchiveForExtraction(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanArchive,
+        int $maxArchiveBytes,
+    ): array {
+        $localArchive = $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $cleanArchive);
+        if ($localArchive !== null && is_readable($localArchive)) {
+            clearstatcache(true, $localArchive);
+            $size = @filesize($localArchive);
+            if (is_int($size)) {
+                if ($maxArchiveBytes > 0 && $size > $maxArchiveBytes) {
+                    throw new UploadValidationException('Archive file exceeds maximum allowed extraction size.', 'errors.zip_bomb_detected');
+                }
+
+                return [$localArchive, false];
+            }
+        }
+
+        return [$this->copyArchiveToTemp($filesystem, $cleanArchive, $maxArchiveBytes), true];
+    }
+
     private function copyArchiveToTemp(FilesystemOperator $filesystem, string $cleanArchive, int $maxArchiveBytes): string
     {
-        $tempZip = tempnam(sys_get_temp_dir(), 'liveux_fm_unzip_');
+        $tempZip = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_unzip_');
         if ($tempZip === false) {
             throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
         }
@@ -818,7 +1378,7 @@ final readonly class ZipArchiveService
             throw new FileManagerException('Unable to read entry from ZIP archive.', 'errors.zip_invalid_archive');
         }
 
-        $entryTemp = tempnam(sys_get_temp_dir(), 'liveux_fm_entry_');
+        $entryTemp = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_entry_');
         if ($entryTemp === false) {
             fclose($entryStream);
             throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
@@ -981,6 +1541,7 @@ final readonly class ZipArchiveService
                 $volumeSizeIndex,
                 $volumePathHashes,
                 fn (string $cand): bool => $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $cand, $volumeName),
+                $entryHash,
             );
             if ($dup !== null) {
                 throw new UploadValidationException(sprintf('Identical file already exists at "/%s".', $dup), 'errors.duplicate_file_detected', ['%existing%' => '/' . $dup]);

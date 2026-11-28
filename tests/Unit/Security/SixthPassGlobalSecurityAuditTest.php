@@ -138,7 +138,7 @@ final class SixthPassGlobalSecurityAuditTest extends TestCase
                 'svg_enabled' => [
                     'volumes' => ['main'],
                     'upload_deny' => [],
-                    'security' => ['allow_svg_upload' => true],
+                    'security' => ['allow_svg_upload' => true, 'voter_enabled' => false],
                 ],
             ],
         );
@@ -359,7 +359,7 @@ final class SixthPassGlobalSecurityAuditTest extends TestCase
 
     public function testGlobalSearchFoldingNfdExcludePatternsAndBcp47RtlLocales(): void
     {
-        [$profile, $registry] = $this->buildSimpleSetup([], ['/café-secret/iu']);
+        [$profile, $registry] = $this->buildSimpleSetup(['voter_enabled' => false], ['/café-secret/iu']);
         $guard = new FileSecurityGuard();
 
         // macOS NFD path MUST NOT bypass NFC exclude_patterns!
@@ -428,6 +428,7 @@ final class SixthPassGlobalSecurityAuditTest extends TestCase
                 'blog-editor' => [
                     'volumes' => ['s3-media', 'tenant-docs'],
                     'trash' => ['enabled' => true],
+                    'security' => ['voter_enabled' => false],
                 ],
             ],
         ]]);
@@ -633,7 +634,7 @@ final class SixthPassGlobalSecurityAuditTest extends TestCase
      *
      * @return array{0: ProfileConfig, 1: VolumeRegistry}
      */
-    private function buildSimpleSetup(array $security = [], array $excludePatterns = []): array
+    private function buildSimpleSetup(array $security = ['voter_enabled' => false], array $excludePatterns = []): array
     {
         $configProvider = new YamlConfigProvider(
             defaults: [],

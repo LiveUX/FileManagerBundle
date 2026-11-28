@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Salir de pantalla completa"
     edit_image: "Editar imagen"
     import_url: "Importar URL"
-    group_edit: "Editar"
-    group_share: "Compartir"
-    group_organize: "Organizar"
-    group_folder_content: "Agregar a carpeta"
     ai_suggest: "Sugerir con IA"
     ai_generating: "Analizando con IA…"
     more: "Más acciones"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% elemento(s) copiado(s) al portapapeles."
     clipboard_cut: "%count% elemento(s) cortado(s) al portapapeles."
     upload_paused: "En pausa"
+    restoring_last_dir: "Abriendo la última carpeta visitada..."
     folder_pinned: "Carpeta fijada en Acceso rápido."
     folder_unpinned: "Carpeta quitada de Acceso rápido."
     deleted_to_trash: "%count% elemento(s) movido(s) a la papelera."
@@ -391,6 +388,17 @@ errors:
     action_failed: "La acción ha fallado."
     zip_failed: "Error al descargar el archivo ZIP."
     upload_failed: "Error al subir el archivo."
+    direct_upload_disabled: "La subida directa a la nube está desactivada para este perfil."
+    direct_upload_unsupported: "La subida directa a la nube no es compatible con este volumen o tipo de archivo."
+    cloud_auth_failed: 'Error de autenticación en el almacenamiento en la nube. Verifique que las claves sean válidas y no hayan caducado.'
+    cloud_access_denied: 'Acceso denegado al almacenamiento en la nube. Verifique los permisos de lectura/escritura del bucket.'
+    cloud_bucket_not_found: 'No se encontró el bucket o contenedor de almacenamiento en la nube configurado.'
+    cloud_connection_failed: 'No se pudo conectar al servidor de almacenamiento en la nube. Revise el endpoint, la red y SSL.'
+    cloud_rate_limited: 'El servicio de almacenamiento en la nube está temporalmente saturado. Inténtelo de nuevo en breve.'
+    cloud_quota_exceeded: 'Se superó la cuota de almacenamiento en la nube o el tamaño máximo permitido.'
+    cloud_mime_rejected: 'El bucket de almacenamiento en la nube rechazó este tipo de archivo (tipo MIME no permitido).'
+    cloud_cors_failed: 'La configuración CORS bloqueó la subida directa. Permita solicitudes PUT y exponga el encabezado ETag.'
+    cloud_storage_error: 'La operación de almacenamiento en la nube falló.'
     upload_network: "Error de red. Haz clic en reintentar."
     file_too_large: "\"%name%\" (%actual%) supera el tamaño máximo permitido (%max%)."
     file_type_denied: "El tipo de archivo \"%type%\" no está permitido para \"%name%\"."

@@ -92,3 +92,10 @@ php bin/console file-manager:doctor --check-remote
 ---
 
 [← Önceki: Cloudflare R2](cloudflare-r2.md) | [07 — Depolama İndeksi](../07-depolama-s3-ve-dinamik-yapilandirma.md) | [Sonraki: MinIO / RustFS →](minio-rustfs.md)
+
+
+---
+
+## Presigned Direct-to-S3 & Parçalı (Multipart) Yükleme (Kasım 2026)
+
+Büyük dosyaları PHP sunucusundan geçirmeden doğrudan tarayıcıdan bu bulut servisine yüklemek için profil altında `direct_upload` bölümünü açın (20 MB+ dosyalarda otomatik 3 paralel parçalı S3 Multipart kullanılır; bucket CORS kuralında `PUT` ve `ExposeHeaders: ["ETag"]` zorunludur). Ayrıntılar ve Admin Panelinden `.env` yazmadan dinamik kurulum için bkz. [02 — Yapılandırma ve Profiller](../02-yapilandirma-ve-profiller.md).

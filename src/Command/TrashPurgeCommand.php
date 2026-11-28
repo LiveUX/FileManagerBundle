@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
+use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\TrashManager;
@@ -24,6 +26,8 @@ final class TrashPurgeCommand extends Command
     public function __construct(
         private readonly TrashManager $trashManager,
         private readonly ProfileFileScanner $scanner,
+        private readonly ?CacheInvalidationListener $cacheInvalidationListener = null,
+        private readonly ?MetadataSyncListener $metadataSyncListener = null,
     ) {
         parent::__construct();
     }
@@ -124,7 +128,13 @@ final class TrashPurgeCommand extends Command
                 $totalPurged += $this->countExpiredEntries($target['profile'], $target['volumeName'], $overrideDays);
                 continue;
             }
-            $totalPurged += $this->trashManager->purgeExpired($target['profile'], $target['volumeName'], $overrideDays);
+            $purge = fn (): int => $this->trashManager->purgeExpired($target['profile'], $target['volumeName'], $overrideDays);
+            $wrappedPurge = $this->metadataSyncListener !== null
+                ? fn (): int => $this->metadataSyncListener->runInBatch($purge)
+                : $purge;
+            $totalPurged += $this->cacheInvalidationListener !== null
+                ? $this->cacheInvalidationListener->runInBatch($wrappedPurge)
+                : $wrappedPurge();
         }
 
         if ($volumeFilter !== null && $matchedVolumes === 0) {

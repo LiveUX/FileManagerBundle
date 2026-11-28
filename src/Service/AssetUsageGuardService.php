@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use Countable;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
@@ -17,36 +18,67 @@ use LiveUX\FileManagerBundle\Usage\AssetUsageReference;
  * Coordinates opt-in pre-delete usage checks across all host-registered
  * AssetUsageCheckerInterface services and enforces profile-level warn/block policies.
  */
-final readonly class AssetUsageGuardService
+final class AssetUsageGuardService
 {
     public const string POLICY_WARN = 'warn';
     public const string POLICY_BLOCK = 'block';
     private const int DEFAULT_MAX_REFERENCES = 20;
 
     /**
-     * @var list<AssetUsageCheckerInterface>
+     * @var iterable<AssetUsageCheckerInterface>
      */
-    private array $checkers;
+    private readonly iterable $checkersSource;
+
+    /**
+     * Materialized lazily on first actual usage inspection so Symfony's lazy `tagged_iterator`
+     * never eagerly boots host Doctrine/repository checkers when `usage_guard.enabled` is false.
+     *
+     * @var list<AssetUsageCheckerInterface>|null
+     */
+    private ?array $resolvedCheckers = null;
 
     /**
      * @param iterable<AssetUsageCheckerInterface> $checkers
      */
     public function __construct(
-        private VolumeRegistry $volumeRegistry,
-        private PathNormalizer $pathNormalizer,
-        private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
+        private readonly VolumeRegistry $volumeRegistry,
+        private readonly PathNormalizer $pathNormalizer,
+        private readonly FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
         iterable $checkers = [],
     ) {
-        $resolved = [];
-        foreach ($checkers as $checker) {
-            $resolved[] = $checker;
-        }
-        $this->checkers = $resolved;
+        $this->checkersSource = $checkers;
     }
 
     public function hasCheckers(): bool
     {
-        return $this->checkers !== [];
+        if ($this->resolvedCheckers !== null) {
+            return $this->resolvedCheckers !== [];
+        }
+        if ($this->checkersSource instanceof Countable) {
+            return count($this->checkersSource) > 0;
+        }
+        if (is_array($this->checkersSource)) {
+            return $this->checkersSource !== [];
+        }
+
+        return $this->getCheckers() !== [];
+    }
+
+    /**
+     * @return list<AssetUsageCheckerInterface>
+     */
+    private function getCheckers(): array
+    {
+        if ($this->resolvedCheckers !== null) {
+            return $this->resolvedCheckers;
+        }
+
+        $resolved = [];
+        foreach ($this->checkersSource as $checker) {
+            $resolved[] = $checker;
+        }
+
+        return $this->resolvedCheckers = $resolved;
     }
 
     public function isEnabledForProfile(ProfileConfig $profile): bool
@@ -68,7 +100,8 @@ final readonly class AssetUsageGuardService
     /**
      * Inspects one or more paths before deletion and returns aggregated usage details.
      *
-     * @param list<string> $paths
+     * @param list<string>        $paths
+     * @param array<string, bool> $knownIsFolderMap optional pre-probed map of cleanPath => isFolder to avoid duplicate storage calls
      *
      * @return array{
      *     enabled: bool,
@@ -83,7 +116,7 @@ final readonly class AssetUsageGuardService
      *     }>
      * }
      */
-    public function inspectPaths(ProfileConfig $profile, array $paths, ?string $volumeName = null): array
+    public function inspectPaths(ProfileConfig $profile, array $paths, ?string $volumeName = null, array $knownIsFolderMap = []): array
     {
         $policy = $this->getPolicy($profile);
         if (!$this->isEnabledForProfile($profile)) {
@@ -107,7 +140,9 @@ final readonly class AssetUsageGuardService
             }
             $seenPaths[$cleanPath] = true;
 
-            $isFolder = $filesystem->directoryExists($cleanPath);
+            $isFolder = array_key_exists($cleanPath, $knownIsFolderMap)
+                ? $knownIsFolderMap[$cleanPath]
+                : $filesystem->directoryExists($cleanPath);
             $collected = $this->collectPathReferences($profile, $volume, $cleanPath, $isFolder);
             if ($collected === []) {
                 continue;
@@ -133,6 +168,9 @@ final readonly class AssetUsageGuardService
                     $collected,
                 ),
             ];
+            if ($truncated) {
+                break;
+            }
         }
 
         return [
@@ -217,7 +255,7 @@ final readonly class AssetUsageGuardService
     ): array {
         $unique = [];
 
-        foreach ($this->checkers as $checker) {
+        foreach ($this->getCheckers() as $checker) {
             foreach ($checker->findUsages($profile, $volume, $cleanPath, $isFolder) as $reference) {
                 $sanitized = $this->sanitizeReference($reference);
                 if ($sanitized === null) {

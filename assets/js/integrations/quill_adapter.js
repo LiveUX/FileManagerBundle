@@ -24,16 +24,21 @@ export async function openFileManagerForQuill(quill, options = {}) {
         return [];
     }
 
+    const savedRange = typeof quill.getSelection === 'function' ? quill.getSelection() : null;
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
+    if (quill.root && quill.root.isConnected === false) {
+        return [];
+    }
 
     const effectiveFiles = options.multiple ? files : files.slice(0, 1);
-    const range = typeof quill.getSelection === 'function' ? quill.getSelection(true) : null;
-    let index = range && typeof range.index === 'number'
-        ? range.index
-        : (typeof quill.getLength === 'function' ? Math.max(0, quill.getLength() - 1) : 0);
+    const liveRange = savedRange || (typeof quill.getSelection === 'function' ? quill.getSelection(true) : null);
+    const maxLen = typeof quill.getLength === 'function' ? Math.max(0, quill.getLength() - 1) : 0;
+    let index = liveRange && typeof liveRange.index === 'number'
+        ? Math.min(Math.max(0, liveRange.index), maxLen)
+        : maxLen;
 
     const inserted = [];
     for (const file of effectiveFiles) {
@@ -64,7 +69,7 @@ export async function openFileManagerForQuill(quill, options = {}) {
         } else {
             quill.insertText(index, name, 'link', url, 'user');
             index += name.length;
-            quill.insertText(index, ' ', 'user');
+            quill.insertText(index, ' ', { link: false }, 'user');
             index += 1;
             inserted.push(file);
         }

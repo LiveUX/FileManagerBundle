@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Command;
 
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -191,9 +193,19 @@ final class ThumbnailWarmupCommand extends Command
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $images = $this->scanner->iterateRasterImages($profile, $volume, $subPath);
+        $resolvedLocalRoot = ($volume->isLocalFilesystem() && is_string($volume->path) && $volume->path !== '')
+            ? (@realpath($volume->path) ?: null)
+            : null;
+        $storageFactory = $this->volumeRegistry->getStorageFactory();
+        $canBatchCloud = !$dryRun
+            && !$volume->isLocalFilesystem()
+            && $storageFactory instanceof FlysystemStorageFactory
+            && $storageFactory->canRunS3CommandPool($volume, $filesystem);
 
         $stats = ['generated' => 0, 'skipped' => 0, 'failed' => 0];
         $bar = null;
+        /** @var list<array{path: string, canonical: string, extension: string, size: int}> $cloudChunk */
+        $cloudChunk = [];
 
         foreach ($images as $img) {
             if ($bar === null) {
@@ -223,27 +235,21 @@ final class ThumbnailWarmupCommand extends Command
                 continue;
             }
 
-            try {
-                $binary = $this->readBoundedFile($filesystem, $img['path'], self::MAX_SOURCE_BYTES);
-                if ($binary === null || $binary === '') {
-                    ++$stats['skipped'];
-                    $bar->advance();
-                    continue;
+            if ($canBatchCloud) {
+                $cloudChunk[] = $img;
+                if (count($cloudChunk) >= 12) {
+                    $this->processCloudWarmupChunk($profile, $volume, $filesystem, $storageFactory, $cloudChunk, $force, $stats, $bar);
+                    $cloudChunk = [];
                 }
-                $result = $force
-                    ? $this->thumbnailManager->regenerate($profile, $img['canonical'], $binary)
-                    : $this->thumbnailManager->generateIfMissing($profile, $img['canonical'], $binary);
-
-                if ($result !== null) {
-                    ++$stats['generated'];
-                } else {
-                    ++$stats['failed'];
-                }
-            } catch (Throwable) {
-                ++$stats['failed'];
+                continue;
             }
 
+            $this->warmupSingleImage($profile, $volume, $filesystem, $img, $force, $resolvedLocalRoot, $stats);
             $bar->advance();
+        }
+
+        if ($cloudChunk !== [] && $storageFactory instanceof FlysystemStorageFactory) {
+            $this->processCloudWarmupChunk($profile, $volume, $filesystem, $storageFactory, $cloudChunk, $force, $stats, $bar);
         }
 
         if ($bar !== null) {
@@ -252,6 +258,134 @@ final class ThumbnailWarmupCommand extends Command
         }
 
         return $stats;
+    }
+
+    /**
+     * @param array{path: string, canonical: string, extension: string, size: int} $img
+     * @param array{generated: int, skipped: int, failed: int}                     $stats
+     */
+    private function warmupSingleImage(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        \League\Flysystem\FilesystemOperator $filesystem,
+        array $img,
+        bool $force,
+        ?string $resolvedLocalRoot,
+        array &$stats,
+    ): void {
+        try {
+            $tempFile = null;
+            try {
+                if ($force) {
+                    $sourceFile = $this->resolveLocalOrStreamTempFile($volume, $filesystem, $img['path'], self::MAX_SOURCE_BYTES, $tempFile, $resolvedLocalRoot);
+                    if ($sourceFile === null) {
+                        ++$stats['skipped'];
+
+                        return;
+                    }
+                    $result = $this->thumbnailManager->regenerateFromFile($profile, $img['canonical'], $sourceFile);
+                } else {
+                    $skipped = false;
+                    $generated = $this->thumbnailManager->generateFromLazyFile(
+                        $profile,
+                        $img['canonical'],
+                        function () use ($volume, $filesystem, $img, &$tempFile, $resolvedLocalRoot, &$skipped): ?string {
+                            $resolved = $this->resolveLocalOrStreamTempFile($volume, $filesystem, $img['path'], self::MAX_SOURCE_BYTES, $tempFile, $resolvedLocalRoot);
+                            if ($resolved === null) {
+                                $skipped = true;
+                            }
+
+                            return $resolved;
+                        },
+                    );
+                    if ($skipped) {
+                        ++$stats['skipped'];
+
+                        return;
+                    }
+                    $result = $generated['path'];
+                }
+
+                if ($result !== null) {
+                    ++$stats['generated'];
+                } else {
+                    ++$stats['failed'];
+                }
+            } finally {
+                if ($tempFile !== null && is_file($tempFile)) {
+                    @unlink($tempFile);
+                }
+            }
+        } catch (Throwable) {
+            ++$stats['failed'];
+        }
+    }
+
+    /**
+     * @param list<array{path: string, canonical: string, extension: string, size: int}> $chunk
+     * @param array{generated: int, skipped: int, failed: int}                           $stats
+     */
+    private function processCloudWarmupChunk(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        \League\Flysystem\FilesystemOperator $filesystem,
+        FlysystemStorageFactory $storageFactory,
+        array $chunk,
+        bool $force,
+        array &$stats,
+        ?\Symfony\Component\Console\Helper\ProgressBar $bar,
+    ): void {
+        $targets = [];
+        $tempFilesByPath = [];
+        foreach ($chunk as $img) {
+            $tmp = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_warm_');
+            if ($tmp === false) {
+                continue;
+            }
+            $tempFilesByPath[$img['path']] = $tmp;
+            $targets[] = [
+                'path' => $img['path'],
+                'tempFile' => $tmp,
+                'maxBytes' => self::MAX_SOURCE_BYTES,
+            ];
+        }
+
+        try {
+            $batch = count($targets) >= 2
+                ? $storageFactory->batchDownloadS3ObjectsToTemp($volume, $targets, $filesystem, 6)
+                : ['files' => [], 'oversized' => []];
+            foreach ($chunk as $img) {
+                if (isset($batch['oversized'][$img['path']])) {
+                    ++$stats['failed'];
+                    $bar?->advance();
+                    continue;
+                }
+                $prefetched = isset($batch['files'][$img['path']]) ? ($tempFilesByPath[$img['path']] ?? null) : null;
+                if ($prefetched !== null && is_file($prefetched)) {
+                    try {
+                        $result = $force
+                            ? $this->thumbnailManager->regenerateFromFile($profile, $img['canonical'], $prefetched)
+                            : $this->thumbnailManager->generateFromLazyFile($profile, $img['canonical'], static fn (): string => $prefetched)['path'];
+                        if ($result !== null) {
+                            ++$stats['generated'];
+                        } else {
+                            ++$stats['failed'];
+                        }
+                    } catch (Throwable) {
+                        ++$stats['failed'];
+                    }
+                } else {
+                    $this->warmupSingleImage($profile, $volume, $filesystem, $img, $force, null, $stats);
+                }
+                $bar?->advance();
+            }
+        } finally {
+            foreach ($tempFilesByPath as $tmp) {
+                if (is_file($tmp)) {
+                    @unlink($tmp);
+                }
+            }
+        }
     }
 
     private function resolveDriverSafely(ProfileConfig $profile): ?object
@@ -263,36 +397,94 @@ final class ThumbnailWarmupCommand extends Command
         }
     }
 
-    private function readBoundedFile(\League\Flysystem\FilesystemOperator $filesystem, string $path, int $maxBytes): ?string
-    {
-        $stream = $filesystem->readStream($path);
-        if (!is_resource($stream)) {
-            return '';
+    private function resolveLocalOrStreamTempFile(
+        VolumeConfig $volume,
+        \League\Flysystem\FilesystemOperator $filesystem,
+        string $path,
+        int $maxBytes,
+        ?string &$tempFileOut,
+        ?string $resolvedLocalRoot = null,
+    ): ?string {
+        $tempFileOut = null;
+        $real = $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $path, $resolvedLocalRoot);
+        if ($real !== null) {
+            $size = @filesize($real);
+            if (is_int($size) && $size > 0 && $size <= $maxBytes) {
+                return $real;
+            }
+
+            return null;
         }
 
+        $stream = $filesystem->readStream($path);
+        if (!is_resource($stream)) {
+            return null;
+        }
+
+        $tmp = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_warm_');
+        if ($tmp === false) {
+            fclose($stream);
+
+            return null;
+        }
+        $out = @fopen($tmp, 'wb');
+        if ($out === false) {
+            fclose($stream);
+            @unlink($tmp);
+
+            return null;
+        }
+
+        $total = 0;
+        $failed = false;
         try {
-            $buffer = '';
             while (!feof($stream)) {
                 $chunk = fread($stream, 65536);
-                if ($chunk === false) {
-                    return '';
-                }
-                if ($chunk === '') {
+                if ($chunk === false || $chunk === '') {
                     if (feof($stream)) {
                         break;
                     }
+                    $failed = true;
 
-                    return '';
+                    return null;
                 }
-                $buffer .= $chunk;
-                if (strlen($buffer) > $maxBytes) {
+                $chunkLen = strlen($chunk);
+                $total += $chunkLen;
+                if ($total > $maxBytes) {
+                    $failed = true;
+
+                    return null;
+                }
+                $written = fwrite($out, $chunk);
+                if (!is_int($written) || $written !== $chunkLen) {
+                    $failed = true;
+
                     return null;
                 }
             }
+        } catch (Throwable $e) {
+            $failed = true;
 
-            return $buffer;
+            throw $e;
         } finally {
-            fclose($stream);
+            if (is_resource($out)) {
+                fclose($out);
+            }
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+            if ($failed) {
+                @unlink($tmp);
+            }
         }
+
+        if ($total === 0) {
+            @unlink($tmp);
+
+            return null;
+        }
+        $tempFileOut = $tmp;
+
+        return $tmp;
     }
 }

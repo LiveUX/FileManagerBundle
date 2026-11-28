@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Zamknij pełny ekran"
     edit_image: "Edytuj obraz"
     import_url: "Importuj z URL"
-    group_edit: "Edycja"
-    group_share: "Udostępnianie"
-    group_organize: "Organizacja"
-    group_folder_content: "Dodaj do folderu"
     ai_suggest: "Zasugeruj z AI"
     ai_generating: "Analizowanie przez AI…"
     more: "Więcej akcji"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "Skopiowano do Schowka (%count% elem.)."
     clipboard_cut: "Wycięto do Schowka (%count% elem.)."
     upload_paused: "Wstrzymano"
+    restoring_last_dir: "Otwieranie ostatnio odwiedzonego folderu..."
     folder_pinned: "Folder przypięto do Szybkiego dostępu."
     folder_unpinned: "Folder odpięto z Szybkiego dostępu."
     deleted_to_trash: "Przeniesiono do Kosza (%count% elem.)."
@@ -391,6 +388,17 @@ errors:
     action_failed: "Operacja nie powiodła się."
     zip_failed: "Nie udało się pobrać archiwum ZIP."
     upload_failed: "Przesyłanie nie powiodło się."
+    direct_upload_disabled: "Bezpośrednie przesyłanie do chmury jest wyłączone dla tego profilu."
+    direct_upload_unsupported: "Bezpośrednie przesyłanie do chmury nie jest obsługiwane dla tego woluminu lub typu pliku."
+    cloud_auth_failed: 'Uwierzytelnianie w magazynie chmurowym nie powiodło się. Sprawdź, czy klucze są ważne i nie wygasły.'
+    cloud_access_denied: 'Odmowa dostępu do magazynu chmurowego. Sprawdź uprawnienia odczytu i zapisu dla zasobnika.'
+    cloud_bucket_not_found: 'Nie znaleziono skonfigurowanego zasobnika (bucket/container) w chmurze.'
+    cloud_connection_failed: 'Nie można połączyć się z serwerem magazynu chmurowego. Sprawdź adres endpoint, sieć i SSL.'
+    cloud_rate_limited: 'Usługa magazynu chmurowego jest chwilowo przeciążona. Spróbuj ponownie za chwilę.'
+    cloud_quota_exceeded: 'Przekroczono limit miejsca w chmurze lub maksymalny rozmiar pliku.'
+    cloud_mime_rejected: 'Zasobnik chmurowy odrzucił ten typ pliku (niedozwolony typ MIME).'
+    cloud_cors_failed: 'Konfiguracja CORS zablokowała bezpośrednie przesyłanie. Zezwól na PUT i udostępnij nagłówek ETag.'
+    cloud_storage_error: 'Operacja magazynu chmurowego nie powiodła się.'
     upload_network: "Błąd sieci. Kliknij Ponów."
     file_too_large: "Plik \"%name%\" (%actual%) przekracza maksymalny dozwolony rozmiar (%max%)."
     file_type_denied: "Typ pliku \"%type%\" jest niedozwolony dla \"%name%\"."

@@ -8,8 +8,12 @@ use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
+use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
+use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\FileManagerBundle;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
 use LiveUX\FileManagerBundle\Model\FileItem;
 use LiveUX\FileManagerBundle\Model\FolderItem;
@@ -20,6 +24,7 @@ use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\AssetEnrichmentService;
 use LiveUX\FileManagerBundle\Service\AssetUsageGuardService;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\DirectoryLister;
 use LiveUX\FileManagerBundle\Service\FileOperationsService;
@@ -31,19 +36,29 @@ use LiveUX\FileManagerBundle\Service\StorageQuotaChecker;
 use LiveUX\FileManagerBundle\Service\TrashManager;
 use LiveUX\FileManagerBundle\Service\UploadManager;
 use LiveUX\FileManagerBundle\Service\ZipArchiveService;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Theme\FileManagerThemes;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
+use LiveUX\FileManagerBundle\Twig\Components\BrowserComponent;
+use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
+use Psr\Cache\CacheItemPoolInterface;
+use Psr\Container\ContainerInterface;
+use RuntimeException;
 use Symfony\Bundle\SecurityBundle\Security;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 use Twig\Environment;
 
-final readonly class ApiController
+final class ApiController implements ResetInterface
 {
     private const int MAX_BULK_DELETE_ITEMS = 200;
     private const int MAX_TEXT_PREVIEW_BYTES = 65536;
@@ -57,35 +72,250 @@ final readonly class ApiController
         'csv', 'css', 'scss', 'ts', 'sql', 'log', 'toml',
     ];
 
-    private FileManagerAuthorizer $authorizer;
+    private readonly FileManagerAuthorizer $authorizer;
+
+    /** @var array<string, ?object> */
+    private array $resolvedLazyServices = [];
+
+    /** @var array<string, array{json: string, etag: string}> */
+    private array $i18nPayloadCache = [];
+
+    /** @var array<string, array{download: ?string, thumb: ?string}> */
+    private array $fastUrlBasesCache = [];
 
     public function __construct(
-        private ConfigProviderInterface $configProvider,
-        private VolumeRegistry $volumeRegistry,
-        private DirectoryLister $directoryLister,
-        private FileOperationsService $operations,
-        private RemoteUrlImporter $remoteUrlImporter,
-        private TrashManager $trashManager,
-        private DirectoryCacheManager $cacheManager,
-        private ThumbnailManager $thumbnailManager,
-        private PathNormalizer $pathNormalizer,
-        private UrlGeneratorInterface $urlGenerator,
-        private Environment $twig,
-        private CsrfRequestValidator $csrfValidator,
+        private readonly ConfigProviderInterface $configProvider,
+        private readonly VolumeRegistry $volumeRegistry,
+        private readonly ?DirectoryLister $directoryLister = null,
+        private readonly ?FileOperationsService $operations = null,
+        private readonly ?RemoteUrlImporter $remoteUrlImporter = null,
+        private readonly ?TrashManager $trashManager = null,
+        private readonly DirectoryCacheManager $cacheManager = new DirectoryCacheManager(),
+        private readonly ?ThumbnailManager $thumbnailManager = null,
+        private readonly PathNormalizer $pathNormalizer = new PathNormalizer(),
+        private readonly ?UrlGeneratorInterface $urlGenerator = null,
+        private readonly ?Environment $twig = null,
+        private readonly CsrfRequestValidator $csrfValidator = new CsrfRequestValidator(),
         ?AuthorizationCheckerInterface $authChecker = null,
-        private ?Security $security = null,
-        private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
-        private ?IconSetRegistry $iconSetRegistry = null,
-        private MessageTranslator $messageTranslator = new MessageTranslator(),
-        private ?StorageQuotaChecker $quotaChecker = null,
-        private ?ZipArchiveService $zipArchiveService = null,
-        private ?ShareLinkService $shareLinkService = null,
-        private ?AssetEnrichmentService $aiEnrichmentService = null,
-        private ?AssetUsageGuardService $usageGuardService = null,
-        private ?UploadManager $uploadManager = null,
-        private ?ProfileFileScanner $profileFileScanner = null,
+        private readonly ?Security $security = null,
+        private readonly FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
+        private readonly ?IconSetRegistry $iconSetRegistry = null,
+        private readonly MessageTranslator $messageTranslator = new MessageTranslator(),
+        private readonly ?StorageQuotaChecker $quotaChecker = null,
+        private readonly ?ZipArchiveService $zipArchiveService = null,
+        private readonly ?ShareLinkService $shareLinkService = null,
+        private readonly ?AssetEnrichmentService $aiEnrichmentService = null,
+        private readonly ?AssetUsageGuardService $usageGuardService = null,
+        private readonly ?UploadManager $uploadManager = null,
+        private readonly ?ProfileFileScanner $profileFileScanner = null,
+        private readonly ?CloudErrorClassifier $cloudErrorClassifier = null,
+        private readonly ?CacheInvalidationListener $cacheInvalidationListener = null,
+        private readonly ?FlysystemStorageFactory $storageFactory = null,
+        private readonly ?TokenStorageInterface $tokenStorage = null,
+        private readonly ?MetadataSyncListener $metadataSyncListener = null,
+        private readonly ?ContainerInterface $lazyServices = null,
+        private readonly ?CacheItemPoolInterface $cachePool = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
+    }
+
+    public function reset(): void
+    {
+        $this->fastUrlBasesCache = [];
+    }
+
+    /**
+     * @template T of object
+     *
+     * @param class-string<T> $class
+     * @param T|null          $direct
+     *
+     * @return T|null
+     */
+    private function resolveLazyService(string $key, string $class, ?object $direct): ?object
+    {
+        if ($direct !== null) {
+            return $direct;
+        }
+        if (array_key_exists($key, $this->resolvedLazyServices)) {
+            $cached = $this->resolvedLazyServices[$key];
+
+            return $cached instanceof $class ? $cached : null;
+        }
+        $resolved = ($this->lazyServices !== null && $this->lazyServices->has($key))
+            ? $this->lazyServices->get($key)
+            : null;
+        $typed = $resolved instanceof $class ? $resolved : null;
+        $this->resolvedLazyServices[$key] = $typed;
+
+        return $typed;
+    }
+
+    /**
+     * @template T of object
+     *
+     * @param class-string<T> $class
+     * @param T|null          $direct
+     *
+     * @return T
+     */
+    private function requireLazyService(string $key, string $class, ?object $direct): object
+    {
+        $service = $this->resolveLazyService($key, $class, $direct);
+        if ($service === null) {
+            throw new RuntimeException(sprintf('Required ApiController service "%s" is not configured.', $key));
+        }
+
+        return $service;
+    }
+
+    private function getDirectoryLister(): DirectoryLister
+    {
+        return $this->requireLazyService('directoryLister', DirectoryLister::class, $this->directoryLister);
+    }
+
+    private function getSecurity(): ?Security
+    {
+        return $this->resolveLazyService('security', Security::class, $this->security);
+    }
+
+    private function getCloudErrorClassifier(): CloudErrorClassifier
+    {
+        return $this->resolveLazyService('cloudErrorClassifier', CloudErrorClassifier::class, $this->cloudErrorClassifier)
+            ?? new CloudErrorClassifier();
+    }
+
+    private function getStorageFactory(): ?FlysystemStorageFactory
+    {
+        return $this->resolveLazyService('storageFactory', FlysystemStorageFactory::class, $this->storageFactory);
+    }
+
+    private function getUrlGenerator(): UrlGeneratorInterface
+    {
+        return $this->requireLazyService('urlGenerator', UrlGeneratorInterface::class, $this->urlGenerator);
+    }
+
+    private function getTwig(): Environment
+    {
+        return $this->requireLazyService('twig', Environment::class, $this->twig);
+    }
+
+    private function getOperations(): FileOperationsService
+    {
+        return $this->requireLazyService('operations', FileOperationsService::class, $this->operations);
+    }
+
+    private function getRemoteUrlImporter(): RemoteUrlImporter
+    {
+        return $this->requireLazyService('remoteUrlImporter', RemoteUrlImporter::class, $this->remoteUrlImporter);
+    }
+
+    private function getTrashManager(): TrashManager
+    {
+        return $this->requireLazyService('trashManager', TrashManager::class, $this->trashManager);
+    }
+
+    private function getThumbnailManager(): ThumbnailManager
+    {
+        return $this->requireLazyService('thumbnailManager', ThumbnailManager::class, $this->thumbnailManager);
+    }
+
+    private function getIconSetRegistry(): ?IconSetRegistry
+    {
+        return $this->resolveLazyService('iconSetRegistry', IconSetRegistry::class, $this->iconSetRegistry);
+    }
+
+    private function getQuotaChecker(): ?StorageQuotaChecker
+    {
+        return $this->resolveLazyService('quotaChecker', StorageQuotaChecker::class, $this->quotaChecker);
+    }
+
+    private function hasQuotaCheckerConfigured(): bool
+    {
+        return $this->quotaChecker !== null
+            || ($this->lazyServices !== null && $this->lazyServices->has('quotaChecker'));
+    }
+
+    /**
+     * Returns the quota summary for list/trash payloads without instantiating `StorageQuotaChecker`
+     * when `storage_quota` is unset or non-positive on the profile.
+     *
+     * @return array{
+     *     enabled: bool,
+     *     usedBytes: int,
+     *     maxBytes: int,
+     *     remainingBytes: int,
+     *     percent: float,
+     *     usedFormatted: string,
+     *     maxFormatted: string,
+     *     remainingFormatted: string
+     * }|null
+     */
+    private function resolveQuotaSummaryForPayload(ProfileConfig $profile, string $volumeName, bool $canViewRoot): ?array
+    {
+        if (!$canViewRoot || ($profile->ui['show_quota'] ?? true) === false || !$this->hasQuotaCheckerConfigured()) {
+            return null;
+        }
+
+        if (
+            $profile->storageQuota === null
+            || trim($profile->storageQuota) === ''
+            || ByteSizeParser::parse($profile->storageQuota) <= 0
+        ) {
+            return [
+                'enabled' => false,
+                'usedBytes' => 0,
+                'maxBytes' => 0,
+                'remainingBytes' => 0,
+                'percent' => 0.0,
+                'usedFormatted' => '0 B',
+                'maxFormatted' => '',
+                'remainingFormatted' => '',
+            ];
+        }
+
+        return $this->getQuotaChecker()?->getQuotaSummary($profile, $volumeName);
+    }
+
+    private function getZipArchiveService(): ?ZipArchiveService
+    {
+        return $this->resolveLazyService('zipArchiveService', ZipArchiveService::class, $this->zipArchiveService);
+    }
+
+    private function getShareLinkService(): ?ShareLinkService
+    {
+        return $this->resolveLazyService('shareLinkService', ShareLinkService::class, $this->shareLinkService);
+    }
+
+    private function getAiEnrichmentService(): ?AssetEnrichmentService
+    {
+        return $this->resolveLazyService('aiEnrichmentService', AssetEnrichmentService::class, $this->aiEnrichmentService);
+    }
+
+    private function getUsageGuardService(): ?AssetUsageGuardService
+    {
+        return $this->resolveLazyService('usageGuardService', AssetUsageGuardService::class, $this->usageGuardService);
+    }
+
+    private function getUploadManager(): ?UploadManager
+    {
+        return $this->resolveLazyService('uploadManager', UploadManager::class, $this->uploadManager);
+    }
+
+    private function getProfileFileScanner(): ?ProfileFileScanner
+    {
+        return $this->resolveLazyService('profileFileScanner', ProfileFileScanner::class, $this->profileFileScanner);
+    }
+
+    private function getCacheInvalidationListener(): ?CacheInvalidationListener
+    {
+        return $this->resolveLazyService('cacheInvalidationListener', CacheInvalidationListener::class, $this->cacheInvalidationListener);
+    }
+
+    private function getMetadataSyncListener(): ?MetadataSyncListener
+    {
+        return $this->resolveLazyService('metadataSyncListener', MetadataSyncListener::class, $this->metadataSyncListener);
     }
 
     public function dialog(Request $request): Response
@@ -108,6 +338,7 @@ final readonly class ApiController
             $rawTheme = $rawThemeStr !== '' ? $rawThemeStr : null;
             $rawType = strtolower(trim($this->scalarString($q, 'type', 'all')));
             $safeType = in_array($rawType, self::ALLOWED_TYPE_FILTERS, true) ? $rawType : 'all';
+            $omitShared = $this->scalarBool($q, 'omitShared', false);
 
             $profile = $this->configProvider->getProfile($profileName);
             $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $volStr);
@@ -136,7 +367,11 @@ final readonly class ApiController
             : null;
         $safeTheme = FileManagerThemes::sanitizeDynamic($rawTheme);
 
-        $html = $this->twig->render('@LiveUXFileManager/components/DialogFrame.html.twig', [
+        // Materialize CSRF token in session before releasing the session lock ahead of SSR storage I/O.
+        $this->csrfValidator->getTokenValue();
+        SessionLockReleaser::release($request, $this->tokenStorage);
+
+        $html = $this->getTwig()->render('@LiveUXFileManager/components/DialogFrame.html.twig', [
             'profile' => $profileName,
             'volume' => $volStr,
             'path' => $cleanPath,
@@ -146,6 +381,7 @@ final readonly class ApiController
             'locale' => $safeLocale,
             'theme' => $safeTheme,
             'typeFilter' => $safeType,
+            'omitShared' => $omitShared,
         ]);
 
         $response = new Response($html);
@@ -155,6 +391,99 @@ final readonly class ApiController
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
 
         return $response;
+    }
+
+    /**
+     * Public cacheable translation catalog for lazy browser modules (modals, context menus,
+     * lightbox, image editor, trash, quota breakdown). Keeps SSR HTML ~5 KB smaller by shipping
+     * only ~45 first-paint keys inline and hydrating the rest once per locale/version.
+     */
+    public function i18n(Request $request): JsonResponse
+    {
+        $q = $request->query->all();
+        $rawLocaleParam = $q['locale'] ?? '';
+        $rawVersionParam = $q['v'] ?? '';
+        if (is_array($rawLocaleParam) || is_array($rawVersionParam)) {
+            return new JsonResponse(['error' => 'Invalid query parameter.'], Response::HTTP_BAD_REQUEST);
+        }
+
+        $rawLocale = is_scalar($rawLocaleParam) ? trim((string) $rawLocaleParam) : '';
+        $requestedLocale = MessageTranslator::isValidLocaleString($rawLocale) ? $rawLocale : 'en';
+        $locale = $this->messageTranslator->resolveEffectiveCatalogLocale($requestedLocale);
+        $hasVersion = is_scalar($rawVersionParam) && trim((string) $rawVersionParam) !== '';
+        SessionLockReleaser::release($request, $this->tokenStorage);
+
+        $cacheKey = FileManagerBundle::VERSION . ':' . $locale;
+        if (!isset($this->i18nPayloadCache[$cacheKey])) {
+            $cachedEntry = $this->readI18nPayloadFromPool($cacheKey);
+            if ($cachedEntry === null) {
+                $messages = $this->messageTranslator->transMany(BrowserComponent::ALL_JS_I18N_KEYS, $locale);
+                $json = (string) json_encode($messages, JsonResponse::DEFAULT_ENCODING_OPTIONS | JSON_UNESCAPED_UNICODE);
+                $cachedEntry = [
+                    'json' => $json,
+                    'etag' => sha1($cacheKey . ':' . $json),
+                ];
+                $this->writeI18nPayloadToPool($cacheKey, $cachedEntry);
+            }
+            if (count($this->i18nPayloadCache) >= 16) {
+                $this->i18nPayloadCache = array_slice($this->i18nPayloadCache, -8, null, true);
+            }
+            $this->i18nPayloadCache[$cacheKey] = $cachedEntry;
+        }
+        $cached = $this->i18nPayloadCache[$cacheKey];
+
+        $response = new JsonResponse($cached['json'], Response::HTTP_OK, [], true);
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
+        $response->headers->set('Cache-Control', $hasVersion ? 'public, max-age=86400, immutable' : 'public, max-age=3600, must-revalidate');
+        $response->headers->set('X-Content-Type-Options', 'nosniff');
+        $response->setEtag($cached['etag'], false);
+        if ($response->isNotModified($request)) {
+            return $response;
+        }
+
+        return $response;
+    }
+
+    /**
+     * @return array{json: string, etag: string}|null
+     */
+    private function readI18nPayloadFromPool(string $cacheKey): ?array
+    {
+        if ($this->cachePool === null) {
+            return null;
+        }
+
+        try {
+            $item = $this->cachePool->getItem('liveux_fm_i18n_' . hash('xxh128', $cacheKey));
+            if (!$item->isHit()) {
+                return null;
+            }
+            $val = $item->get();
+            if (is_array($val) && is_string($val['json'] ?? null) && is_string($val['etag'] ?? null)) {
+                return ['json' => $val['json'], 'etag' => $val['etag']];
+            }
+        } catch (Throwable) {
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array{json: string, etag: string} $entry
+     */
+    private function writeI18nPayloadToPool(string $cacheKey, array $entry): void
+    {
+        if ($this->cachePool === null) {
+            return;
+        }
+
+        try {
+            $item = $this->cachePool->getItem('liveux_fm_i18n_' . hash('xxh128', $cacheKey));
+            $item->set($entry);
+            $item->expiresAfter(86400);
+            $this->cachePool->save($item);
+        } catch (Throwable) {
+        }
     }
 
     public function list(Request $request): JsonResponse
@@ -170,6 +499,7 @@ final readonly class ApiController
             $recursive = $this->scalarBool($q, 'recursive', false);
             $forceRefresh = $this->scalarBool($q, 'refresh', false);
             $allowFallback = $this->scalarBool($q, 'fallback', false);
+            $includeTree = $this->scalarBool($q, 'includeTree', false);
             $page = $all ? 1 : max(1, (int) $this->scalarString($q, 'page', '1'));
             $rawPerPage = $q['perPage'] ?? null;
             if (is_array($rawPerPage)) {
@@ -182,8 +512,8 @@ final readonly class ApiController
             $perPage = $all
                 ? ($hybridLimit ?? 10000)
                 : $requestedPerPage;
-            $typeFilter = ($all && !$recursive) ? 'all' : $this->scalarString($q, 'type', 'all');
-            $search = ($all && !$recursive) ? '' : $this->scalarString($q, 'search', '');
+            $typeFilter = ($all && !$recursive && $hybridLimit === null) ? 'all' : $this->scalarString($q, 'type', 'all');
+            $search = ($all && !$recursive && $hybridLimit === null) ? '' : $this->scalarString($q, 'search', '');
             $sortBy = $this->scalarString($q, 'sortBy', 'name');
             $sortDir = $this->scalarString($q, 'sortDir', 'asc');
 
@@ -193,11 +523,12 @@ final readonly class ApiController
             $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
             $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $vol->name);
             $forceRefresh = $forceRefresh && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, $cleanPath, $vol->name);
+            SessionLockReleaser::release($request, $this->tokenStorage);
 
             $fallbackApplied = false;
             $requestedCleanPath = $cleanPath;
             if ($cleanPath !== '' && ($allowFallback || $forceRefresh)) {
-                $resolved = $this->directoryLister->resolveExistingPath($profile, $vol, $cleanPath, false);
+                $resolved = $this->getDirectoryLister()->resolveExistingPath($profile, $vol, $cleanPath, false);
                 if ($resolved['path'] !== $cleanPath) {
                     $cleanPath = $resolved['path'];
                     $fallbackApplied = $resolved['fallbackApplied'];
@@ -205,14 +536,33 @@ final readonly class ApiController
                     $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $vol->name);
                     if ($this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, $cleanPath, $vol->name)) {
                         $canViewRootForFallback = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name);
-                        $this->directoryLister->invalidateFallbackCaches($profile, $vol, $requestedCleanPath, $cleanPath, $canViewRootForFallback);
+                        $this->getDirectoryLister()->invalidateFallbackCaches($profile, $vol, $requestedCleanPath, $cleanPath, $canViewRootForFallback);
                     }
                 }
             }
 
+            $canViewRoot = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name);
+            $wantsInlineTree = $includeTree && $canViewRoot && ($profile->ui['show_folder_tree'] ?? true) !== false;
+            $allowTreeRefresh = $forceRefresh && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, '', $vol->name);
+            $inlineTree = null;
+            $prewarmedCloudTree = false;
+            $treeAlreadyRefreshed = false;
+            if ($wantsInlineTree && !($recursive && trim($search) !== '') && (!$vol->isLocalFilesystem() || $allowTreeRefresh)) {
+                // Run the tree scan BEFORE list() on cloud volumes (warms __tree__, __quota__, and <=250 subfolder
+                // listings in 1 ListObjectsV2 call) and on local ?refresh=1&includeTree=1 requests (prevents a
+                // double full-volume recursive scan for folder counts + inline tree in the same request).
+                $inlineTree = $this->getDirectoryLister()->listFullTree($profile, $vol->name, 6, $allowTreeRefresh);
+                $prewarmedCloudTree = !$vol->isLocalFilesystem();
+                $treeAlreadyRefreshed = $allowTreeRefresh;
+            }
+
+            $skipRedundantCloudRefresh = $prewarmedCloudTree
+                && $allowTreeRefresh
+                && $this->getDirectoryLister()->wasDirectoryPrewarmedInRequest($profile, $vol, $cleanPath);
+            $hybridFallbackSize = max(1, $requestedPerPage ?? (int) ($profile->ui['per_page'] ?? 24));
             $listing = ($recursive && trim($search) !== '')
-                ? $this->directoryLister->searchRecursive($profile, $vol->name, $cleanPath, $search, $typeFilter, 300, $sortBy, $sortDir)
-                : $this->directoryLister->list(
+                ? $this->getDirectoryLister()->searchRecursive($profile, $vol->name, $cleanPath, $search, $typeFilter, 300, $sortBy, $sortDir)
+                : $this->getDirectoryLister()->list(
                     profile: $profile,
                     volumeName: $vol->name,
                     path: $cleanPath,
@@ -222,24 +572,35 @@ final readonly class ApiController
                     search: $search,
                     sortBy: $sortBy,
                     sortDirection: $sortDir,
-                    forceRefresh: $forceRefresh,
+                    forceRefresh: $forceRefresh && !$skipRedundantCloudRefresh,
+                    treeAlreadyRefreshed: $treeAlreadyRefreshed,
+                    hybridLimit: $hybridLimit,
+                    hybridFallbackPerPage: $hybridFallbackSize,
                 );
 
-            $serverPaginated = !$all && !$recursive;
+            $serverPaginated = (!$all && !$recursive) || $listing->serverPaginated;
             $responseItems = $listing->items;
             $responsePage = $listing->page;
             $responsePerPage = $listing->perPage;
             $responseTotalPages = $listing->totalPages;
-            if ($hybridLimit !== null && $listing->total > $hybridLimit) {
-                $serverPaginated = true;
-                $pageSize = max(1, $requestedPerPage ?? (int) ($profile->ui['per_page'] ?? 24));
-                $responseItems = array_slice($listing->items, 0, $pageSize);
-                $responsePage = 1;
-                $responsePerPage = $pageSize;
-                $responseTotalPages = max(1, (int) ceil($listing->total / $pageSize));
-            }
 
-            $urlTemplates = $this->resolveFastItemUrlBases();
+            $hasFileItems = false;
+            foreach ($responseItems as $item) {
+                if ($item instanceof FileItem) {
+                    $hasFileItems = true;
+                    break;
+                }
+            }
+            $urlTemplates = $hasFileItems
+                ? $this->resolveFastItemUrlBases()
+                : ['download' => null, 'thumb' => null];
+            $downloadPrefix = null;
+            $thumbPrefix = null;
+            if (!$compact && $hasFileItems) {
+                $encodedProfileVolQuery = 'profile=' . rawurlencode($profile->name) . '&volume=' . rawurlencode($vol->name) . '&path=';
+                $downloadPrefix = $urlTemplates['download'] !== null ? $urlTemplates['download'] . '?' . $encodedProfileVolQuery : null;
+                $thumbPrefix = $urlTemplates['thumb'] !== null ? $urlTemplates['thumb'] . '?' . $encodedProfileVolQuery : null;
+            }
             $serialized = [];
             foreach ($responseItems as $item) {
                 $serialized[] = $this->serializeItem(
@@ -249,13 +610,16 @@ final readonly class ApiController
                     $urlTemplates['download'],
                     $urlTemplates['thumb'],
                     $compact,
+                    $downloadPrefix,
+                    $thumbPrefix,
                 );
             }
 
-            $canViewRoot = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name);
-            $quota = ($canViewRoot && ($profile->ui['show_quota'] ?? true) !== false)
-                ? $this->quotaChecker?->getQuotaSummary($profile, $vol->name)
-                : null;
+            if ($wantsInlineTree && $inlineTree === null) {
+                $inlineTree = $this->getDirectoryLister()->listFullTree($profile, $vol->name, 6, $allowTreeRefresh);
+            }
+
+            $quota = $this->resolveQuotaSummaryForPayload($profile, $vol->name, $canViewRoot);
 
             $payload = [
                 'ok' => true,
@@ -265,6 +629,7 @@ final readonly class ApiController
                 'fallbackApplied' => $fallbackApplied,
                 'recursive' => $recursive && trim($search) !== '',
                 'serverPaginated' => $serverPaginated,
+                'filterApplied' => $serverPaginated,
                 'breadcrumbs' => $this->buildBreadcrumbs($cleanPath),
                 'items' => $serialized,
                 'total' => $listing->total,
@@ -279,13 +644,16 @@ final readonly class ApiController
                 $payload['compact'] = true;
                 $payload['urlBases'] = $urlTemplates;
             }
+            if ($inlineTree !== null) {
+                $payload['tree'] = $inlineTree;
+            }
 
-            return $this->privateJsonResponse($payload);
+            return $this->privateConditionalJsonResponse($request, $payload);
         } catch (AccessDeniedException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_BAD_REQUEST, $request, $profile);
-        } catch (FilesystemException $e) {
+        } catch (FilesystemException|RuntimeException $e) {
             return $this->filesystemErrorJsonResponse($e, Response::HTTP_BAD_GATEWAY, $request, $profile);
         }
     }
@@ -306,21 +674,22 @@ final readonly class ApiController
             $cleanPath = $this->pathNormalizer->normalize($rawPath);
             $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
             $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $vol->name);
+            SessionLockReleaser::release($request, $this->tokenStorage);
 
             if ($full) {
                 $allowTreeRefresh = $forceRefresh
                     && $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name)
                     && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, '', $vol->name);
 
-                return $this->privateJsonResponse([
+                return $this->privateConditionalJsonResponse($request, [
                     'ok' => true,
                     'volume' => $vol->name,
-                    'folders' => $this->directoryLister->listFullTree($profile, $vol->name, 6, $allowTreeRefresh),
+                    'folders' => $this->getDirectoryLister()->listFullTree($profile, $vol->name, 6, $allowTreeRefresh),
                 ]);
             }
 
             $allowDirRefresh = $forceRefresh && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, $cleanPath, $vol->name);
-            $folders = $this->directoryLister->listSubfolders($profile, $vol->name, $cleanPath, $allowDirRefresh);
+            $folders = $this->getDirectoryLister()->listSubfolders($profile, $vol->name, $cleanPath, $allowDirRefresh);
             $result = [];
             foreach ($folders as $folder) {
                 $result[] = [
@@ -334,12 +703,12 @@ final readonly class ApiController
                 ];
             }
 
-            return $this->privateJsonResponse(['ok' => true, 'volume' => $vol->name, 'folders' => $result]);
+            return $this->privateConditionalJsonResponse($request, ['ok' => true, 'volume' => $vol->name, 'folders' => $result]);
         } catch (AccessDeniedException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_BAD_REQUEST, $request, $profile);
-        } catch (FilesystemException $e) {
+        } catch (FilesystemException|RuntimeException $e) {
             return $this->filesystemErrorJsonResponse($e, Response::HTTP_BAD_GATEWAY, $request, $profile);
         }
     }
@@ -353,9 +722,10 @@ final readonly class ApiController
             $volumeName = $this->scalarString($q, 'volume', '');
             $profile = $this->configProvider->getProfile($profileName);
             $vol = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName !== '' ? $volumeName : null);
-            if (!$this->trashManager->isEnabled($profile)) {
+            if (($profile->trash['enabled'] ?? true) !== true) {
                 throw new AccessDeniedException('Trash is disabled for this profile.', 'errors.access_denied');
             }
+            $trashManager = $this->getTrashManager();
             $canAccessRootTrash = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name)
                 && (
                     $this->isGranted($profile, FileManagerPermissions::DELETE, '', $vol->name)
@@ -367,7 +737,8 @@ final readonly class ApiController
                 throw new AccessDeniedException('Access denied.', 'errors.access_denied');
             }
 
-            $visibleEntries = $this->trashManager->listTrash($profile, $vol->name, true);
+            SessionLockReleaser::release($request, $this->tokenStorage);
+            $visibleEntries = $trashManager->listTrash($profile, $vol->name, true);
 
             if (!$canAccessRootTrash && $visibleEntries === []) {
                 throw new AccessDeniedException('Access denied.', 'errors.access_denied');
@@ -384,9 +755,7 @@ final readonly class ApiController
             ], $visibleEntries);
 
             $canViewRoot = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name);
-            $quota = ($canViewRoot && ($profile->ui['show_quota'] ?? true) !== false)
-                ? $this->quotaChecker?->getQuotaSummary($profile, $vol->name)
-                : null;
+            $quota = $this->resolveQuotaSummaryForPayload($profile, $vol->name, $canViewRoot);
 
             return $this->privateJsonResponse([
                 'ok' => true,
@@ -397,7 +766,7 @@ final readonly class ApiController
             return $this->errorJsonResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_BAD_REQUEST, $request, $profile);
-        } catch (FilesystemException $e) {
+        } catch (FilesystemException|RuntimeException $e) {
             return $this->filesystemErrorJsonResponse($e, Response::HTTP_BAD_GATEWAY, $request, $profile);
         }
     }
@@ -423,23 +792,19 @@ final readonly class ApiController
                 throw new FileManagerException('Text preview is not supported for this file type.', 'errors.preview_unsupported');
             }
 
-            $filesystem = $this->volumeRegistry->getFilesystem($profile, $vol->name);
-            if (!$filesystem->fileExists($cleanPath)) {
-                throw new FileManagerException('File not found.', 'errors.file_not_found');
-            }
+            SessionLockReleaser::release($request, $this->tokenStorage);
+            [$size, $rawContent] = $this->readPreviewTextWithFastPath($profile, $vol, $cleanPath);
 
-            $size = $filesystem->fileSize($cleanPath);
-            $rawContent = $this->readBoundedText($filesystem, $cleanPath);
             $decodedProbe = \LiveUX\FileManagerBundle\Util\UnicodeHelper::decodeTextPreview($rawContent, self::MAX_TEXT_PREVIEW_BYTES + 1);
             if ($decodedProbe === null) {
                 throw new FileManagerException('Binary files cannot be previewed as text.', 'errors.preview_unsupported');
             }
             $expandedPastLimit = strlen($decodedProbe) > self::MAX_TEXT_PREVIEW_BYTES;
             $decodedText = $expandedPastLimit
-                ? (\LiveUX\FileManagerBundle\Util\UnicodeHelper::decodeTextPreview($rawContent, self::MAX_TEXT_PREVIEW_BYTES) ?? '')
+                ? mb_strcut($decodedProbe, 0, self::MAX_TEXT_PREVIEW_BYTES, 'UTF-8')
                 : $decodedProbe;
 
-            return $this->privateJsonResponse([
+            return $this->privateConditionalJsonResponse($request, [
                 'ok' => true,
                 'name' => PathNormalizer::basenameUtf8($cleanPath),
                 'extension' => $ext,
@@ -451,7 +816,7 @@ final readonly class ApiController
             return $this->errorJsonResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_BAD_REQUEST, $request, $profile);
-        } catch (FilesystemException $e) {
+        } catch (FilesystemException|RuntimeException $e) {
             return $this->filesystemErrorJsonResponse($e, Response::HTTP_BAD_GATEWAY, $request, $profile);
         }
     }
@@ -507,6 +872,7 @@ final readonly class ApiController
             }
             $locale = $this->messageTranslator->resolveLocale($request, $profile, $payload);
             $this->csrfValidator->assertValid($request, $profile);
+            SessionLockReleaser::release($request, $this->tokenStorage);
             $result = $this->dispatchAction($action, $profile, $volumeName, $payload, $locale);
             if (is_array($result)) {
                 return $this->privateJsonResponse(['ok' => true, ...$result]);
@@ -517,7 +883,7 @@ final readonly class ApiController
             return $this->errorJsonResponse($e, Response::HTTP_FORBIDDEN, $request, $profile, $payload);
         } catch (FileManagerException $e) {
             return $this->errorJsonResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile, $payload);
-        } catch (FilesystemException $e) {
+        } catch (FilesystemException|RuntimeException $e) {
             return $this->filesystemErrorJsonResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile, $payload);
         }
     }
@@ -562,7 +928,7 @@ final readonly class ApiController
     private function handleCreateFolder(ProfileConfig $profile, ?string $vol, array $p, string $locale): array
     {
         $ifNotExists = filter_var($p['ifNotExists'] ?? false, FILTER_VALIDATE_BOOL);
-        $created = $this->operations->createFolder(
+        $created = $this->getOperations()->createFolder(
             $profile,
             $this->requireString($p, 'parentPath', ''),
             $this->requireString($p, 'name', ''),
@@ -613,7 +979,7 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handleRename(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $renamed = $this->operations->rename($profile, $this->requireString($p, 'path', ''), $this->requireString($p, 'newName', ''), $vol);
+        $renamed = $this->getOperations()->rename($profile, $this->requireString($p, 'path', ''), $this->requireString($p, 'newName', ''), $vol);
 
         return $this->messageTranslator->trans('messages.renamed', ['%name%' => PathNormalizer::basenameUtf8($renamed)], $locale, 'Renamed to: %name%');
     }
@@ -621,7 +987,7 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handleClone(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $cloned = $this->operations->cloneItem($profile, $this->requireString($p, 'path', ''), $this->requireString($p, 'newName', ''), $vol);
+        $cloned = $this->getOperations()->cloneItem($profile, $this->requireString($p, 'path', ''), $this->requireString($p, 'newName', ''), $vol);
 
         return $this->messageTranslator->trans('messages.cloned', ['%name%' => PathNormalizer::basenameUtf8($cloned)], $locale, 'Cloned: %name%');
     }
@@ -631,7 +997,7 @@ final readonly class ApiController
     {
         $isCopy = filter_var($p['isCopy'] ?? false, FILTER_VALIDATE_BOOL);
         $targetVol = is_string($p['targetVolume'] ?? null) && $p['targetVolume'] !== '' ? $p['targetVolume'] : null;
-        $this->operations->moveOrCopy($profile, $this->requireString($p, 'sourcePath', ''), $this->requireString($p, 'targetDir', ''), $isCopy, $vol, $targetVol);
+        $this->getOperations()->moveOrCopy($profile, $this->requireString($p, 'sourcePath', ''), $this->requireString($p, 'targetDir', ''), $isCopy, $vol, $targetVol);
 
         return $isCopy
             ? $this->messageTranslator->trans('messages.copied', [], $locale, 'Copied successfully.')
@@ -656,26 +1022,10 @@ final readonly class ApiController
             throw new FileManagerException('No valid items selected.', 'errors.zip_no_selection');
         }
 
-        $targetVolume = $this->volumeRegistry->getVolumeForProfile($profile, $targetVol ?? $sourceVolume->name);
-        $perm = $isCopy ? FileManagerPermissions::COPY : FileManagerPermissions::MOVE;
-        $cleanTargetDir = $this->pathNormalizer->normalize($targetDir);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanTargetDir, $profile);
-        $this->authorizer->assertGranted($profile, FileManagerPermissions::VIEW, $cleanTargetDir, $targetVolume->name);
-        $this->authorizer->assertGranted($profile, $perm, $cleanTargetDir, $targetVolume->name);
-        if ($isCopy || $targetVolume->name !== $sourceVolume->name) {
-            $this->authorizer->assertGranted($profile, FileManagerPermissions::UPLOAD, $cleanTargetDir, $targetVolume->name);
-        }
-        foreach ($paths as $sourcePath) {
-            $this->authorizer->assertGranted($profile, FileManagerPermissions::VIEW, $sourcePath, $sourceVolume->name);
-            $this->authorizer->assertGranted($profile, $perm, $sourcePath, $sourceVolume->name, $cleanTargetDir);
-        }
-
-        // Pre-validate all selected paths (including recursive directory contents and cumulative copy quota) before mutating any item.
-        $this->operations->preValidateBulkMoveItems($profile, $paths, $targetDir, $isCopy, $vol, $targetVol, $this->usageGuardService);
-
-        foreach ($paths as $sourcePath) {
-            $this->operations->moveOrCopy($profile, $sourcePath, $targetDir, $isCopy, $vol, $targetVol);
-        }
+        // Pre-validate and transfer all selected paths in a single pass with parallel S3 CopyObject/DeleteObjects batching
+        // (`moveOrCopyBatch` enforces stricter `assertPathAndAncestorsGranted()` on target + every source path).
+        $executeMoves = fn () => $this->getOperations()->moveOrCopyBatch($profile, $paths, $targetDir, $isCopy, $vol, $targetVol, $this->getUsageGuardService());
+        $this->runInBulkListenerBatch($executeMoves);
 
         $count = count($paths);
 
@@ -710,11 +1060,8 @@ final readonly class ApiController
             $this->assertGranted($profile, FileManagerPermissions::DELETE, $cleanPath, $resolvedVol->name);
             $normalizedPaths[] = $cleanPath;
         }
-        if ($normalizedPaths !== []) {
-            $this->operations->preValidateDeleteItems($profile, $normalizedPaths, $resolvedVol->name, false, null, false);
-        }
-
-        if ($this->usageGuardService === null) {
+        $usageGuard = $this->getUsageGuardService();
+        if ($usageGuard === null || !$usageGuard->isEnabledForProfile($profile)) {
             return [
                 'enabled' => false,
                 'policy' => AssetUsageGuardService::POLICY_WARN,
@@ -725,7 +1072,12 @@ final readonly class ApiController
             ];
         }
 
-        return $this->usageGuardService->inspectPaths($profile, $normalizedPaths, $resolvedVol->name);
+        $knownIsFolderMap = [];
+        if ($normalizedPaths !== []) {
+            $knownIsFolderMap = $this->getOperations()->preValidateDeleteItems($profile, $normalizedPaths, $resolvedVol->name, false, null, false);
+        }
+
+        return $usageGuard->inspectPaths($profile, $normalizedPaths, $resolvedVol->name, $knownIsFolderMap);
     }
 
     /** @param array<string, mixed> $p */
@@ -736,7 +1088,7 @@ final readonly class ApiController
             throw new FileManagerException(sprintf('Maximum %d items can be deleted in a single request.', self::MAX_BULK_DELETE_ITEMS), 'errors.bulk_delete_limit', ['%max%' => self::MAX_BULK_DELETE_ITEMS]);
         }
 
-        $user = $this->security?->getUser()?->getUserIdentifier();
+        $user = $this->getSecurity()?->getUser()?->getUserIdentifier();
         $forcePermanent = filter_var($p['force'] ?? false, FILTER_VALIDATE_BOOL);
 
         $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
@@ -745,7 +1097,8 @@ final readonly class ApiController
             throw new FileManagerException('No valid items selected.', 'errors.zip_no_selection');
         }
 
-        $needsPurgePerm = $forcePermanent && $this->trashManager->isEnabled($profile);
+        $trashEnabled = ($profile->trash['enabled'] ?? true) === true;
+        $needsPurgePerm = $forcePermanent && $trashEnabled;
         foreach ($paths as $path) {
             $this->assertGranted($profile, FileManagerPermissions::VIEW, $path, $resolvedVol->name);
             $this->assertGranted($profile, FileManagerPermissions::DELETE, $path, $resolvedVol->name);
@@ -754,17 +1107,12 @@ final readonly class ApiController
             }
         }
 
-        // Pre-validate all selected paths (including recursive child folders and TRASH_PURGE checks) before deleting any item.
-        $trashed = $this->trashManager->withBulkTrashBatch(function () use ($profile, $paths, $vol, $forcePermanent, $user): bool {
-            $this->operations->preValidateDeleteItems($profile, $paths, $vol, $forcePermanent, $this->usageGuardService);
-
-            $moved = false;
-            foreach ($paths as $path) {
-                $moved = $this->operations->delete($profile, $path, $vol, $forcePermanent, $user);
-            }
-
-            return $moved;
-        });
+        // Pre-validate all selected paths in a single pass and batch permanent/trash cloud deletes via S3 CommandPool.
+        $deleteCallback = fn (): bool => $this->getOperations()->deleteBatch($profile, $paths, $vol, $forcePermanent, $user, $this->getUsageGuardService());
+        $executeDeletes = ($trashEnabled && !$forcePermanent)
+            ? fn (): bool => $this->getTrashManager()->withBulkTrashBatch($deleteCallback)
+            : $deleteCallback;
+        $trashed = $this->runInBulkListenerBatch($executeDeletes);
 
         $count = count($paths);
 
@@ -823,7 +1171,7 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handleRestoreTrash(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        if (!$this->trashManager->isEnabled($profile)) {
+        if (($profile->trash['enabled'] ?? true) !== true) {
             throw new AccessDeniedException('Trash is disabled for this profile.', 'errors.access_denied');
         }
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
@@ -833,7 +1181,7 @@ final readonly class ApiController
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
         $trashId = trim($this->requireString($p, 'trashId', ''));
-        $existing = $this->trashManager->findEntry($profile, $trashId, $volume->name);
+        $existing = $this->getTrashManager()->findEntry($profile, $trashId, $volume->name);
         if ($existing !== null) {
             $targetAuthPath = $this->pathNormalizer->normalize($existing->originalPath);
             if (!$this->isGranted($profile, FileManagerPermissions::VIEW, $targetAuthPath, $volume->name)) {
@@ -841,7 +1189,7 @@ final readonly class ApiController
             }
             $this->assertGranted($profile, FileManagerPermissions::TRASH_RESTORE, $targetAuthPath, $volume->name);
         }
-        $entry = $this->trashManager->restore($profile, $trashId, $volume->name, true);
+        $entry = $this->getTrashManager()->restore($profile, $trashId, $volume->name, true, $existing);
 
         return $this->messageTranslator->trans('messages.restored', ['%name%' => $entry->name], $locale, 'Restored: %name%');
     }
@@ -849,7 +1197,7 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handlePurgeTrash(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        if (!$this->trashManager->isEnabled($profile)) {
+        if (($profile->trash['enabled'] ?? true) !== true) {
             throw new AccessDeniedException('Trash is disabled for this profile.', 'errors.access_denied');
         }
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
@@ -859,7 +1207,7 @@ final readonly class ApiController
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
         $trashId = trim($this->requireString($p, 'trashId', ''));
-        $existing = $this->trashManager->findEntry($profile, $trashId, $volume->name);
+        $existing = $this->getTrashManager()->findEntry($profile, $trashId, $volume->name);
         if ($existing === null) {
             throw new FileManagerException(sprintf('Trash entry "%s" was not found.', $trashId), 'errors.trash_entry_not_found', ['%id%' => $trashId]);
         }
@@ -868,14 +1216,14 @@ final readonly class ApiController
             throw new FileManagerException(sprintf('Trash entry "%s" was not found.', $trashId), 'errors.trash_entry_not_found', ['%id%' => $trashId]);
         }
         $this->assertGranted($profile, FileManagerPermissions::TRASH_PURGE, $targetAuthPath, $volume->name);
-        $this->trashManager->deletePermanently($profile, $trashId, $volume->name, true);
+        $this->getTrashManager()->deletePermanently($profile, $trashId, $volume->name, true, $existing);
 
         return $this->messageTranslator->trans('messages.purged', [], $locale, 'Item permanently deleted.');
     }
 
     private function handleEmptyTrash(ProfileConfig $profile, ?string $vol, string $locale): string
     {
-        if (!$this->trashManager->isEnabled($profile)) {
+        if (($profile->trash['enabled'] ?? true) !== true) {
             throw new AccessDeniedException('Trash is disabled for this profile.', 'errors.access_denied');
         }
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
@@ -884,9 +1232,31 @@ final readonly class ApiController
         if (!$canRoot && !$this->hasAnyVisibleTrashPermission($profile, $volume->name, FileManagerPermissions::TRASH_PURGE)) {
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
-        $count = $this->trashManager->purgeExpired($profile, $volume->name, 0, true);
+        $executeEmpty = fn (): int => $this->getTrashManager()->purgeExpired($profile, $volume->name, 0, true);
+        $count = $this->runInBulkListenerBatch($executeEmpty);
 
         return $this->messageTranslator->trans('messages.trash_emptied', ['%count%' => $count], $locale, 'Trash emptied (%count% item(s)).');
+    }
+
+    /**
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T
+     */
+    private function runInBulkListenerBatch(callable $callback): mixed
+    {
+        $metaSync = $this->getMetadataSyncListener();
+        $wrapped = $metaSync !== null
+            ? fn () => $metaSync->runInBatch($callback)
+            : $callback;
+
+        $cacheInvalidator = $this->getCacheInvalidationListener();
+
+        return $cacheInvalidator !== null
+            ? $cacheInvalidator->runInBatch($wrapped)
+            : $wrapped();
     }
 
     private function hasAnyVisibleTrashPermission(ProfileConfig $profile, string $volumeName, string $permission): bool
@@ -895,7 +1265,7 @@ final readonly class ApiController
             return false;
         }
 
-        foreach ($this->trashManager->listTrash($profile, $volumeName, true) as $entry) {
+        foreach ($this->getTrashManager()->listTrash($profile, $volumeName, true) as $entry) {
             try {
                 $cleanOrig = $this->pathNormalizer->normalize($entry->originalPath);
             } catch (Throwable) {
@@ -920,7 +1290,8 @@ final readonly class ApiController
         if ($profile->getPermissionRule('view') === false) {
             return false;
         }
-        if ($this->security !== null && $this->security->getUser() === null) {
+        $sec = $this->getSecurity();
+        if ($sec !== null && $sec->getUser() === null) {
             return false;
         }
 
@@ -937,7 +1308,7 @@ final readonly class ApiController
         $iconExplicit = array_key_exists('icon', $p);
         $pinned = (array_key_exists('pinned', $p) && $p['pinned'] !== null) ? filter_var($p['pinned'], FILTER_VALIDATE_BOOL) : null;
 
-        $this->operations->updateFolderAppearance(
+        $this->getOperations()->updateFolderAppearance(
             $profile,
             $this->requireString($p, 'path', ''),
             $safeColor,
@@ -959,7 +1330,7 @@ final readonly class ApiController
         $tags = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($p['tags'] ?? []);
         $focalPoint = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeFocalPoint($p['focalPoint'] ?? null);
 
-        $this->operations->updateFileMetadata(
+        $this->getOperations()->updateFileMetadata(
             $profile,
             $this->requireString($p, 'path', ''),
             $alt,
@@ -976,12 +1347,18 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handleExtractZip(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        if ($this->zipArchiveService === null) {
+        $zipArchiveService = $this->getZipArchiveService();
+        if ($zipArchiveService === null) {
             throw new FileManagerException('ZIP extraction service is unavailable.', 'errors.zip_extract_disabled');
         }
 
         $targetDir = is_string($p['targetDir'] ?? null) && trim($p['targetDir']) !== '' ? $p['targetDir'] : null;
-        $result = $this->zipArchiveService->extractArchive($profile, $this->requireString($p, 'path', ''), $targetDir, $vol);
+        $archivePath = $this->requireString($p, 'path', '');
+        $extract = fn (): array => $zipArchiveService->extractArchive($profile, $archivePath, $targetDir, $vol);
+        $cacheInvalidator = $this->getCacheInvalidationListener();
+        $result = $cacheInvalidator !== null
+            ? $cacheInvalidator->runInBatch($extract)
+            : $extract();
 
         return $this->messageTranslator->trans(
             'messages.zip_extracted',
@@ -998,13 +1375,14 @@ final readonly class ApiController
      */
     private function handleCreateShareLink(ProfileConfig $profile, ?string $vol, array $p, string $locale): array
     {
-        if ($this->shareLinkService === null) {
+        $shareLinkService = $this->getShareLinkService();
+        if ($shareLinkService === null) {
             throw new FileManagerException('Signed share links are disabled or unavailable.', 'errors.share_disabled');
         }
 
         $ttl = is_numeric($p['ttl'] ?? null) ? (int) $p['ttl'] : null;
         $inline = filter_var($p['inline'] ?? false, FILTER_VALIDATE_BOOL);
-        $signed = $this->shareLinkService->createSignedUrl(
+        $signed = $shareLinkService->createSignedUrl(
             $profile,
             $this->requireString($p, 'path', ''),
             $vol,
@@ -1027,7 +1405,8 @@ final readonly class ApiController
      */
     private function handleSuggestFileMetadata(ProfileConfig $profile, ?string $vol, array $p, string $locale): array
     {
-        if ($this->aiEnrichmentService === null) {
+        $aiEnrichmentService = $this->getAiEnrichmentService();
+        if ($aiEnrichmentService === null) {
             throw new FileManagerException('AI enrichment is disabled or unavailable.', 'errors.ai_unavailable');
         }
 
@@ -1038,7 +1417,7 @@ final readonly class ApiController
         $hasProfileAiLocale = is_string($profile->ai['locale'] ?? null) && trim($profile->ai['locale']) !== '';
         $aiLocaleOverride = $explicitAiLocale ?? ($hasProfileAiLocale ? null : $locale);
 
-        $suggestion = $this->aiEnrichmentService->suggestMetadata(
+        $suggestion = $aiEnrichmentService->suggestMetadata(
             $profile,
             $this->requireString($p, 'path', ''),
             $vol,
@@ -1054,7 +1433,7 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handleTogglePin(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $pinned = $this->operations->toggleFolderPin($profile, $this->requireString($p, 'path', ''), $vol);
+        $pinned = $this->getOperations()->toggleFolderPin($profile, $this->requireString($p, 'path', ''), $vol);
 
         return $pinned
             ? $this->messageTranslator->trans('messages.folder_pinned', [], $locale, 'Folder pinned to Quick Access.')
@@ -1073,7 +1452,8 @@ final readonly class ApiController
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, '', $volume->name);
 
-        if ($this->quotaChecker === null) {
+        $quotaChecker = $this->getQuotaChecker();
+        if ($quotaChecker === null) {
             return [
                 'volume' => $volume->name,
                 'volumeLabel' => $volume->label,
@@ -1095,7 +1475,7 @@ final readonly class ApiController
             ];
         }
 
-        return $this->quotaChecker->getDetailedBreakdown($profile, $volume->name);
+        return $quotaChecker->getDetailedBreakdown($profile, $volume->name);
     }
 
     /** @param array<string, mixed> $p */
@@ -1138,11 +1518,13 @@ final readonly class ApiController
             }
             if ($usesUserId) {
                 $volNames = $profile->volumes !== [] ? $profile->volumes : [$volume->name];
+                $scopes = [];
                 foreach ($volNames as $profVolName) {
                     $resolvedProfVol = $this->volumeRegistry->getVolumeForProfile($profile, $profVolName);
                     $rootCanon = $this->pathNormalizer->buildCanonicalKey($resolvedProfVol, '', $profile->basePath);
-                    $this->cacheManager->invalidateVolumeScope($this->cacheManager->resolveVolumeScopeForRoot($rootCanon));
+                    $scopes[] = $this->cacheManager->resolveVolumeScopeForRoot($rootCanon);
                 }
+                $this->cacheManager->invalidateBatch([], $scopes);
             } else {
                 $this->cacheManager->invalidateProfile($profile->name);
             }
@@ -1150,12 +1532,11 @@ final readonly class ApiController
             return $this->messageTranslator->trans('messages.cache_profile_cleared', [], $locale, 'Profile cache cleared.');
         }
 
-        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
-        $this->cacheManager->invalidateDirectory($canonical);
+        $keys = [$this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath)];
         if ($this->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)) {
-            $treeCanonical = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $profile->basePath);
-            $this->cacheManager->invalidateDirectory($treeCanonical);
+            $keys[] = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $profile->basePath);
         }
+        $this->cacheManager->invalidateBatch($keys);
 
         return $this->messageTranslator->trans('messages.cache_dir_cleared', [], $locale, 'Directory cache cleared.');
     }
@@ -1168,26 +1549,28 @@ final readonly class ApiController
         }
 
         if ($this->isThumbnailCacheDirShared($profile, $cacheDir)) {
-            if ($this->profileFileScanner === null) {
+            $scanner = $this->getProfileFileScanner();
+            if ($scanner === null) {
                 return;
             }
-            foreach ($this->profileFileScanner->resolveTargetVolumes($profile, null) as $vol) {
+            $thumbManager = $this->getThumbnailManager();
+            foreach ($scanner->resolveTargetVolumes($profile, null) as $vol) {
                 $deletedCount = 0;
-                foreach ($this->profileFileScanner->iterateRasterImages($profile, $vol) as $img) {
+                foreach ($scanner->iterateRasterImages($profile, $vol, '', FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS) as $img) {
                     if (++$deletedCount > 5000) {
                         break;
                     }
                     if (!$this->isGranted($profile, FileManagerPermissions::VIEW, $img['path'], $vol->name)) {
                         continue;
                     }
-                    $this->thumbnailManager->deleteCachedThumbnail($profile, $img['canonical']);
+                    $thumbManager->deleteCachedThumbnail($profile, $img['canonical']);
                 }
             }
 
             return;
         }
 
-        $this->thumbnailManager->clearCacheDir($cacheDir);
+        $this->getThumbnailManager()->clearCacheDir($cacheDir);
     }
 
     private function isThumbnailCacheDirShared(ProfileConfig $profile, string $cacheDir): bool
@@ -1231,7 +1614,7 @@ final readonly class ApiController
     /** @param array<string, mixed> $p */
     private function handleImportUrl(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $result = $this->remoteUrlImporter->import(
+        $result = $this->getRemoteUrlImporter()->import(
             $profile,
             $this->requireString($p, 'url', ''),
             $this->requireString($p, 'targetDir', ''),
@@ -1254,7 +1637,7 @@ final readonly class ApiController
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::UPLOAD, $cleanPath, $volume->name);
         $uploadId = $this->requireString($p, 'uploadId', '');
-        $aborted = $uploadId !== '' && ($this->uploadManager?->abortChunkedUpload($profile, $uploadId, $volume->name, $cleanPath) ?? false);
+        $aborted = $uploadId !== '' && ($this->getUploadManager()?->abortChunkedUpload($profile, $uploadId, $volume->name, $cleanPath) ?? false);
 
         return ['aborted' => $aborted];
     }
@@ -1287,7 +1670,16 @@ final readonly class ApiController
      */
     private function resolveFastItemUrlBases(): array
     {
-        return [
+        $urlGen = $this->getUrlGenerator();
+        $baseKey = $urlGen->getContext()->getBaseUrl();
+        if (isset($this->fastUrlBasesCache[$baseKey])) {
+            return $this->fastUrlBasesCache[$baseKey];
+        }
+        if (count($this->fastUrlBasesCache) >= 8) {
+            $this->fastUrlBasesCache = [];
+        }
+
+        return $this->fastUrlBasesCache[$baseKey] = [
             'download' => $this->probeStaticQueryRouteBase('liveux_file_manager_download'),
             'thumb' => $this->probeStaticQueryRouteBase('liveux_file_manager_thumb'),
         ];
@@ -1296,11 +1688,11 @@ final readonly class ApiController
     private function probeStaticQueryRouteBase(string $routeName): ?string
     {
         try {
-            $base = $this->urlGenerator->generate($routeName);
+            $base = $this->getUrlGenerator()->generate($routeName);
             if ($base === '' || str_contains($base, '?')) {
                 return null;
             }
-            $probe = $this->urlGenerator->generate($routeName, [
+            $probe = $this->getUrlGenerator()->generate($routeName, [
                 'profile' => '__p__',
                 'volume' => '__v__',
                 'path' => '__k__',
@@ -1342,6 +1734,8 @@ final readonly class ApiController
         ?string $downloadBase = null,
         ?string $thumbBase = null,
         bool $compact = false,
+        ?string $downloadPrefix = null,
+        ?string $thumbPrefix = null,
     ): array {
         if ($item instanceof FolderItem) {
             return $this->serializeFolderItem($item, $compact);
@@ -1351,7 +1745,7 @@ final readonly class ApiController
             return $this->serializeCompactFileItem($item, $thumbBase !== null);
         }
 
-        return $this->serializeFullFileItem($item, $profileName, $volumeName, $downloadBase, $thumbBase);
+        return $this->serializeFullFileItem($item, $profileName, $volumeName, $downloadBase, $thumbBase, $downloadPrefix, $thumbPrefix);
     }
 
     /**
@@ -1439,28 +1833,31 @@ final readonly class ApiController
         string $volumeName,
         ?string $downloadBase,
         ?string $thumbBase,
+        ?string $downloadPrefix = null,
+        ?string $thumbPrefix = null,
     ): array {
-        $inlineUrl = $item->publicUrl ?? ($downloadBase !== null
-            ? $downloadBase . '?' . http_build_query([
-                'profile' => $profileName,
-                'volume' => $volumeName,
-                'path' => $item->path,
-                'inline' => 1,
-            ], '', '&', PHP_QUERY_RFC3986)
-            : $this->urlGenerator->generate('liveux_file_manager_download', [
+        $resolvedDownloadPrefix = $downloadPrefix ?? ($downloadBase !== null
+            ? $downloadBase . '?profile=' . rawurlencode($profileName) . '&volume=' . rawurlencode($volumeName) . '&path='
+            : null);
+        $resolvedThumbPrefix = $thumbPrefix ?? ($thumbBase !== null
+            ? $thumbBase . '?profile=' . rawurlencode($profileName) . '&volume=' . rawurlencode($volumeName) . '&path='
+            : null);
+        $encodedPath = ($resolvedDownloadPrefix !== null || ($item->isImage() && $resolvedThumbPrefix !== null))
+            ? rawurlencode($item->path)
+            : '';
+
+        $inlineUrl = $item->publicUrl ?? ($resolvedDownloadPrefix !== null
+            ? $resolvedDownloadPrefix . $encodedPath . '&inline=1'
+            : $this->getUrlGenerator()->generate('liveux_file_manager_download', [
                 'profile' => $profileName,
                 'volume' => $volumeName,
                 'path' => $item->path,
                 'inline' => 1,
             ]));
 
-        $downloadUrl = $downloadBase !== null
-            ? $downloadBase . '?' . http_build_query([
-                'profile' => $profileName,
-                'volume' => $volumeName,
-                'path' => $item->path,
-            ], '', '&', PHP_QUERY_RFC3986)
-            : $this->urlGenerator->generate('liveux_file_manager_download', [
+        $downloadUrl = $resolvedDownloadPrefix !== null
+            ? $resolvedDownloadPrefix . $encodedPath
+            : $this->getUrlGenerator()->generate('liveux_file_manager_download', [
                 'profile' => $profileName,
                 'volume' => $volumeName,
                 'path' => $item->path,
@@ -1468,14 +1865,9 @@ final readonly class ApiController
 
         $thumbUrl = null;
         if ($item->isImage()) {
-            $thumbUrl = $thumbBase !== null
-                ? $thumbBase . '?' . http_build_query([
-                    'profile' => $profileName,
-                    'volume' => $volumeName,
-                    'path' => $item->path,
-                    'v' => $item->lastModified,
-                ], '', '&', PHP_QUERY_RFC3986)
-                : $this->urlGenerator->generate('liveux_file_manager_thumb', [
+            $thumbUrl = $resolvedThumbPrefix !== null
+                ? $resolvedThumbPrefix . $encodedPath . '&v=' . $item->lastModified
+                : $this->getUrlGenerator()->generate('liveux_file_manager_thumb', [
                     'profile' => $profileName,
                     'volume' => $volumeName,
                     'path' => $item->path,
@@ -1544,6 +1936,60 @@ final readonly class ApiController
         return $response;
     }
 
+    /**
+     * Reads up to `MAX_TEXT_PREVIEW_BYTES + 4` bytes alongside total byte size using:
+     * 1) verified local `file_get_contents()` fast-path (`realpath` + `!is_link()`),
+     * 2) single S3 Byte-Range `GetObject` (`bytes=0-65539`, 1 round-trip instead of 3), or
+     * 3) Flysystem stream fallback.
+     *
+     * @return array{0: int, 1: string} [totalSize, boundedRawBytes]
+     */
+    private function readPreviewTextWithFastPath(
+        ProfileConfig $profile,
+        VolumeConfig $vol,
+        string $cleanPath,
+    ): array {
+        $limit = self::MAX_TEXT_PREVIEW_BYTES + 4;
+        if ($this->volumeRegistry->isManagedLocalVolume($vol)) {
+            $directLocal = $this->volumeRegistry->resolveManagedLocalFileDirect($vol, $cleanPath);
+            if ($directLocal === null) {
+                throw new FileManagerException('File not found.', 'errors.file_not_found');
+            }
+            $localSize = @filesize($directLocal);
+            $localRaw = @file_get_contents($directLocal, false, null, 0, $limit);
+            if (is_int($localSize) && is_string($localRaw)) {
+                return [$localSize, $localRaw];
+            }
+
+            throw new FileManagerException('File not found.', 'errors.file_not_found');
+        }
+
+        $filesystem = $this->volumeRegistry->getFilesystem($profile, $vol->name);
+        $targetReal = $this->volumeRegistry->resolveManagedLocalFile($vol, $filesystem, $cleanPath);
+        if ($targetReal !== null) {
+            $localSize = @filesize($targetReal);
+            $localRaw = @file_get_contents($targetReal, false, null, 0, $limit);
+            if (is_int($localSize) && is_string($localRaw)) {
+                return [$localSize, $localRaw];
+            }
+        }
+
+        $s3Range = $this->getStorageFactory()?->readS3ObjectRange($vol, $cleanPath, $limit, $filesystem);
+        if ($s3Range !== null) {
+            if (!$s3Range['exists']) {
+                throw new FileManagerException('File not found.', 'errors.file_not_found');
+            }
+
+            return [$s3Range['size'], $s3Range['content']];
+        }
+
+        if (!$filesystem->fileExists($cleanPath)) {
+            throw new FileManagerException('File not found.', 'errors.file_not_found');
+        }
+
+        return [$filesystem->fileSize($cleanPath), $this->readBoundedText($filesystem, $cleanPath)];
+    }
+
     private function readBoundedText(FilesystemOperator $filesystem, string $cleanPath): string
     {
         $stream = $filesystem->readStream($cleanPath);
@@ -1571,7 +2017,9 @@ final readonly class ApiController
 
             return $buffer;
         } finally {
-            fclose($stream);
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
         }
     }
 
@@ -1579,18 +2027,28 @@ final readonly class ApiController
      * @param array<string, mixed> $payload
      */
     private function filesystemErrorJsonResponse(
-        FilesystemException $exception,
+        Throwable $exception,
         int $statusCode,
         Request $request,
         ?ProfileConfig $profile = null,
         array $payload = [],
     ): JsonResponse {
         $locale = $this->messageTranslator->resolveLocale($request, $profile, $payload);
+        $volumeName = is_string($payload['volume'] ?? null)
+            ? $payload['volume']
+            : (is_string($request->query->get('volume')) ? $request->query->get('volume') : null);
+        $classified = $this->getCloudErrorClassifier()->classifyAndLog($exception, 'api', $volumeName);
 
-        return $this->privateJsonResponse([
+        $body = [
             'ok' => false,
-            'error' => $this->messageTranslator->trans('errors.action_failed', [], $locale, 'Storage operation failed.'),
-        ], $statusCode);
+            'error' => $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']),
+            'code' => $classified['translationKey'],
+        ];
+        if ($classified['debugHint'] !== null) {
+            $body['debug'] = $classified['debugHint'];
+        }
+
+        return $this->privateJsonResponse($body, $classified['httpStatus'] !== 502 ? $classified['httpStatus'] : $statusCode);
     }
 
     /**
@@ -1614,6 +2072,72 @@ final readonly class ApiController
     /**
      * @param array<string, mixed> $data
      */
+    private function privateConditionalJsonResponse(Request $request, array $data): JsonResponse
+    {
+        $hasFromCache = array_key_exists('fromCache', $data);
+        $hasDurationMs = array_key_exists('durationMs', $data);
+        $hasVolatileMeta = $hasFromCache || $hasDurationMs;
+        $baseJson = '';
+
+        if (!$hasVolatileMeta) {
+            $json = (string) json_encode($data, JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $etag = sha1($json);
+            $response = new JsonResponse($json, Response::HTTP_OK, [], true);
+        } else {
+            $etagData = $data;
+            unset($etagData['durationMs'], $etagData['fromCache']);
+            $baseJson = (string) json_encode($etagData, JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $etag = sha1($baseJson);
+            $response = new JsonResponse(null, Response::HTTP_OK);
+        }
+
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
+        $response->headers->set('Cache-Control', 'private, no-cache, must-revalidate');
+        $response->headers->set('Vary', 'Cookie, Authorization');
+        $response->headers->set('X-Content-Type-Options', 'nosniff');
+        $response->setEtag($etag, true);
+        if ($response->isNotModified($request)) {
+            return $response;
+        }
+
+        if ($hasVolatileMeta) {
+            $response->setJson($this->spliceVolatileJsonFields($baseJson, $data, $hasFromCache, $hasDurationMs));
+        }
+
+        return $response;
+    }
+
+    /**
+     * Appends small volatile metadata scalars (`fromCache`, `durationMs`) onto the already-encoded JSON object
+     * so 200 OK responses avoid serializing large directory/tree payloads a second time.
+     *
+     * @param array<string, mixed> $data
+     */
+    private function spliceVolatileJsonFields(string $baseJson, array $data, bool $hasFromCache, bool $hasDurationMs): string
+    {
+        $extras = [];
+        if ($hasFromCache) {
+            $extras[] = '"fromCache":' . json_encode($data['fromCache'], JsonResponse::DEFAULT_ENCODING_OPTIONS);
+        }
+        if ($hasDurationMs) {
+            $extras[] = '"durationMs":' . json_encode($data['durationMs'], JsonResponse::DEFAULT_ENCODING_OPTIONS);
+        }
+
+        if ($extras === [] || !str_starts_with($baseJson, '{') || !str_ends_with($baseJson, '}')) {
+            return (string) json_encode($data, JsonResponse::DEFAULT_ENCODING_OPTIONS);
+        }
+
+        $extraCsv = implode(',', $extras);
+        if ($baseJson === '{}') {
+            return '{' . $extraCsv . '}';
+        }
+
+        return substr($baseJson, 0, -1) . ',' . $extraCsv . '}';
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
     private function privateJsonResponse(array $data, int $statusCode = Response::HTTP_OK): JsonResponse
     {
         $response = new JsonResponse($data, $statusCode);
@@ -1630,8 +2154,9 @@ final readonly class ApiController
         }
 
         $trimmed = trim($rawIconSet);
-        if ($this->iconSetRegistry !== null) {
-            return $this->iconSetRegistry->isBuiltinSet($trimmed) ? $trimmed : null;
+        $iconSetRegistry = $this->getIconSetRegistry();
+        if ($iconSetRegistry !== null) {
+            return $iconSetRegistry->isBuiltinSet($trimmed) ? $trimmed : null;
         }
 
         return preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $trimmed) === 1 ? $trimmed : null;

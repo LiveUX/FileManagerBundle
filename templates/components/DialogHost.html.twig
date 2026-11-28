@@ -1,28 +1,12 @@
 {# Drop this once in your base layout to enable window.LiveUXFileManager.open({ mode: 'modal'|'offcanvas', position: 'end' }) #}
 {# Lazy-loaded: renders ZERO PHP/HTML overhead until window.LiveUXFileManager.open() is called! #}
 {% set hostLocale = locale|default(null) %}
+{% set resolvedLocale = hostLocale is not empty ? hostLocale : (app is defined and app.request is defined and app.request is not null ? app.request.locale : null) %}
+{% set hostProfile = profile|default('default') %}
 {% set parsedZIndex = '%d'|format(zIndex|default(1050)) + 0 %}
 {% set safeZIndex = parsedZIndex > 0 ? min(2147483647, parsedZIndex) : 1050 %}
-<div
-    id="liveux-fm-dialog-host"
-    data-controller="liveux--file-manager-bundle--dialog"
-    data-liveux--file-manager-bundle--dialog-frame-url-value="{{ path('liveux_file_manager_dialog') }}"
-    data-liveux--file-manager-bundle--dialog-profile-value="{{ profile|default('default') }}"
-    data-liveux--file-manager-bundle--dialog-error-message-value="{{ 'errors.load_fm'|liveux_fm_trans({}, hostLocale) }}"
-    data-liveux--file-manager-bundle--dialog-close-label-value="{{ 'actions.close'|liveux_fm_trans({}, hostLocale) }}"
-    data-liveux--file-manager-bundle--dialog-loading-label-value="{{ 'preview.loading'|liveux_fm_trans({}, hostLocale) }}"
-    data-liveux--file-manager-bundle--dialog-z-index-value="{{ safeZIndex }}"
->
-    <dialog
-        class="liveux-fm-dialog"
-        lang="{{ liveux_fm_bcp47_locale(hostLocale) }}"
-        dir="{{ liveux_fm_is_rtl(hostLocale) ? 'rtl' : 'ltr' }}"
-        data-liveux--file-manager-bundle--dialog-target="dialog"
-        data-action="mousedown->liveux--file-manager-bundle--dialog#onBackdropMouseDown click->liveux--file-manager-bundle--dialog#backdropClick cancel->liveux--file-manager-bundle--dialog#onDialogCancel close->liveux--file-manager-bundle--dialog#onDialogClose"
-        data-mode="modal"
-        data-position="end"
-        data-mobile-mode="auto"
-    >
-        <div class="liveux-fm-dialog-body" data-liveux--file-manager-bundle--dialog-target="body"></div>
-    </dialog>
-</div>
+{% set resolvedErrorMessage = errorMessage is defined and errorMessage is not null ? errorMessage : 'errors.load_fm'|liveux_fm_trans({}, hostLocale) %}
+{% set resolvedCloseLabel = closeLabel is defined and closeLabel is not null ? closeLabel : 'actions.close'|liveux_fm_trans({}, hostLocale) %}
+{% set resolvedLoadingLabel = loadingLabel is defined and loadingLabel is not null ? loadingLabel : 'preview.loading'|liveux_fm_trans({}, hostLocale) %}
+{% set resolvedDialogTitle = dialogTitle is defined and dialogTitle is not null ? dialogTitle : 'title'|liveux_fm_trans({}, hostLocale) %}
+<div id="liveux-fm-dialog-host" {% if passive|default(false) %}data-liveux-fm-dialog-host="1"{% else %}data-controller="liveux--file-manager-bundle--dialog"{% endif %} data-liveux--file-manager-bundle--dialog-frame-url-value="{{ path('liveux_file_manager_dialog') }}"{% if hostProfile != 'default' %} data-liveux--file-manager-bundle--dialog-profile-value="{{ hostProfile }}"{% endif %}{% if resolvedErrorMessage != 'Failed to load File Manager.' %} data-liveux--file-manager-bundle--dialog-error-message-value="{{ resolvedErrorMessage }}"{% endif %}{% if resolvedCloseLabel != 'Close' %} data-liveux--file-manager-bundle--dialog-close-label-value="{{ resolvedCloseLabel }}"{% endif %}{% if resolvedLoadingLabel != 'Loading preview…' %} data-liveux--file-manager-bundle--dialog-loading-label-value="{{ resolvedLoadingLabel }}"{% endif %}{% if (zIndex is defined and zIndex is not null) or safeZIndex != 1050 %} data-liveux--file-manager-bundle--dialog-z-index-value="{{ safeZIndex }}"{% endif %}><dialog class="liveux-fm-dialog" aria-label="{{ resolvedDialogTitle }}"{% if resolvedLocale is not empty %} lang="{{ liveux_fm_bcp47_locale(resolvedLocale) }}" dir="{{ liveux_fm_is_rtl(resolvedLocale) ? 'rtl' : 'ltr' }}"{% endif %} data-liveux--file-manager-bundle--dialog-target="dialog" data-action="mousedown->liveux--file-manager-bundle--dialog#onBackdropMouseDown click->liveux--file-manager-bundle--dialog#backdropClick cancel->liveux--file-manager-bundle--dialog#onDialogCancel close->liveux--file-manager-bundle--dialog#onDialogClose" data-mobile-mode="auto"><div class="liveux-fm-dialog-body" data-liveux--file-manager-bundle--dialog-target="body"></div></dialog></div>

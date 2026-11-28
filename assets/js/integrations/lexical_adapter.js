@@ -33,6 +33,10 @@ export async function openFileManagerForLexical(editor, options = {}) {
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
+    const rootEl = typeof editor.getRootElement === 'function' ? editor.getRootElement() : null;
+    if (rootEl && rootEl.isConnected === false) {
+        return [];
+    }
 
     const effectiveFiles = options.multiple ? files : files.slice(0, 1);
     const inserted = [];

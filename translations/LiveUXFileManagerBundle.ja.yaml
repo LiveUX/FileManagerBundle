@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "全画面表示を終了"
     edit_image: "画像を編集"
     import_url: "URL からインポート"
-    group_edit: "編集"
-    group_share: "共有"
-    group_organize: "整理"
-    group_folder_content: "フォルダーに追加"
     ai_suggest: "AI で自動提案"
     ai_generating: "AI が解析中…"
     more: "その他の操作"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% 件の項目をクリップボードにコピーしました。"
     clipboard_cut: "%count% 件の項目をクリップボードに切り取りました。"
     upload_paused: "一時停止中"
+    restoring_last_dir: "最後に開いたフォルダを読み込んでいます..."
     folder_pinned: "フォルダーをクイックアクセスにピン留めしました。"
     folder_unpinned: "フォルダーをクイックアクセスから解除しました。"
     deleted_to_trash: "%count% 件の項目をゴミ箱に移動しました。"
@@ -391,6 +388,17 @@ errors:
     action_failed: "操作に失敗しました。"
     zip_failed: "ZIP のダウンロードに失敗しました。"
     upload_failed: "アップロードに失敗しました。"
+    direct_upload_disabled: "このプロファイルではクラウドへの直接アップロードが無効になっています。"
+    direct_upload_unsupported: "このボリュームまたはファイル形式ではクラウドへの直接アップロードはサポートされていません。"
+    cloud_auth_failed: 'クラウドストレージの認証に失敗しました。アクセスキーが有効で期限切れでないか確認してください。'
+    cloud_access_denied: 'クラウドストレージへのアクセスが拒否されました。バケットの読み書き権限を確認してください。'
+    cloud_bucket_not_found: '設定されたクラウドストレージのバケットまたはコンテナが見つかりません。'
+    cloud_connection_failed: 'クラウドストレージサーバーに接続できませんでした。エンドポイントURL、ネットワーク、SSL設定を確認してください。'
+    cloud_rate_limited: 'クラウドストレージサービスが一時的に混雑しています。しばらくしてから再試行してください。'
+    cloud_quota_exceeded: 'クラウドストレージの容量上限または最大ファイルサイズを超えました。'
+    cloud_mime_rejected: 'クラウドストレージのバケットがこのファイル形式（MIMEタイプ）を拒否しました。'
+    cloud_cors_failed: 'クラウドのCORS設定によりブラウザからの直接アップロードがブロックされました。PUTとETagヘッダーを許可してください。'
+    cloud_storage_error: 'クラウドストレージ操作に失敗しました。'
     upload_network: "ネットワークエラーです。再試行をクリックしてください。"
     file_too_large: "「%name%」（%actual%）は許可された最大サイズ（%max%）を超えています。"
     file_type_denied: "「%name%」のファイル形式「%type%」は許可されていません。"

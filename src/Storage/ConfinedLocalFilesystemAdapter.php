@@ -30,10 +30,17 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
 {
     private LocalFilesystemAdapter $inner;
     private string $rootLocation;
+    private ?string $cachedRootReal;
+    private ?string $cachedNormalizedRoot;
 
     public function __construct(string $rootLocation)
     {
         $this->rootLocation = rtrim($rootLocation, '/\\');
+        $resolvedRoot = @realpath($this->rootLocation);
+        $this->cachedRootReal = is_string($resolvedRoot) ? $resolvedRoot : null;
+        $this->cachedNormalizedRoot = $this->cachedRootReal !== null
+            ? $this->normalizeComparablePath($this->cachedRootReal)
+            : null;
         $this->inner = new LocalFilesystemAdapter(
             location: $rootLocation,
             linkHandling: LocalFilesystemAdapter::SKIP_LINKS,
@@ -173,10 +180,15 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
             throw PathTraversalDetected::forPath($path);
         }
 
-        clearstatcache(true, $this->rootLocation);
-        $rootReal = realpath($this->rootLocation);
-        if ($rootReal === false) {
-            throw PathTraversalDetected::forPath($path);
+        $rootReal = $this->cachedRootReal;
+        $normalizedRoot = $this->cachedNormalizedRoot;
+        if ($rootReal === null || $normalizedRoot === null) {
+            $resolvedRoot = realpath($this->rootLocation);
+            if ($resolvedRoot === false) {
+                throw PathTraversalDetected::forPath($path);
+            }
+            $rootReal = $resolvedRoot;
+            $normalizedRoot = $this->normalizeComparablePath($rootReal);
         }
 
         $trimmed = trim(str_replace('\\', '/', $path), '/');
@@ -184,29 +196,55 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
             return $rootReal;
         }
 
-        $normalizedRoot = $this->normalizeComparablePath($rootReal);
-        $current = $rootReal;
-
-        foreach (explode('/', $trimmed) as $segment) {
-            if ($segment === '') {
-                continue;
-            }
+        $segments = explode('/', $trimmed);
+        foreach ($segments as $segment) {
             if ($segment === '.' || $segment === '..') {
                 throw PathTraversalDetected::forPath($path);
             }
+        }
+
+        // Fast-path on case-sensitive POSIX systems: if the full path exists, is not a symlink,
+        // and `realpath($abs) === $abs`, no ancestor segment inside `$rootReal` can be a symlink.
+        $abs = $rootReal . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $trimmed);
+        if (DIRECTORY_SEPARATOR === '/' && PHP_OS_FAMILY !== 'Darwin' && !is_link($abs)) {
+            $fastReal = @realpath($abs);
+            if (is_string($fastReal) && $fastReal === $abs) {
+                return $abs;
+            }
+        }
+
+        $current = $rootReal;
+        $deepestExisting = null;
+        $sawMissing = false;
+
+        foreach ($segments as $segment) {
+            if ($segment === '') {
+                continue;
+            }
 
             $current .= DIRECTORY_SEPARATOR . $segment;
-            clearstatcache(true, $current);
+            if ($sawMissing) {
+                continue;
+            }
 
             if (is_link($current)) {
                 throw SymbolicLinkEncountered::atLocation($current);
             }
 
             if (file_exists($current)) {
-                $resolved = realpath($current);
-                if ($resolved === false || !$this->isWithinRoot($resolved, $normalizedRoot)) {
-                    throw PathTraversalDetected::forPath($path);
-                }
+                $deepestExisting = $current;
+            } else {
+                $sawMissing = true;
+            }
+        }
+
+        if ($deepestExisting !== null) {
+            $resolved = realpath($deepestExisting);
+            if ($resolved === false || !$this->isWithinRoot($resolved, $normalizedRoot)) {
+                throw PathTraversalDetected::forPath($path);
+            }
+            if (\PHP_OS_FAMILY === 'Windows' && $this->normalizeComparablePath($resolved) !== $this->normalizeComparablePath($deepestExisting)) {
+                throw SymbolicLinkEncountered::atLocation($deepestExisting);
             }
         }
 
@@ -215,10 +253,14 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
 
     private function assertSubtreeContainsNoSymlinks(string $directory): void
     {
-        $realRoot = realpath($this->rootLocation);
-        $normalizedRoot = $this->normalizeComparablePath($realRoot !== false ? $realRoot : $this->rootLocation);
+        $normalizedRoot = $this->cachedNormalizedRoot ?? $this->normalizeComparablePath((string) (realpath($this->rootLocation) ?: $this->rootLocation));
+        $dirResolved = realpath($directory);
+        if ($dirResolved === false || !$this->isWithinRoot($dirResolved, $normalizedRoot)) {
+            throw PathTraversalDetected::forPath($directory);
+        }
+        $isWindows = DIRECTORY_SEPARATOR === '\\';
         $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
+            new RecursiveDirectoryIterator($dirResolved, FilesystemIterator::SKIP_DOTS),
             RecursiveIteratorIterator::SELF_FIRST,
         );
 
@@ -228,9 +270,16 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
             if ($entry->isLink()) {
                 throw SymbolicLinkEncountered::atLocation($pathname);
             }
-            $resolved = realpath($pathname);
-            if ($resolved === false || !$this->isWithinRoot($resolved, $normalizedRoot)) {
-                throw PathTraversalDetected::forPath($pathname);
+            // On POSIX, verifying `$directory` + every ancestor directory in SELF_FIRST order with `!isLink()`
+            // already confines every regular child file; skip per-file `realpath()` syscalls (still check dirs & Windows).
+            if ($isWindows || $entry->isDir()) {
+                $resolved = realpath($pathname);
+                if ($resolved === false || !$this->isWithinRoot($resolved, $normalizedRoot)) {
+                    throw PathTraversalDetected::forPath($pathname);
+                }
+                if ($isWindows && $this->normalizeComparablePath($resolved) !== $this->normalizeComparablePath($pathname)) {
+                    throw SymbolicLinkEncountered::atLocation($pathname);
+                }
             }
         }
     }

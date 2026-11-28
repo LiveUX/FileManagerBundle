@@ -14,27 +14,36 @@ use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 use SplMinHeap;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 
 /**
  * Enforces optional per-profile storage quotas (e.g. "500M", "2G") across local & cloud volumes
  * and provides cached detailed storage breakdowns (by file category, top folders, largest files & trash).
  */
-final class StorageQuotaChecker
+final class StorageQuotaChecker implements ResetInterface
 {
     public const string QUOTA_CACHE_KEY = '__quota__';
     public const string QUOTA_DETAIL_CACHE_KEY = '__quota_detail__';
     private const int MAX_SCANNED_ITEMS = 25000;
     private const int TOP_LIST_LIMIT = 6;
 
-    private const array IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico'];
-    private const array VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v', 'mp3', 'wav', 'ogg', 'flac', 'm4a'];
-    private const array DOC_EXTENSIONS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'ppt', 'pptx', 'txt', 'md', 'rtf', 'odt', 'ods', 'json', 'xml', 'yaml', 'yml'];
-    private const array ARCHIVE_EXTENSIONS = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'];
+    private const array EXTENSION_CATEGORY_MAP = [
+        'jpg' => 'image', 'jpeg' => 'image', 'png' => 'image', 'gif' => 'image', 'webp' => 'image',
+        'avif' => 'image', 'svg' => 'image', 'bmp' => 'image', 'ico' => 'image',
+        'mp4' => 'video', 'webm' => 'video', 'mov' => 'video', 'avi' => 'video', 'mkv' => 'video',
+        'm4v' => 'video', 'mp3' => 'video', 'wav' => 'video', 'ogg' => 'video', 'flac' => 'video', 'm4a' => 'video',
+        'pdf' => 'doc', 'doc' => 'doc', 'docx' => 'doc', 'xls' => 'doc', 'xlsx' => 'doc', 'csv' => 'doc',
+        'ppt' => 'doc', 'pptx' => 'doc', 'txt' => 'doc', 'md' => 'doc', 'rtf' => 'doc', 'odt' => 'doc',
+        'ods' => 'doc', 'json' => 'doc', 'xml' => 'doc', 'yaml' => 'doc', 'yml' => 'doc',
+        'zip' => 'archive', 'rar' => 'archive', '7z' => 'archive', 'tar' => 'archive', 'gz' => 'archive',
+        'bz2' => 'archive', 'xz' => 'archive',
+    ];
 
     /**
      * Re-entrancy reference counters keyed by physical lock path so nested writes within the
@@ -46,14 +55,28 @@ final class StorageQuotaChecker
 
     private readonly FileManagerAuthorizer $authorizer;
 
+    /**
+     * Tracks canonical paths whose quota delta was already applied in-place during this request
+     * so CacheInvalidationListener does not wipe the freshly updated `__quota__` cache entry.
+     *
+     * @var array<string, bool>
+     */
+    private array $adjustedEventCanonicals = [];
+
     public function __construct(
         private readonly VolumeRegistry $volumeRegistry,
         private readonly PathNormalizer $pathNormalizer,
         private readonly DirectoryCacheManager $cacheManager,
         private readonly FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
         ?AuthorizationCheckerInterface $authChecker = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
+    }
+
+    public function reset(): void
+    {
+        $this->adjustedEventCanonicals = [];
     }
 
     public function assertHasQuota(ProfileConfig $profile, ?string $volumeName, int $incomingBytes): void
@@ -74,6 +97,8 @@ final class StorageQuotaChecker
     /**
      * Serializes quota-checked write operations per physical volume root when `storage_quota` is active
      * so parallel uploads, archive extractions, copies, or image edits cannot bypass the quota via TOCTOU.
+     * When `storage_quota` is disabled and `$forceLock` is used only to prevent filename collisions,
+     * callers may pass `$collisionScope` (target directory) so parallel writes to distinct folders do not serialize.
      * Re-entrant within the same PHP process and fail-closed if the OS lock cannot be acquired.
      *
      * @template T
@@ -82,15 +107,32 @@ final class StorageQuotaChecker
      *
      * @return T
      */
-    public function withQuotaLock(ProfileConfig $profile, ?string $volumeName, callable $callback, bool $forceLock = false): mixed
-    {
-        if (!$forceLock && $this->parseByteSize($profile->storageQuota) <= 0) {
+    public function withQuotaLock(
+        ProfileConfig $profile,
+        ?string $volumeName,
+        callable $callback,
+        bool $forceLock = false,
+        ?string $collisionScope = null,
+    ): mixed {
+        $maxQuotaBytes = $this->parseByteSize($profile->storageQuota);
+        if (!$forceLock && $maxQuotaBytes <= 0) {
             return $callback();
         }
 
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $lockScope = $this->resolvePhysicalLockScope($profile, $volume);
-        $lockKey = 'quota_' . hash('sha256', $lockScope);
+        $isDirScoped = $maxQuotaBytes <= 0 && $collisionScope !== null;
+        if ($isDirScoped) {
+            $cleanScope = trim($collisionScope, '/');
+            if ($volume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')) {
+                $cleanScope = mb_strtolower($cleanScope, 'UTF-8');
+            }
+            $lockScope .= '|dir:' . $cleanScope;
+            // Bounded 256-stripe directory lock pool prevents unbounded /tmp inode accumulation.
+            $lockKey = 'dir_' . substr(hash('sha256', $lockScope), 0, 2);
+        } else {
+            $lockKey = 'quota_' . hash('sha256', $lockScope);
+        }
 
         if ((self::$heldLocks[$lockKey] ?? 0) > 0) {
             ++self::$heldLocks[$lockKey];
@@ -137,8 +179,9 @@ final class StorageQuotaChecker
         if (strtolower($volume->driver) === 'awss3') {
             $endpoint = PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? ''));
             $bucket = trim((string) ($volume->driverOptions['bucket'] ?? ''));
+            $prefix = trim((string) ($volume->driverOptions['prefix'] ?? ''), '/');
 
-            return 's3|' . $endpoint . '|' . $bucket;
+            return 's3|' . $endpoint . '|' . $bucket . '|' . $prefix;
         }
 
         return $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath);
@@ -146,18 +189,54 @@ final class StorageQuotaChecker
 
     private function resolvePrivateLockFilePath(string $lockKey): string
     {
-        $ownerScope = function_exists('posix_geteuid')
-            ? (string) posix_geteuid()
-            : substr(md5((string) get_current_user()), 0, 12);
-        $lockDir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'liveux_fm_locks_' . $ownerScope;
-        if (is_link($lockDir)) {
-            throw new FileManagerException('Lock directory is an unsafe symbolic link.', 'errors.action_failed');
-        }
-        if (!is_dir($lockDir) && !@mkdir($lockDir, 0700, true) && !is_dir($lockDir)) {
-            throw new FileManagerException('Unable to create storage lock directory.', 'errors.action_failed');
+        $lockDir = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::resolve('liveux_fm_locks', true);
+        if ($lockDir === null) {
+            throw new FileManagerException('Unable to allocate private storage lock directory.', 'errors.action_failed');
         }
 
-        return $lockDir . DIRECTORY_SEPARATOR . $lockKey . '.lock';
+        $lockPath = $lockDir . DIRECTORY_SEPARATOR . $lockKey . '.lock';
+        if (is_link($lockPath)) {
+            throw new FileManagerException('Storage lock file is an unsafe symbolic link.', 'errors.action_failed');
+        }
+
+        return $lockPath;
+    }
+
+    /**
+     * Peeks the warm `__quota__` cache entry without triggering a bucket/filesystem scan when cold.
+     *
+     * @return array{bytes: int, capped: bool, maxBytes: int}|null
+     */
+    public function peekCachedUsedBytesState(ProfileConfig $profile, ?string $volumeName = null): ?array
+    {
+        $maxBytes = $this->parseByteSize($profile->storageQuota);
+        if ($maxBytes <= 0) {
+            return null;
+        }
+
+        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath);
+        $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot(
+            $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath),
+        );
+        $peeked = $this->cacheManager->peek($profile, $quotaKey, $volumeScope, null, $volume->cacheTtl);
+        if (!$peeked['hit']) {
+            return null;
+        }
+
+        $data = $peeked['data'];
+        if (is_int($data)) {
+            return ['bytes' => max(0, $data), 'capped' => false, 'maxBytes' => $maxBytes];
+        }
+        if (is_array($data)) {
+            return [
+                'bytes' => max(0, (int) ($data['bytes'] ?? 0)),
+                'capped' => ($data['capped'] ?? false) === true,
+                'maxBytes' => $maxBytes,
+            ];
+        }
+
+        return null;
     }
 
     /**
@@ -167,12 +246,117 @@ final class StorageQuotaChecker
     public function invalidateQuotaCache(ProfileConfig $profile, ?string $volumeName = null): void
     {
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $this->cacheManager->invalidateDirectory(
+        $this->cacheManager->invalidateBatch([
             $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath),
-        );
-        $this->cacheManager->invalidateDirectory(
             $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_DETAIL_CACHE_KEY, $profile->basePath),
+        ]);
+    }
+
+    /**
+     * Incrementally adjusts the warm `__quota__` cache entry by `$deltaBytes` (avoiding full
+     * cloud `ListObjectsV2` rescans on every upload/delete) while always invalidating the detailed
+     * breakdown cache. Falls back to full invalidation when the cache is cold or capped.
+     */
+    public function adjustCachedUsedBytes(
+        ProfileConfig $profile,
+        ?string $volumeName,
+        int $deltaBytes,
+        ?string $eventCanonicalPath = null,
+    ): bool {
+        if ($this->parseByteSize($profile->storageQuota) <= 0) {
+            // `getQuotaSummary()` never reads `__quota__` when `storage_quota` is unset;
+            // only invalidate `__quota_detail__` if no follow-up event will coalesce it.
+            if (
+                ($eventCanonicalPath === null || $eventCanonicalPath === '')
+                && ($profile->cache['enabled'] ?? true) === true
+                && ($profile->ui['show_quota'] ?? true) !== false
+                && ($profile->ui['show_quota_details'] ?? true) !== false
+            ) {
+                $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+                $detailKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_DETAIL_CACHE_KEY, $profile->basePath);
+                $this->cacheManager->invalidateDirectory($detailKey);
+            }
+
+            return false;
+        }
+
+        // Serialize read-modify-write of the shared `__quota__` entry with other quota-checked writers
+        // (re-entrant when the caller already holds the volume quota lock) so concurrent deltas are never lost.
+        return $this->withQuotaLock(
+            $profile,
+            $volumeName,
+            fn (): bool => $this->applyCachedUsedBytesDelta($profile, $volumeName, $deltaBytes, $eventCanonicalPath),
         );
+    }
+
+    private function applyCachedUsedBytesDelta(
+        ProfileConfig $profile,
+        ?string $volumeName,
+        int $deltaBytes,
+        ?string $eventCanonicalPath,
+    ): bool {
+        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath);
+        $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot(
+            $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath),
+        );
+        $hasFollowUpEvent = $eventCanonicalPath !== null && $eventCanonicalPath !== '';
+
+        // When an event listener will follow, let CacheInvalidationListener coalesce the __quota_detail__
+        // invalidation into its single batched flush instead of issuing duplicate PSR-6 writes.
+        if (!$hasFollowUpEvent) {
+            $detailKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_DETAIL_CACHE_KEY, $profile->basePath);
+            $this->cacheManager->invalidateDirectory($detailKey);
+        }
+
+        $wasCapped = false;
+        $updated = $this->cacheManager->updateCachedValue(
+            $profile,
+            $quotaKey,
+            static function (mixed $current) use ($deltaBytes, &$wasCapped): ?array {
+                if (!is_array($current) || ($current['capped'] ?? false) === true) {
+                    $wasCapped = true;
+
+                    return null;
+                }
+
+                return [
+                    'bytes' => max(0, (int) ($current['bytes'] ?? 0) + $deltaBytes),
+                    'capped' => false,
+                ];
+            },
+            $volume->cacheTtl,
+            $volumeScope,
+        );
+
+        if (!$updated) {
+            // Avoid double-invalidating cold/capped __quota__ keys when a follow-up event will flush them.
+            if (!$hasFollowUpEvent && $wasCapped) {
+                $this->cacheManager->invalidateDirectory($quotaKey);
+            }
+
+            return false;
+        }
+
+        if ($hasFollowUpEvent) {
+            if (count($this->adjustedEventCanonicals) >= 512) {
+                $this->adjustedEventCanonicals = [];
+            }
+            $this->adjustedEventCanonicals[$eventCanonicalPath] = true;
+        }
+
+        return true;
+    }
+
+    public function consumeAdjustedFlag(string $eventCanonicalPath): bool
+    {
+        if (!isset($this->adjustedEventCanonicals[$eventCanonicalPath])) {
+            return false;
+        }
+
+        unset($this->adjustedEventCanonicals[$eventCanonicalPath]);
+
+        return true;
     }
 
     /**
@@ -295,22 +479,12 @@ final class StorageQuotaChecker
 
         $trashBytes = (int) ($stats['trashBytes'] ?? 0);
 
-        $visibleFolders = array_slice(
-            array_values(array_filter(
-                $stats['folders'] ?? [],
-                fn (array $f): bool => $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, (string) ($f['path'] ?? ''), $volume->name),
-            )),
-            0,
-            self::TOP_LIST_LIMIT,
-        );
-        $visibleFiles = array_slice(
-            array_values(array_filter(
-                $stats['files'] ?? [],
-                fn (array $f): bool => $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, (string) ($f['path'] ?? ''), $volume->name),
-            )),
-            0,
-            self::TOP_LIST_LIMIT,
-        );
+        /** @var list<array{path: string, bytes: int, fileCount: int}> $rawFolders */
+        $rawFolders = is_array($stats['folders'] ?? null) ? $stats['folders'] : [];
+        /** @var list<array{name: string, path: string, folder: string, bytes: int, category: string}> $rawFiles */
+        $rawFiles = is_array($stats['files'] ?? null) ? $stats['files'] : [];
+        $visibleFolders = $this->collectFirstVisibleFolders($rawFolders, $profile, $volume->name, self::TOP_LIST_LIMIT);
+        $visibleFiles = $this->collectFirstVisibleFiles($rawFiles, $profile, $volume->name, self::TOP_LIST_LIMIT);
 
         return [
             'volume' => $volume->name,
@@ -338,6 +512,63 @@ final class StorageQuotaChecker
             'largestFiles' => $this->formatLargestFiles($visibleFiles),
             'capped' => ($stats['capped'] ?? false) === true,
         ];
+    }
+
+    /**
+     * Marks a canonical mutation key as already accounted for in `__quota__` so
+     * `CacheInvalidationListener` preserves the freshly computed quota cache entry.
+     */
+    public function markQuotaAdjusted(string $canonicalPath): void
+    {
+        if ($canonicalPath === '') {
+            return;
+        }
+        if (count($this->adjustedEventCanonicals) >= 512) {
+            $this->adjustedEventCanonicals = array_slice($this->adjustedEventCanonicals, -256, null, true);
+        }
+        $this->adjustedEventCanonicals[$canonicalPath] = true;
+    }
+
+    /**
+     * @param list<array{path: string, bytes: int, fileCount: int}> $entries
+     *
+     * @return list<array{path: string, bytes: int, fileCount: int}>
+     */
+    private function collectFirstVisibleFolders(array $entries, ProfileConfig $profile, string $volumeName, int $limit): array
+    {
+        $visible = [];
+        foreach ($entries as $entry) {
+            if (!$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $entry['path'], $volumeName)) {
+                continue;
+            }
+            $visible[] = $entry;
+            if (count($visible) >= $limit) {
+                break;
+            }
+        }
+
+        return $visible;
+    }
+
+    /**
+     * @param list<array{name: string, path: string, folder: string, bytes: int, category: string}> $entries
+     *
+     * @return list<array{name: string, path: string, folder: string, bytes: int, category: string}>
+     */
+    private function collectFirstVisibleFiles(array $entries, ProfileConfig $profile, string $volumeName, int $limit): array
+    {
+        $visible = [];
+        foreach ($entries as $entry) {
+            if (!$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $entry['path'], $volumeName)) {
+                continue;
+            }
+            $visible[] = $entry;
+            if (count($visible) >= $limit) {
+                break;
+            }
+        }
+
+        return $visible;
     }
 
     public function getUsedBytes(ProfileConfig $profile, ?string $volumeName = null): int
@@ -373,14 +604,58 @@ final class StorageQuotaChecker
      */
     private function scanVolumeBytesState(ProfileConfig $profile, string $volumeName): array
     {
+        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
         $trashDir = $this->resolveTrashDirectory($profile);
         $total = 0;
         $countedFiles = 0;
-        $iterations = 0;
         $maxIterations = self::MAX_SCANNED_ITEMS * 4;
         $capped = false;
 
+        $handledLocal = ManagedLocalScanner::walk(
+            $this->volumeRegistry,
+            $this->pathNormalizer,
+            $volume,
+            $filesystem,
+            '',
+            function (string $relPath) use ($trashDir, $profile): bool {
+                $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
+                $isTrashAncestor = $trashDir !== '' && str_starts_with($trashDir, $lowerPath . '/');
+
+                return !$inTrash && !$isTrashAncestor && $this->isHiddenOrExcludedPath($relPath, $profile);
+            },
+            function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $profile, &$total, &$countedFiles, &$capped): bool {
+                unset($name);
+                if ($isDir) {
+                    return true;
+                }
+                if ($trashDir !== '' && str_contains($trashDir, '/')) {
+                    $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                    $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
+                    if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
+                        return true;
+                    }
+                }
+                ++$countedFiles;
+                if ($countedFiles > self::MAX_SCANNED_ITEMS) {
+                    $capped = true;
+
+                    return false;
+                }
+                $total += $size;
+
+                return true;
+            },
+            $maxIterations,
+            $capped,
+        );
+
+        if ($handledLocal) {
+            return ['bytes' => $total, 'capped' => $capped];
+        }
+
+        $iterations = 0;
         foreach ($filesystem->listContents('', true) as $attr) {
             ++$iterations;
             if ($iterations > $maxIterations) {
@@ -390,15 +665,11 @@ final class StorageQuotaChecker
             if (!$attr instanceof FileAttributes) {
                 continue;
             }
-            try {
-                $rawPath = $this->pathNormalizer->normalize($attr->path());
-            } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
+            $rawPath = $this->normalizeScannedCloudPath($attr->path());
+            if ($rawPath === null || $rawPath === '') {
                 continue;
             }
-            if ($rawPath === '') {
-                continue;
-            }
-            $lowerPath = mb_strtolower($rawPath, 'UTF-8');
+            $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
             $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
             if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
                 continue;
@@ -419,6 +690,11 @@ final class StorageQuotaChecker
      */
     private function scanDetailedVolumeStats(ProfileConfig $profile, string $volumeName): array
     {
+        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot(
+            $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath),
+        );
+        $writeToken = $this->cacheManager->captureWriteToken($profile, $volumeScope, $volume->cacheTtl);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
         $trashDir = $this->resolveTrashDirectory($profile);
 
@@ -428,7 +704,6 @@ final class StorageQuotaChecker
         $trashBytes = 0;
         $trashFiles = 0;
         $billableScanned = 0;
-        $iterations = 0;
         $maxIterations = self::MAX_SCANNED_ITEMS * 4;
         $capped = false;
 
@@ -449,60 +724,50 @@ final class StorageQuotaChecker
             }
         };
 
-        foreach ($filesystem->listContents('', true) as $attr) {
-            ++$iterations;
-            if ($iterations > $maxIterations) {
-                $capped = true;
-                break;
-            }
-
-            try {
-                $rawPath = $this->pathNormalizer->normalize($attr->path());
-            } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
-                continue;
-            }
-            if ($rawPath === '') {
-                continue;
-            }
-
-            $topSegment = explode('/', $rawPath)[0];
-            $lowerPath = mb_strtolower($rawPath, 'UTF-8');
+        $recordEntry = function (string $rawPath, string $name, bool $isDir, int $size) use (
+            $trashDir,
+            $topFilesLimit,
+            &$seenFolders,
+            &$billableScanned,
+            &$capped,
+            &$totalBytes,
+            &$trashBytes,
+            &$trashFiles,
+            &$fileCount,
+            &$categories,
+            &$folderTotals,
+            $topFilesHeap,
+        ): bool {
+            $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
             $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
 
-            if ($attr instanceof DirectoryAttributes) {
-                if (!$inTrash && !$this->isHiddenOrExcludedPath($rawPath, $profile)) {
+            if ($isDir) {
+                if (!$inTrash) {
                     $seenFolders[$rawPath] = true;
                 }
-                continue;
-            }
 
-            if (!$attr instanceof FileAttributes) {
-                continue;
-            }
-
-            if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
-                continue;
+                return true;
             }
 
             ++$billableScanned;
             if ($billableScanned > self::MAX_SCANNED_ITEMS) {
                 $capped = true;
-                break;
-            }
 
-            $size = (int) ($attr->fileSize() ?? 0);
+                return false;
+            }
 
             if ($inTrash) {
                 $totalBytes += $size;
                 $trashBytes += $size;
-                if (PathNormalizer::basenameUtf8($rawPath) !== '.meta.json') {
+                if ($name !== '.meta.json') {
                     ++$trashFiles;
                 }
-                continue;
+
+                return true;
             }
 
-            // Track virtual ancestor folders so S3/R2/MinIO volumes omitting DirectoryAttributes report accurate folder counts.
-            $ancestor = PathNormalizer::dirnameUtf8($rawPath);
+            $parentDir = PathNormalizer::dirnameUtf8($rawPath);
+            $ancestor = $parentDir;
             while ($ancestor !== '' && !isset($seenFolders[$ancestor])) {
                 $seenFolders[$ancestor] = true;
                 $nextAncestor = PathNormalizer::dirnameUtf8($ancestor);
@@ -514,7 +779,6 @@ final class StorageQuotaChecker
 
             $totalBytes += $size;
             ++$fileCount;
-            $name = PathNormalizer::basenameUtf8($rawPath);
             $ext = PathNormalizer::extensionUtf8($name);
             $cat = $this->classifyCategory($ext);
             if (!isset($categories[$cat])) {
@@ -523,25 +787,93 @@ final class StorageQuotaChecker
             $categories[$cat]['bytes'] += $size;
             ++$categories[$cat]['count'];
 
-            $bucket = str_contains($rawPath, '/') ? $topSegment : '';
+            $firstSlash = strpos($rawPath, '/');
+            $bucket = $firstSlash !== false ? substr($rawPath, 0, $firstSlash) : '';
             if (!isset($folderTotals[$bucket])) {
                 $folderTotals[$bucket] = ['path' => $bucket, 'bytes' => 0, 'fileCount' => 0];
             }
             $folderTotals[$bucket]['bytes'] += $size;
             ++$folderTotals[$bucket]['fileCount'];
 
-            $entry = [
-                'name' => $name,
-                'path' => $rawPath,
-                'folder' => PathNormalizer::dirnameUtf8($rawPath),
-                'bytes' => $size,
-                'category' => $cat,
-            ];
-            if ($topFilesHeap->count() < $topFilesLimit) {
-                $topFilesHeap->insert(['bytes' => $size, 'entry' => $entry]);
-            } elseif ($size > $topFilesHeap->top()['bytes']) {
-                $topFilesHeap->extract();
-                $topFilesHeap->insert(['bytes' => $size, 'entry' => $entry]);
+            if ($topFilesHeap->count() < $topFilesLimit || $size > $topFilesHeap->top()['bytes']) {
+                if ($topFilesHeap->count() >= $topFilesLimit) {
+                    $topFilesHeap->extract();
+                }
+                $topFilesHeap->insert([
+                    'bytes' => $size,
+                    'entry' => [
+                        'name' => $name,
+                        'path' => $rawPath,
+                        'folder' => $parentDir,
+                        'bytes' => $size,
+                        'category' => $cat,
+                    ],
+                ]);
+            }
+
+            return true;
+        };
+
+        $handledLocal = ManagedLocalScanner::walk(
+            $this->volumeRegistry,
+            $this->pathNormalizer,
+            $volume,
+            $filesystem,
+            '',
+            function (string $relPath) use ($trashDir, $profile): bool {
+                $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
+                $isTrashAncestor = $trashDir !== '' && str_starts_with($trashDir, $lowerPath . '/');
+
+                return !$inTrash && !$isTrashAncestor && $this->isHiddenOrExcludedPath($relPath, $profile);
+            },
+            function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $profile, $recordEntry): bool {
+                if ($trashDir !== '' && str_contains($trashDir, '/')) {
+                    $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                    $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
+                    if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
+                        return true;
+                    }
+                }
+
+                return $recordEntry($relPath, $name, $isDir, $size);
+            },
+            $maxIterations,
+            $capped,
+        );
+
+        if (!$handledLocal) {
+            $iterations = 0;
+            foreach ($filesystem->listContents('', true) as $attr) {
+                ++$iterations;
+                if ($iterations > $maxIterations) {
+                    $capped = true;
+                    break;
+                }
+
+                $rawPath = $this->normalizeScannedCloudPath($attr->path());
+                if ($rawPath === null || $rawPath === '') {
+                    continue;
+                }
+
+                $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+                $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
+                if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
+                    continue;
+                }
+
+                if ($attr instanceof DirectoryAttributes) {
+                    $recordEntry($rawPath, PathNormalizer::basenameUtf8($rawPath), true, 0);
+                    continue;
+                }
+
+                if (!$attr instanceof FileAttributes) {
+                    continue;
+                }
+
+                if (!$recordEntry($rawPath, PathNormalizer::basenameUtf8($rawPath), false, (int) ($attr->fileSize() ?? 0))) {
+                    break;
+                }
             }
         }
 
@@ -551,6 +883,13 @@ final class StorageQuotaChecker
         }
         usort($folderTotals, static fn (array $a, array $b): int => $b['bytes'] <=> $a['bytes']);
         usort($topFiles, static fn (array $a, array $b): int => $b['bytes'] <=> $a['bytes']);
+
+        // Warm `__quota__` cache from the exact total we just scanned so subsequent quota checks avoid a 2nd scan.
+        try {
+            $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath);
+            $this->cacheManager->put($profile, $quotaKey, ['bytes' => $totalBytes, 'capped' => $capped], $volume->cacheTtl, $volumeScope, null, $writeToken);
+        } catch (Throwable) {
+        }
 
         return [
             'totalBytes' => $totalBytes,
@@ -563,6 +902,15 @@ final class StorageQuotaChecker
             'files' => $topFiles,
             'capped' => $capped,
         ];
+    }
+
+    private function normalizeScannedCloudPath(string $path): ?string
+    {
+        try {
+            return $this->pathNormalizer->normalizeFastCloudKey($path);
+        } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
+            return null;
+        }
     }
 
     private function resolveTrashDirectory(ProfileConfig $profile): string
@@ -584,20 +932,7 @@ final class StorageQuotaChecker
 
     private function classifyCategory(string $extension): string
     {
-        if (in_array($extension, self::IMAGE_EXTENSIONS, true)) {
-            return 'image';
-        }
-        if (in_array($extension, self::VIDEO_EXTENSIONS, true)) {
-            return 'video';
-        }
-        if (in_array($extension, self::DOC_EXTENSIONS, true)) {
-            return 'doc';
-        }
-        if (in_array($extension, self::ARCHIVE_EXTENSIONS, true)) {
-            return 'archive';
-        }
-
-        return 'other';
+        return self::EXTENSION_CATEGORY_MAP[$extension] ?? 'other';
     }
 
     /**

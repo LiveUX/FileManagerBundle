@@ -52,16 +52,94 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
             return false;
         }
 
-        $source = $this->autoOrientFromBinary($source, $sourceBinary);
+        $orientation = $this->readExifOrientationFromBinary($sourceBinary);
+
+        return $this->finalizeGdThumbnail($source, $targetFilePath, $width, $height, $format, $quality, $fit, $orientation);
+    }
+
+    /**
+     * Generates a thumbnail directly from a verified local file on disk without buffering
+     * up to 25 MB of source bytes into a PHP string.
+     */
+    public function generateFromFile(
+        string $sourceFilePath,
+        string $targetFilePath,
+        int $width,
+        int $height,
+        string $format,
+        int $quality,
+        string $fit,
+    ): bool {
+        if (!$this->isAvailable() || !is_file($sourceFilePath) || is_link($sourceFilePath)) {
+            return false;
+        }
+
+        $info = @getimagesize($sourceFilePath);
+        if (!is_array($info)) {
+            return false;
+        }
+
+        $srcW = $info[0];
+        $srcH = $info[1];
+        $imageType = $info[2];
+        if (!$this->isAllowedImageTypeAndBounds($imageType, $srcW, $srcH)) {
+            return false;
+        }
+
+        if (defined('IMAGETYPE_AVIF') && $imageType === \IMAGETYPE_AVIF) {
+            $source = function_exists('imagecreatefromavif') ? @imagecreatefromavif($sourceFilePath) : false;
+        } else {
+            $source = match ($imageType) {
+                IMAGETYPE_JPEG => function_exists('imagecreatefromjpeg') ? @imagecreatefromjpeg($sourceFilePath) : false,
+                IMAGETYPE_PNG => function_exists('imagecreatefrompng') ? @imagecreatefrompng($sourceFilePath) : false,
+                IMAGETYPE_WEBP => function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($sourceFilePath) : false,
+                IMAGETYPE_GIF => function_exists('imagecreatefromgif') ? @imagecreatefromgif($sourceFilePath) : false,
+                IMAGETYPE_BMP => function_exists('imagecreatefrombmp') ? @imagecreatefrombmp($sourceFilePath) : false,
+                default => false,
+            };
+        }
+        if (!$source instanceof GdImage) {
+            return false;
+        }
+
+        $orientation = 1;
+        if ($imageType === IMAGETYPE_JPEG && function_exists('exif_read_data') && function_exists('imagerotate')) {
+            $exif = @exif_read_data($sourceFilePath);
+            if (is_array($exif)) {
+                $orientation = (int) ($exif['Orientation'] ?? 1);
+            }
+        }
+
+        return $this->finalizeGdThumbnail($source, $targetFilePath, $width, $height, $format, $quality, $fit, $orientation);
+    }
+
+    private function finalizeGdThumbnail(
+        GdImage $source,
+        string $targetFilePath,
+        int $width,
+        int $height,
+        string $format,
+        int $quality,
+        string $fit,
+        int $exifOrientation = 1,
+    ): bool {
         $srcW = imagesx($source);
         $srcH = imagesy($source);
         $effectiveFormat = ($format === 'webp' && !$this->supportsWebp()) ? 'jpeg' : $format;
         $flattenWhite = in_array(strtolower($effectiveFormat), ['jpeg', 'jpg'], true);
-        $canvas = $this->resizeImage($source, $srcW, $srcH, max(1, $width), max(1, $height), $fit, $flattenWhite);
+        $swapDims = in_array($exifOrientation, [5, 6, 7, 8], true);
+        $targetW = max(1, $swapDims ? $height : $width);
+        $targetH = max(1, $swapDims ? $width : $height);
+        $canvas = $this->resizeImage($source, $srcW, $srcH, $targetW, $targetH, $fit, $flattenWhite);
         imagedestroy($source);
 
         if ($canvas === null) {
             return false;
+        }
+
+        // Rotate the tiny downscaled thumbnail canvas instead of the full-resolution source bitmap (~50% lower peak RAM).
+        if ($exifOrientation > 1) {
+            $canvas = $this->applyExifOrientation($canvas, $exifOrientation);
         }
 
         $saved = $this->saveCanvas($canvas, $targetFilePath, $effectiveFormat, $quality);
@@ -146,9 +224,10 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         }
 
         if (!@rename($tmpFile, $targetFilePath)) {
+            $copied = @copy($tmpFile, $targetFilePath);
             @unlink($tmpFile);
 
-            return is_file($targetFilePath);
+            return $copied && is_file($targetFilePath);
         }
 
         return true;
@@ -169,6 +248,11 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         $h = (int) $info[1];
         $type = (int) $info[2];
 
+        return $this->isAllowedImageTypeAndBounds($type, $w, $h);
+    }
+
+    private function isAllowedImageTypeAndBounds(int $type, int $w, int $h): bool
+    {
         $isAllowed = in_array($type, self::ALLOWED_TYPES, true)
             || (defined('IMAGETYPE_AVIF') && $type === \IMAGETYPE_AVIF);
         if (!$isAllowed) {
@@ -214,20 +298,20 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         };
     }
 
-    private function autoOrientFromBinary(GdImage $image, string $sourceBinary): GdImage
+    private function readExifOrientationFromBinary(string $sourceBinary): int
     {
         if (!function_exists('exif_read_data') || !function_exists('imagerotate')) {
-            return $image;
+            return 1;
         }
 
         // Only JPEG headers start with FF D8
         if (!str_starts_with($sourceBinary, "\xFF\xD8")) {
-            return $image;
+            return 1;
         }
 
         $stream = @fopen('php://temp', 'r+b');
         if ($stream === false) {
-            return $image;
+            return 1;
         }
 
         try {
@@ -238,11 +322,7 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
             fclose($stream);
         }
 
-        if (!is_array($exif)) {
-            return $image;
-        }
-
-        return $this->applyExifOrientation($image, (int) ($exif['Orientation'] ?? 1));
+        return is_array($exif) ? (int) ($exif['Orientation'] ?? 1) : 1;
     }
 
     private function applyExifOrientation(GdImage $image, int $orientation): GdImage

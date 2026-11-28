@@ -33,10 +33,16 @@ export async function openFileManagerForSummernote(summernoteTarget, options = {
         return [];
     }
 
+    try { jq.summernote('saveRange'); } catch (_) { }
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
+    if (jq[0] && jq[0].isConnected === false) {
+        return [];
+    }
+    try { jq.summernote('restoreRange'); } catch (_) { }
+    try { jq.summernote('focus'); } catch (_) { }
 
     const effectiveFiles = options.multiple ? files : files.slice(0, 1);
     const inserted = [];

@@ -92,6 +92,7 @@ final class CacheClearCommand extends Command
                         $this->cacheManager->invalidateDirectory($canonical);
                         foreach ([
                             DirectoryLister::TREE_CACHE_KEY,
+                            DirectoryLister::DEEP_INDEX_CACHE_KEY,
                             StorageQuotaChecker::QUOTA_CACHE_KEY,
                             StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY,
                             '__sha256__',

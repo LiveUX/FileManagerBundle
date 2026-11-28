@@ -800,3 +800,91 @@ liveux_file_manager:
 ---
 
 [← Previous: 01 — Requirements & Installation](01-requirements-and-installation.md) | [Documentation Index](README.md) | [Next: 03 — Usage Modes & JS API →](03-usage-modes-and-js-api.md)
+
+
+---
+
+## Presigned Direct-to-S3 & Multipart Direct Uploads (November 2026)
+
+To upload large files (50 MB – 5 GB+) directly from the browser to cloud storage (`AWS S3`, `Cloudflare R2`, `Backblaze B2`, `MinIO / RustFS`, `GCS S3 Interop`, `Supabase Storage`) without routing bytes through PHP, enable `direct_upload` on your profile:
+
+```yaml
+liveux_file_manager:
+    profiles:
+        cloud_media:
+            volumes: [backblaze_b2]
+            upload_max_size: '200M'        # Standard PHP server upload limit
+            direct_upload:
+                enabled: true
+                min_size: '5M'             # < 5 MB via PHP, >= 5 MB direct to cloud
+                max_size: '5G'             # Direct upload ceiling (up to 5T with Multipart)
+                multipart_threshold: '20M' # Files >= 20 MB automatically use S3 Multipart
+                part_size: '10M'           # Part size (S3/R2/B2 spec minimum: 5 MiB)
+                expires: 900               # Presigned URL TTL (60–3600s)
+                fallback_to_server: true   # Falls back to chunked PHP upload on local volumes / SVG
+```
+
+### How It Works
+- **5 MB – 20 MB:** Single-shot AWS SigV4 presigned `PutObject` (`S3 • %` live progress bar).
+- **20 MB and above (e.g. 308 MB archive / 2 GB video):** Automatic **S3 Multipart Direct Upload** (`CreateMultipartUpload` → 3 concurrent `UploadPart` PUTs with **Pause / Resume**, per-part exponential retry, **Cancel → `AbortMultipartUpload`** leaving zero orphaned parts, and `CompleteMultipartUpload` + user-bound HMAC token + exact S3 size verification + `FileUploadedEvent`).
+- **Security:** `.svg` files always route through server-side `SvgSanitizer`; dangerous extensions, `storage_quota`, and Symfony Voter RBAC (`FILE_MANAGER_UPLOAD`) are enforced before issuing any presigned URL; completion tokens are cryptographically bound to the initiating user (`u`).
+
+### November 2026 Cloud Provider Matrix & Full Settings
+
+| Provider | Single PUT / Multipart Limit | `use_path_style_endpoint` | Key November 2026 Notes |
+| :--- | :--- | :---: | :--- |
+| **AWS S3** | 5 GiB / 5 TiB | `false` | Bucket CORS must include `ExposeHeaders: ["ETag"]`. |
+| **Cloudflare R2** | 5 GiB / 5 TiB *(10 GB free, \$0 egress)* | `true` | `region: auto`, endpoint `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`. |
+| **Backblaze B2** | 5 GiB / 10 TiB *(10 GB free, no card)* | `true` | **Master Application Key returns 403 on S3 API!** Create a dedicated Application Key (Read & Write) and set S3 CORS (`ExposeHeaders: ["ETag"]`). |
+| **Supabase Storage** | Free: **50 MB** / Pro: **50 GB** | `true` | Endpoint `https://<REF>.supabase.co/storage/v1/s3`; MIME-restricted `.trash` sidecar fallback runs automatically. |
+| **MinIO / RustFS** | 5 GiB / 5 TiB | `true` | `aws/aws-sdk-php >= 3.337` requires `request_checksum_calculation: when_required` (auto-applied by `FlysystemStorageFactory` on custom endpoints). |
+| **Google Cloud Storage (GCS)** | 5 GiB / 5 TiB | `false` | Uses GCS **HMAC Keys** with `endpoint: https://storage.googleapis.com` via S3 Interop. |
+| **SFTP / Custom Flysystem** | Server limit | — | Non-S3 volumes automatically fall back to chunked server upload (`chunk_upload`) when `fallback_to_server: true`. |
+
+### Required Bucket CORS Rule for Browser Direct Uploads (S3 / R2 / B2 / MinIO)
+
+Multipart uploads require **`ExposeHeaders: ["ETag"]`** so the browser can read each part's `ETag`:
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://your-domain.com"],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+> **Backblaze B2 Tip:** Apply the S3 CORS rule directly via PHP `S3Client::putBucketCors()` so both `PUT` and `ETag` headers are exposed cleanly to browsers:
+> ```php
+> $s3Client->putBucketCors([
+>     'Bucket' => 'your-bucket',
+>     'CORSConfiguration' => ['CORSRules' => [[
+>         'AllowedOrigins' => ['https://your-domain.com'],
+>         'AllowedMethods' => ['GET', 'PUT', 'HEAD'],
+>         'AllowedHeaders' => ['*'],
+>         'ExposeHeaders' => ['ETag'],
+>         'MaxAgeSeconds' => 3600,
+>     ]]],
+> ]);
+> ```
+
+---
+
+## Configuring Cloud Storage from Your Admin Panel Without `.env` (Step-by-Step)
+
+To let administrators configure AWS S3, Cloudflare R2, Backblaze B2, or Supabase directly from an **Admin Panel / EasyAdmin UI** without editing `.env` or restarting PHP, implement `ConfigProviderInterface` and tag it with `liveux_file_manager.config_provider` (`priority: 10`).
+
+### Step 1: Create a Doctrine Entity (`CloudStorageSetting`)
+Store `volumeKey`, `label`, `providerIcon`, `bucket`, `region`, `endpoint`, `accessKey`, `encryptedSecret`, `private`, `directUploadEnabled`, and `active` in your database.
+
+### Step 2: Encrypt the Secret Key at Rest
+Never store S3 secrets in plaintext — encrypt/decrypt them using `sodium_crypto_secretbox()` with a key derived from `%kernel.secret%` (see the Turkish guide's `StorageSecretCipher` class or Symfony Secrets).
+
+### Step 3: Register a `DatabaseCloudConfigProvider`
+Tag your provider with `#[AutoconfigureTag('liveux_file_manager.config_provider', ['priority' => 10])]` so `ChainConfigProvider` loads active database volumes ahead of `YamlConfigProvider` (`priority: 0`), appends them to the `default` profile's `volumes` list, and enables `direct_upload` dynamically.
+
+### Step 4: Clear Directory Cache on Admin Save
+After persisting settings from your Admin form (keeping the existing `encryptedSecret` when the password field is left blank), call `$directoryCacheManager->clearAll()`. The new cloud volume appears immediately in the File Manager sidebar with zero `.env` changes!

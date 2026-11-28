@@ -10,6 +10,16 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 [Unreleased]
 ------------
 
+### Added
+ * **Presigned Direct-to-S3 & Parallel S3 Multipart Direct Upload (`direct_upload`):** Browser-to-cloud direct uploads for AWS S3, Cloudflare R2, Backblaze B2, MinIO/RustFS, GCS S3 Interop & Supabase Storage (`POST /_liveux-file-manager/upload/presign`, `/upload/presign/complete`, `/upload/presign/abort`). Files below `multipart_threshold` (`20M`) use single-shot AWS SigV4 `PutObject`; larger files automatically switch to parallel **S3 Multipart** (`CreateMultipartUpload` → 3 concurrent `UploadPart` PUTs with Pause/Resume, per-part retry, `ETag` verification, and `AbortMultipartUpload` on cancel). Verified live on Backblaze B2 (`eu-central-003`).
+ * **`remember_last_dir` Restoring Indicator (12 Languages, Desktop & Mobile):** Displays a subtle localized loading pill (`messages.restoring_last_dir`) with spinner when restoring a saved remote cloud volume/folder on connect.
+ * **November 2026 Cloud & Admin Panel DB-Config Docs:** Added complete 2026 cloud provider limits/CORS matrix and a step-by-step Admin Panel dynamic cloud configuration guide (`ConfigProviderInterface` + `sodium_crypto_secretbox` without `.env`).
+
+### Security
+ * **Fail-Closed Authorizer Without Symfony Security (`FileManagerAuthorizer`):** When `security.voter_enabled` is `true` (default) and `AuthorizationCheckerInterface` is absent (`null`), all operations now strictly fail closed (`false`) instead of allowing boolean `true` rules anonymously; explicit `security.voter_enabled: false` is required to opt out.
+ * **Share Link `max_ttl` Hard Ceiling (`ShareLinkService`):** Enforced `max_ttl` as a strict upper bound even when configured smaller than `default_ttl`.
+ * **Presigned Completion Token User Binding (`PresignedUploadService`):** Bound current user identity (`u`) into HMAC-SHA256 completion/abort tokens and verified via `hash_equals()` to prevent cross-user token replay.
+
 0.1.2 (2026-11-26)
 ------------------
 

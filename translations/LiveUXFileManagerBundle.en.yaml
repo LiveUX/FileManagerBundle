@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Exit Fullscreen"
     edit_image: "Edit Image"
     import_url: "Import URL"
-    group_edit: "Edit"
-    group_share: "Share"
-    group_organize: "Organize"
-    group_folder_content: "Add to Folder"
     ai_suggest: "Suggest with AI"
     ai_generating: "Analyzing with AI…"
     more: "More actions"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% item(s) copied to clipboard."
     clipboard_cut: "%count% item(s) cut to clipboard."
     upload_paused: "Paused"
+    restoring_last_dir: "Restoring last visited folder..."
     folder_pinned: "Folder pinned to Quick Access."
     folder_unpinned: "Folder removed from Quick Access."
     deleted_to_trash: "%count% item(s) moved to Trash."
@@ -391,6 +388,17 @@ errors:
     action_failed: "Action failed."
     zip_failed: "ZIP download failed."
     upload_failed: "Upload failed."
+    direct_upload_disabled: "Direct-to-cloud upload is disabled for this profile."
+    direct_upload_unsupported: "Direct-to-cloud upload is not supported for this volume or file type."
+    cloud_auth_failed: 'Cloud storage authentication failed. Check that the access key and secret are valid and not expired.'
+    cloud_access_denied: 'Cloud storage access was denied. Verify bucket permissions and read/write capabilities.'
+    cloud_bucket_not_found: 'The configured cloud storage bucket or container could not be found.'
+    cloud_connection_failed: 'Unable to connect to the cloud storage server. Check endpoint URL, network, and SSL settings.'
+    cloud_rate_limited: 'Cloud storage service is temporarily busy or rate-limited. Please try again shortly.'
+    cloud_quota_exceeded: 'Cloud storage quota or maximum object size limit was exceeded.'
+    cloud_mime_rejected: 'The cloud storage bucket rejected this file type (MIME type not allowed).'
+    cloud_cors_failed: 'Cloud CORS configuration blocked direct browser upload. Allow PUT requests and expose the ETag header.'
+    cloud_storage_error: 'Cloud storage operation failed.'
     upload_network: "Network error. Click retry."
     file_too_large: '"%name%" (%actual%) exceeds maximum allowed size (%max%).'
     file_type_denied: 'File type "%type%" is not allowed for "%name%".'

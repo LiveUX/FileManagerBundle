@@ -14,6 +14,57 @@ final class Configuration implements ConfigurationInterface
 {
     public const string ALIAS = 'liveux_file_manager';
 
+    /** @var list<string> */
+    public const array DEFAULT_UPLOAD_DENY = [
+        'application/x-httpd-php',
+        'application/x-httpd-php-source',
+        'application/x-php',
+        'text/x-php',
+        'application/x-sh',
+        'text/x-shellscript',
+        'application/x-bash',
+        'text/x-script.python',
+        'text/x-python',
+        'text/x-perl',
+        'text/x-ruby',
+        'text/x-jsp',
+        'application/x-msdownload',
+        'application/x-dosexec',
+        'application/x-msdos-program',
+        'application/x-executable',
+        'application/x-pie-executable',
+        'application/x-sharedlib',
+        'application/x-mach-binary',
+        'application/wasm',
+        'application/java-archive',
+        'text/html',
+        'application/xhtml+xml',
+        'application/vnd.pwg-xhtml-print+xml',
+        'application/x-mimearchive',
+        'text/vnd.wap.wml',
+        'text/xml',
+        'application/xml',
+        'text/javascript',
+        'application/javascript',
+        'application/x-javascript',
+        'text/ecmascript',
+        'application/ecmascript',
+        'image/svg',
+        'text/xsl',
+        'application/xslt+xml',
+        'application/vnd.wap.xhtml+xml',
+        'multipart/related',
+        'application/rdf+xml',
+        'application/x-shockwave-flash',
+        'application/hta',
+        'text/vbscript',
+        'image/svg+xml-compressed',
+        'application/x-csh',
+        'application/x-perl',
+        'application/x-ruby',
+        'application/x-tcl',
+    ];
+
     public function getConfigTreeBuilder(): TreeBuilder
     {
         $treeBuilder = new TreeBuilder(self::ALIAS);
@@ -114,6 +165,7 @@ final class Configuration implements ConfigurationInterface
                     ->scalarNode('path')->defaultNull()->end()
                     ->scalarNode('url_prefix')->defaultNull()->end()
                     ->booleanNode('private')->defaultFalse()->end()
+                    ->scalarNode('upload_max_size')->defaultNull()->end()
                     ->append($this->addNullableIntNode('cache_ttl', 0))
                     ->arrayNode('driver_options')
                         ->normalizeKeys(false)
@@ -179,60 +231,14 @@ final class Configuration implements ConfigurationInterface
                     ->end()
                     ->arrayNode('upload_deny')
                         ->scalarPrototype()->end()
-                        ->defaultValue([
-                            'application/x-httpd-php',
-                            'application/x-httpd-php-source',
-                            'application/x-php',
-                            'text/x-php',
-                            'application/x-sh',
-                            'text/x-shellscript',
-                            'application/x-bash',
-                            'text/x-script.python',
-                            'text/x-python',
-                            'text/x-perl',
-                            'text/x-ruby',
-                            'text/x-jsp',
-                            'application/x-msdownload',
-                            'application/x-dosexec',
-                            'application/x-msdos-program',
-                            'application/x-executable',
-                            'application/x-pie-executable',
-                            'application/x-sharedlib',
-                            'application/x-mach-binary',
-                            'application/wasm',
-                            'application/java-archive',
-                            'text/html',
-                            'application/xhtml+xml',
-                            'application/vnd.pwg-xhtml-print+xml',
-                            'application/x-mimearchive',
-                            'text/vnd.wap.wml',
-                            'text/xml',
-                            'application/xml',
-                            'text/javascript',
-                            'application/javascript',
-                            'application/x-javascript',
-                            'text/ecmascript',
-                            'application/ecmascript',
-                            'image/svg',
-                            'text/xsl',
-                            'application/xslt+xml',
-                            'application/vnd.wap.xhtml+xml',
-                            'multipart/related',
-                            'application/rdf+xml',
-                            'application/x-shockwave-flash',
-                            'application/hta',
-                            'text/vbscript',
-                            'image/svg+xml-compressed',
-                            'application/x-csh',
-                            'application/x-perl',
-                            'application/x-ruby',
-                            'application/x-tcl',
-                        ])
+                        ->defaultValue(self::DEFAULT_UPLOAD_DENY)
                     ->end()
                     ->scalarNode('upload_max_size')->defaultValue('10M')->end()
                     ->scalarNode('storage_quota')->defaultNull()->end()
                     ->enumNode('overwrite_policy')->values(['rename', 'overwrite', 'reject'])->defaultValue('rename')->end()
                     ->append($this->addChunkUploadNode())
+                    ->append($this->addDirectUploadNode())
+                    ->append($this->addDirectDownloadNode())
                     ->append($this->addDuplicateDetectionNode())
                     ->append($this->addNamingNode())
                     ->append($this->addImageOptimizationNode())
@@ -263,6 +269,40 @@ final class Configuration implements ConfigurationInterface
                 ->scalarNode('chunk_size')->defaultValue('2M')->end()
                 ->integerNode('parallel_uploads')->min(1)->max(10)->defaultValue(3)->end()
                 ->integerNode('max_retries')->min(0)->max(10)->defaultValue(3)->end()
+            ->end();
+
+        return $node;
+    }
+
+    private function addDirectUploadNode(): NodeDefinition
+    {
+        $node = new ArrayNodeDefinition('direct_upload');
+        $node
+            ->addDefaultsIfNotSet()
+            ->children()
+                ->booleanNode('enabled')->defaultFalse()->end()
+                ->booleanNode('multipart_enabled')->defaultTrue()->end()
+                ->scalarNode('min_size')->defaultValue('5M')->end()
+                ->scalarNode('max_size')->defaultValue('5G')->end()
+                ->scalarNode('multipart_threshold')->defaultValue('20M')->end()
+                ->scalarNode('part_size')->defaultValue('10M')->end()
+                ->integerNode('expires')->min(60)->max(3600)->defaultValue(900)->end()
+                ->booleanNode('fallback_to_server')->defaultTrue()->end()
+            ->end();
+
+        return $node;
+    }
+
+    private function addDirectDownloadNode(): NodeDefinition
+    {
+        $node = new ArrayNodeDefinition('direct_download');
+        $node
+            ->addDefaultsIfNotSet()
+            ->children()
+                ->booleanNode('enabled')->defaultFalse()->end()
+                ->scalarNode('min_size')->defaultValue('0')->end()
+                ->integerNode('expires')->min(60)->max(3600)->defaultValue(300)->end()
+                ->booleanNode('inline_preview')->defaultTrue()->end()
             ->end();
 
         return $node;
@@ -354,6 +394,7 @@ final class Configuration implements ConfigurationInterface
                 ->integerNode('quality')->min(10)->max(100)->defaultValue(80)->end()
                 ->enumNode('fit')->values(['contain', 'cover'])->defaultValue('contain')->end()
                 ->booleanNode('lazy_load')->defaultTrue()->end()
+                ->integerNode('private_max_age')->min(0)->max(86400)->defaultValue(0)->end()
                 ->scalarNode('cache_dir')->defaultValue('%kernel.project_dir%/public/media-cache')->end()
                 ->scalarNode('liip_filter')
                     ->defaultNull()

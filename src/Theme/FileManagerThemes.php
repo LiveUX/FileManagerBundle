@@ -36,6 +36,6 @@ final readonly class FileManagerThemes
 
         $trimmed = trim($rawTheme);
 
-        return self::isBuiltin($trimmed) ? $trimmed : null;
+        return self::isSafeThemeToken($trimmed) ? $trimmed : null;
     }
 }

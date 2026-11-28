@@ -379,7 +379,7 @@ final class NinthPassGlobalSecurityAuditTest extends TestCase
                 'vol_a' => ['label' => 'A', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $tenantADir],
                 'vol_b' => ['label' => 'B', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $tenantBDir],
             ],
-            ['default' => ['volumes' => ['vol_a', 'vol_b'], 'cache' => ['enabled' => true, 'ttl' => 300]]],
+            ['default' => ['volumes' => ['vol_a', 'vol_b'], 'cache' => ['enabled' => true, 'ttl' => 300], 'security' => ['voter_enabled' => false]]],
         );
         $multiRegistry = new VolumeRegistry($multiProvider, new FlysystemStorageFactory(new DynamicPathResolver()));
         $multiCache = new DirectoryCacheManager(new ArrayAdapter());
@@ -591,7 +591,7 @@ final class NinthPassGlobalSecurityAuditTest extends TestCase
             $configProvider,
             $registry,
             $lister,
-            $ops,
+            $opsWithChecker,
             new RemoteUrlImporter($upload),
             $trash,
             $cacheManager,
@@ -739,7 +739,7 @@ final class NinthPassGlobalSecurityAuditTest extends TestCase
         $provider = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'en', 'base_path' => $this->tempDir],
             ['private' => ['label' => 'Private', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $privateDir]],
-            ['default' => ['volumes' => ['private'], 'trash' => ['enabled' => true], 'thumbnail' => ['cache_dir' => $this->tempDir . '/thumbs']]],
+            ['default' => ['volumes' => ['private'], 'trash' => ['enabled' => true], 'thumbnail' => ['cache_dir' => $this->tempDir . '/thumbs'], 'security' => ['voter_enabled' => false]]],
         );
         $normalizer = new PathNormalizer();
         $registry = new VolumeRegistry($provider, new FlysystemStorageFactory(new DynamicPathResolver()));
@@ -821,7 +821,7 @@ final class NinthPassGlobalSecurityAuditTest extends TestCase
      */
     private function createProfile(
         array $volumes = ['local'],
-        array $security = [],
+        array $security = ['voter_enabled' => false],
         array $permissions = [],
         array $zip = [],
         array $trash = ['enabled' => false],

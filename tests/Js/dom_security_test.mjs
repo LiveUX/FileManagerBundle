@@ -13,15 +13,14 @@ const assetsDir = path.resolve(__dirname, '../../assets');
  */
 async function loadStimulusController(relPath) {
     const absPath = path.join(assetsDir, relPath);
-    const apiFileUrl = pathToFileURL(path.join(assetsDir, 'js/file_manager_api.js')).href;
     const source = fs.readFileSync(absPath, 'utf8')
         .replace(
             /import\s*\{\s*Controller\s*\}\s*from\s*['"]@hotwired\/stimulus['"]\s*;/,
             'class Controller { constructor() { this.element = null; } }',
         )
         .replace(
-            /from\s*['"]\.\.\/js\/file_manager_api\.js['"]/g,
-            `from ${JSON.stringify(apiFileUrl)}`,
+            /(from\s+|import\(\s*)(['"])\.\.\/js\/([^'"]+)\2/g,
+            (_m, prefix, _q, subPath) => `${prefix}${JSON.stringify(pathToFileURL(path.join(assetsDir, 'js', subPath)).href)}`,
         );
     const dataUrl = `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`;
     const mod = await import(dataUrl);
@@ -52,8 +51,8 @@ function createFakeElement(tag = 'div') {
         removeAttribute: (k) => attrs.delete(k),
         querySelector: () => null,
         querySelectorAll: () => [],
-        addEventListener: () => {},
-        removeEventListener: () => {},
+        addEventListener: () => { },
+        removeEventListener: () => { },
         replaceChildren: (...nodes) => {
             el._children = nodes;
         },
@@ -61,7 +60,7 @@ function createFakeElement(tag = 'div') {
             el._children = el._children || [];
             el._children.push(node);
         },
-        scrollIntoView: () => {},
+        scrollIntoView: () => { },
         contains: () => false,
         closest: () => null,
         dispatchEvent: () => true,
@@ -244,7 +243,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
     ctrl.contextMenuTarget = menuEl;
     ctrl.hasSettingsPopoverTarget = false;
     globalThis.window = { innerWidth: 1280, innerHeight: 800 };
-    ctrl.showEmptyAreaContextMenu(10, 10);
+    await ctrl.showEmptyAreaContextMenu(10, 10);
     assert.doesNotMatch(menuEl.innerHTML, /<img/i);
     assert.doesNotMatch(menuEl.innerHTML, /onerror/i);
     assert.match(menuEl.innerHTML, /data-ctx-limit="24"/);
@@ -301,7 +300,8 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
         { ...hostileFile, url: '/uploads/safe.png', thumbUrl: '/uploads/thumb.webp', downloadUrl: '/_liveux-file-manager/download?path=a.png' },
     ]);
     ctrl.selectedMap.set(hostileFile.path, { kind: 'file', path: hostileFile.path, name: hostileFile.name });
-    ctrl.renderInspector();
+    await ctrl.renderInspector();
+    ctrl.cancelInspectorImageProbe();
     assertSafeRenderedHtml(inspEl.innerHTML, 'inspector hostile file');
     assert.doesNotMatch(inspEl.innerHTML, /background:red/i);
     assert.doesNotMatch(inspEl.innerHTML, /NaN%/);
@@ -310,7 +310,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
     const contentEl = createFakeElement('div');
     ctrl.hasContentAreaTarget = true;
     ctrl.contentAreaTarget = contentEl;
-    ctrl.renderTrash([{ id: XSS_PAYLOAD, name: XSS_PAYLOAD, originalPath: XSS_PAYLOAD, isFolder: false, deletedAt: XSS_PAYLOAD }]);
+    await ctrl.renderTrash([{ id: XSS_PAYLOAD, name: XSS_PAYLOAD, originalPath: XSS_PAYLOAD, isFolder: false, deletedAt: XSS_PAYLOAD }]);
     assertSafeRenderedHtml(contentEl.innerHTML, 'trash hostile entry');
 
     // 8. Inline modals (Rename, Clone, Folder Color, File Metadata, Share Link) escape all fields
@@ -328,19 +328,19 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
     ctrl.openCloneModal(hostileFile.path, hostileFile.name);
     assertSafeRenderedHtml(modalBody.innerHTML, 'clone modal');
 
-    ctrl.openFolderColorModal(hostileFolder.path, hostileFolder.name, hostileFolder.color);
+    await ctrl.openFolderColorModal(hostileFolder.path, hostileFolder.name, hostileFolder.color);
     assertSafeRenderedHtml(modalBody.innerHTML, 'folder color modal');
 
-    ctrl.openFileMetadataModal(hostileFile);
+    await ctrl.openFileMetadataModal(hostileFile);
     assertSafeRenderedHtml(modalBody.innerHTML, 'file metadata modal');
     assert.doesNotMatch(modalBody.innerHTML, /data-ai-suggest/, 'AI button hidden when aiEnrich=false');
 
     ctrl.capabilitiesValue.aiEnrich = true;
-    ctrl.openFileMetadataModal(hostileFile);
+    await ctrl.openFileMetadataModal(hostileFile);
     assertSafeRenderedHtml(modalBody.innerHTML, 'file metadata modal with AI');
     assert.match(modalBody.innerHTML, /data-ai-suggest/, 'AI button visible when aiEnrich=true');
 
-    ctrl.openShareLinkModal(hostileFile);
+    await ctrl.openShareLinkModal(hostileFile);
     assertSafeRenderedHtml(modalBody.innerHTML, 'share link modal');
 
     // 8b. Compact Flat Context Menu (Quick Action Bar + Unified SVG 1-Click Rows) escapes hostile data
@@ -356,7 +356,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
         url: '/uploads/safe.jpg', downloadUrl: '/_liveux-file-manager/download?path=safe.jpg',
         isImage: '1', extension: 'jpg',
     };
-    ctrl.showContextMenuForElement(fakeFileCard, 20, 20);
+    await ctrl.showContextMenuForElement(fakeFileCard, 20, 20);
     assertSafeRenderedHtml(menuEl.innerHTML, 'file context menu');
     assert.match(menuEl.innerHTML, /liveux-fm-ctx-actions/, 'Must render Quick Action Bar');
     assert.doesNotMatch(menuEl.innerHTML, /liveux-fm-ctx-nav/, 'Item context menu must NOT render navigation strip');
@@ -369,7 +369,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
         ctxKind: 'folder', path: hostileFolder.path, name: hostileFolder.name,
         color: hostileFolder.color, pinned: '1',
     };
-    ctrl.showContextMenuForElement(fakeFolderCard, 20, 20);
+    await ctrl.showContextMenuForElement(fakeFolderCard, 20, 20);
     assertSafeRenderedHtml(menuEl.innerHTML, 'folder context menu');
     assert.match(menuEl.innerHTML, /liveux-fm-ctx-actions/);
     assert.match(menuEl.innerHTML, /data-ctx="togglePin"/);
@@ -388,7 +388,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
     ctrl.breadcrumbsTarget = crumbsEl;
     ctrl.renderBreadcrumbs([{ label: XSS_PAYLOAD, path: `a/${XSS_PAYLOAD}` }, { label: 'Leaf', path: 'a/b' }]);
     assertSafeRenderedHtml(crumbsEl.innerHTML, 'breadcrumbs with drop handlers');
-    assert.match(crumbsEl.innerHTML, /onFolderDrop/);
+    assert.match(crumbsEl.innerHTML, /data-folder-path=/);
 
     // 8d. Fullscreen toggle works in both <dialog> (data-fullscreen="true") and inline (.is-fullscreen) modes
     const fakeDialog = createFakeElement('dialog');
@@ -397,6 +397,8 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
     fakeRoot.closest = (sel) => (sel === 'dialog' ? fakeDialog : null);
     ctrl.element = fakeRoot;
     ctrl.hasFullscreenBtnTarget = false;
+    await ctrl.loadNavigationAsyncModule();
+    await ctrl.loadClipboardBulkModule();
     ctrl.toggleFullscreen();
     assert.equal(fakeDialog.getAttribute('data-fullscreen'), 'true', 'Dialog fullscreen must set explicit data-fullscreen="true"');
     ctrl.toggleFullscreen();
@@ -435,7 +437,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
 
     const targetFolderCard = createFakeElement('div');
     targetFolderCard.dataset = { ctxKind: 'folder', path: 'resimler', name: 'resimler', volume: 'local' };
-    ctrl.showContextMenuForElement(targetFolderCard, 20, 20);
+    await ctrl.showContextMenuForElement(targetFolderCard, 20, 20);
     assert.match(menuEl.innerHTML, /data-ctx="pasteIntoFolder"/, 'Folder context menu must expose Paste Into Folder when clipboard has items');
     ctrl.clearClipboard();
     assert.equal(clipBar.classList.contains('liveux-fm-hidden'), true, 'Clipboard bar hides after clearClipboard');
@@ -457,7 +459,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
     ctrl.openShareLinkModal = () => actionsTriggered.push('share');
     ctrl.openCloneModal = () => actionsTriggered.push('clone');
     ctrl.openMoveModal = () => actionsTriggered.push('move');
-    ctrl.applyClientView = () => {};
+    ctrl.applyClientView = () => { };
     ctrl.viewModeValue = 'grid';
     ctrl.hasViewButtonsTarget = false;
     ctrl.renderedPaths = ['photo.jpg', 'resimler'];
@@ -465,6 +467,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
         { kind: 'file', path: 'photo.jpg', name: 'photo.jpg', isImage: true, url: '/uploads/photo.jpg' },
         { kind: 'folder', path: 'resimler', name: 'resimler' },
     ]);
+    await ctrl.loadKeyboardModule();
     const fireKey = (key, extra = {}) => {
         let prevented = false;
         ctrl.onKeydown({ key, ctrlKey: false, metaKey: false, altKey: false, preventDefault: () => { prevented = true; }, ...extra });
@@ -520,7 +523,7 @@ test('BrowserController: escapes hostile filenames, paths, metadata, colors, foc
         error: XSS_PAYLOAD,
         preFlightError: true,
     }];
-    ctrl.renderUploadQueue();
+    await ctrl.renderUploadQueue();
     assertSafeRenderedHtml(queueEl.innerHTML, 'upload queue');
 });
 
@@ -555,6 +558,7 @@ test('PickerController: blocks malicious URLs and escapes filenames in all varia
         `/uploads/${XSS_PAYLOAD}.png`,
     ]);
 
+    await ctrl.loadGalleryModule();
     for (const variant of ['compact', 'input', 'avatar']) {
         ctrl.variantValue = variant;
         ctrl.renderGallery();
@@ -646,7 +650,7 @@ test('WYSIWYG Adapters (CKEditor 5, TinyMCE, Tiptap) reject all malicious URL sc
             focus() { return this; },
             setImage() { tipInserted += 1; return this; },
             insertContent() { tipInserted += 1; return this; },
-            run() {},
+            run() { },
         }),
     };
     await tipMod.insertFromFileManager(fakeTiptap);
@@ -659,7 +663,7 @@ test('WYSIWYG Adapters (CKEditor 5, TinyMCE, Tiptap) reject all malicious URL sc
 
     let ckValidSrc = null;
     await ckMod.openFileManagerForCKEditor5({
-        model: { change: () => {} },
+        model: { change: () => { } },
         commands: { get: () => true },
         execute: (_cmd, args) => { ckValidSrc = args.source; },
     });
@@ -676,7 +680,7 @@ test('WYSIWYG Adapters (CKEditor 5, TinyMCE, Tiptap) reject all malicious URL sc
             focus() { return this; },
             setImage(args) { tipValid = args; return this; },
             insertContent() { return this; },
-            run() {},
+            run() { },
         }),
     });
     assert.equal(tipValid.src, '/uploads/valid-photo.jpg');
@@ -724,7 +728,8 @@ test('browser_controller.js pre-delete Usage Guard escapes hostile references an
         ],
     };
 
-    const warnHtml = ctrl.renderUsageGuardHtml(hostileReport, true, false);
+    const crudMod = await import(pathToFileURL(path.join(assetsDir, 'js/crud_modals_module.js')).href);
+    const warnHtml = crudMod.renderUsageGuardHtml(ctrl, hostileReport, true, false);
     assertSafeRenderedHtml(warnHtml, 'usage guard warn report');
     assert.doesNotMatch(warnHtml, /javascript:/i, 'Unsafe editUrl must never render as link');
     assert.match(warnHtml, /href="\/panel\/product\/42\/edit"/, 'Safe relative editUrl must render as link');
@@ -736,13 +741,13 @@ test('browser_controller.js pre-delete Usage Guard escapes hostile references an
     confirmBtn.hidden = false;
 
     // Warn policy unlocks button and updates label to "Delete Anyway"
-    ctrl.applyUsageGuardReport(usageSlot, confirmBtn, hostileReport, false);
+    crudMod.applyUsageGuardReport(ctrl, usageSlot, confirmBtn, hostileReport, false);
     assert.equal(confirmBtn.disabled, false);
     assert.equal(confirmBtn.hidden, false);
     assert.equal(confirmBtn.textContent, 'Delete Anyway');
 
     // Block policy keeps confirm button disabled & hidden
-    ctrl.applyUsageGuardReport(usageSlot, confirmBtn, { ...hostileReport, policy: 'block', blocked: true }, false);
+    crudMod.applyUsageGuardReport(ctrl, usageSlot, confirmBtn, { ...hostileReport, policy: 'block', blocked: true }, false);
     assert.equal(confirmBtn.disabled, true);
     assert.equal(confirmBtn.hidden, true);
     assert.match(usageSlot.innerHTML, /is-block/);
@@ -783,7 +788,8 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     };
 
     // 1. Quota Details HTML escapes hostile folder & file names
-    const quotaHtml = ctrl.renderQuotaDetailsHtml({
+    const secondaryMod = await ctrl.loadSecondaryModals();
+    const quotaHtml = secondaryMod.renderQuotaDetailsHtml(ctrl, {
         summary: { enabled: true, usedFormatted: '10 MB', maxFormatted: '100M', remainingFormatted: '90 MB', percent: 10 },
         counts: { files: 2, folders: 1, trashFiles: 1, trashBytes: 100, trashFormatted: '100 B', trashPercent: 1 },
         categories: [{ key: 'image', formatted: '10 MB', count: 2, percent: 10 }],
@@ -838,7 +844,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     globalThis.window = { innerWidth: 1280, innerHeight: 800 };
     const noDlCard = createFakeElement('div');
     noDlCard.dataset = { ctxKind: 'file', path: 'doc.pdf', name: 'doc.pdf', url: '/uploads/doc.pdf', extension: 'pdf' };
-    ctrl.showContextMenuForElement(noDlCard, 10, 10);
+    await ctrl.showContextMenuForElement(noDlCard, 10, 10);
     assert.doesNotMatch(menuEl.innerHTML, /data-ctx="copyUrl"/, 'copyUrl must be hidden when download=false');
 
     // 7. sanitizeInlineSvg uses a namespace-checked ALLOWLIST (denylists miss XHTML 'breakout' tags / CDATA mXSS).
@@ -865,18 +871,18 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     ctrl.dirCache.set(ctrl.cacheKey(ctrl.volumeValue, ctrl.pathValue), [safeVideo, safePdf, badVideo]);
 
     ctrl.selectedMap = new Map([['promo.mp4', safeVideo]]);
-    ctrl.renderInspector();
+    await ctrl.renderInspector();
     assertSafeRenderedHtml(inspEl.innerHTML, 'inspector video preview');
     assert.match(inspEl.innerHTML, /<video\s+src="\/uploads\/promo\.mp4#t=0\.5"/);
 
     ctrl.selectedMap = new Map([['catalog.pdf', safePdf]]);
-    ctrl.renderInspector();
+    await ctrl.renderInspector();
     assertSafeRenderedHtml(inspEl.innerHTML, 'inspector pdf icon stage');
     assert.doesNotMatch(inspEl.innerHTML, /<iframe\b/i, 'Right inspector must NOT embed a cramped mini PDF iframe');
     assert.match(inspEl.innerHTML, /data-inspector-preview/, 'PDF inspector stage remains clickable to open Lightbox when allowPdfPreview=true');
 
     ctrl.selectedMap = new Map([['evil.mp4', badVideo]]);
-    ctrl.renderInspector();
+    await ctrl.renderInspector();
     assertSafeRenderedHtml(inspEl.innerHTML, 'inspector unsafe video');
     assert.doesNotMatch(inspEl.innerHTML, /<video\b/i);
 
@@ -885,7 +891,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     assert.equal(ctrl.getPreviewKind(safePdf), null, 'PDF preview disabled when allowPdfPreview=false');
     assert.equal(ctrl.getPreviewKind(safeVideo), null, 'Video preview disabled when allowVideoPreview=false');
     ctrl.selectedMap = new Map([['promo.mp4', safeVideo]]);
-    ctrl.renderInspector();
+    await ctrl.renderInspector();
     assert.doesNotMatch(inspEl.innerHTML, /<video\b/i, 'Inspector must not render <video> when allowVideoPreview=false');
     assert.doesNotMatch(inspEl.innerHTML, /data-inspector-preview/, 'Inspector must not render preview trigger when allowVideoPreview=false');
 
@@ -893,7 +899,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     ctrl.capabilitiesValue = { download: true, share: true, allowPdfPreview: true, allowVideoPreview: true };
     let previewedItem = null;
     ctrl.element = createFakeElement('div');
-    ctrl.selectFile = () => {};
+    ctrl.selectFile = () => { };
     ctrl.openPreview = (item) => { previewedItem = item; };
     ctrl.doubleClickFile({ currentTarget: { dataset: { path: 'promo.mp4' } } });
     assert.equal(previewedItem?.path, 'promo.mp4', 'Inline double-click on video must open Lightbox preview');
@@ -953,7 +959,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
             preFlightError: false,
         },
     ];
-    ctrl.renderUploadQueue();
+    await ctrl.renderUploadQueue();
     assertSafeRenderedHtml(queueEl.innerHTML, 'upload queue with pause/cancel controls');
     assert.match(queueEl.innerHTML, /data-jobs-pause-all/, 'Multi-file queue shows Pause All');
     assert.match(queueEl.innerHTML, /data-jobs-cancel-all/, 'Multi-file queue shows Cancel All');
@@ -961,6 +967,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     assert.match(queueEl.innerHTML, /data-job-cancel="up_chunk_123456"/, 'Chunked upload shows Cancel button');
     assert.match(queueEl.innerHTML, /data-job-cancel="up_single_123456"/, 'Normal single upload shows Cancel button');
 
+    await ctrl.loadUploadEngine();
     ctrl.pauseUploadJob('up_chunk_123456');
     assert.equal(abortedSignalCount, 1, 'Pause aborts in-flight chunk fetch');
     assert.equal(ctrl.uploadJobs[0].paused, true);
@@ -1006,7 +1013,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
     ctrl.uploadJobs[0].chunkIndex = 2;
     ctrl.renderUploadQueue();
     assert.equal(innerHtmlWrites, 1, 'Chunk progress tick must NOT overwrite innerHTML');
-    assert.equal(barEl.style.width, '50%', 'Progress bar width patched in-place');
+    assert.equal(barEl.style.transform, 'scaleX(0.5)', 'Progress bar scaleX patched in-place');
     assert.equal(statusEl.textContent, '3/4 • 50%', 'Status text patched in-place');
 
     // 10c. Cancelling an active upload opens confirmation modal with escaped filename; error rows dismiss immediately
@@ -1104,24 +1111,20 @@ test('browser_controller.js right-click context menu on multi-selection (folder 
     unselectedFileEl.dataset = { ctxKind: 'file', path: 'other.txt', name: 'other.txt', url: '/uploads/other.txt', downloadUrl: '/dl/other.txt', extension: 'txt', isImage: '0' };
     contentArea.contains = (node) => node === folderEl || node === unselectedFileEl;
 
-    const menuListeners = [];
+    let delegatedMenuClick = null;
     const menuEl = createFakeElement('div');
-    menuEl.querySelectorAll = (selector) => {
-        if (selector !== '[data-ctx]') {
-            return [];
+    menuEl.addEventListener = (ev, fn) => {
+        if (ev === 'click') {
+            delegatedMenuClick = fn;
         }
-        const matches = [...menuEl.innerHTML.matchAll(/data-ctx="([^"]+)"/g)];
-        return matches.map((m) => {
-            const btn = {
-                dataset: { ctx: m[1] },
-                addEventListener: (ev, fn) => {
-                    if (ev === 'click') {
-                        menuListeners.push({ action: m[1], fn });
-                    }
-                },
-            };
-            return btn;
-        });
+    };
+    menuEl.removeEventListener = () => { };
+    menuEl.contains = () => true;
+    const clickMenuAction = async (action) => {
+        assert.ok(menuEl.innerHTML.includes(`data-ctx="${action}"`), `Context menu must render data-ctx="${action}"`);
+        assert.equal(typeof delegatedMenuClick, 'function', 'Context menu must attach delegated click handler');
+        const btn = { dataset: { ctx: action }, closest: (sel) => (sel === '[data-ctx]' ? btn : null) };
+        await delegatedMenuClick({ target: btn, stopPropagation() { } });
     };
 
     ctrl.hasContentAreaTarget = true;
@@ -1129,8 +1132,8 @@ test('browser_controller.js right-click context menu on multi-selection (folder 
     ctrl.hasContextMenuTarget = true;
     ctrl.contextMenuTarget = menuEl;
     ctrl.hasSettingsPopoverTarget = false;
-    ctrl.positionAndOpenContextMenu = () => {};
-    ctrl.hideContextMenu = () => {};
+    ctrl.positionAndOpenContextMenu = () => { };
+    ctrl.hideContextMenu = () => { };
 
     let deletedArgs = null;
     ctrl.openDeleteModal = (paths, label) => {
@@ -1149,29 +1152,22 @@ test('browser_controller.js right-click context menu on multi-selection (folder 
     ]);
 
     // 1. Right-click on a selected folder shows multi-select menu and deletes ALL 3 items
-    ctrl.showContextMenuForElement(folderEl, 100, 100);
+    await ctrl.showContextMenuForElement(folderEl, 100, 100);
     assert.match(menuEl.innerHTML, /3 items selected/);
     assert.doesNotMatch(menuEl.innerHTML, /data-ctx="rename"/, 'Single-item rename must be hidden in multi-select menu');
     assert.match(menuEl.innerHTML, /data-ctx="downloadZip"/);
 
-    const deleteHandler = menuListeners.find((h) => h.action === 'delete');
-    assert.ok(deleteHandler, 'Multi-select context menu must wire delete handler');
-    await deleteHandler.fn({ stopPropagation() {} });
+    await clickMenuAction('delete');
     assert.deepEqual(deletedArgs.paths, ['klasor-a', 'fatura.pdf', 'logo.png']);
 
-    const moveHandler = menuListeners.find((h) => h.action === 'move');
-    assert.ok(moveHandler);
-    await moveHandler.fn({ stopPropagation() {} });
+    await clickMenuAction('move');
     assert.equal(bulkMoveCalled, true, 'Multi-select move must invoke bulkMove()');
 
     // 2. Right-click on an UNSELECTED file only deletes that single file
-    menuListeners.length = 0;
     deletedArgs = null;
-    ctrl.showContextMenuForElement(unselectedFileEl, 120, 120);
+    await ctrl.showContextMenuForElement(unselectedFileEl, 120, 120);
     assert.match(menuEl.innerHTML, /other\.txt/);
-    const singleDeleteHandler = menuListeners.find((h) => h.action === 'delete');
-    assert.ok(singleDeleteHandler);
-    await singleDeleteHandler.fn({ stopPropagation() {} });
+    await clickMenuAction('delete');
     assert.deepEqual(deletedArgs.paths, ['other.txt']);
 });
 
@@ -1197,7 +1193,7 @@ test('picker_controller.js stays synced across Symfony UX LiveComponent / LiveCo
                 renderFinishedCb = cb;
             }
         },
-        off() {},
+        off() { },
     };
 
     const rootEl = createFakeElement('div');
@@ -1216,6 +1212,7 @@ test('picker_controller.js stays synced across Symfony UX LiveComponent / LiveCo
     ctrl.hasCountLabelTarget = true;
     ctrl.countLabelTarget = countEl;
 
+    await ctrl.loadGalleryModule();
     ctrl.connect();
     assert.match(gridEl.innerHTML, /first\.jpg/);
     assert.equal(countEl.textContent, '1');
@@ -1248,7 +1245,7 @@ test('picker_controller.js MutationObserver drains own records and NEVER enters 
             this.cb = cb;
             observedCallbacks.push(this);
         }
-        observe() {}
+        observe() { }
         disconnect() {
             pendingRecords = [];
         }
@@ -1389,7 +1386,7 @@ test('Audit regressions: formatDate in List View, confirmSelection metadata, Dia
     };
     globalThis.document = {
         createElement: (tag) => createFakeElement(tag),
-        createDocumentFragment: () => ({ appendChild() {} }),
+        createDocumentFragment: () => ({ appendChild() { } }),
     };
     globalThis.fetch = async (url) => {
         fetchedUrls.push(String(url));
@@ -1405,7 +1402,7 @@ test('Audit regressions: formatDate in List View, confirmSelection metadata, Dia
     d.onDialogClose();
     assert.deepEqual(resolved1, [], 'Native Escape/close must resolve pending Promise with []');
 
-    await d.handleGlobalOpen({ detail: { profile: 'default', volume: 'volB', path: 'dir2', resolve: () => {} } });
+    await d.handleGlobalOpen({ detail: { profile: 'default', volume: 'volB', path: 'dir2', resolve: () => { } } });
     assert.equal(fetchedUrls.length, 2, 'Different volume/path MUST NOT reuse stale cached dialog frame');
 
     // 5. PickerController resolves filename, extension & image preview for private download URLs
@@ -1549,7 +1546,7 @@ test('Second-pass audit regressions: single-select picker cap, trash exit refetc
     b2.hasLightboxTarget = false;
     b2.hasSettingsPopoverTarget = false;
     let escPrevented = false;
-    b2.onKeydown({ key: 'Escape', preventDefault: () => { escPrevented = true; } });
+    await b2.onKeydown({ key: 'Escape', preventDefault: () => { escPrevented = true; } });
     assert.equal(escPrevented, true);
     assert.equal(b2.modalBackdropTarget.classList.contains('is-open'), false, 'Escape must close inner modals regardless of keyboardShortcutsValue');
 
@@ -1562,7 +1559,7 @@ test('Second-pass audit regressions: single-select picker cap, trash exit refetc
     b2.chunkEnabledValue = false;
     b2.hasUploadQueueTarget = false;
     b2.hasModalBodyTarget = false;
-    b2.pumpUploadQueue = () => {};
+    b2.pumpUploadQueue = () => { };
     b2.volumeValue = 's3_bucket';
     await b2.enqueueFiles([{ name: 'doc.pdf', size: 100, type: 'application/pdf' }], 'invoices', 's3_bucket');
     b2.volumeValue = 'local';
@@ -1591,7 +1588,7 @@ test('Second-pass audit regressions: single-select picker cap, trash exit refetc
     d.element = createFakeElement('div');
     d.element.style = { setProperty: (k, v) => cssProps.set(k, v) };
     d.zIndexValue = 2048;
-    globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+    globalThis.window = { addEventListener: () => { }, removeEventListener: () => { } };
     d.connect();
     assert.equal(cssProps.get('--liveux-fm-z-base'), '2048', 'DialogController must apply zIndexValue to CSS var without inline style');
     assert.equal(d.resolveTypeFilter('', 'image'), 'image');
@@ -1646,7 +1643,7 @@ test('Third-pass frontend audit: stale directory responses, search controller is
         b.recursiveItems = null;
         b.hasVolumeSelectTarget = false;
         for (const fn of ['setLoading', 'renderQuota', 'renderBreadcrumbs', 'updatePerfBadge', 'applyClientView', 'persistLastLocation', 'showStatus', 'clearSelection', 'syncTrashButton', 'syncTrashToolbarState', 'syncNavButtons', 'renderSidebarTree']) {
-            b[fn] = () => {};
+            b[fn] = () => { };
         }
         b.buildBreadcrumbs = () => [];
         b.t = (k) => k;
@@ -1759,14 +1756,14 @@ test('Third-pass frontend audit: stale directory responses, search controller is
     btn.closest = (sel) => (sel.includes('button') ? btn : null);
     for (const key of ['Enter', ' ']) {
         let prevented = false;
-        b6.onKeydown({ key, target: btn, preventDefault: () => { prevented = true; } });
+        await b6.onKeydown({ key, target: btn, preventDefault: () => { prevented = true; } });
         assert.equal(prevented, false, `${JSON.stringify(key)} on a button must not be hijacked`);
     }
 
     // 9. Ctrl+double-click keeps the item selected.
     const b7 = makeBrowser();
     b7.element = createFakeElement('div');
-    b7.syncSelectionUi = () => {};
+    b7.syncSelectionUi = () => { };
     b7.doubleClickToSelectValue = false;
     const card = createFakeElement('div');
     card.dataset = { path: 'a.png', name: 'a.png', url: '/u/a.png' };
@@ -1781,7 +1778,8 @@ test('Third-pass frontend audit: stale directory responses, search controller is
     bq.iconSetValue = { icons: {}, ui: {}, badges: {} };
     let html = '';
     try {
-        html = bq.renderQuotaDetailsHtml({ summary: { enabled: true, percent: 10 }, counts: {}, categories: [{ key: 'constructor', percent: 40, formatted: '1 B', count: 1 }, { key: '__proto__', percent: 10, formatted: '1 B', count: 1 }, { key: 'toString', percent: 5, formatted: '1 B', count: 1 }] });
+        const secondaryMod = await bq.loadSecondaryModals();
+        html = secondaryMod.renderQuotaDetailsHtml(bq, { summary: { enabled: true, percent: 10 }, counts: {}, categories: [{ key: 'constructor', percent: 40, formatted: '1 B', count: 1 }, { key: '__proto__', percent: 10, formatted: '1 B', count: 1 }, { key: 'toString', percent: 5, formatted: '1 B', count: 1 }] });
     } catch (e) {
         assert.fail(`renderQuotaDetailsHtml threw: ${e.message}`);
     }
@@ -1791,8 +1789,8 @@ test('Third-pass frontend audit: stale directory responses, search controller is
     // 11. SVG sanitizer matches blocked tags case-insensitively (XML selectors are case-sensitive).
     const browserSrc = fs.readFileSync(path.join(assetsDir, 'controllers/browser_controller.js'), 'utf8');
     assert.match(browserSrc, /allowedTags\.has\(String\(el\.localName \|\| ''\)\.toLowerCase\(\)\)/);
-    const dialogSrc = fs.readFileSync(path.join(assetsDir, 'controllers/dialog_controller.js'), 'utf8');
-    assert.match(dialogSrc, /DANGEROUS_TAGS = '[^']*\bstyle\b[^']*'/);
+    const dialogSrc = fs.readFileSync(path.join(assetsDir, 'js/dialog_runtime_module.js'), 'utf8');
+    assert.match(dialogSrc, /DANGEROUS_TAG_SET = new Set\(\[[\s\S]*?'style'/);
     assert.match(dialogSrc, /srcdoc/);
 
     // 6. Picker dropzone keydown ignores events bubbling from inner buttons.
@@ -1827,8 +1825,8 @@ test('Third-pass frontend audit: stale directory responses, search controller is
     pp.returnTypeValue = 'path';
     pp.hasInputTarget = true;
     pp.inputTarget = createFakeElement('input');
-    pp.syncView = () => {};
-    pp.dispatchChanged = () => {};
+    pp.syncView = () => { };
+    pp.dispatchChanged = () => { };
     globalThis.window = { LiveUXFileManager: { open: async () => [{ path: '../evil.png' }, { path: 'a/../b.png' }, { path: 'a..b.png' }] } };
     await pp.open();
     assert.equal(pp.inputTarget.value, 'a..b.png', "names like 'a..b.png' pass while '..' segments are rejected");
@@ -1836,7 +1834,7 @@ test('Third-pass frontend audit: stale directory responses, search controller is
     // 5. Dialog resets loadedKey when its in-flight fetch is aborted by close.
     const d = new DialogController();
     d.loadedKey = 'k';
-    d.fetchController = { abort: () => {} };
+    d.fetchController = { abort: () => { } };
     d.pendingResolve = null;
     d.onDialogClose();
     assert.equal(d.loadedKey, null);
@@ -1872,7 +1870,7 @@ test('WYSIWYG Adapters (Quill, Trix, Summernote, Editor.js) block malicious URLs
         getLength: () => 1,
         insertEmbed: (idx, type, val) => quillEmbeds.push({ idx, type, val }),
         insertText: (idx, text, fmt, val) => quillTexts.push({ idx, text, fmt, val }),
-        setSelection: () => {},
+        setSelection: () => { },
     };
     const qRes = await openFileManagerForQuill(fakeQuill, { multiple: true });
     assert.equal(qRes.length, 2);
@@ -1883,7 +1881,7 @@ test('WYSIWYG Adapters (Quill, Trix, Summernote, Editor.js) block malicious URLs
     const trixHtml = [];
     const fakeTrix = {
         editor: { insertHTML: (h) => trixHtml.push(h) },
-        focus: () => {},
+        focus: () => { },
     };
     const tRes = await openFileManagerForTrix(fakeTrix, { multiple: true });
     assert.equal(tRes.length, 2);
@@ -1897,10 +1895,13 @@ test('WYSIWYG Adapters (Quill, Trix, Summernote, Editor.js) block malicious URLs
     const fakeSn = { summernote: (cmd, ...args) => snCalls.push({ cmd, args }) };
     const sRes = await openFileManagerForSummernote(fakeSn, { multiple: true });
     assert.equal(sRes.length, 2);
-    assert.equal(snCalls[0].cmd, 'insertImage');
-    assert.equal(snCalls[0].args[0], '/uploads/photo.webp');
-    assert.equal(snCalls[1].cmd, 'createLink');
-    assert.equal(snCalls[1].args[0].url, '/uploads/spec.pdf');
+    assert.equal(snCalls[0].cmd, 'saveRange');
+    assert.equal(snCalls[1].cmd, 'restoreRange');
+    assert.equal(snCalls[2].cmd, 'focus');
+    assert.equal(snCalls[3].cmd, 'insertImage');
+    assert.equal(snCalls[3].args[0], '/uploads/photo.webp');
+    assert.equal(snCalls[4].cmd, 'createLink');
+    assert.equal(snCalls[4].args[0].url, '/uploads/spec.pdf');
 
     // 4. Editor.js
     const ejsBlocks = [];
@@ -2018,4 +2019,3867 @@ test('BrowserController: expandCompactItems reconstructs compact JSON wire paylo
     assert.equal(expanded[2].thumbUrl, null);
     assert.equal(expanded[2].isImage, false);
 });
+
+test('BrowserController: Presigned Direct-to-S3 gating, URL scheme guard & PUT progress flow', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const ctrl = new BrowserController();
+    ctrl.profileValue = 'default';
+    ctrl.volumeValue = 'r2';
+    ctrl.presignUrlValue = '/_liveux-file-manager/upload/presign';
+    ctrl.presignCompleteUrlValue = '/_liveux-file-manager/upload/presign/complete';
+    ctrl.directUploadValue = {
+        enabled: true,
+        minSize: 5 * 1024 * 1024,
+        maxSize: 5368709120,
+        fallbackToServer: true,
+        volumeDrivers: { r2: 'AwsS3', local: 'LocalFileSystem' },
+    };
+
+    // 1. Gating: >= 5MB on AwsS3 -> true; < 5MB -> false; LocalFileSystem -> false; SVG -> false
+    await ctrl.loadUploadEngine();
+    assert.equal(ctrl.shouldUseDirectUpload({ name: 'course.mp4', size: 10 * 1024 * 1024, type: 'video/mp4' }, 'r2'), true);
+    assert.equal(ctrl.shouldUseDirectUpload({ name: 'small.jpg', size: 1024 * 1024, type: 'image/jpeg' }, 'r2'), false);
+    assert.equal(ctrl.shouldUseDirectUpload({ name: 'course.mp4', size: 10 * 1024 * 1024, type: 'video/mp4' }, 'local'), false);
+    assert.equal(ctrl.shouldUseDirectUpload({ name: 'logo.svg', size: 10 * 1024 * 1024, type: 'image/svg+xml' }, 'r2'), false);
+
+    // 2. Presigned URL scheme & userinfo guard
+    assert.equal(ctrl.isSafePresignedUploadUrl('https://bucket.r2.cloudflarestorage.com/video.mp4?X-Amz-Signature=abc'), true);
+    assert.equal(ctrl.isSafePresignedUploadUrl('http://127.0.0.1:9000/bucket/video.mp4?X-Amz-Signature=abc'), true);
+    assert.equal(ctrl.isSafePresignedUploadUrl('javascript:alert(1)'), false);
+    assert.equal(ctrl.isSafePresignedUploadUrl('data:text/html,<script>alert(1)</script>'), false);
+    assert.equal(ctrl.isSafePresignedUploadUrl('https://user:pass@evil.example/file.mp4'), false);
+});
+
+test('BrowserController: Inspector debounces low-priority image probes & drag-drop snapshots DataTransfer synchronously', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const ctrl = new BrowserController();
+    ctrl.volumeValue = 'local';
+    ctrl.pathValue = '';
+    ctrl.localeValue = 'en';
+    ctrl.inspectorModeValue = 'always';
+    ctrl.capabilitiesValue = { download: true, upload: true, allowDropzoneUpload: true, allowDragMove: true };
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    ctrl.i18nValue = { 'inspector.title': 'Details', 'inspector.dimensions': 'Dimensions', 'inspector.size': 'Size', 'inspector.type': 'Type', 'inspector.modified': 'Modified', 'inspector.path': 'Path' };
+    ctrl.svgSanitizeCache = new Map();
+    ctrl.dirCache = new Map();
+    ctrl.selectedMap = new Map();
+    ctrl.hasFooterStatusTarget = false;
+    ctrl.hasInspectorTarget = true;
+    ctrl.inspectorTarget = createFakeElement('aside');
+
+    const probed = [];
+    globalThis.Image = class TrackingImage {
+        constructor() {
+            this.decoding = '';
+            this.fetchPriority = '';
+        }
+        set src(v) {
+            this._src = v;
+            if (v) {
+                probed.push({ src: v, decoding: this.decoding, fetchPriority: this.fetchPriority });
+            }
+        }
+    };
+
+    const img1 = { kind: 'file', name: 'a.jpg', path: 'a.jpg', extension: 'jpg', isImage: true, url: '/uploads/a.jpg', thumbUrl: '/thumb/a.jpg', downloadUrl: '/dl/a.jpg', size: 1000, lastModified: 1 };
+    const img2 = { kind: 'file', name: 'b.jpg', path: 'b.jpg', extension: 'jpg', isImage: true, url: '/uploads/b.jpg', thumbUrl: '/thumb/b.jpg', downloadUrl: '/dl/b.jpg', size: 2000, lastModified: 2 };
+    ctrl.dirCache.set(ctrl.cacheKey('local', ''), [img1, img2]);
+
+    // Rapid selection switch from img1 -> img2 must cancel img1's pending probe before it fires
+    ctrl.selectedMap = new Map([['a.jpg', img1]]);
+    await ctrl.renderInspector();
+    assert.equal(probed.length, 0, 'Image probe must be debounced, not fired synchronously');
+
+    ctrl.selectedMap = new Map([['b.jpg', img2]]);
+    await ctrl.renderInspector();
+    assert.equal(probed.length, 0, 'Second render still debounced before 180ms');
+
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(probed.length, 1, 'Only final selected image fires dimension probe');
+    assert.equal(probed[0].src, '/uploads/b.jpg');
+    assert.equal(probed[0].decoding, 'async');
+    assert.equal(probed[0].fetchPriority, 'low');
+
+    // Synchronous DataTransfer snapshotting survives browser clearing DataTransfer after drop tick
+    const enqueued = [];
+    ctrl.enqueueFiles = (files, dir, vol) => enqueued.push({ files, dir, vol });
+    const volatileDt = {
+        files: [{ name: 'dropped.png', size: 128 }],
+        items: [],
+        types: ['Files'],
+        getData: () => '',
+    };
+    const dropPromise = ctrl.handleDataTransferDrop(volatileDt, 'inbox', 'local');
+    volatileDt.files = []; // Simulate browser wiping DataTransfer immediately after synchronous drop handler
+    await dropPromise;
+    assert.equal(enqueued.length, 1);
+    assert.equal(enqueued[0].files[0].name, 'dropped.png');
+    assert.equal(enqueued[0].dir, 'inbox');
+});
+
+test('BrowserController: Post-mutation refreshDirectoryAndTree uses single includeTree=1 request with zero redundant /api/tree calls', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const ctrl = new BrowserController();
+    ctrl.volumeValue = 's3';
+    ctrl.pathValue = 'docs';
+    ctrl.showTreeValue = true;
+    ctrl.hasSidebarTarget = true;
+    ctrl.treeCache = new Map([['s3', []]]);
+
+    const fetchCalls = [];
+    let treeFallbackCalls = 0;
+    let sidebarRenderCalls = 0;
+    ctrl.fetchDirectory = async (vol, dir, silent, serverRefresh, allowFallback, includeTree) => {
+        fetchCalls.push({ vol, dir, silent, serverRefresh, allowFallback, includeTree });
+        ctrl.lastFetchIncludedTree = Boolean(includeTree);
+        return true;
+    };
+    ctrl.refreshFullTree = async () => { treeFallbackCalls += 1; };
+    ctrl.renderSidebarTree = () => { sidebarRenderCalls += 1; };
+    ctrl.syncActiveTreeNode = () => { };
+
+    // 1. Sidebar visible: sends ONE fetchDirectory(..., includeTree=true) and renders tree with 0 refreshFullTree calls.
+    await ctrl.refreshDirectoryAndTree({ allowFallback: true, syncActive: true });
+    assert.equal(fetchCalls.length, 1);
+    assert.deepEqual(fetchCalls[0], {
+        vol: 's3',
+        dir: 'docs',
+        silent: false,
+        serverRefresh: false,
+        allowFallback: true,
+        includeTree: true,
+    });
+    assert.equal(treeFallbackCalls, 0, 'Must NOT fire a second /api/tree request when includeTree returned inline tree');
+    assert.equal(sidebarRenderCalls, 1, 'Must render sidebar tree from inline data.tree');
+
+    // 2. Fallback when server omitted inline tree (e.g. 304 or legacy endpoint): falls back to refreshFullTree.
+    ctrl.fetchDirectory = async () => {
+        ctrl.lastFetchIncludedTree = false;
+        return true;
+    };
+    await ctrl.refreshDirectoryAndTree({ serverRefresh: true });
+    assert.equal(treeFallbackCalls, 1, 'Falls back to refreshFullTree when inline tree was omitted');
+
+    // 3. Sidebar hidden: skips includeTree and evicts stale treeCache cleanly.
+    ctrl.showTreeValue = false;
+    let hiddenIncludeTree = null;
+    ctrl.fetchDirectory = async (_v, _d, _s, _sr, _af, inc) => {
+        hiddenIncludeTree = inc;
+        ctrl.lastFetchIncludedTree = false;
+        return true;
+    };
+    await ctrl.refreshDirectoryAndTree();
+    assert.equal(hiddenIncludeTree, false, 'Must omit includeTree when sidebar tree is disabled');
+    assert.equal(ctrl.treeCache.has('s3'), false, 'Must evict stale treeCache entry when sidebar tree is hidden');
+});
+
+test('BrowserController (Paket B): Inspector skips >2MB dimension probe, bulk upload controls render once, and prefetch deduplicates & aborts', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const ctrl = new BrowserController();
+    ctrl.volumeValue = 'local';
+    ctrl.pathValue = '';
+    ctrl.profileValue = 'default';
+    ctrl.localeValue = 'en';
+    ctrl.inspectorModeValue = 'always';
+    ctrl.capabilitiesValue = { download: true };
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    ctrl.i18nValue = { 'inspector.title': 'Details', 'inspector.dimensions': 'Dimensions', 'inspector.size': 'Size', 'inspector.type': 'Type', 'inspector.modified': 'Modified', 'inspector.path': 'Path' };
+    ctrl.svgSanitizeCache = new Map();
+    ctrl.dirCache = new Map();
+    ctrl.dirMeta = new Map();
+    ctrl.dirEtags = new Map();
+    ctrl.treeCache = new Map([['local', []]]);
+    ctrl.expandedFolders = new Set();
+    ctrl.selectedMap = new Map();
+    ctrl.history = [{ volume: 'local', path: '' }];
+    ctrl.historyIndex = 0;
+    ctrl.hasFooterStatusTarget = false;
+    ctrl.hasInspectorTarget = true;
+    ctrl.inspectorTarget = createFakeElement('aside');
+
+    // 1. Inspector skips dimension probe on >2 MiB image (prevents 5-50MB RAW/4K original downloads)
+    const probed = [];
+    globalThis.Image = class LargeGuardImage {
+        set src(v) {
+            if (v) {
+                probed.push(v);
+            }
+        }
+    };
+    const hugeImg = { kind: 'file', name: 'raw-4k.jpg', path: 'raw-4k.jpg', extension: 'jpg', isImage: true, url: '/uploads/raw-4k.jpg', thumbUrl: '/thumb/raw-4k.jpg', downloadUrl: '/dl/raw-4k.jpg', size: 8 * 1024 * 1024, lastModified: 1 };
+    ctrl.dirCache.set(ctrl.cacheKey('local', ''), [hugeImg]);
+    ctrl.selectedMap = new Map([['raw-4k.jpg', hugeImg]]);
+    await ctrl.renderInspector();
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(probed.length, 0, 'Inspector must skip full-original dimension probe for images > 2 MiB');
+    assert.doesNotMatch(ctrl.inspectorTarget.innerHTML, /data-insp-dims/, 'Oversized image omits pending dimensions row');
+
+    // 2. pauseAllUploads and cancelAllUploads execute O(1) renderUploadQueue calls across N jobs
+    let queueRenders = 0;
+    ctrl.renderUploadQueue = () => { queueRenders += 1; };
+    ctrl.actionUrlValue = '';
+    ctrl.uploadJobs = Array.from({ length: 5 }, (_, i) => ({
+        id: `job_${i}`,
+        file: { name: `f${i}.bin` },
+        chunkIndex: 0,
+        totalChunks: 4,
+        status: 'queued',
+        paused: false,
+        cancelled: false,
+        error: null,
+        preFlightError: false,
+    }));
+    await ctrl.loadUploadEngine();
+    ctrl.pauseAllUploads();
+    assert.equal(queueRenders, 1, 'pauseAllUploads must render upload queue exactly once for 5 jobs');
+    assert.equal(ctrl.uploadJobs.every((j) => j.paused), true);
+
+    ctrl.cancelAllUploads();
+    assert.equal(queueRenders, 2, 'cancelAllUploads must render upload queue exactly once for 5 jobs');
+    assert.equal(ctrl.uploadJobs.length, 0);
+
+    // 3. Hover prefetch deduplicates in-flight request with navigateTo(), saves ETag, and aborts on invalidateClientCaches()
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    let resolveFetch;
+    const abortedSignals = [];
+    globalThis.fetch = (_url, opts) => {
+        fetchCount += 1;
+        opts?.signal?.addEventListener?.('abort', () => abortedSignals.push(true));
+        return new Promise((resolve) => {
+            resolveFetch = () => resolve({
+                ok: true,
+                status: 200,
+                headers: { get: (h) => (h.toLowerCase() === 'etag' ? 'W/"abc123"' : null) },
+                json: async () => ({ ok: true, volume: 'local', path: 'docs', items: [], total: 0 }),
+            });
+        });
+    };
+    try {
+        ctrl.listUrlValue = '/_liveux-file-manager/api/list';
+        ctrl.renderBreadcrumbs = () => { };
+        ctrl.updatePerfBadge = () => { };
+        ctrl.applyClientView = () => { };
+        ctrl.renderSidebarTree = () => { };
+        ctrl.syncNavButtons = () => { };
+        ctrl.syncTrashButton = () => { };
+        ctrl.syncTrashToolbarState = () => { };
+        ctrl.hideDropOverlay = () => { };
+        ctrl.clearSelection = () => { };
+
+        await ctrl.loadNavigationAsyncModule();
+        const pPrefetch = ctrl.prefetchDirectory('local', 'docs');
+        const pNav = ctrl.navigateTo('docs', 'local');
+        resolveFetch();
+        await Promise.all([pPrefetch, pNav]);
+        assert.equal(fetchCount, 1, 'navigateTo must await in-flight hover prefetch instead of firing a duplicate fetch');
+        assert.equal(ctrl.dirEtags.get(ctrl.cacheKey('local', 'docs')), 'W/"abc123"', 'Prefetch stores response ETag');
+
+        // Start a second prefetch and invalidate client caches -> controller must be aborted cleanly
+        ctrl.prefetchDirectory('local', 'other');
+        ctrl.invalidateClientCaches();
+        assert.equal(abortedSignals.length, 1, 'invalidateClientCaches must abort active hover prefetch controllers');
+        assert.equal(ctrl._prefetchInFlight.size, 0);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test('Paket 3 frontend runtime optimizations: diffed selection, view cache, modal fragment opener, delegated inspector & depth-parallel folder drop', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+
+    // 1. BrowserController: filter/sort memoization + _cardDomByPath diffed syncSelectionUi + openModalFromFragment
+    const ctrl = new BrowserController();
+    ctrl.profileValue = 'default';
+    ctrl.volumeValue = 'local';
+    ctrl.volumeLabelValue = 'Local';
+    ctrl.pathValue = '';
+    ctrl.localeValue = 'en';
+    ctrl.viewModeValue = 'grid';
+    ctrl.activeFolderStyle = 'tile';
+    ctrl.typeFilterValue = 'all';
+    ctrl.sortByValue = 'name';
+    ctrl.sortDirValue = 'asc';
+    ctrl.pageValue = 1;
+    ctrl.perPageValue = 2;
+    ctrl.perPageOptionsValue = [2, 24];
+    ctrl.thumbnailsEnabledValue = false;
+    ctrl.lazyLoadValue = true;
+    ctrl.thumbFitValue = 'contain';
+    ctrl.capabilitiesValue = { foldersFirst: true, showFooter: true };
+    ctrl.i18nValue = { 'ui.file_label': 'FILE', 'actions.more': 'More' };
+    ctrl.iconSetValue = {};
+    ctrl.dirCache = new Map();
+    ctrl.dirMeta = new Map();
+    ctrl.dirEtags = new Map();
+    ctrl.selectedMap = new Map();
+    ctrl.history = [{ volume: 'local', path: '' }];
+    ctrl.historyIndex = 0;
+    ctrl.hasContentAreaTarget = true;
+    ctrl.contentAreaTarget = createFakeElement('div');
+    ctrl.hasFooterStatusTarget = false;
+    ctrl.hasInspectorTarget = false;
+    ctrl.hasPagerGroupTarget = false;
+    ctrl.hasPaginationBarTarget = false;
+    ctrl.hasTotalCountTarget = false;
+    ctrl.hasPerPageSelectTarget = false;
+    ctrl.hasBulkBarTarget = false;
+    ctrl.hasConfirmSelectionBtnTarget = false;
+    ctrl.hasClipboardBarTarget = false;
+    ctrl.hasBackBtnTarget = false;
+    ctrl.hasForwardBtnTarget = false;
+    ctrl.hasUpBtnTarget = false;
+    ctrl._safeUrlCache = new Map();
+    ctrl._formatBytesCache = new Map();
+
+    const items = [
+        { kind: 'file', name: 'b.txt', path: 'b.txt', size: 100, extension: 'txt', category: 'doc', lastModified: 1, isImage: false, url: '/b.txt', downloadUrl: '/dl/b.txt' },
+        { kind: 'file', name: 'a.txt', path: 'a.txt', size: 200, extension: 'txt', category: 'doc', lastModified: 2, isImage: false, url: '/a.txt', downloadUrl: '/dl/a.txt' },
+        { kind: 'file', name: 'c.txt', path: 'c.txt', size: 300, extension: 'txt', category: 'doc', lastModified: 3, isImage: false, url: '/c.txt', downloadUrl: '/dl/c.txt' },
+    ];
+    ctrl.dirCache.set(ctrl.cacheKey('local', ''), items);
+    ctrl.applyClientView();
+    const firstFilteredRef = ctrl._viewFilterCache?.filtered;
+    assert.ok(Array.isArray(firstFilteredRef) && firstFilteredRef.length === 3);
+    assert.deepEqual(ctrl.renderedPaths, ['a.txt', 'b.txt']);
+
+    // Paginating reuses memoized filtered+sorted array without re-filtering/re-sorting
+    ctrl.pageValue = 2;
+    ctrl.applyClientView();
+    assert.equal(ctrl._viewFilterCache?.filtered, firstFilteredRef, 'Pagination must reuse memoized filtered/sorted array');
+    assert.deepEqual(ctrl.renderedPaths, ['c.txt']);
+
+    // Diffed syncSelectionUi updates only changed card entries in _cardDomByPath
+    const cardA = createFakeElement('div');
+    cardA.dataset = { path: 'a.txt' };
+    const cardB = createFakeElement('div');
+    cardB.dataset = { path: 'b.txt' };
+    ctrl._cardDomByPath = new Map([
+        ['a.txt', { card: cardA, cb: { checked: false } }],
+        ['b.txt', { card: cardB, cb: { checked: false } }],
+    ]);
+    ctrl._prevSelectedPaths = new Set();
+    ctrl._prevCutPaths = new Set();
+    ctrl.selectedMap.set('a.txt', { kind: 'file', path: 'a.txt', name: 'a.txt', url: '/a.txt' });
+    ctrl.syncSelectionUi(true);
+    assert.equal(cardA.classList.contains('is-selected'), true);
+    assert.equal(cardB.classList.contains('is-selected'), false);
+    ctrl.selectedMap.delete('a.txt');
+    ctrl.selectedMap.set('b.txt', { kind: 'file', path: 'b.txt', name: 'b.txt', url: '/b.txt' });
+    ctrl.syncSelectionUi(true);
+    assert.equal(cardA.classList.contains('is-selected'), false);
+    assert.equal(cardB.classList.contains('is-selected'), true);
+
+    // openModalFromFragment works without throwing missing captureModalOpener()
+    ctrl.hasModalBackdropTarget = true;
+    ctrl.modalBackdropTarget = createFakeElement('div');
+    ctrl.modalTitleTarget = createFakeElement('h3');
+    ctrl.modalBodyTarget = createFakeElement('div');
+    ctrl.modalBodyTarget.replaceChildren = () => { };
+    const fakeFrag = { cloneNode: () => ({}) };
+    ctrl.openModalFromFragment('Shortcuts', fakeFrag);
+    assert.equal(ctrl.modalBackdropTarget.classList.contains('is-open'), true);
+
+    // 2. DialogRuntime: hasUnsafeCssValue fast-path still blocks every obfuscated CSS attack while fast-passing safe tokens
+    const dlgRuntimeMod = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue(''), false);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('none'), false);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('currentColor'), false);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('#2563eb'), false);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('width: 100%; height: 24px; color: #0f172a;'), false);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('background: url(https://evil.example/x.png)'), true);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('background: j a v a s c r i p t : alert(1)'), true);
+    assert.equal(dlgRuntimeMod.hasUnsafeCssValue('background: \\75 rl(https://evil.example/x)'), true);
+
+    // 3. PickerController: delegated gallery reorder binds once per galleryGridTarget (not N*6 per render)
+    const picker = new PickerController();
+    picker.multipleValue = true;
+    picker.variantValue = 'card';
+    picker.previewValue = true;
+    picker.returnTypeValue = 'url';
+    picker.maxFilesValue = 0;
+    picker.localeValue = 'en';
+    picker.fileLabelValue = 'FILE';
+    picker.buttonLabelValue = 'Add';
+    picker.removeLabelValue = 'Remove';
+    picker.movePrevLabelValue = 'Prev';
+    picker.moveNextLabelValue = 'Next';
+    picker.hasInputTarget = true;
+    picker.inputTarget = { value: JSON.stringify(['/uploads/a.png', '/uploads/b.png']), disabled: false };
+    picker.hasGalleryGridTarget = true;
+    let gridListenerAdds = 0;
+    const fakeGrid = createFakeElement('div');
+    fakeGrid.addEventListener = () => { gridListenerAdds += 1; };
+    fakeGrid.removeEventListener = () => { };
+    picker.galleryGridTarget = fakeGrid;
+    picker.hasCountLabelTarget = false;
+    picker.hasDropzoneTarget = false;
+    await picker.loadGalleryModule();
+    picker.renderGallery();
+    picker.renderGallery();
+    picker.renderGallery();
+    assert.equal(gridListenerAdds, 7, 'Delegated gallery reorder & click listeners must be attached once across repeated renders');
+
+    // 4. Drag & Drop module: depth-level parallel folder creation creates parents before children
+    const dragMod = await import(pathToFileURL(path.join(assetsDir, 'js/drag_drop_module.js')).href);
+    const createdOrder = [];
+    const ddCtrl = {
+        isDisconnected: false,
+        volumeValue: 'local',
+        capabilitiesValue: { createFolder: true },
+        i18nValue: {},
+        t: (k) => k,
+        showStatus: () => { },
+        invalidateClientCaches: () => { },
+        refreshDirectoryAndTree: async () => { },
+        enqueueFiles: async () => { },
+        callActionJson: async (_action, payload) => {
+            createdOrder.push(`${payload.parentPath ? `${payload.parentPath}/` : ''}${payload.name}`);
+            return { ok: true, path: payload.parentPath ? `${payload.parentPath}/${payload.name}` : payload.name };
+        },
+    };
+    const mkDir = (name, children) => ({
+        name,
+        isFile: false,
+        isDirectory: true,
+        createReader: () => {
+            let read = false;
+            return {
+                readEntries: (cb) => {
+                    if (read) { cb([]); return; }
+                    read = true;
+                    cb(children);
+                },
+            };
+        },
+    });
+    const rootTree = mkDir('root', [
+        mkDir('subA', [mkDir('leaf1', [])]),
+        mkDir('subB', [mkDir('leaf2', [])]),
+    ]);
+    await dragMod.handleDataTransferSnapshot(ddCtrl, { entries: [rootTree], files: [] }, '', 'local');
+    assert.equal(createdOrder[0], 'root');
+    assert.deepEqual(createdOrder.slice(1, 3).sort(), ['root/subA', 'root/subB']);
+    assert.deepEqual(createdOrder.slice(3).sort(), ['root/subA/leaf1', 'root/subB/leaf2']);
+});
+
+test('Paket 4 optimizations: lazy ui_icons_module registration & deduplicated editor adapters', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const uiIconsMod = await import(pathToFileURL(path.join(assetsDir, 'js/ui_icons_module.js')).href);
+    const ctrl = new BrowserController();
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+
+    // Core inline fallback works synchronously before ui_icons_module is registered
+    const fsSvg = ctrl.uiIcon('fullscreen', 16);
+    assert.match(fsSvg, /<svg\b[^>]*width="16"[^>]*height="16"/);
+
+    // Registering lazy ui_icons_module populates non-critical fallback icons cleanly
+    ctrl.registerUiIconFallbacks(uiIconsMod.UI_ICON_FALLBACK_PATHS);
+    for (const iconKey of ['preview', 'edit_image', 'share', 'move', 'trash', 'copy', 'cut', 'rename']) {
+        const svg = ctrl.uiIcon(iconKey, 15);
+        assert.match(svg, /<svg\b[^>]*width="15"[^>]*height="15"/, `Expected fallback SVG for ${iconKey}`);
+        assert.match(svg, /<(path|rect|circle|line|polygon|polyline)\b/, `Expected vector primitive for ${iconKey}`);
+        assert.doesNotMatch(svg, /<script|onload/i);
+    }
+
+    // Deduplicated adapters import shared _url_guard.js instead of duplicating guard implementations
+    for (const adapterFile of ['ckeditor5_adapter.js', 'tinymce_adapter.js', 'tiptap_adapter.js']) {
+        const src = fs.readFileSync(path.join(assetsDir, 'js/integrations', adapterFile), 'utf8');
+        assert.match(src, /from\s+['"]\.\/_url_guard\.js['"]/, `${adapterFile} must import shared _url_guard.js`);
+        assert.ok(src.length < 4000, `${adapterFile} should remain lean after deduplication`);
+    }
+});
+
+test('Paket C optimizations: event delegation, incremental tree toggle, 0ms dialog shell reuse, in-place gallery reorder, compact recursive search & cleanup', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+
+    // 1. Delegated card/list/tree HTML omits repeated Stimulus data-action strings
+    const ctrl = new BrowserController();
+    ctrl.volumeValue = 'local';
+    ctrl.pathValue = '';
+    ctrl.activeFolderStyle = 'tile';
+    ctrl.capabilitiesValue = { allowDragMove: true, allowContextMenu: true, showSort: true };
+    ctrl.i18nValue = { 'actions.more': 'More', 'ui.file_label': 'FILE', 'empty.folder_label': 'Folder' };
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    ctrl.expandedFolders = new Set();
+    ctrl.selectedMap = new Map();
+    const cardHtml = ctrl.renderGridItem({ kind: 'file', name: 'a.jpg', path: 'a.jpg', extension: 'jpg', isImage: true, url: '/uploads/a.jpg', thumbUrl: '/thumb/a.jpg', size: 1234 }, false, 0);
+    const listHtml = ctrl.renderListItem({ kind: 'folder', name: 'docs', path: 'docs' }, false, 0);
+    const treeHtml = ctrl.buildTreeUl('', new Map([['', [{ name: 'docs', path: 'docs', parent: '' }]], ['docs', [{ name: 'sub', path: 'docs/sub', parent: 'docs' }]]]), true);
+    assert.doesNotMatch(cardHtml, /data-action="/, 'Grid cards must rely on delegated contentArea listeners instead of per-card data-action');
+    assert.doesNotMatch(listHtml, /data-action="/, 'List rows must rely on delegated contentArea listeners instead of per-row data-action');
+    assert.doesNotMatch(treeHtml, /data-action="/, 'Tree nodes & chevrons must rely on delegated tree listeners instead of per-row data-action');
+
+    // 2. Incremental toggleTreeBranch patches only the clicked <li> without full sidebar rebuild
+    ctrl.treeCache = new Map([['local', [
+        { name: 'docs', path: 'docs', parent: '' },
+        { name: 'sub', path: 'docs/sub', parent: 'docs' },
+    ]]]);
+    let fullRenderCalls = 0;
+    ctrl.renderSidebarTree = () => { fullRenderCalls += 1; };
+    const insertedHtml = [];
+    const fakeLi = {
+        children: [],
+        insertAdjacentHTML: (_pos, html) => { insertedHtml.push(html); },
+    };
+    const fakeChevron = {
+        dataset: { folderPath: 'docs' },
+        attrs: {},
+        textContent: '▸',
+        setAttribute(k, v) { this.attrs[k] = v; },
+        closest(sel) { return sel === 'li' ? fakeLi : null; },
+    };
+    ctrl.toggleTreeBranch({ currentTarget: fakeChevron, stopPropagation() { } });
+    assert.equal(fullRenderCalls, 0, 'Incremental toggleTreeBranch must not rebuild full sidebar tree');
+    assert.equal(fakeChevron.attrs['aria-expanded'], 'true');
+    assert.equal(fakeChevron.textContent, '▾');
+    assert.equal(insertedHtml.length, 1);
+    assert.match(insertedHtml[0], /docs\/sub/);
+
+    // 3. DialogController reuses mounted innerBrowser shell in 0ms across different volume/path
+    const d = new DialogController();
+    d.hasDialogTarget = true;
+    d.hasBodyTarget = true;
+    d.dialogTarget = {
+        open: false,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+        setAttribute() { },
+        removeAttribute() { },
+        getAttribute() { return ''; },
+        focus() { },
+    };
+    const dispatched = [];
+    const mountedInner = {
+        dataset: { fmHydrated: '1' },
+        getAttribute() { return ''; },
+        dispatchEvent(evt) { dispatched.push(evt.detail); return true; },
+    };
+    d.bodyTarget = {
+        querySelector(sel) {
+            return sel.includes('liveux--file-manager-bundle--browser') ? mountedInner : null;
+        },
+        replaceChildren() { },
+    };
+    d.frameUrlValue = '/_liveux-file-manager/dialog';
+    d.profileValue = 'default';
+    d.loadedKey = 'default|volA|dir1|modal|0||||all';
+    d.loadedShellKey = 'default|||';
+    d.isDisconnected = false;
+    let dialogFetches = 0;
+    globalThis.fetch = async () => { dialogFetches += 1; throw new Error('Should not fetch when shell matches'); };
+    await d.handleGlobalOpen({ detail: { profile: 'default', volume: 'volB', path: 'dir2', multiple: true, mode: 'offcanvas', resolve: () => { } } });
+    assert.equal(dialogFetches, 0, 'Mounted shell with matching profile/iconSet/locale/theme must reuse in 0ms without HTTP fetch');
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].volume, 'volB');
+    assert.equal(dispatched[0].path, 'dir2');
+    assert.equal(dispatched[0].multiple, true);
+    assert.equal(dispatched[0].mode, 'offcanvas');
+
+    // 4. PickerController prefers /thumb WebP when thumbUrlValue is configured & reorders in-place
+    const p = new PickerController();
+    p.profileValue = 'default';
+    p.volumeValue = 'public';
+    p.previewUrlPrefixValue = '/uploads';
+    p.thumbUrlValue = '/_liveux-file-manager/thumb';
+    assert.match(p.previewSrc('/uploads/products/hero.jpg'), /^\/_liveux-file-manager\/thumb\?.*path=products%2Fhero\.jpg/);
+    assert.match(p.previewSrc('products/hero.jpg'), /^\/_liveux-file-manager\/thumb\?.*path=products%2Fhero\.jpg/);
+
+    p.multipleValue = true;
+    p.hasInputTarget = true;
+    p.inputTarget = createFakeElement('input');
+    p.inputTarget.value = JSON.stringify(['/uploads/a.jpg', '/uploads/b.jpg']);
+    p.hasGalleryGridTarget = true;
+    let insertBeforeCalls = 0;
+    let innerHtmlSyncCalls = 0;
+    const node0 = { dataset: { reorderIndex: '0' }, nextSibling: null, querySelectorAll: () => [] };
+    const node1 = { dataset: { reorderIndex: '1' }, nextSibling: null, querySelectorAll: () => [] };
+    node0.nextSibling = node1;
+    let orderedNodes = [node0, node1];
+    p.galleryGridTarget = {
+        dataset: {},
+        querySelectorAll: () => orderedNodes,
+        insertBefore(moved, ref) {
+            insertBeforeCalls += 1;
+            orderedNodes = ref === null ? [node1, node0] : [moved, ...orderedNodes.filter((n) => n !== moved)];
+        },
+        querySelector: () => orderedNodes[1],
+    };
+    p.syncView = () => { innerHtmlSyncCalls += 1; };
+    p.dispatchChanged = () => { };
+    await p.loadGalleryModule();
+    p.reorderGalleryItem(0, 1, false);
+    assert.equal(insertBeforeCalls, 1, 'In-place reorder must move existing DOM nodes via insertBefore');
+    assert.equal(innerHtmlSyncCalls, 0, 'In-place reorder must skip full innerHTML gallery rebuild');
+    assert.deepEqual(JSON.parse(p.inputTarget.value), ['/uploads/b.jpg', '/uploads/a.jpg']);
+
+    // 5. fetchRecursiveSearch uses compact=1 and caches repeat queries
+    const sc = new BrowserController();
+    sc.listUrlValue = '/api/list';
+    sc.profileValue = 'default';
+    sc.volumeValue = 'local';
+    sc.pathValue = '';
+    sc.typeFilterValue = 'all';
+    sc.localeValue = 'en';
+    sc.rawSearchQuery = 'hero';
+    sc.searchQuery = 'hero';
+    sc.recursiveSearch = true;
+    sc._recursiveSearchCache = new Map();
+    sc.setLoading = () => { };
+    sc.updatePerfBadge = () => { };
+    sc.applyClientView = () => { };
+    const searchUrls = [];
+    globalThis.fetch = async (url) => {
+        searchUrls.push(String(url));
+        return {
+            ok: true,
+            json: async () => ({
+                ok: true,
+                fromCache: false,
+                durationMs: 4,
+                urlBases: { download: '/fm/download', thumb: '/fm/thumb' },
+                items: [{ kind: 'file', name: 'hero.jpg', path: 'hero.jpg', size: 512, isImage: true, lastModified: 10 }],
+            }),
+        };
+    };
+    await sc.fetchRecursiveSearch();
+    await sc.fetchRecursiveSearch();
+    assert.equal(searchUrls.length, 1, 'Repeat recursive search query must be served from client LRU cache');
+    assert.match(searchUrls[0], /[?&]compact=1\b/, 'Recursive search must request compact=1 wire format');
+    assert.ok(sc.recursiveItems[0].thumbUrl.startsWith('/fm/thumb?'));
+
+    // 6. disconnect() executes registered cleanup callbacks (upload queue & inspector delegation)
+    let cleanedUp = 0;
+    ctrl._registerDisconnectCleanup('test-mod', () => { cleanedUp += 1; });
+    ctrl.element = createFakeElement('div');
+    ctrl.disconnect();
+    assert.equal(cleanedUp, 1, 'disconnect() must run all registered module cleanup hooks');
+});
+
+test('Paket D optimizations: shared security modules, lazy CRUD/About/Shortcuts/badges modules, and non-overlapping browser.css', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const urlGuardMod = await import(pathToFileURL(path.join(assetsDir, 'js/url_guard_module.js')).href);
+    const cssSanMod = await import(pathToFileURL(path.join(assetsDir, 'js/css_sanitizer_module.js')).href);
+    const badgesMod = await import(pathToFileURL(path.join(assetsDir, 'js/folder_badges_module.js')).href);
+
+    // 1. Shared URL & CSS sanitizer modules preserve fail-closed guarantees
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/photo.webp'), true);
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/../.env'), false);
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('javascript:alert(1)'), false);
+    assert.equal(cssSanMod.hasUnsafeCssValue('#2563eb'), false);
+    assert.equal(cssSanMod.hasUnsafeCssValue('url(https://evil.example/a.png)'), true);
+
+    // 2. Lazy CRUD/About/Shortcuts module renders About (with GitHub link) & Shortcuts without eager SSR <template>
+    const ctrl = new BrowserController();
+    ctrl.profileValue = 'default';
+    ctrl.localeValue = 'en';
+    ctrl.bundleVersionValue = '0.2.0';
+    ctrl.capabilitiesValue = { createFolder: true, upload: true, showSettingsButton: true, trashEnabled: true };
+    ctrl.i18nValue = {
+        'settings.about': 'About',
+        'shortcuts.title': 'Keyboard Shortcuts',
+        'shortcuts.group_files': 'Files',
+        'shortcuts.group_navigation': 'Navigation',
+        'shortcuts.group_selection': 'Selection',
+        'shortcuts.group_view': 'View',
+        'shortcuts.new_folder': 'New Folder',
+        'modals.about_tagline': 'Modern Symfony File Manager',
+        'modals.about_developer': 'Developer',
+        'modals.about_role': 'Creator',
+        'modals.about_license': 'MIT License',
+        'actions.ok': 'OK',
+    };
+    ctrl.hasShortcutsTemplateTarget = false;
+    ctrl.hasAboutTemplateTarget = false;
+    ctrl.hasModalBackdropTarget = true;
+    ctrl.modalBackdropTarget = createFakeElement('div');
+    ctrl.modalTitleTarget = createFakeElement('h6');
+    ctrl.modalBodyTarget = createFakeElement('div');
+    ctrl.closeSettingsPopover = () => { };
+    await ctrl.openAbout();
+    assert.match(ctrl.modalBodyTarget.innerHTML, /https:\/\/github\.com\/LiveUX\/file-manager-bundle/, 'Lazy About modal must preserve GitHub repository link');
+    assert.match(ctrl.modalBodyTarget.innerHTML, /v0\.2\.0/);
+    await ctrl.openShortcutsModal();
+    assert.match(ctrl.modalBodyTarget.innerHTML, /liveux-fm-shortcuts-grid/);
+
+    // 3. Lazy folder badges module renders all 14 built-in badges
+    assert.equal(Object.keys(badgesMod.BUILTIN_FOLDER_BADGE_PATHS).length, 14);
+    ctrl.registerFolderBadgeFallbacks(badgesMod.BUILTIN_FOLDER_BADGE_PATHS);
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    const badgedFolderHtml = ctrl.renderFolderSvg(24, '#2563eb', false, 'star');
+    assert.match(badgedFolderHtml, /liveux-fm-folder-badge/, 'Lazy-registered built-in folder badge must render even when SSR badges map is empty');
+
+    // 4. Shared assets i18n cache isolates capability-filtered profiles
+    globalThis.window = {};
+    ctrl.profileValue = 'readonly';
+    ctrl.localeValue = 'tr';
+    ctrl.iconSetNameValue = 'classic';
+    ctrl.i18nValue = { 'actions.open': 'Aç' };
+    ctrl.syncSharedAssetCache();
+    assert.ok(globalThis.window.__liveuxFmSharedAssets.i18n['readonly|tr'], 'Shared i18n cache must be scoped by profile|locale');
+
+    // 5. Non-overlapping dist/styles/browser.css excludes dialog-only and picker-only rules
+    const browserCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    assert.ok(browserCssDist.length > 10000, 'dist/styles/browser.css must be built');
+    assert.doesNotMatch(browserCssDist, /\.liveux-fm-picker-reorder-bar\b/, 'browser.css must exclude picker-only reorder styles');
+    assert.doesNotMatch(browserCssDist, /dialog\.liveux-fm-dialog::backdrop/, 'browser.css must exclude dialog-host styles');
+});
+
+test('Performance Round 2 (Paket 1-4): memoized JSON getters, compact dir/publicPrefix expansion, lazy dialog & shell containment', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const ctrl = new BrowserController();
+
+    // 1. Memoized JSON value getter parses raw DOM attribute only once until attribute changes
+    let rawCaps = JSON.stringify({ upload: true, showFolderItemCount: true });
+    ctrl.element = {
+        getAttribute: (name) => (name === 'data-liveux--file-manager-bundle--browser-capabilities-value' ? rawCaps : null),
+    };
+    const c1 = ctrl.getCapabilities();
+    const c2 = ctrl.getCapabilities();
+    assert.strictEqual(c1, c2, 'getCapabilities() must return memoized reference while raw attribute is unchanged');
+    assert.equal(c1.upload, true);
+    rawCaps = JSON.stringify({ upload: false, showFolderItemCount: false });
+    const c3 = ctrl.getCapabilities();
+    assert.notStrictEqual(c3, c1, 'getCapabilities() must invalidate automatically when DOM attribute changes');
+    assert.equal(c3.upload, false);
+
+    // 2. expandCompactItems reconstructs omitted path from urlBases.dir and public URL from urlBases.publicPrefix
+    ctrl.profileValue = 'default';
+    ctrl.volumeValue = 'public';
+    const expanded = ctrl.expandCompactItems(
+        [
+            { kind: 'folder', name: 'sub', lastModified: 10 },
+            { kind: 'file', name: 'hero photo.jpg', size: 1024, extension: 'jpg', category: 'image', lastModified: 42, isImage: true },
+        ],
+        { download: '/fm/download', thumb: '/fm/thumb', dir: '2026/summer', publicPrefix: '/uploads' },
+        'public',
+    );
+    assert.equal(expanded[0].path, '2026/summer/sub');
+    assert.equal(expanded[1].path, '2026/summer/hero photo.jpg');
+    assert.equal(expanded[1].url, '/uploads/2026/summer/hero%20photo.jpg');
+    assert.match(expanded[1].thumbUrl, /\/fm\/thumb\?.*hero%20photo\.jpg/);
+
+    // 3. dialog controller closes open <dialog> before clearing scroll-lock on disconnect()
+    const dlg = new DialogController();
+    let closedCalled = false;
+    dlg.hasDialogTarget = true;
+    dlg.dialogTarget = { open: true, close: () => { closedCalled = true; dlg.dialogTarget.open = false; } };
+    dlg.element = { removeEventListener: () => { } };
+    dlg.syncScrollLock = () => {
+        assert.equal(closedCalled, true, 'dialogTarget.close() must run before syncScrollLock(false)');
+    };
+    globalThis.window = { removeEventListener: () => { } };
+    dlg.disconnect();
+    assert.equal(closedCalled, true);
+
+    // 4. package.json sets dialog fetch=lazy and core.css omits contain: layout style on .liveux-fm-shell
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(assetsDir, 'package.json'), 'utf8'));
+    assert.equal(pkgJson.symfony.controllers.dialog.fetch, 'lazy', 'dialog controller must be lazy to avoid site-wide render-blocking CSS');
+    const coreCss = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
+    const shellBlock = coreCss.match(/\.liveux-fm-shell\s*\{[^}]*\}/)?.[0] || '';
+    assert.doesNotMatch(shellBlock, /contain\s*:/, '.liveux-fm-shell must not apply contain: layout style (traps position: fixed overlays)');
+    const treeRowBlock = coreCss.match(/\.liveux-fm-tree-row\s*\{[^}]*\}/)?.[0] || '';
+    assert.match(treeRowBlock, /contain:\s*layout style;/, '.liveux-fm-tree-row must use contain: layout style (not content-visibility: auto which clips horizontal scroll)');
+    assert.match(coreCss, /:where\(\.liveux-fm-root,\s*\.liveux-fm-picker,\s*dialog\.liveux-fm-dialog\)\s*\[hidden\]\s*\{[^}]*display:\s*none\s*!important/, 'core.css must enforce display:none !important on [hidden]');
+});
+
+test('Performance Round 3 (Paket 1-4): caps.trashEnabled, picker.css pruning, dialog-ready wait & saveFileMetadata item.meta patch', async () => {
+    const browserTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/components/Browser.html.twig'), 'utf8');
+    assert.match(browserTwig, /caps\.trashEnabled/, 'Browser.html.twig must gate trash-url-value on caps.trashEnabled');
+    assert.doesNotMatch(browserTwig, /caps\.trash\|/, 'Browser.html.twig must never reference typo caps.trash');
+
+    const unstyledCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/themes/unstyled.css'), 'utf8');
+    assert.match(unstyledCssDist, /\[data-liveux-theme=unstyled\]\s*\.liveux-fm-sidebar/, 'themes/unstyled.css must retain mobile unstyled sidebar background');
+
+    const pickerCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.doesNotMatch(pickerCssDist, /\.liveux-fm-root\b/, 'dist/styles/picker.css must strip browser-only .liveux-fm-root rules');
+
+    // file_manager_api.js waits for lazy liveux:file-manager:dialog-ready when DialogHost element exists
+    const apiMod = await import(pathToFileURL(path.join(assetsDir, 'js/file_manager_api.js')).href);
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    try {
+        const winListeners = new Map();
+        globalThis.document = {
+            querySelector: (sel) => (sel.includes('liveux--file-manager-bundle--dialog') ? {} : null),
+        };
+        globalThis.window = {
+            addEventListener: (type, fn) => {
+                if (!winListeners.has(type)) { winListeners.set(type, []); }
+                winListeners.get(type).push(fn);
+            },
+            removeEventListener: (type, fn) => {
+                const list = winListeners.get(type);
+                if (list) { winListeners.set(type, list.filter((f) => f !== fn)); }
+            },
+            dispatchEvent: (ev) => {
+                const list = winListeners.get(ev.type) || [];
+                list.slice().forEach((fn) => fn(ev));
+                return !ev.defaultPrevented;
+            },
+        };
+        const pendingOpen = apiMod.openFileManager({ profile: 'default' });
+        let receivedOpen = false;
+        globalThis.window.addEventListener('liveux:file-manager:open', (ev) => {
+            ev.preventDefault();
+            receivedOpen = true;
+            ev.detail.resolve([{ path: 'lazy.jpg' }]);
+        });
+        globalThis.window.dispatchEvent(new CustomEvent('liveux:file-manager:dialog-ready'));
+        const picked = await pendingOpen;
+        assert.equal(receivedOpen, true, 'openFileManager must retry dispatch once lazy DialogController fires dialog-ready');
+        assert.equal(picked[0]?.path, 'lazy.jpg');
+    } finally {
+        globalThis.window = prevWin;
+        globalThis.document = prevDoc;
+    }
+
+    // saveFileMetadata patches item.meta (not top-level item.alt) and clears _itemSearchCache
+    const secMod = await import(pathToFileURL(path.join(assetsDir, 'js/secondary_modals_module.js')).href);
+    const fakeItem = { path: 'photos/hero.jpg', name: 'hero.jpg', meta: { alt: 'Old Alt' } };
+    let submitCb = null;
+    const modalBody = {
+        querySelector: (sel) => {
+            if (sel === '[data-fm-file-meta-form]') {
+                return { addEventListener: (ev, fn) => { if (ev === 'submit') { submitCb = fn; } } };
+            }
+            return null;
+        },
+        querySelectorAll: () => [],
+    };
+    const searchCache = new WeakMap();
+    searchCache.set(fakeItem, 'old alt');
+    let savedActionPayload = null;
+    const fakeCtrl = {
+        volumeValue: 'local',
+        modalBodyTarget: modalBody,
+        _itemSearchCache: searchCache,
+        t: (k) => k,
+        escapeHtml: (s) => String(s ?? ''),
+        escapeAttr: (s) => String(s ?? ''),
+        getCapabilities: () => ({ aiEnrich: false }),
+        resolveInlineImageUrl: () => '',
+        openModal: () => { },
+        closeModal: () => { },
+        callAction: async (_a, payload) => { savedActionPayload = payload; return true; },
+        invalidateScope: () => { },
+        applyClientView: () => { },
+    };
+    const prevFormData = globalThis.FormData;
+    try {
+        globalThis.FormData = class {
+            get(k) {
+                return { alt: 'New Alt', title: 'New Title', caption: '', tags: 'tag1, tag2' }[k] ?? '';
+            }
+        };
+        secMod.openFileMetadataModal(fakeCtrl, fakeItem);
+        assert.equal(typeof submitCb, 'function');
+        await submitCb({ preventDefault() { } });
+        assert.equal(savedActionPayload?.alt, 'New Alt');
+        assert.equal(fakeItem.meta?.alt, 'New Alt', 'saveFileMetadata must patch item.meta.alt');
+        assert.deepEqual(fakeItem.meta?.tags, ['tag1', 'tag2'], 'saveFileMetadata must patch item.meta.tags');
+        assert.equal(fakeItem.alt, undefined, 'saveFileMetadata must not write stale top-level item.alt');
+        assert.equal(searchCache.has(fakeItem), false, 'saveFileMetadata must invalidate _itemSearchCache entry');
+    } finally {
+        globalThis.FormData = prevFormData;
+    }
+});
+
+test('Performance Round 4 (Paket 1-4): CSS comment-safe pruning, CSS sentinel skip, passive DialogHost promotion, LCP thumb count & compact hydration', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+
+    // 1. Built dist CSS splits preserve picker framework-armor/BiDi/reduced-motion/SVG & prune cross-entry dead rules
+    const coreCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/core.css'), 'utf8');
+    const browserCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const dialogCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/dialog.css'), 'utf8');
+    const pickerCssDist = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+
+    assert.match(coreCssDist, /--liveux-fm-browser-css:\s*1/, 'core.css must declare --liveux-fm-browser-css sentinel');
+    assert.match(browserCssDist, /--liveux-fm-browser-css:\s*1/, 'browser.css must declare --liveux-fm-browser-css sentinel');
+    assert.doesNotMatch(dialogCssDist, /--liveux-fm-browser-css/, 'dialog.css must not declare browser CSS sentinel');
+    assert.doesNotMatch(pickerCssDist, /--liveux-fm-browser-css/, 'picker.css must not declare browser CSS sentinel');
+
+    assert.match(pickerCssDist, /input\.liveux-fm-input/, 'picker.css must retain Tailwind/Bootstrap framework-armor input rules');
+    assert.match(pickerCssDist, /\.liveux-fm-picker\s+svg/, 'picker.css must retain .liveux-fm-picker svg sizing');
+    assert.match(pickerCssDist, /unicode-bidi:\s*isolate/, 'picker.css must retain BiDi isolate rule');
+    assert.match(pickerCssDist, /prefers-reduced-motion/, 'picker.css must retain prefers-reduced-motion rule');
+    assert.match(pickerCssDist, /:where\(\.liveux-fm-picker\)/, 'picker.css must retain zero-specificity :where(.liveux-fm-picker)');
+    assert.match(pickerCssDist, /\.liveux-fm-badge/, 'picker.css must retain .liveux-fm-badge used by picker_controller.js');
+    assert.doesNotMatch(pickerCssDist, /\.liveux-fm-modal-backdrop/, 'picker.css must omit browser-only modal rules');
+    assert.doesNotMatch(browserCssDist, /\.liveux-fm-picker-/, 'browser.css must omit picker-only rules');
+    assert.doesNotMatch(dialogCssDist, /\.liveux-fm-sidebar\b/, 'dialog.css must omit browser-only sidebar/chrome rules');
+
+    // 2. DialogController detects --liveux-fm-browser-css sentinel and skips redundant browser.css prewarm
+    const dlg = new DialogController();
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    try {
+        globalThis.document = {
+            documentElement: {},
+            querySelector: () => null,
+            querySelectorAll: () => [],
+        };
+        globalThis.window = {
+            getComputedStyle: () => ({
+                getPropertyValue: (prop) => (prop === '--liveux-fm-browser-css' ? '1' : ''),
+            }),
+        };
+        assert.equal(dlg.isBrowserCssLoaded(), true, 'DialogController must detect --liveux-fm-browser-css sentinel');
+    } finally {
+        globalThis.window = prevWin;
+        globalThis.document = prevDoc;
+    }
+
+    // 3. file_manager_api.js promotes passive [data-liveux-fm-dialog-host] on openFileManager() & supersedes prior waiter
+    const apiMod = await import(pathToFileURL(path.join(assetsDir, 'js/file_manager_api.js')).href);
+    try {
+        const winListeners = new Map();
+        const passiveHost = {
+            attrs: { 'data-liveux-fm-dialog-host': '1' },
+            getAttribute(k) { return this.attrs[k] ?? null; },
+            setAttribute(k, v) { this.attrs[k] = String(v); },
+        };
+        globalThis.document = {
+            querySelector: (sel) => {
+                if (sel.includes('data-liveux-fm-dialog-host')) {
+                    return passiveHost;
+                }
+                if (sel.includes('liveux--file-manager-bundle--dialog')) {
+                    return passiveHost.attrs['data-controller']?.includes('liveux--file-manager-bundle--dialog') ? passiveHost : null;
+                }
+                return null;
+            },
+        };
+        globalThis.window = {
+            addEventListener: (type, fn) => {
+                if (!winListeners.has(type)) { winListeners.set(type, []); }
+                winListeners.get(type).push(fn);
+            },
+            removeEventListener: (type, fn) => {
+                const list = winListeners.get(type);
+                if (list) { winListeners.set(type, list.filter((f) => f !== fn)); }
+            },
+            dispatchEvent: (ev) => {
+                const list = winListeners.get(ev.type) || [];
+                list.slice().forEach((fn) => fn(ev));
+                return !ev.defaultPrevented;
+            },
+        };
+
+        const p1 = apiMod.openFileManager({ profile: 'default' });
+        assert.match(passiveHost.attrs['data-controller'] || '', /liveux--file-manager-bundle--dialog/, 'Passive DialogHost must be promoted on first open');
+        const p2 = apiMod.openFileManager({ profile: 'default' });
+        const r1 = await p1;
+        assert.deepEqual(r1, [], 'Superseded concurrent openFileManager waiter must resolve empty selection');
+
+        globalThis.window.addEventListener('liveux:file-manager:open', (ev) => {
+            ev.preventDefault();
+            ev.detail.resolve([{ path: 'promoted.png' }]);
+        });
+        globalThis.window.dispatchEvent(new CustomEvent('liveux:file-manager:dialog-ready'));
+        const r2 = await p2;
+        assert.equal(r2?.[0]?.path, 'promoted.png');
+    } finally {
+        globalThis.window = prevWin;
+        globalThis.document = prevDoc;
+    }
+
+    // 4. Compact item hydration derives omitted extension/isImage + prototype sizeFormatted updates on locale change + tree reconstructs omitted name/parent
+    const ctrl = new BrowserController();
+    ctrl.localeValue = 'en';
+    ctrl.i18nValue = { 'units.kb': 'KB' };
+    const expanded = ctrl.expandCompactItems(
+        [{ kind: 'file', name: 'banner.webp', size: 2048, category: 'image', lastModified: 100 }],
+        { download: '/dl', thumb: '/th', dir: 'hero', publicPrefix: '/uploads' },
+        'public',
+    );
+    assert.equal(expanded[0].extension, 'webp', 'expandCompactItems must derive omitted extension from name');
+    assert.equal(expanded[0].isImage, true, 'expandCompactItems must derive omitted isImage from category');
+    const enSize = expanded[0].sizeFormatted;
+    assert.match(enSize, /KB/);
+    ctrl.localeValue = 'tr';
+    ctrl.i18nValue = { 'units.kb': 'KB' };
+    ctrl._formatBytesCache = new Map();
+    const trSize = expanded[0].sizeFormatted;
+    assert.match(trSize, /KB/);
+
+    const normTree = ctrl.normalizeTreeFolders([{ path: 'docs/2026/invoices', color: '#2563eb' }]);
+    assert.equal(normTree[0].name, 'invoices', 'normalizeTreeFolders must derive omitted name from path');
+    assert.equal(normTree[0].parent, 'docs/2026', 'normalizeTreeFolders must derive omitted parent from path');
+
+    // 5. LCP thumbnail priority counts actual <img> elements (not preceding folders)
+    ctrl.thumbnailsEnabledValue = true;
+    ctrl.lazyLoadValue = true;
+    ctrl.thumbFitValue = 'cover';
+    ctrl.volumeValue = 'public';
+    ctrl.capabilitiesValue = {};
+    ctrl.selectedMap = new Map();
+    ctrl._renderCtx = {
+        allowDrag: false,
+        allowCtx: false,
+        moreBtn: '',
+        moreRowBtn: '',
+        safeVol: 'public',
+        folderLabelHtml: 'Folder',
+        fileFallbackLabel: 'FILE',
+        safeThumbFit: 'cover',
+        thumbRenderCount: 0,
+    };
+    const imgHtml = ctrl.renderGridItem(
+        { kind: 'file', path: 'p1.jpg', name: 'p1.jpg', extension: 'jpg', isImage: true, thumbUrl: '/th?p=p1.jpg', url: '/u/p1.jpg', size: 100 },
+        false,
+        15,
+    );
+    assert.match(imgHtml, /loading="eager"\s+fetchpriority="high"/, 'First rendered <img> thumbnail must stay eager/high even when preceded by >= 8 folders');
+    assert.equal(ctrl._renderCtx.thumbRenderCount, 1);
+
+    // 6. onKeydown does not preventDefault Escape when no inner overlay/selection is active (native <dialog> cancel preserved)
+    ctrl.keyboardShortcutsValue = true;
+    ctrl.isFileManagerActive = () => true;
+    ctrl.hasContextMenuTarget = false;
+    ctrl.hasLightboxTarget = false;
+    ctrl.hasModalBackdropTarget = false;
+    ctrl.hasSettingsPopoverTarget = false;
+    ctrl.hasSidebarTarget = false;
+    ctrl.selectedMap = new Map();
+    let escDefaultPrevented = false;
+    ctrl.loadKeyboardModule = async () => { throw new Error('Should not load keyboard_module for passive Escape'); };
+    await ctrl.onKeydown({ key: 'Escape', preventDefault: () => { escDefaultPrevented = true; } });
+    assert.equal(escDefaultPrevented, false, 'Escape with no inner overlay/selection must bubble to native <dialog>');
+});
+
+test('Performance Round 5 (Paket 1-4): context menu icons, includeTree cache preservation, sorted lazy tree toggle, Trash pager reset, RFC 3986 compact URLs, URL guard ASCII fast-path & clean CSS slices', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const ctxMod = await import(pathToFileURL(path.join(assetsDir, 'js/context_menu_module.js')).href);
+    const urlGuardMod = await import(pathToFileURL(path.join(assetsDir, 'js/url_guard_module.js')).href);
+
+    // 1. First file right-click via showContextMenuForElement registers fallback icons (no blank <svg></svg>)
+    const ctrl = new BrowserController();
+    ctrl.profileValue = 'default';
+    ctrl.volumeValue = 'public';
+    ctrl.pathValue = '';
+    ctrl.localeValue = 'en';
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    ctrl.capabilitiesValue = {
+        allowContextMenu: true,
+        rename: true,
+        move: true,
+        copy: true,
+        delete: true,
+        download: true,
+    };
+    ctrl.i18nValue = {
+        'actions.preview': 'Preview',
+        'actions.download': 'Download',
+        'actions.rename': 'Rename',
+        'actions.move': 'Move',
+        'actions.copy': 'Copy',
+        'actions.cut': 'Cut',
+        'actions.delete': 'Delete',
+        'actions.back': 'Back',
+        'actions.forward': 'Forward',
+        'actions.up': 'Up',
+        'actions.refresh': 'Refresh',
+    };
+    const fileItem = { kind: 'file', name: 'hero.png', path: 'hero.png', extension: 'png', isImage: true, url: '/uploads/hero.png', downloadUrl: '/dl/hero.png', size: 123 };
+    ctrl.dirCache = new Map([[ctrl.cacheKey('public', ''), [fileItem]]]);
+    ctrl.selectedMap = new Map();
+    ctrl.hasContextMenuTarget = true;
+    ctrl.contextMenuTarget = createFakeElement('div');
+    ctrl.contextMenuTarget.getBoundingClientRect = () => ({ width: 200, height: 220 });
+    ctrl.contextMenuTarget.focus = () => { };
+    ctrl.history = [{ volume: 'public', path: '' }];
+    ctrl.historyIndex = 0;
+    const prevWin = globalThis.window;
+    globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+    try {
+        ctxMod.showContextMenuForElement(ctrl, { dataset: { path: 'hero.png', kind: 'file' } }, 100, 100);
+        const menuHtml = ctrl.contextMenuTarget.innerHTML;
+        assert.match(menuHtml, /<svg\b[^>]*><(?:path|rect|circle|line|polygon|polyline)\b/, 'First file right-click must render non-empty fallback SVG paths');
+        assert.doesNotMatch(menuHtml, /<svg\b[^>]*><\/svg>/, 'Context menu must never emit blank empty <svg></svg>');
+    } finally {
+        globalThis.window = prevWin;
+    }
+
+    // 2. refreshDirectoryAndTree({ includeTree: false }) preserves existing treeCache entry
+    ctrl.treeCache = new Map([['public', [{ name: 'docs', path: 'docs', parent: '' }]]]);
+    ctrl.fetchDirectory = async () => true;
+    ctrl.refreshFullTree = async () => { };
+    await ctrl.refreshDirectoryAndTree({ includeTree: false });
+    assert.equal(ctrl.treeCache.has('public'), true, 'refreshDirectoryAndTree({ includeTree: false }) must preserve treeCache');
+
+    // 3. toggleTreeBranch sorts lazily expanded children naturally (item2 before item10)
+    ctrl.expandedFolders = new Set();
+    ctrl.treeCache = new Map([['public', [
+        { name: 'docs', path: 'docs', parent: '' },
+        { name: 'item10', path: 'docs/item10', parent: 'docs' },
+        { name: 'item2', path: 'docs/item2', parent: 'docs' },
+    ]]]);
+    ctrl.treeByParentCache = new Map();
+    const lazyBranches = [];
+    const fakeLi = { children: [], insertAdjacentHTML: (_pos, html) => { lazyBranches.push(html); } };
+    const fakeBtn = {
+        dataset: { folderPath: 'docs' },
+        attrs: {},
+        textContent: '▸',
+        setAttribute(k, v) { this.attrs[k] = v; },
+        closest(sel) { return sel === 'li' ? fakeLi : null; },
+    };
+    ctrl.toggleTreeBranch({ currentTarget: fakeBtn, stopPropagation() { } });
+    assert.equal(lazyBranches.length, 1);
+    assert.ok(lazyBranches[0].indexOf('docs/item2') < lazyBranches[0].indexOf('docs/item10'), 'Lazily expanded branch must sort item2 before item10');
+
+    // 4. Exiting Trash clears _lastPagerSig so paginationBarTarget visibility is restored
+    // (Round 14: exitTrashAndRestoreView lives in trash_module.js, which is always loaded while trashMode is on)
+    await ctrl.loadTrashModule();
+    ctrl.trashMode = true;
+    ctrl._lastPagerSig = '1|1|1|24|en|0';
+    ctrl.hasPaginationBarTarget = true;
+    ctrl.paginationBarTarget = createFakeElement('div');
+    ctrl.paginationBarTarget.classList.add('liveux-fm-hidden');
+    ctrl.hasTotalCountTarget = true;
+    ctrl.totalCountTarget = createFakeElement('span');
+    ctrl.hasPagerGroupTarget = false;
+    ctrl.hasPerPageSelectTarget = false;
+    ctrl.syncTrashUi = () => { };
+    ctrl.applyClientView = () => {
+        ctrl.updatePagination(1, 1, 1);
+    };
+    ctrl.exitTrashAndRestoreView();
+    assert.equal(ctrl.trashMode, false);
+    assert.equal(ctrl.paginationBarTarget.classList.contains('liveux-fm-hidden'), false, 'Exiting Trash must clear _lastPagerSig and unhide paginationBarTarget');
+
+    // 5. Dynamic explicitLocale / explicitIconSet override does NOT pollute shared profileDefaults
+    const dynCtrl = new BrowserController();
+    dynCtrl.profileValue = 'r5_iso_prof';
+    dynCtrl.localeValue = 'de';
+    dynCtrl.iconSetNameValue = 'lucide';
+    dynCtrl.i18nValue = { 'actions.ok': 'OK-DE' };
+    dynCtrl.iconSetValue = { defaultFolderColor: '#123456', icons: {}, ui: {}, badges: {} };
+    dynCtrl.element = { dataset: { explicitLocale: '1', explicitIconSet: '1' } };
+    dynCtrl.syncSharedAssetCache();
+    const defaultCtrl = new BrowserController();
+    defaultCtrl.profileValue = 'r5_iso_prof';
+    defaultCtrl.localeValue = 'en';
+    defaultCtrl.iconSetNameValue = 'classic';
+    defaultCtrl.i18nValue = {};
+    defaultCtrl.iconSetValue = {};
+    defaultCtrl.element = { dataset: {} };
+    defaultCtrl.syncSharedAssetCache();
+    assert.notEqual(defaultCtrl.i18nValue?.['actions.ok'], 'OK-DE', 'Explicit dynamic locale override must not leak into shared profileDefaults');
+
+    // 6. expandCompactItems RFC 3986 encodes ! ' ( ) * matching PHP rawurlencode()
+    const specialExpanded = ctrl.expandCompactItems(
+        [{ kind: 'file', name: "a!b'c(d)e*f.png", size: 64, category: 'image', lastModified: 10 }],
+        { download: '/dl', thumb: '/th', dir: '', publicPrefix: '/uploads' },
+        'public',
+    );
+    assert.equal(specialExpanded[0].url, '/uploads/a%21b%27c%28d%29e%2Af.png');
+    assert.match(specialExpanded[0].thumbUrl, /path=a%21b%27c%28d%29e%2Af\.png/);
+
+    // 7. url_guard_module ASCII fast-path still blocks traversal, dotfiles, percent-encoded dots & fullwidth dots
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/2026/hero-image_01.webp'), true);
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/../secret.txt'), false);
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/.trash/a.png'), false);
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/%2e%2e/secret.txt'), false);
+    assert.equal(urlGuardMod.isSafeHttpOrPathUrl('/uploads/\uFF0E\uFF0E/secret.txt'), false);
+
+    // 8. Built CSS bundles have zero cross-component leaks and prune unused CSS custom properties
+    const distBrowserCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const distDialogCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/dialog.css'), 'utf8');
+    const distPickerCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.doesNotMatch(distBrowserCss, /\.liveux-fm-picker\b/, 'dist/styles/browser.css must not leak .liveux-fm-picker selectors');
+    assert.doesNotMatch(distDialogCss, /\.liveux-fm-(?:root|picker)\b/, 'dist/styles/dialog.css must not leak .liveux-fm-root or .liveux-fm-picker selectors');
+    assert.doesNotMatch(distDialogCss, /--liveux-fm-chevron-svg/, 'dist/styles/dialog.css must prune unused custom properties');
+    assert.doesNotMatch(distPickerCss, /\.liveux-fm-(?:card-more|textarea)\b/, 'dist/styles/picker.css must not leak browser-only card-more or textarea selectors');
+    assert.doesNotMatch(distPickerCss, /--liveux-fm-chevron-svg/, 'dist/styles/picker.css must prune unused custom properties');
+    assert.match(distBrowserCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'CSS scanner must preserve @media blocks after dropped selectors');
+    assert.match(distPickerCss, /\.liveux-fm-picker-dropzone-preview:has\(img\)/, 'Dropzone preview min-height must only apply when :has(img)');
+});
+
+test('Performance Round 6 (Paket 1-4): scoped CSS, built-in SVG synthesis, lazy settings, Trash/Page2/Tab/Space/dialog/cache fixes', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const navAsyncMod = await import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href);
+    const crudMod = await import(pathToFileURL(path.join(assetsDir, 'js/crud_modals_module.js')).href);
+
+    // 1. Scoped CSS isolation & specificity in built dist CSS bundles
+    const distBrowserCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const distDialogCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/dialog.css'), 'utf8');
+    const distPickerCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.doesNotMatch(distPickerCss, /(?:^|[},])\.liveux-fm-btn\s*\{/, 'dist/styles/picker.css must scope .liveux-fm-btn under .liveux-fm-picker');
+    assert.doesNotMatch(distPickerCss, /(?:^|[},])\.liveux-fm-stage\s*\{/, 'dist/styles/picker.css must scope .liveux-fm-stage under .liveux-fm-picker');
+    assert.match(distPickerCss, /\.liveux-fm-stage\.liveux-fm-picker-thumb/, 'Picker thumb must raise specificity above scoped .liveux-fm-picker .liveux-fm-stage');
+    assert.match(distPickerCss, /--liveux-fm-accent:/, 'dist/styles/picker.css must preserve --liveux-fm-accent for inline dropzone SVG');
+    assert.doesNotMatch(distPickerCss, /\.liveux-fm-stage\[data-fit=/, 'dist/styles/picker.css must exclude browser-only data-fit rules');
+    assert.doesNotMatch(distPickerCss, /\.liveux-fm-badge\.is-success/, 'dist/styles/picker.css must exclude browser-only .is-success badge');
+    assert.match(distDialogCss, /:where\(dialog\.liveux-fm-dialog\)\s+\.liveux-fm-spinner/, 'dist/styles/dialog.css must scope .liveux-fm-spinner under :where(dialog.liveux-fm-dialog)');
+    assert.doesNotMatch(distBrowserCss, /dialog\.liveux-fm-dialog\s*\*/, 'dist/styles/browser.css must exclude dialog.liveux-fm-dialog * box-sizing');
+
+    // 2. Built-in SVG synthesis renders exact icons without DOMParser; fallback uses fill="currentColor"
+    const ctrl = new BrowserController();
+    ctrl.iconSetNameValue = 'windows11';
+    ctrl.iconSetValue = { name: 'windows11', builtin: 'windows11', defaultFolderColor: '#eab308', icons: {}, ui: {}, badges: {} };
+    const winFolder = ctrl.renderFolderSvg(24, null, false, null);
+    assert.match(winFolder, /viewBox="0 0 48 48"/, 'Built-in windows11 folder must synthesize directly in JS');
+    assert.match(winFolder, /color:#eab308/, 'Folder wrapper must apply defaultFolderColor');
+    const winPdf = ctrl.renderFileTypeSvg('pdf', 46);
+    assert.match(winPdf, />PDF<\/text>/, 'Built-in windows11 pdf file icon must synthesize directly in JS');
+    assert.match(winPdf, /#dc2626/, 'Built-in pdf file icon must use red badge fill');
+    ctrl.iconSetNameValue = 'custom_empty';
+    ctrl.iconSetValue = { defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    assert.match(ctrl.renderFolderSvg(20, '#123456', false, null), /fill="currentColor"/, 'Fallback folder SVG must use fill="currentColor"');
+
+    // 3. exitTrashAndRestoreView() with dirCache hit + treeCache miss still calls applyClientView()
+    ctrl.trashMode = true;
+    ctrl.volumeValue = 'local';
+    ctrl.pathValue = 'docs';
+    ctrl.dirCache = new Map([['local::docs', [{ kind: 'file', name: 'a.txt', path: 'docs/a.txt' }]]]);
+    ctrl.treeCache = new Map();
+    ctrl.treeUrlValue = '/fm/tree';
+    ctrl.listUrlValue = '/fm/list';
+    ctrl.syncTrashUi = () => { };
+    let treeRefreshed = 0;
+    let viewApplied = 0;
+    ctrl.refreshFullTree = async () => { treeRefreshed += 1; };
+    ctrl.applyClientView = () => { viewApplied += 1; };
+    await ctrl.exitTrashAndRestoreView();
+    assert.equal(treeRefreshed, 1);
+    assert.equal(viewApplied, 1, 'exitTrashAndRestoreView must call applyClientView() when only treeCache missed');
+
+    // 4. onKeydown: Space on interactive button is never prevented; Root Backspace is not prevented; first Tab traps focus in open modal
+    const kbCtrl = new BrowserController();
+    kbCtrl.isFileManagerActive = () => true;
+    kbCtrl.keyboardShortcutsValue = true;
+    kbCtrl.trashMode = false;
+    kbCtrl.pathValue = '';
+    kbCtrl.capabilitiesValue = { showSearch: true };
+    kbCtrl.selectedMap = new Map([['a.png', { kind: 'file', path: 'a.png', name: 'a.png' }]]);
+    kbCtrl.hasModalBackdropTarget = false;
+    kbCtrl.hasLightboxTarget = false;
+    kbCtrl.hasContextMenuTarget = false;
+    kbCtrl.hasSettingsPopoverTarget = false;
+    kbCtrl.loadKeyboardModule = () => Promise.resolve({ handleKeydown: () => { } });
+    const prevDoc = globalThis.document;
+    try {
+        const fakeBtn = createFakeElement('button');
+        fakeBtn.closest = (sel) => (sel.includes('button') ? fakeBtn : null);
+        globalThis.document = { activeElement: fakeBtn };
+        let spacePrevented = false;
+        kbCtrl.onKeydown({ key: ' ', target: fakeBtn, preventDefault: () => { spacePrevented = true; } });
+        assert.equal(spacePrevented, false, 'Space on interactive button must not call preventDefault');
+
+        globalThis.document = { activeElement: createFakeElement('div') };
+        let bsPrevented = false;
+        kbCtrl.onKeydown({ key: 'Backspace', target: createFakeElement('div'), preventDefault: () => { bsPrevented = true; } });
+        assert.equal(bsPrevented, false, 'Backspace at root (!canGoUp) must not call preventDefault');
+
+        // First Tab inside open modal wraps focus synchronously before keyboard_module loads
+        const firstFocus = createFakeElement('button');
+        const lastFocus = createFakeElement('button');
+        let firstFocused = false;
+        firstFocus.focus = () => { firstFocused = true; };
+        const modalCard = createFakeElement('div');
+        modalCard.querySelectorAll = () => [firstFocus, lastFocus];
+        modalCard.contains = (el) => el === firstFocus || el === lastFocus;
+        const backdrop = createFakeElement('div');
+        backdrop.classList.add('is-open');
+        backdrop.querySelector = () => modalCard;
+        kbCtrl.hasModalBackdropTarget = true;
+        kbCtrl.modalBackdropTarget = backdrop;
+        globalThis.document = { activeElement: lastFocus };
+        let tabPrevented = false;
+        kbCtrl.onKeydown({ key: 'Tab', shiftKey: false, target: lastFocus, preventDefault: () => { tabPrevented = true; } });
+        assert.equal(tabPrevented, true, 'First Tab at last modal focusable must preventDefault synchronously');
+        assert.equal(firstFocused, true, 'First Tab at last modal focusable must wrap focus to first focusable');
+    } finally {
+        globalThis.document = prevDoc;
+    }
+
+    // 5. fetchServerPage clears dirEtags so navigating back to Page 1 never gets a poisoned 304
+    const spCtrl = new BrowserController();
+    spCtrl.volumeValue = 'local';
+    spCtrl.pathValue = 'big';
+    spCtrl.profileValue = 'default';
+    spCtrl.listUrlValue = '/fm/list';
+    spCtrl.perPageValue = 24;
+    spCtrl.dirCache = new Map();
+    spCtrl.dirMeta = new Map();
+    spCtrl.dirEtags = new Map([['local::big', 'W/"page1-etag"']]);
+    spCtrl._serverPageCache = new Map([[
+        'profile=default&volume=local&path=big&locale=&page=2&perPage=24&sortBy=name&sortDir=asc&type=all&search=&compact=1',
+        { activeKey: 'local::big', items: [{ kind: 'file', name: 'p2.txt', path: 'big/p2.txt' }], meta: { serverPaginated: true, page: 2, perPage: 24, total: 600, totalPages: 25 } },
+    ]]);
+    spCtrl.updatePerfBadge = () => { };
+    spCtrl.applyClientView = () => { };
+    await navAsyncMod.fetchServerPage(spCtrl, 2, false, null);
+    assert.equal(spCtrl.dirEtags.has('local::big'), false, 'fetchServerPage must clear dirEtags on activeKey to prevent 304 Page-2 poisoning');
+
+    // 6. PickerController: clears SSR dropzone minHeight & defers drag listeners for 1-item galleries
+    const picker = new PickerController();
+    picker.multipleValue = false;
+    picker.variantValue = 'dropzone';
+    picker.previewValue = true;
+    picker.returnTypeValue = 'url';
+    picker.placeholderValue = 'None';
+    picker.fileLabelValue = 'FILE';
+    picker.hasInputTarget = true;
+    picker.inputTarget = { value: '', disabled: false, type: 'hidden' };
+    picker.hasSinglePreviewTarget = true;
+    picker.singlePreviewTarget = createFakeElement('div');
+    picker.singlePreviewTarget.style.minHeight = '132px';
+    picker.hasClearBtnTarget = false;
+    picker.hasFileLabelTarget = false;
+    picker.hasDropzoneTarget = false;
+    picker.renderSinglePreview();
+    assert.equal(picker.singlePreviewTarget.style.minHeight, '', 'renderSinglePreview must clear inline SSR dropzone minHeight');
+
+    assert.equal(picker.isSafeRelativePath('photos/hero_01.webp'), true);
+    assert.equal(picker.isSafeRelativePath('photos/con.png'), false);
+    assert.equal(picker.isSafeRelativePath('photos/trailing.'), false);
+    assert.equal(picker.isSafeRelativePath('photos/.hidden'), false);
+
+    const galPicker = new PickerController();
+    galPicker.multipleValue = true;
+    galPicker.variantValue = 'card';
+    galPicker.previewValue = false;
+    galPicker.maxFilesValue = 0;
+    galPicker.localeValue = 'en';
+    galPicker.fileLabelValue = 'FILE';
+    galPicker.buttonLabelValue = 'Add';
+    galPicker.removeLabelValue = 'Remove';
+    galPicker.movePrevLabelValue = 'Prev';
+    galPicker.moveNextLabelValue = 'Next';
+    galPicker.hasInputTarget = true;
+    galPicker.inputTarget = { value: JSON.stringify(['/uploads/only-one.png']), disabled: false };
+    galPicker.hasGalleryGridTarget = true;
+    let oneItemAdds = 0;
+    const galGrid = createFakeElement('div');
+    galGrid.addEventListener = () => { oneItemAdds += 1; };
+    galGrid.removeEventListener = () => { };
+    galPicker.galleryGridTarget = galGrid;
+    galPicker.hasCountLabelTarget = false;
+    galPicker.hasDropzoneTarget = false;
+    await galPicker.loadGalleryModule();
+    galPicker.renderGallery();
+    assert.equal(oneItemAdds, 2, '1-item gallery must only attach click + keydown (skip 5 drag listeners)');
+    galPicker.inputTarget.value = JSON.stringify(['/uploads/a.png', '/uploads/b.png']);
+    galPicker.renderGallery();
+    assert.equal(oneItemAdds, 7, 'Adding a 2nd item must upgrade the existing grid with the 5 drag listeners');
+
+    // 7. Lazy Settings Popover populates on demand via crud_modals_module.populateSettingsPopover()
+    const settingsTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_settings_popover.html.twig'), 'utf8');
+    assert.ok(settingsTwig.length < 700, '_settings_popover.html.twig must be a lean lazy shell (< 700 bytes)');
+    const setCtrl = new BrowserController();
+    setCtrl.hasSettingsPopoverTarget = true;
+    setCtrl.settingsPopoverTarget = createFakeElement('div');
+    setCtrl.settingsPopoverTarget.dataset = { initialPerf: 'Hit • 1ms', thumbFormat: 'WebP' };
+    setCtrl.capabilitiesValue = { showSizeSlider: true, showFolderTree: true, showQuotaDetails: true, clearCache: true, cacheEnabled: true };
+    setCtrl.i18nValue = { 'settings.color_scheme': 'Color', 'settings.github': 'GitHub', 'settings.about': 'About' };
+    setCtrl.iconSetValue = { icons: {}, ui: {}, badges: {} };
+    crudMod.populateSettingsPopover(setCtrl);
+    assert.match(setCtrl.settingsPopoverTarget.innerHTML, /setColorScheme/);
+    assert.match(setCtrl.settingsPopoverTarget.innerHTML, /openAbout/);
+    assert.equal(setCtrl.settingsPopoverTarget.dataset.fmSettingsBuilt, '1');
+
+    // 8. DialogController blocks wrong-volume shell reuse when explicitVolume=1 and reopened with volume=''
+    const dlgSrc = fs.readFileSync(path.join(assetsDir, 'controllers/dialog_controller.js'), 'utf8');
+    assert.match(dlgSrc, /explicitVolumeMismatch\s*=\s*volume === '' && innerBrowser\?\.dataset\?\.explicitVolume === '1'/);
+    assert.match(dlgSrc, /docLangMatches/);
+    const imgEdSrc = fs.readFileSync(path.join(assetsDir, 'js/image_editor_module.js'), 'utf8');
+    assert.match(imgEdSrc, /prefixes\.some\(\(p\)\s*=>\s*String\(cacheKey\)\.startsWith\(p\)\)/, 'image_editor_module must evict imageDimsCache by volume::path:: prefix');
+    const moveModSrc = fs.readFileSync(path.join(assetsDir, 'js/move_modal_module.js'), 'utf8');
+    assert.match(moveModSrc, /activeRowEl\s*=\s*null/, 'move_modal_module must clear activeRowEl when collapsing active branch');
+});
+
+test('Performance Round 7: UI icon parity, serverPaginated filter fetch, dialog-closed media cleanup, EXIF orientation, picker drag downgrade, build.mjs & CSS containment', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const uiIconsMod = await import(pathToFileURL(path.join(assetsDir, 'js/ui_icons_module.js')).href);
+    const uploadModalMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_modal_module.js')).href);
+    const kbMod = await import(pathToFileURL(path.join(assetsDir, 'js/keyboard_module.js')).href);
+
+    // 1. Every uiIcon() / ctxIcon() string key used across JS modules resolves in INLINE or UI_ICON_FALLBACK_PATHS
+    const iconCtrl = new BrowserController();
+    iconCtrl.iconSetValue = { icons: {}, ui: {}, badges: {} };
+    iconCtrl.registerUiIconFallbacks(uiIconsMod.UI_ICON_FALLBACK_PATHS);
+    for (const k of ['sun', 'moon', 'quota', 'grid', 'trash', 'fullscreen', 'exit_fullscreen', 'open', 'newFolder', 'delete', 'limit', 'editImage', 'selectAll']) {
+        const rendered = iconCtrl.uiIcon(k, 14);
+        assert.match(rendered, /<(?:path|rect|circle|line|polyline|polygon)\b/, `uiIcon('${k}') must render non-empty SVG geometry`);
+    }
+    const jsDirs = [path.join(assetsDir, 'controllers'), path.join(assetsDir, 'js')];
+    for (const dir of jsDirs) {
+        for (const entry of fs.readdirSync(dir)) {
+            if (!entry.endsWith('.js')) {
+                continue;
+            }
+            const src = fs.readFileSync(path.join(dir, entry), 'utf8');
+            const matches = src.matchAll(/\b(?:uiIcon|ctxIcon)\(\s*'([a-zA-Z0-9_]+)'/g);
+            for (const m of matches) {
+                const key = m[1];
+                const rendered = iconCtrl.uiIcon(key, 14);
+                assert.match(rendered, /<(?:path|rect|circle|line|polyline|polygon)\b/, `${entry}: uiIcon/ctxIcon('${key}') must resolve to non-empty SVG`);
+            }
+        }
+    }
+
+    // 2. BrowserController: formatDate bounded cache + dialog-closed media/overlay cleanup + onTreeRowKeydown stopPropagation
+    const ctrl = new BrowserController();
+    ctrl.profileValue = 'r7_prof';
+    ctrl.volumeValue = 'local';
+    ctrl.pathValue = '';
+    ctrl.localeValue = 'en';
+    ctrl._formatDateCache = new Map();
+    const d1 = ctrl.formatDate(1735689600);
+    const d2 = ctrl.formatDate(1735689600);
+    assert.equal(d1, d2);
+    assert.ok(ctrl._formatDateCache.size === 1, 'formatDate must cache formatted timestamps');
+
+    let mediaPaused = 0;
+    let lightboxClosed = 0;
+    let settingsClosed = 0;
+    let ctxClosed = 0;
+    ctrl.element = {
+        querySelectorAll: (sel) => (sel === 'video, audio' ? [{ pause: () => { mediaPaused += 1; }, removeAttribute: () => { }, load: () => { } }] : []),
+    };
+    ctrl.closeLightbox = () => { lightboxClosed += 1; };
+    ctrl.closeSettingsPopover = () => { settingsClosed += 1; };
+    ctrl.hideContextMenu = () => { ctxClosed += 1; };
+    ctrl.onDialogClosed();
+    assert.equal(mediaPaused, 1, 'onDialogClosed must pause and release media elements');
+    assert.equal(lightboxClosed, 1);
+    assert.equal(settingsClosed, 1);
+    assert.equal(ctxClosed, 1);
+
+    let stopped = 0;
+    let navigated = 0;
+    ctrl.navigate = () => { navigated += 1; };
+    ctrl.onTreeRowKeydown({
+        key: 'Enter',
+        isComposing: false,
+        keyCode: 13,
+        currentTarget: { dataset: { path: 'docs', volume: 'local' } },
+        preventDefault: () => { },
+        stopPropagation: () => { stopped += 1; },
+    });
+    assert.equal(stopped, 1, 'onTreeRowKeydown must call stopPropagation()');
+    assert.equal(navigated, 1);
+
+    // 3. fetchDirectory delegates to fetchServerPage(1) when response is serverPaginated and a filter is active
+    const origFetch = globalThis.fetch;
+    let serverPageCalls = 0;
+    try {
+        const fc = new BrowserController();
+        fc.profileValue = 'r7_pag';
+        fc.volumeValue = 'local';
+        fc.pathValue = 'big';
+        fc.localeValue = 'en';
+        fc.typeFilterValue = 'image';
+        fc.searchQuery = '';
+        fc.rawSearchQuery = '';
+        fc.sortByValue = 'name';
+        fc.sortDirValue = 'asc';
+        fc.perPageValue = 24;
+        fc.listUrlValue = '/api/list';
+        fc.dirCache = new Map();
+        fc.dirMeta = new Map();
+        fc.dirEtags = new Map();
+        fc.treeCache = new Map();
+        fc.dirRequestToken = 0;
+        fc.persistLastLocation = () => { };
+        fc.renderBreadcrumbs = () => { };
+        fc.updatePerfBadge = () => { };
+        fc.setLoading = () => { };
+        fc.applyClientView = () => { throw new Error('applyClientView must not run before fetchServerPage on filtered serverPaginated folder'); };
+        fc.fetchServerPage = async (page) => { serverPageCalls += page; return true; };
+        globalThis.fetch = async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({ ok: true, volume: 'local', path: 'big', items: [], serverPaginated: true, total: 900, page: 1, perPage: 24, totalPages: 38 }),
+        });
+        await fc.fetchDirectory('local', 'big', true, false, false);
+        assert.equal(serverPageCalls, 1, 'fetchDirectory must delegate to fetchServerPage(1) when serverPaginated + active filter');
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    // 4. PickerController: drop resets card opacity & downgrades drag listeners when reduced to 1 item
+    const galPicker = new PickerController();
+    galPicker.multipleValue = true;
+    galPicker.variantValue = 'card';
+    galPicker.previewValue = false;
+    galPicker.maxFilesValue = 0;
+    galPicker.localeValue = 'tr_TR';
+    galPicker.fileLabelValue = 'FILE';
+    galPicker.buttonLabelValue = 'Add';
+    galPicker.removeLabelValue = 'Remove';
+    galPicker.movePrevLabelValue = 'Prev';
+    galPicker.moveNextLabelValue = 'Next';
+    galPicker.hasInputTarget = true;
+    galPicker.inputTarget = { value: JSON.stringify(['/uploads/a.png', '/uploads/b.png']), disabled: false };
+    galPicker.hasGalleryGridTarget = true;
+    let dragRemoves = 0;
+    const galGrid = createFakeElement('div');
+    galGrid.addEventListener = () => { };
+    galGrid.removeEventListener = (type) => { if (type.startsWith('drag') || type === 'drop') { dragRemoves += 1; } };
+    galPicker.galleryGridTarget = galGrid;
+    galPicker.hasCountLabelTarget = false;
+    galPicker.hasDropzoneTarget = false;
+    await galPicker.loadGalleryModule();
+    galPicker.renderGallery();
+    assert.equal(galPicker._reorderDragBound, true);
+    galPicker.inputTarget.value = JSON.stringify(['/uploads/a.png']);
+    galPicker.renderGallery();
+    assert.equal(galPicker._reorderDragBound, false, 'Downgrading to 1 item must unbind drag listeners');
+    assert.equal(dragRemoves, 5, 'All 5 drag listeners must be removed when gallery drops to 1 item');
+
+    const movedNode = createFakeElement('div');
+    movedNode.dataset = { reorderIndex: '0' };
+    movedNode.style = { opacity: '0.45' };
+    const secondNode = createFakeElement('div');
+    secondNode.dataset = { reorderIndex: '1' };
+    secondNode.style = { opacity: '' };
+    const swapGrid = createFakeElement('div');
+    const orderedNodes = [movedNode, secondNode];
+    swapGrid.querySelectorAll = () => orderedNodes;
+    swapGrid.insertBefore = (el) => { orderedNodes.reverse(); return el; };
+    galPicker.galleryGridTarget = swapGrid;
+    assert.equal(galPicker.tryMoveGalleryDomInPlace(0, 1, 2), true);
+    assert.equal(movedNode.style.opacity, '', 'tryMoveGalleryDomInPlace must reset dragged node opacity');
+
+    // 5. Keyboard module: honors event.defaultPrevented & blocks shortcuts while settings popover is open
+    let kbPrevented = false;
+    let kbNavigated = false;
+    const kbCtrl = new BrowserController();
+    kbCtrl.keyboardShortcutsValue = true;
+    kbCtrl.isFileManagerActive = () => true;
+    kbCtrl.isModalOpen = () => false;
+    kbCtrl.isLightboxOpen = () => false;
+    kbCtrl.isContextMenuOpen = () => false;
+    kbCtrl.isSettingsPopoverOpen = () => true;
+    kbCtrl.isMobileSidebarOpen = () => false;
+    kbCtrl.navigateSelectionByArrow = () => { kbNavigated = true; };
+    kbMod.handleKeydown(kbCtrl, { key: 'ArrowRight', defaultPrevented: false, preventDefault: () => { kbPrevented = true; } });
+    assert.equal(kbNavigated, false, 'Arrow navigation must be blocked while settings popover is open');
+    assert.equal(kbPrevented, false);
+
+    // 6. JPEG EXIF Orientation 6 (90° CW) swaps raw SOF width/height in checkClientImageConstraints
+    const makeExifJpeg = (w, h, orientation) => {
+        // SOI + APP1 (Exif\0\0 + MM 002A + IFD0 with 1 entry tag 0x0112 SHORT=3 count=1 val=orientation) + SOF0 (h, w) + EOI
+        const app1Payload = [
+            0x45, 0x78, 0x69, 0x66, 0x00, 0x00, // Exif\0\0
+            0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // Big-endian TIFF header, IFD0 at 8
+            0x00, 0x01, // 1 entry
+            0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, (orientation >> 8) & 0xFF, orientation & 0xFF, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        const app1Len = app1Payload.length + 2;
+        const sof0 = [0xFF, 0xC0, 0x00, 0x0B, 0x08, (h >> 8) & 0xFF, h & 0xFF, (w >> 8) & 0xFF, w & 0xFF, 0x01, 0x01, 0x11, 0x00];
+        const bytes = new Uint8Array([0xFF, 0xD8, 0xFF, 0xE1, (app1Len >> 8) & 0xFF, app1Len & 0xFF, ...app1Payload, ...sof0, 0xFF, 0xD9]);
+        return {
+            name: 'portrait.jpg',
+            type: 'image/jpeg',
+            size: bytes.length,
+            slice: (start, end) => ({ arrayBuffer: async () => bytes.slice(start, end).buffer }),
+        };
+    };
+    const exifCtrl = new BrowserController();
+    exifCtrl.imageConstraintsValue = { minWidth: 600, minHeight: 900 };
+    exifCtrl.i18nValue = { 'errors.image_too_small': 'too_small:%width%x%height%' };
+    // Raw SOF is 1000x800, Orientation 6 swaps it to 800x1000 -> passes minWidth=600, minHeight=900!
+    const okRes = await uploadModalMod.checkClientImageConstraints(exifCtrl, makeExifJpeg(1000, 800, 6));
+    assert.equal(okRes, null, 'JPEG with EXIF Orientation 6 must swap dimensions (1000x800 -> 800x1000)');
+    // Without rotation (Orientation 1), 1000x800 fails minHeight=900
+    const failRes = await uploadModalMod.checkClientImageConstraints(exifCtrl, makeExifJpeg(1000, 800, 1));
+    assert.match(String(failRes || ''), /too_small:1000x800/);
+
+    // 7. Static checks on build.mjs, DialogController, core.css & Twig templates
+    const buildSrc = fs.readFileSync(path.join(assetsDir, 'build.mjs'), 'utf8');
+    assert.match(buildSrc, /function ensureAssetMapperImportSpacing\(/);
+    assert.match(buildSrc, /overlayVarRefs\s*=\s*new Set\(\['--liveux-fm-browser-css'/);
+    assert.match(buildSrc, /pruneUnusedCssCustomProperties\(browserCss,\s*Array\.from\(overlayVarRefs\)\)/);
+    const coreCss = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
+    assert.match(coreCss, /\.liveux-fm-root:not\(\[data-fm-hydrated="1"\]\)\s*\.liveux-fm-sidebar/);
+    assert.doesNotMatch(coreCss, /\.liveux-fm-shell\s*\{[^}]*\bcontain\s*:/, '.liveux-fm-shell must NOT use CSS contain (would trap position:fixed overlays)');
+    assert.match(coreCss, /\.liveux-fm-modal-card\s*\{[^}]*contain:\s*layout style;/);
+    assert.match(coreCss, /\.liveux-fm-lightbox\s*\{[^}]*contain:\s*layout style paint;/);
+    assert.match(coreCss, /\.liveux-fm-picker-avatar\s*>\s*span\s*\{\s*font-size:\s*1\.5rem;\s*\}/);
+    const dlgSrc = fs.readFileSync(path.join(assetsDir, 'controllers/dialog_controller.js'), 'utf8');
+    assert.match(dlgSrc, /liveux:file-manager:dialog-closed/);
+    assert.match(dlgSrc, /rememberLastDir !== false/);
+    const sidebarTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_sidebar.html.twig'), 'utf8');
+    assert.doesNotMatch(sidebarTwig, /data-tree-node="1"[^>]*data-action=/, 'Volume root tree rows must rely on delegated bindTreeSurfaceListeners()');
+    const topbarTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_topbar.html.twig'), 'utf8');
+    assert.match(topbarTwig, /this\.breadcrumbs/, 'Topbar must render SSR breadcrumbs for nested initial paths');
+    const browserTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/components/Browser.html.twig'), 'utf8');
+    assert.match(browserTwig, /resolvedZ != 1050/);
+    assert.match(browserTwig, /if this\.shouldEmitIconSetJson %\} data-liveux--file-manager-bundle--browser-icon-set-value/);
+});
+
+test('Performance Round 8: cold first-keypress shortcut, lazy event.currentTarget extraction, AssetMapper spacing, tile renderedPaths, srcset, EXIF/VP8X, sparse caps & CSS/a11y parity', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const uploadModalMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_modal_module.js')).href);
+
+    // 1. P0-1: Cold first keypress (where handleKeydown calls preventDefault() before lazy-loading keyboard_module) still executes!
+    const kbCtrl = new BrowserController();
+    kbCtrl.keyboardShortcutsValue = true;
+    kbCtrl.trashMode = false;
+    kbCtrl.capabilitiesValue = { rename: true, copy: true, move: true };
+    kbCtrl.selectedMap = new Map([['a.txt', { kind: 'file', path: 'a.txt', name: 'a.txt' }]]);
+    kbCtrl.getSingleSelectedItem = () => ({ kind: 'file', path: 'a.txt', name: 'a.txt' });
+    kbCtrl.isFileManagerActive = () => true;
+    kbCtrl.isModalOpen = () => false;
+    kbCtrl.isLightboxOpen = () => false;
+    kbCtrl.isContextMenuOpen = () => false;
+    kbCtrl.isSettingsPopoverOpen = () => false;
+    kbCtrl.isMobileSidebarOpen = () => false;
+    let renamedPath = null;
+    kbCtrl.openRenameModal = (p) => { renamedPath = p; };
+    const prevDoc = globalThis.document;
+    globalThis.document = { activeElement: { tagName: 'DIV', isContentEditable: false }, body: { tagName: 'BODY' } };
+    try {
+        const firstKeyEvt = {
+            key: 'F2',
+            code: 'F2',
+            ctrlKey: false,
+            metaKey: false,
+            altKey: false,
+            shiftKey: false,
+            isComposing: false,
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+        };
+        await kbCtrl.onKeydown(firstKeyEvt);
+        assert.equal(firstKeyEvt.defaultPrevented, true, 'First shortcut keypress must synchronously preventDefault()');
+        assert.equal(renamedPath, 'a.txt', 'First shortcut keypress must NOT be swallowed after async keyboard_module load');
+    } finally {
+        globalThis.document = prevDoc;
+    }
+
+    // 2. P0-2: clearCache extracts dataset.scope synchronously before event.currentTarget resets to null
+    const cacheCtrl = new BrowserController();
+    cacheCtrl.capabilitiesValue = { clearCache: true };
+    cacheCtrl.pathValue = 'docs';
+    cacheCtrl.trashMode = false;
+    cacheCtrl.closeSettingsPopover = () => { };
+    let clearScopeSent = null;
+    cacheCtrl.callAction = async (act, payload) => { if (act === 'clearCache') { clearScopeSent = payload.scope; } return false; };
+    const transientEvt = { currentTarget: { dataset: { scope: 'profile' } } };
+    const clearPromise = cacheCtrl.clearCache(transientEvt);
+    transientEvt.currentTarget = null; // Simulate browser clearing event.currentTarget after synchronous dispatch
+    await clearPromise;
+    assert.equal(clearScopeSent, 'profile', 'clearCache must capture scope synchronously before awaiting lazy module');
+
+    // 3. P0-4: Tile-mode renderedPaths matches visual DOM order (folders then files) even when foldersFirst === false
+    const tileCtrl = new BrowserController();
+    tileCtrl.volumeValue = 'local';
+    tileCtrl.pathValue = '';
+    tileCtrl.localeValue = 'en';
+    tileCtrl.viewModeValue = 'grid';
+    tileCtrl.activeFolderStyle = 'tile';
+    tileCtrl.typeFilterValue = 'all';
+    tileCtrl.sortByValue = 'name';
+    tileCtrl.sortDirValue = 'asc';
+    tileCtrl.pageValue = 1;
+    tileCtrl.perPageValue = 24;
+    tileCtrl.capabilitiesValue = { foldersFirst: false, allowContextMenu: false, allowDragMove: false };
+    tileCtrl.i18nValue = { 'empty.folder_label': 'Folder', 'ui.file_label': 'FILE' };
+    tileCtrl.iconSetValue = { builtin: 'classic', defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    tileCtrl.dirCache = new Map([[tileCtrl.cacheKey('local', ''), [
+        { kind: 'file', name: 'a.txt', path: 'a.txt', extension: 'txt', size: 10, lastModified: 1, isImage: false },
+        { kind: 'folder', name: 'b_dir', path: 'b_dir', lastModified: 1 },
+        { kind: 'file', name: 'c.txt', path: 'c.txt', extension: 'txt', size: 10, lastModified: 1, isImage: false },
+    ]]]);
+    tileCtrl.selectedMap = new Map();
+    tileCtrl.hasContentAreaTarget = true;
+    tileCtrl.contentAreaTarget = createFakeElement('div');
+    tileCtrl.updatePagination = () => { };
+    tileCtrl.syncSelectionUi = () => { };
+    tileCtrl.ensureDelegatedSurfaceListeners = () => { };
+    tileCtrl.cancelPendingImages = () => { };
+    tileCtrl.applyClientView();
+    assert.deepEqual(tileCtrl.renderedPaths, ['b_dir', 'a.txt', 'c.txt'], 'Tile mode renderedPaths must match visual folder-strip + file-grid DOM order');
+
+    // 4. P0-5 + Paket 3: fetchDirectory skips 2nd fetch when server returns filterApplied: true & syncs pageValue
+    const origFetch = globalThis.fetch;
+    let fetchUrls = [];
+    let extraServerPageCalls = 0;
+    try {
+        const fc = new BrowserController();
+        fc.profileValue = 'r8_pag';
+        fc.volumeValue = 'local';
+        fc.pathValue = 'big';
+        fc.localeValue = 'en';
+        fc.typeFilterValue = 'image';
+        fc.searchQuery = 'hero';
+        fc.rawSearchQuery = 'hero';
+        fc.sortByValue = 'name';
+        fc.sortDirValue = 'asc';
+        fc.perPageValue = 24;
+        fc.pageValue = 4;
+        fc.listUrlValue = '/api/list';
+        fc.dirCache = new Map();
+        fc.dirMeta = new Map();
+        fc.dirEtags = new Map();
+        fc.treeCache = new Map();
+        fc.dirRequestToken = 0;
+        fc.persistLastLocation = () => { };
+        fc.renderBreadcrumbs = () => { };
+        fc.updatePerfBadge = () => { };
+        fc.setLoading = () => { };
+        fc.applyClientView = () => { };
+        fc.fetchServerPage = async () => { extraServerPageCalls += 1; return true; };
+        globalThis.fetch = async (url) => {
+            fetchUrls.push(String(url));
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                json: async () => ({ ok: true, volume: 'local', path: 'big', items: [], serverPaginated: true, filterApplied: true, total: 12, page: 1, perPage: 24, totalPages: 1 }),
+            };
+        };
+        await fc.fetchDirectory('local', 'big', true, false, false);
+        assert.equal(extraServerPageCalls, 0, 'fetchDirectory must NOT fire a 2nd fetchServerPage when server returned filterApplied: true');
+        assert.equal(fc.pageValue, 1, 'fetchDirectory must sync pageValue from server response');
+        assert.match(fetchUrls[0], /type=image/);
+        assert.match(fetchUrls[0], /search=hero/);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    // 5. P0-6: Every minified JS file in assets/dist/ complies with Symfony 6.4 AssetMapper import/export spacing
+    const distJsDirs = [
+        path.join(assetsDir, 'dist/controllers'),
+        path.join(assetsDir, 'dist/js'),
+        path.join(assetsDir, 'dist/js/integrations'),
+    ];
+    for (const dir of distJsDirs) {
+        for (const f of fs.readdirSync(dir)) {
+            if (!f.endsWith('.js')) {
+                continue;
+            }
+            const code = fs.readFileSync(path.join(dir, f), 'utf8');
+            assert.doesNotMatch(code, /\}from["']|\}from\s+["']|(?:^|[;}\n])(?:import|export)\{|(?:^|[;}\n])(?:import|export)\*/, `dist/${path.basename(dir)}/${f} must have AssetMapper-compatible import/export spacing`);
+        }
+    }
+
+    // 6. P0-7: DialogController srcset allows safe "javascript" filename, strips 2nd-candidate data:, and fires dialog-closed once
+    const dlg = new DialogController();
+    const prevDOMParser = globalThis.DOMParser;
+    const prevDocument2 = globalThis.document;
+    try {
+        const mkAttrEl = (attrsObj) => {
+            const map = new Map(Object.entries(attrsObj));
+            return {
+                localName: 'img',
+                tagName: 'IMG',
+                get attributes() {
+                    return Array.from(map.entries()).map(([name, value]) => ({ name, localName: name, value }));
+                },
+                removeAttribute(k) { map.delete(k); },
+                getAttribute(k) { return map.get(k) ?? null; },
+                remove() { },
+            };
+        };
+        const safeImg = mkAttrEl({ srcset: '/uploads/javascript-book.png 1x, /uploads/javascript-book@2x.png 2x' });
+        const evilImg = mkAttrEl({ srcset: '/uploads/ok.png 1x, data:image/svg+xml,<svg> 2x' });
+        globalThis.DOMParser = class {
+            parseFromString() {
+                return {
+                    body: {
+                        querySelectorAll: () => [safeImg, evilImg],
+                        firstChild: null,
+                    },
+                };
+            }
+        };
+        globalThis.document = { createDocumentFragment: () => ({ appendChild() { } }) };
+        const dlgRuntimeMod8 = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+        dlgRuntimeMod8.sanitizeHtmlFragment('');
+        assert.ok(safeImg.getAttribute('srcset'), 'Safe filename containing "javascript" in srcset must NOT be stripped');
+        assert.equal(evilImg.getAttribute('srcset'), null, 'Second srcset candidate with data: scheme MUST be stripped');
+
+        // Duplicate dialog-closed guard
+        let closedEvents = 0;
+        const innerEl = { dataset: { fmHydrated: '1' }, dispatchEvent: () => { closedEvents += 1; } };
+        dlg.hasBodyTarget = true;
+        dlg.bodyTarget = { querySelector: () => innerEl };
+        dlg.hasDialogTarget = true;
+        dlg.dialogTarget = { open: true, close() { this.open = false; } };
+        dlg._closeHandled = false;
+        dlg.syncScrollLock = () => { };
+        dlg.close();
+        dlg.onDialogClose({ type: 'close' });
+        assert.equal(closedEvents, 1, 'close() followed by native async close event must dispatch dialog-closed exactly once');
+    } finally {
+        globalThis.DOMParser = prevDOMParser;
+        globalThis.document = prevDocument2;
+    }
+
+    // 7. P0-8: WebP VP8X with EXIF flag (0x08) returns null from header fast-path (defers to Image())
+    const vp8xExifBytes = new Uint8Array(30);
+    vp8xExifBytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    vp8xExifBytes.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+    vp8xExifBytes.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+    vp8xExifBytes[20] = 0x08; // EXIF chunk bit set
+    vp8xExifBytes[24] = 99; // 100px width
+    vp8xExifBytes[27] = 199; // 200px height
+    const vp8xFile = {
+        name: 'rotated.webp',
+        type: 'image/webp',
+        size: vp8xExifBytes.length,
+        slice: (s, e) => ({ arrayBuffer: async () => vp8xExifBytes.slice(s, e).buffer }),
+    };
+    const prevImg = globalThis.Image;
+    globalThis.Image = undefined;
+    try {
+        const vp8xCtrl = new BrowserController();
+        vp8xCtrl.imageConstraintsValue = { minWidth: 500 };
+        // Without Image() fallback, returning null from header parser skips false rejection
+        const res = await uploadModalMod.checkClientImageConstraints(vp8xCtrl, vp8xFile);
+        assert.equal(res, null, 'WebP VP8X with EXIF bit 0x08 must defer to browser Image() instead of reading unrotated VP8X dimensions');
+    } finally {
+        globalThis.Image = prevImg;
+    }
+
+    // 8. P0-9, P0-10, Paket 3 & 4: Self-closing <svg/>, minute-bucket formatDate, ASCII foldSearch, sparse caps & breadcrumb a11y
+    const utilCtrl = new BrowserController();
+    utilCtrl.localeValue = 'en';
+    utilCtrl._formatDateCache = new Map();
+    assert.equal(utilCtrl.foldSearch('Hello-World_123.PDF'), 'hello-world_123.pdf');
+    assert.equal(utilCtrl.foldSearch('İSTANBUL ı ß ς'), 'istanbul i ss σ');
+    const tA = utilCtrl.formatDate(1735689605);
+    const tB = utilCtrl.formatDate(1735689645);
+    assert.equal(tA, tB);
+    assert.equal(utilCtrl._formatDateCache.size, 1, 'formatDate must bucket timestamps by minute to maximize cache hit ratio');
+
+    // Sparse capabilities merge
+    const sparseCtrl = new BrowserController();
+    sparseCtrl.element = { dataset: { fmCapsSparse: '1' } };
+    sparseCtrl.capabilitiesValue = { upload: false, share: true };
+    const mergedCaps = sparseCtrl.getCapabilities();
+    assert.equal(mergedCaps.upload, false);
+    assert.equal(mergedCaps.share, true);
+    assert.equal(mergedCaps.download, true, 'Sparse capabilities must inherit default true flags');
+    assert.equal(mergedCaps.aiEnrich, false, 'Sparse capabilities must inherit default false flags');
+
+    // Breadcrumb a11y
+    const crumbEl = createFakeElement('nav');
+    utilCtrl.hasBreadcrumbsTarget = true;
+    utilCtrl.breadcrumbsTarget = crumbEl;
+    utilCtrl.volumeValue = 'local';
+    utilCtrl.volumeLabelValue = 'Local';
+    utilCtrl.pathValue = 'a/b/c';
+    utilCtrl.renderBreadcrumbs([{ label: 'a', path: 'a' }, { label: 'b', path: 'a/b' }, { label: 'c', path: 'a/b/c' }]);
+    assert.match(crumbEl.innerHTML, /aria-hidden="true">›<\/span>/);
+    assert.match(crumbEl.innerHTML, /aria-current="location"/);
+    assert.match(crumbEl.innerHTML, /aria-label="a \/ b \/ c"/);
+    assert.equal(crumbEl.dataset.fmSsrPath, 'a/b/c');
+
+    // 9. P0-11 & Gallery split: picker_controller preserves ?v= on /thumb rewrite, rejects %2f, and lazy-splits gallery module
+    const pCtrl = new PickerController();
+    pCtrl.profileValue = 'default';
+    pCtrl.volumeValue = 'local';
+    pCtrl.returnTypeValue = 'url';
+    pCtrl.previewUrlPrefixValue = '/uploads';
+    pCtrl.thumbUrlValue = '/_liveux-file-manager/thumb';
+    assert.equal(
+        pCtrl.previewSrc('/uploads/hero.jpg?v=999'),
+        '/_liveux-file-manager/thumb?profile=default&volume=local&path=hero.jpg&v=999',
+        'previewSrc must preserve ?v= cache-buster when rewriting public URL to /thumb',
+    );
+    assert.equal(
+        pCtrl.previewSrc('/uploads/..%2fsecret.jpg'),
+        '',
+        'previewSrc must reject traversal URLs with percent-encoded slashes',
+    );
+    assert.equal(
+        pCtrl.previewSrc('/uploads/a%2fb.jpg'),
+        '/uploads/a%2fb.jpg',
+        'previewSrc must NOT decode percent-encoded slashes into /thumb path segments',
+    );
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/js/picker_gallery_module.js')), 'picker_gallery_module.js must be built in assets/dist/js/');
+    assert.ok(fs.statSync(path.join(assetsDir, 'dist/controllers/picker_controller.js')).size < 22000, 'Single-picker bundle must stay under 22 KB minified after gallery split');
+
+    // 10. CSS dark-mode token parity & contain-intrinsic-block-size
+    const coreCssR8 = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
+    assert.match(coreCssR8, /contain-intrinsic-block-size:\s*auto 40px;/);
+    assert.match(coreCssR8, /contain-intrinsic-block-size:\s*auto 38px;/);
+    assert.match(coreCssR8, /\.liveux-fm-tree-row:focus-visible\s*\{\s*position:\s*relative;\s*z-index:\s*1;\s*\}/);
+    assert.match(coreCssR8, /\[data-liveux-theme="material"\][\s\S]{0,600}--liveux-fm-accent-border:/);
+    assert.match(coreCssR8, /\[data-liveux-theme="daisyui"\][\s\S]{0,900}color-mix\(in srgb, var\(--color-primary/);
+});
+
+test('Performance Round 9: race guards, cross-volume clipboard, modal cleanup, token-aware build, lazy lightbox/i18n/CSS slicing', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const urlGuardMod = await import(pathToFileURL(path.join(assetsDir, 'js/url_guard_module.js')).href);
+    const uploadModalMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_modal_module.js')).href);
+    const lightboxMod = await import(pathToFileURL(path.join(assetsDir, 'js/preview_lightbox_module.js')).href);
+    const moveModalMod = await import(pathToFileURL(path.join(assetsDir, 'js/move_modal_module.js')).href);
+    const { openFileManagerForQuill } = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/quill_adapter.js')).href);
+    const { createGrapesJsAssetManagerConfig } = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/grapesjs_adapter.js')).href);
+
+    // 1. P0: fetchServerPage pre-mints dirRequestToken before lazy import so rapid clicks supersede stale requests
+    const ctrl = new BrowserController();
+    ctrl.isDisconnected = false;
+    ctrl.trashMode = false;
+    ctrl.listUrlValue = '/_liveux-file-manager/api/list';
+    ctrl.volumeValue = 'local';
+    ctrl.pathValue = '';
+    ctrl.dirRequestToken = 0;
+    let releaseImport;
+    ctrl.loadNavigationAsyncModule = () => new Promise((resolve) => {
+        releaseImport = () => resolve({
+            fetchServerPage: async () => { throw new Error('Stale fetchServerPage must not execute after token advance'); },
+        });
+    });
+    const stalePagePromise = ctrl.fetchServerPage(2);
+    assert.equal(ctrl.dirRequestToken, 1, 'fetchServerPage must pre-mint dirRequestToken synchronously');
+    ctrl.dirRequestToken = 2; // simulate newer navigation before module resolves
+    releaseImport();
+    assert.equal(await stalePagePromise, null);
+
+    // 2. P0: toggleTrash double-click cancels pending trash enter; copyToClipboard snapshots volume+kinds
+    const trashCtrl = new BrowserController();
+    trashCtrl.isDisconnected = false;
+    trashCtrl.trashMode = false;
+    trashCtrl.navToken = 1;
+    let enteredTrash = 0;
+    let releaseTrashMod;
+    trashCtrl.loadTrashModule = () => new Promise((resolve) => {
+        releaseTrashMod = () => resolve({ enterTrashMode: async () => { enteredTrash += 1; } });
+    });
+    const pEnter = trashCtrl.toggleTrash();
+    assert.equal(trashCtrl._pendingTrashEnter, true);
+    await trashCtrl.toggleTrash(); // second click cancels pending enter
+    assert.equal(trashCtrl._pendingTrashEnter, false);
+    releaseTrashMod();
+    await pEnter;
+    assert.equal(enteredTrash, 0, 'Double-clicking trash during lazy load must cancel pending enterTrashMode');
+
+    // 3. P0: upload_modal_module handles missing uploadQueueTarget gracefully
+    const noQueueCtrl = new BrowserController();
+    noQueueCtrl.hasUploadQueueTarget = false;
+    noQueueCtrl.hasModalBodyTarget = false;
+    noQueueCtrl.uploadJobs = [];
+    assert.doesNotThrow(() => uploadModalMod.renderUploadQueue(noQueueCtrl));
+
+    // 4. P0: DialogController resolves pendingResolve([]) when dialogTarget is missing, and handles empty <html lang> omitShared=1
+    const missingDlg = new DialogController();
+    missingDlg.hasDialogTarget = false;
+    missingDlg.dialogTarget = null;
+    let resolvedMissing = null;
+    await missingDlg.handleGlobalOpen({
+        detail: {
+            profile: 'default',
+            resolve: (v) => { resolvedMissing = v; },
+        },
+    });
+    assert.deepEqual(resolvedMissing, [], 'handleGlobalOpen must resolve [] when dialogTarget is absent');
+
+    // 5. P0: PickerController computeViewSignature tracks multiple/variant/preview/maxFiles & url_guard_module exports isSafeRelativePath
+    assert.equal(urlGuardMod.isSafeRelativePath('docs/report.pdf'), true);
+    assert.equal(urlGuardMod.isSafeRelativePath('../etc/passwd'), false);
+    const pSig = new PickerController();
+    pSig.hasInputTarget = true;
+    pSig.inputTarget = { value: '/uploads/a.jpg', disabled: false };
+    pSig.multipleValue = false;
+    pSig.variantValue = 'compact';
+    pSig.previewValue = true;
+    pSig.maxFilesValue = 0;
+    const sigA = pSig.computeViewSignature();
+    pSig.variantValue = 'card';
+    assert.notEqual(pSig.computeViewSignature(), sigA, 'computeViewSignature must detect variant changes');
+    pSig.previewValue = false;
+    assert.notEqual(pSig.computeViewSignature(), sigA, 'computeViewSignature must detect preview toggle changes');
+
+    // 6. P0: move_modal_module registers timer cleanup on _registerModalCloseCleanup
+    const mvCtrl = new BrowserController();
+    mvCtrl.isDisconnected = false;
+    mvCtrl.volumeValue = 'local';
+    mvCtrl.pathValue = '';
+    mvCtrl.profileValue = 'default';
+    mvCtrl.treeCache = new Map([['local', [{ path: 'sub', name: 'sub', parent: '' }]]]);
+    mvCtrl.dirCache = new Map();
+    mvCtrl.capabilitiesValue = { move: true, copy: true };
+    mvCtrl.i18nValue = { 'actions.move': 'Move', 'actions.cancel': 'Cancel', 'actions.move_verb': 'Move', 'actions.copy_verb': 'Copy', 'modals.location': 'Location', 'modals.target': 'Target' };
+    mvCtrl.hasModalBackdropTarget = true;
+    mvCtrl.hasModalTitleTarget = true;
+    mvCtrl.hasModalBodyTarget = true;
+    mvCtrl.modalBackdropTarget = createFakeElement('div');
+    mvCtrl.modalTitleTarget = createFakeElement('h6');
+    const moveTreeEl = createFakeElement('div');
+    const moveBodyEl = createFakeElement('div');
+    moveBodyEl.querySelector = (sel) => (sel === '[data-move-tree-box]' ? moveTreeEl : null);
+    mvCtrl.modalBodyTarget = moveBodyEl;
+    mvCtrl._modalCloseCleanups = new Map();
+    moveModalMod.openMoveModal(mvCtrl, ['a.txt'], 'a.txt', false);
+    assert.equal(mvCtrl._modalCloseCleanups.has('moveModal:timers'), true, 'openMoveModal must register timer cleanup');
+    mvCtrl.closeModal();
+    assert.equal(mvCtrl._modalCloseCleanups.size, 0, 'closeModal must invoke and clear modal close cleanups');
+
+    // 7. P0: Quill adapter restores saved selection & strips link format on trailing space; GrapesJS forces multiple=false
+    const qOps = [];
+    const fakeQuill = {
+        root: { isConnected: true },
+        getSelection: () => ({ index: 7, length: 0 }),
+        getLength: () => 20,
+        insertEmbed: (idx, type, val) => qOps.push(['embed', idx, type, val]),
+        insertText: (idx, text, fmt, val) => qOps.push(['text', idx, text, fmt, val]),
+        setSelection: (idx) => qOps.push(['sel', idx]),
+    };
+    const prevFm = globalThis.window?.LiveUXFileManager;
+    globalThis.window = {
+        ...(globalThis.window || {}),
+        LiveUXFileManager: { open: async () => [{ url: '/uploads/doc.pdf', name: 'doc.pdf', isImage: false }] },
+    };
+    try {
+        await openFileManagerForQuill(fakeQuill, { multiple: true });
+        assert.deepEqual(qOps[0], ['text', 7, 'doc.pdf', 'link', '/uploads/doc.pdf']);
+        assert.deepEqual(qOps[1], ['text', 14, ' ', { link: false }, 'user'], 'Quill trailing space must reset link format');
+    } finally {
+        if (prevFm !== undefined) {
+            globalThis.window.LiveUXFileManager = prevFm;
+        }
+    }
+    const grapesCfg = createGrapesJsAssetManagerConfig({ multiple: true });
+    let grapesOpenOpts = null;
+    const prevFm2 = globalThis.window?.LiveUXFileManager;
+    globalThis.window = {
+        ...(globalThis.window || {}),
+        LiveUXFileManager: {
+            open: async (opts) => {
+                grapesOpenOpts = opts;
+                return [];
+            },
+        },
+    };
+    try {
+        await grapesCfg.custom.open({});
+        assert.equal(grapesOpenOpts?.multiple, false, 'GrapesJS custom asset manager must enforce multiple=false');
+    } finally {
+        if (prevFm2 !== undefined) {
+            globalThis.window.LiveUXFileManager = prevFm2;
+        }
+    }
+
+    // 8. Paket 3: expandCompactItems derives omitted kind=file and category; prefetchDirectory works without navigation_async_module
+    const expCtrl = new BrowserController();
+    expCtrl.profileValue = 'default';
+    expCtrl.volumeValue = 'local';
+    const expanded = expCtrl.expandCompactItems([
+        { name: 'hero.webp', size: 100, lastModified: 10 },
+        { name: 'clip.mp4', size: 200, lastModified: 20 },
+        { name: 'spec.pdf', size: 300, lastModified: 30 },
+        { kind: 'folder', name: 'sub', lastModified: 40 },
+    ], { download: '/_liveux-file-manager/download', thumb: '/_liveux-file-manager/thumb' }, 'local');
+    assert.equal(expanded[0].kind, 'file');
+    assert.equal(expanded[0].category, 'image');
+    assert.equal(expanded[0].isImage, true);
+    assert.equal(expanded[1].category, 'video');
+    assert.equal(expanded[2].category, 'doc');
+    assert.equal(expanded[3].kind, 'folder');
+
+    const prefCtrl = new BrowserController();
+    prefCtrl.isDisconnected = false;
+    prefCtrl.trashMode = false;
+    prefCtrl.listUrlValue = '/_liveux-file-manager/api/list';
+    prefCtrl.profileValue = 'default';
+    prefCtrl.volumeValue = 'local';
+    prefCtrl.dirCache = new Map();
+    prefCtrl.dirMeta = new Map();
+    prefCtrl.dirEtags = new Map();
+    prefCtrl.loadNavigationAsyncModule = () => { throw new Error('Hover prefetch must NOT import navigation_async_module.js'); };
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+        ok: true,
+        headers: { get: () => '"etag-pref"' },
+        json: async () => ({ ok: true, volume: 'local', path: 'docs', items: [{ name: 'a.pdf', size: 10, lastModified: 1 }], urlBases: { download: '/d', thumb: '/t' } }),
+    });
+    try {
+        await prefCtrl.prefetchDirectory('local', 'docs');
+        assert.equal(prefCtrl.dirCache.has('local::docs'), true);
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+
+    // 9. Paket 4: Lazy lightbox chrome hydration + CSS theme/overlay slicing + picker.html.twig zero static inline style=
+    const lbCtrl = new BrowserController();
+    lbCtrl.hasLightboxTarget = true;
+    lbCtrl.lightboxTarget = createFakeElement('div');
+    lbCtrl.hasLightboxStageTarget = false;
+    lbCtrl.i18nValue = { 'actions.preview': 'Preview', 'preview.prev': 'Prev', 'preview.next': 'Next', 'preview.zoom_out': '-', 'preview.zoom_reset': '100%', 'preview.zoom_in': '+', 'actions.close': 'Close' };
+    lbCtrl.currentDisplayedItems = [{ kind: 'file', name: 'a.png', path: 'a.png', extension: 'png', isImage: true, url: '/uploads/a.png' }];
+    lightboxMod.openPreview(lbCtrl, 'a.png');
+    assert.match(lbCtrl.lightboxTarget.innerHTML, /data-lb-nav="prev"/, 'preview_lightbox_module must hydrate lightbox chrome lazily');
+    assert.match(lbCtrl.lightboxTarget.innerHTML, /data-lb-zoom="in"/);
+
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/styles/browser-overlays.css')), 'dist/styles/browser-overlays.css must be built');
+    for (const theme of ['tailwind', 'shadcn', 'flowbite', 'daisyui', 'tabler', 'preline', 'material']) {
+        assert.ok(fs.existsSync(path.join(assetsDir, `dist/styles/themes/${theme}.css`)), `dist/styles/themes/${theme}.css must be built`);
+    }
+    const browserCssR9 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const overlaysCssR9 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser-overlays.css'), 'utf8');
+    const pickerCssR9 = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.ok(browserCssR9.length < 60000, `dist/styles/browser.css should be <60 KB minified (got ${browserCssR9.length} B)`);
+    assert.ok(pickerCssR9.length < 17000, `dist/styles/picker.css should be <17 KB minified (got ${pickerCssR9.length} B)`);
+    assert.doesNotMatch(browserCssR9, /\.liveux-fm-modal-backdrop\b/, 'browser.css must offload modal rules to browser-overlays.css');
+    assert.match(overlaysCssR9, /\.liveux-fm-modal-backdrop\b/, 'browser-overlays.css must contain modal backdrop rules');
+    assert.doesNotMatch(browserCssR9, /\[data-liveux-theme=tailwind\]/, 'browser.css must offload branded themes to styles/themes/*.css');
+    assert.doesNotMatch(pickerCssR9, /\[data-liveux-theme=tailwind\]/, 'picker.css must offload branded themes to styles/themes/*.css');
+    assert.match(pickerCssR9, /:where\(\.liveux-fm-picker\)\s+\.liveux-fm-btn\b/, 'picker.css must lower scoped selector specificity with :where(.liveux-fm-picker)');
+    const coreCssR9 = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
+    assert.match(coreCssR9, /--liveux-fm-card-aspect-factor/, 'core.css must scale contain-intrinsic-block-size by --liveux-fm-card-aspect-factor');
+    const pickerTwigR9 = fs.readFileSync(path.resolve(assetsDir, '../templates/form/picker.html.twig'), 'utf8');
+    assert.doesNotMatch(pickerTwigR9, /\bstyle="/, 'picker.html.twig must contain zero static inline style attributes for strict CSP');
+});
+
+test('Performance Round 10: upload_deny:[], lazy theme_css/dialog_runtime/sidebar_async splits, parallel remember_last_dir, native progress quota, breadcrumb delegation & CSS/SSR cuts', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const uploadEngineMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href);
+    const themeCssMod = await import(pathToFileURL(path.join(assetsDir, 'js/theme_css_module.js')).href);
+
+    // 1. Paket 1 P0: explicit upload_deny: [] overrides default deny list when hasUploadDenyValue === true
+    const makeDenyCtrl = (hasVal) => {
+        const c = new BrowserController();
+        c.isDisconnected = false;
+        c.volumeValue = 'local';
+        c.hasUploadDenyValue = hasVal;
+        c.uploadDenyValue = [];
+        c.uploadAllowValue = [];
+        c.uploadMaxSizeValue = 0;
+        c.uploadJobs = [];
+        c.i18nValue = { 'errors.file_type_denied': 'Denied: %name%' };
+        c.shouldUseDirectUpload = () => false;
+        c.getEffectiveMaxUploadForVolume = () => ({ bytes: 0, label: '' });
+        c.checkClientImageConstraints = async () => null;
+        c.renderUploadQueue = () => {};
+        c.pumpUploadQueue = () => {};
+        c.showStatus = () => {};
+        return c;
+    };
+    const explicitEmptyDeny = makeDenyCtrl(true);
+    await uploadEngineMod.enqueueFiles(explicitEmptyDeny, [{ name: 'script.js', size: 12, type: 'application/javascript' }], '');
+    assert.equal(explicitEmptyDeny.uploadJobs[0]?.status, 'queued', 'Explicit upload_deny:[] must not fall back to DEFAULT_UPLOAD_DENY');
+    const omittedDeny = makeDenyCtrl(false);
+    await uploadEngineMod.enqueueFiles(omittedDeny, [{ name: 'evil.php', size: 12, type: 'application/x-php' }], '');
+    assert.equal(omittedDeny.uploadJobs[0]?.status, 'error', 'Omitted upload_deny must still enforce DEFAULT_UPLOAD_DENY');
+
+    // 2. Paket 1 P0: shared theme_css_module recognizes all 8 lazy built-in themes including unstyled
+    assert.equal(themeCssMod.LAZY_BUILTIN_THEMES.has('unstyled'), true);
+    assert.equal(themeCssMod.LAZY_BUILTIN_THEMES.has('tailwind'), true);
+    assert.equal(themeCssMod.LAZY_BUILTIN_THEMES.has('bootstrap5'), false);
+    assert.equal(themeCssMod.LAZY_BUILTIN_THEMES.has('kurumsal'), false);
+
+    // 3. Paket 1 P0: native <progress> quota bar support in renderQuota() + zero inline style= in _sidebar.html.twig
+    const qCtrl = new BrowserController();
+    const progEl = createFakeElement('progress');
+    progEl.tagName = 'PROGRESS';
+    progEl.max = 100;
+    progEl.value = 0;
+    qCtrl.hasQuotaBoxTarget = true;
+    qCtrl.quotaBoxTarget = createFakeElement('button');
+    qCtrl.hasQuotaBarTarget = true;
+    qCtrl.quotaBarTarget = progEl;
+    qCtrl.hasQuotaTextTarget = true;
+    qCtrl.quotaTextTarget = createFakeElement('span');
+    qCtrl.hasQuotaPercentTarget = true;
+    qCtrl.quotaPercentTarget = createFakeElement('span');
+    qCtrl.renderQuota({ enabled: true, percent: 82.4, usedFormatted: '82 MB', maxFormatted: '100 MB' });
+    assert.equal(progEl.value, 82.4);
+    assert.equal(progEl.classList.contains('is-warning'), true);
+    const sidebarTwigR10 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_sidebar.html.twig'), 'utf8');
+    assert.match(sidebarTwigR10, /<progress\b[^>]*liveux-fm-quota-meter/, '_sidebar.html.twig must render native <progress> quota meter');
+    assert.doesNotMatch(sidebarTwigR10, /\bstyle="/, '_sidebar.html.twig must contain zero inline style attributes');
+
+    // 4. Paket 3: DialogController split (<15 KB min, 0ms fetch overlap) + PickerController _lastDisabled caching & theme_css_module
+    const distDialogJs = fs.readFileSync(path.join(assetsDir, 'dist/controllers/dialog_controller.js'), 'utf8');
+    assert.ok(distDialogJs.length < 15000, `dist/controllers/dialog_controller.js should be <15 KB min after runtime split (got ${distDialogJs.length} B)`);
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/js/dialog_runtime_module.js')), 'dist/js/dialog_runtime_module.js must be built');
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/js/sidebar_async_module.js')), 'dist/js/sidebar_async_module.js must be built');
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/js/theme_css_module.js')), 'dist/js/theme_css_module.js must be built');
+
+    const pCtrlR10 = new PickerController();
+    let qsaCalls = 0;
+    pCtrlR10.element = { querySelectorAll: () => { qsaCalls += 1; return []; } };
+    pCtrlR10.hasInputTarget = true;
+    pCtrlR10.inputTarget = { value: '/uploads/a.jpg', disabled: false, type: 'hidden', setAttribute() {}, removeAttribute() {} };
+    pCtrlR10.hasClearBtnTarget = false;
+    pCtrlR10.hasDropzoneTarget = false;
+    pCtrlR10.hasFileLabelTarget = false;
+    pCtrlR10.hasSinglePreviewTarget = false;
+    pCtrlR10.renderSinglePreview();
+    pCtrlR10.renderSinglePreview();
+    assert.equal(qsaCalls, 1, 'renderSinglePreview must cache _lastDisabled and avoid repeated querySelectorAll');
+
+    // 5. Paket 3 & 4: Breadcrumb delegation (zero per-crumb data-action in renderBreadcrumbs & _topbar.html.twig)
+    const crumbCtrl = new BrowserController();
+    const crumbNav = createFakeElement('nav');
+    crumbCtrl.hasBreadcrumbsTarget = true;
+    crumbCtrl.breadcrumbsTarget = crumbNav;
+    crumbCtrl.volumeValue = 'local';
+    crumbCtrl.volumeLabelValue = 'Local';
+    crumbCtrl.pathValue = 'a/b/c';
+    crumbCtrl.renderBreadcrumbs([{ label: 'a', path: 'a' }, { label: 'b', path: 'a/b' }, { label: 'c', path: 'a/b/c' }]);
+    assert.doesNotMatch(crumbNav.innerHTML, /\bdata-action=/, 'renderBreadcrumbs must rely on delegated breadcrumb listeners');
+    const topbarTwigR10 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_topbar.html.twig'), 'utf8');
+    assert.doesNotMatch(topbarTwigR10, /crumbDropActions/, '_topbar.html.twig must rely on delegated breadcrumb listeners');
+
+    // 6. Paket 4: CSS extra slicing (unstyled.css, upload queue, inspector content, rgba->hex8) & SSR elisions
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/styles/themes/unstyled.css')), 'dist/styles/themes/unstyled.css must be built');
+    const browserCssR10 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const overlaysCssR10 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser-overlays.css'), 'utf8');
+    const pickerCssR10 = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.doesNotMatch(browserCssR10, /\[data-liveux-theme=unstyled\]/, 'browser.css must offload unstyled theme to styles/themes/unstyled.css');
+    assert.doesNotMatch(pickerCssR10, /\[data-liveux-theme=unstyled\]/, 'picker.css must offload unstyled theme to styles/themes/unstyled.css');
+    assert.doesNotMatch(browserCssR10, /\.liveux-fm-upload-queue-head\b/, 'browser.css must offload upload queue styles to browser-overlays.css');
+    assert.match(overlaysCssR10, /\.liveux-fm-upload-queue-head\b/, 'browser-overlays.css must contain upload queue styles');
+    assert.match(overlaysCssR10, /--liveux-fm-overlays-css:\s*1/, 'browser-overlays.css must expose --liveux-fm-overlays-css sentinel');
+    assert.doesNotMatch(browserCssR10, /--liveux-fm-core-css/, 'browser.css must strip --liveux-fm-core-css sentinel');
+    const dialogHostTwigR10 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/DialogHost.html.twig'), 'utf8');
+    assert.match(dialogHostTwigR10, /safeZIndex != 1050/, 'DialogHost.html.twig must elide default z-index-value=1050');
+    const browserTwigR10 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/Browser.html.twig'), 'utf8');
+    assert.match(browserTwigR10, /if this\.profile != 'default'/, 'Browser.html.twig must elide default profile-value');
+    assert.match(browserTwigR10, /this\.shouldEmitInitialUrlBases/, 'Browser.html.twig must guard initial-url-bases-value');
+});
+
+test('Performance Round 11: CSS slicing, single-pass escapeHtml, lazy _loadLazy flags, pagination split & SSR trims', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const urlGuard = await import(pathToFileURL(path.join(assetsDir, 'js/url_guard_module.js')).href);
+
+    // 1. url_guard_module single-pass escapeHtml & _isSafeHttpOrPathTrimmed behavior
+    assert.equal(urlGuard.escapeHtml('plain-file_01.jpg'), 'plain-file_01.jpg');
+    assert.equal(urlGuard.escapeHtml(`<a href="x" title='y'>&</a>`), '&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;');
+    assert.equal(urlGuard.isSafeUrl('/uploads/photo.jpg'), true);
+    assert.equal(urlGuard.isSafeUrl('javascript:alert(1)'), false);
+    assert.equal(urlGuard.isSafeUrl('/uploads/%20.env'), false);
+
+    // 2. Paket 1 CSS P0: native <progress> uses --liveux-fm-quota-fill & separate vendor pseudo-elements; lazy themes have zero @keyframes
+    const browserCssR11 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const overlaysCssR11 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser-overlays.css'), 'utf8');
+    const dialogCssR11 = fs.readFileSync(path.join(assetsDir, 'dist/styles/dialog.css'), 'utf8');
+    const tailwindCssR11 = fs.readFileSync(path.join(assetsDir, 'dist/styles/themes/tailwind.css'), 'utf8');
+    const unstyledCssR11 = fs.readFileSync(path.join(assetsDir, 'dist/styles/themes/unstyled.css'), 'utf8');
+    assert.match(browserCssR11, /--liveux-fm-quota-fill/, 'browser.css must use --liveux-fm-quota-fill for cross-browser <progress> fill');
+    assert.match(browserCssR11, /::-webkit-progress-value/, 'browser.css must style ::-webkit-progress-value separately');
+    assert.match(browserCssR11, /::-moz-progress-bar/, 'browser.css must style ::-moz-progress-bar separately');
+    assert.doesNotMatch(tailwindCssR11, /@keyframes/, 'lazy theme CSS must strip unused @keyframes');
+    assert.match(unstyledCssR11, /liveux-fm-restore-banner/, 'unstyled.css must include restore-banner styling');
+    assert.match(browserCssR11, /\.liveux-fm-restore-banner\b/, 'browser.css must retain restore-banner to avoid startup FOUC and eager overlay CSS download');
+    assert.doesNotMatch(browserCssR11, /\.liveux-fm-marquee\b/, 'browser.css must offload marquee styles to browser-overlays.css');
+    assert.doesNotMatch(browserCssR11, /\.liveux-fm-tags\b/, 'browser.css must offload tags styles to browser-overlays.css');
+    assert.doesNotMatch(overlaysCssR11, /\.liveux-fm-restore-banner\b/, 'browser-overlays.css must NOT contain restore-banner (owned by browser.css)');
+    assert.match(overlaysCssR11, /\.liveux-fm-marquee\b/, 'browser-overlays.css must contain marquee styles');
+    assert.match(browserCssR11, /dialog\.liveux-fm-dialog\[data-mode=offcanvas\] \.liveux-fm-shell/, 'browser.css must own inner-browser dialog offcanvas shell rule');
+
+    // 3. Paket 3: _loadLazy skips overlayCss & i18n for navigation_async_module and keyboard_module; t() fast-path & renderFolderSvg cache
+    const bCtrl = new BrowserController();
+    let overlayLoads = 0;
+    let i18nLoads = 0;
+    bCtrl.ensureOverlayCssLoaded = () => { overlayLoads += 1; return Promise.resolve(); };
+    bCtrl.ensureFullI18nLoaded = () => { i18nLoads += 1; return Promise.resolve(); };
+    bCtrl.i18nUrlValue = '/_liveux-file-manager/api/i18n?locale=en';
+    await bCtrl.loadKeyboardModule();
+    await bCtrl.loadNavigationAsyncModule();
+    assert.equal(overlayLoads, 0, 'keyboard and navigation_async modules must NOT trigger overlay CSS load');
+    assert.equal(i18nLoads, 0, 'keyboard and navigation_async modules must NOT trigger full i18n fetch');
+
+    bCtrl.i18nValue = { 'ui.cache_hit': 'Cached', 'footer.selected_multi': '%count% items' };
+    assert.equal(bCtrl.t('ui.cache_hit'), 'Cached');
+    assert.equal(bCtrl.t('footer.selected_multi', { count: 4 }), '4 items');
+
+    bCtrl.iconSetValue = { builtin: 'classic', defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    bCtrl.iconSetNameValue = 'classic';
+    const svg1 = bCtrl.renderFolderSvg(22, '#2563eb', false, null);
+    const svg2 = bCtrl.renderFolderSvg(22, '#2563eb', false, null);
+    assert.equal(svg1, svg2);
+    assert.ok(bCtrl._folderSvgCache && bCtrl._folderSvgCache.size === 1, 'renderFolderSvg must memoize rendered wrapper HTML');
+
+    // Multi-page pager renders cleanly via navigation_async_module
+    const pagerGroup = createFakeElement('div');
+    bCtrl.hasPagerGroupTarget = true;
+    bCtrl.pagerGroupTarget = pagerGroup;
+    bCtrl.perPageValue = 24;
+    bCtrl.localeValue = 'en';
+    bCtrl.updatePagination(50, 1, 3);
+    assert.match(pagerGroup.innerHTML, /data-go-page="2"/, 'Multi-page pagination must render page controls via navigation_async_module');
+    bCtrl.updatePagination(5, 1, 1);
+    assert.equal(pagerGroup.innerHTML, '', 'Single-page pagination fast-path must clear pagerGroup synchronously');
+
+    // 4. Paket 3: PickerController single-pass isDisabled per syncView
+    const pCtrl = new PickerController();
+    let disabledChecks = 0;
+    pCtrl.isDisabled = () => { disabledChecks += 1; return false; };
+    pCtrl.hasInputTarget = true;
+    pCtrl.inputTarget = { value: '/uploads/pic.png', disabled: false, type: 'hidden', setAttribute() {}, removeAttribute() {} };
+    pCtrl.hasClearBtnTarget = false;
+    pCtrl.hasDropzoneTarget = false;
+    pCtrl.hasFileLabelTarget = false;
+    pCtrl.hasSinglePreviewTarget = false;
+    pCtrl.multipleValue = false;
+    pCtrl.variantValue = 'compact';
+    pCtrl.previewValue = true;
+    pCtrl.maxFilesValue = 0;
+    pCtrl.syncView(true);
+    assert.equal(disabledChecks, 1, 'PickerController.syncView must compute isDisabled() at most once per sync');
+
+    // 5. Paket 4: SSR template trims (no dead utilities, no data-folder-style, elided default attributes)
+    const layoutTwigR11 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/layout.html.twig'), 'utf8');
+    const footerTwigR11 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_footer.html.twig'), 'utf8');
+    const pickerTwigR11 = fs.readFileSync(path.resolve(assetsDir, '../templates/form/picker.html.twig'), 'utf8');
+    assert.doesNotMatch(layoutTwigR11, /data-folder-style=/, 'layout.html.twig must omit unused data-folder-style attribute');
+    assert.doesNotMatch(footerTwigR11, /liveux-fm-d-flex/, '_footer.html.twig must inline flex styles in .liveux-fm-footer-pager');
+    assert.match(pickerTwigR11, /color_scheme\|default\('auto'\) != 'auto'/, 'picker.html.twig must elide default data-fm-color-scheme="auto"');
+});
+
+test('Performance Round 12: P0 CSS/FOUC/sidebar/dialog fixes, builtin_icons & dialog_runtime splits, CSP & a11y', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const navAsync = await import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href);
+    const dialogRuntime = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+    const builtinIcons = await import(pathToFileURL(path.join(assetsDir, 'js/builtin_icons_module.js')).href);
+
+    // 1. Dist artifacts: builtin_icons_module built, dialog_controller drops eager css_sanitizer import, CSS overlay-rtl-extras moved
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/js/builtin_icons_module.js')), 'dist/js/builtin_icons_module.js must be built');
+    assert.ok(builtinIcons.EXTRA_BUILTIN_FOLDER_BODIES.windows11 && typeof builtinIcons.synthesizeExtraBuiltinFileBody === 'function');
+    const distDialogCtrl = fs.readFileSync(path.join(assetsDir, 'dist/controllers/dialog_controller.js'), 'utf8');
+    assert.doesNotMatch(distDialogCtrl, /css_sanitizer_module\.js/, 'dialog_controller.js must not eagerly import css_sanitizer_module.js');
+    assert.equal(typeof dialogRuntime.sanitizeHtmlFragment, 'function');
+    assert.equal(typeof dialogRuntime.hasUnsafeCssValue, 'function');
+
+    const browserCssR12 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const overlaysCssR12 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser-overlays.css'), 'utf8');
+    const pickerCssR12 = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.match(browserCssR12, /\.liveux-fm-restore-banner\b/, 'browser.css must include .liveux-fm-restore-banner');
+    assert.doesNotMatch(browserCssR12, /\.liveux-fm-ctx-item:focus-visible/, 'browser.css must offload overlay focus-visible rules to browser-overlays.css');
+    assert.match(overlaysCssR12, /\.liveux-fm-ctx-item:focus-visible/, 'browser-overlays.css must contain overlay focus-visible rules');
+    assert.match(overlaysCssR12, /\[data-lb-nav\]/, 'browser-overlays.css must contain RTL lightbox nav overrides');
+    assert.match(pickerCssR12, /\.liveux-fm-picker-preview-img\b/, 'picker.css must include CSP-safe preview image class');
+
+    // 2. BrowserController P0 fixes: onDialogCancel desktop sidebar preservation, normalizeTreeFolders string compaction, disconnected showStatus, _fileTypeSvgCache
+    const bCtrl = new BrowserController();
+    let mobileCloseCalls = 0;
+    bCtrl.isMobileSidebarOpen = () => false;
+    bCtrl.closeMobileSidebar = () => { mobileCloseCalls += 1; };
+    bCtrl.isLightboxOpen = () => false;
+    bCtrl.isModalOpen = () => false;
+    bCtrl.hasContextMenuTarget = false;
+    bCtrl.hasSettingsPopoverTarget = false;
+    const cancelEv = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    bCtrl.onDialogCancel(cancelEv);
+    assert.equal(mobileCloseCalls, 0, 'onDialogCancel must NOT close desktop sidebar when mobile drawer is closed');
+    assert.equal(cancelEv.defaultPrevented, false);
+
+    const expandedTree = bCtrl.normalizeTreeFolders(['docs/2026', { path: 'docs/pinned', pinned: true }]);
+    assert.equal(expandedTree.length, 2);
+    assert.equal(expandedTree[0].path, 'docs/2026');
+    assert.equal(expandedTree[0].name, '2026');
+    assert.equal(expandedTree[0].parent, 'docs');
+    assert.equal(expandedTree[0].pinned, false);
+    assert.equal(expandedTree[1].path, 'docs/pinned');
+    assert.equal(expandedTree[1].pinned, true);
+
+    const statusEl = createFakeElement('div');
+    bCtrl.hasStatusMsgTarget = true;
+    bCtrl.statusMsgTarget = statusEl;
+    bCtrl.isDisconnected = true;
+    bCtrl.showStatus('Should not write');
+    assert.equal(statusEl.textContent, '', 'showStatus must no-op after controller disconnect');
+
+    bCtrl.iconSetValue = { builtin: 'classic', defaultFolderColor: '#2563eb', icons: {}, ui: {}, badges: {} };
+    bCtrl.iconSetNameValue = 'classic';
+    const fileSvg1 = bCtrl.renderFileTypeSvg({ name: 'report.pdf', extension: 'pdf', category: 'pdf' }, 24);
+    const fileSvg2 = bCtrl.renderFileTypeSvg({ name: 'other.pdf', extension: 'pdf', category: 'pdf' }, 24);
+    assert.equal(fileSvg1, fileSvg2);
+    assert.ok(bCtrl._fileTypeSvgCache && bCtrl._fileTypeSvgCache.size === 1, 'renderFileTypeSvg must memoize by icon/extension/size');
+
+    // 3. navigation_async_module setRestoringLocationBanner must NOT trigger overlay CSS load
+    let restoreOverlayLoads = 0;
+    const fakeShell = createFakeElement('div');
+    fakeShell.querySelector = () => null;
+    const restoreCtrl = {
+        shellTarget: fakeShell,
+        element: fakeShell,
+        ensureOverlayCssLoaded: () => { restoreOverlayLoads += 1; return Promise.resolve(); },
+        t: () => 'Restoring...',
+    };
+    const origDoc = globalThis.document;
+    globalThis.document = {
+        createElement: (tag) => createFakeElement(tag),
+    };
+    try {
+        navAsync.setRestoringLocationBanner(restoreCtrl, true);
+    } finally {
+        globalThis.document = origDoc;
+    }
+    assert.equal(restoreOverlayLoads, 0, 'setRestoringLocationBanner must NOT load browser-overlays.css');
+
+    // 4. PickerController strict CSP (no inline style= in renderSinglePreview)
+    const pCtrl = new PickerController();
+    pCtrl.multipleValue = false;
+    pCtrl.variantValue = 'dropzone';
+    pCtrl.previewValue = true;
+    pCtrl.thumbUrlValue = '/_liveux-file-manager/thumb?profile=default&volume=local';
+    pCtrl.previewUrlPrefixValue = '/uploads';
+    pCtrl.hasInputTarget = true;
+    pCtrl.inputTarget = { value: '/uploads/hero.jpg', disabled: false, type: 'hidden' };
+    const singleTarget = createFakeElement('div');
+    pCtrl.hasSinglePreviewTarget = true;
+    pCtrl.singlePreviewTarget = singleTarget;
+    pCtrl.renderSinglePreview(false);
+    assert.doesNotMatch(singleTarget.innerHTML, /\sstyle=/i, 'PickerController.renderSinglePreview must not emit inline style attributes');
+    assert.match(singleTarget.innerHTML, /liveux-fm-picker-preview-img/, 'PickerController.renderSinglePreview must style image via CSS classes');
+
+    // 5. Templates a11y landmarks & aria-pressed attributes
+    const sidebarTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_sidebar.html.twig'), 'utf8');
+    const inspectorTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_inspector.html.twig'), 'utf8');
+    const topbarTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_topbar.html.twig'), 'utf8');
+    const dialogHostTwig = fs.readFileSync(path.resolve(assetsDir, '../templates/components/DialogHost.html.twig'), 'utf8');
+    assert.match(sidebarTwig, /<aside[^>]*aria-label=/, '_sidebar.html.twig <aside> must expose aria-label');
+    assert.match(sidebarTwig, /role="tree"[^>]*aria-label=/, '_sidebar.html.twig tree container must expose aria-label');
+    assert.match(inspectorTwig, /<aside[^>]*aria-label=/, '_inspector.html.twig <aside> must expose aria-label');
+    assert.match(topbarTwig, /aria-pressed="false"[^>]*target="recursiveSearchBtn"/, '_topbar.html.twig recursiveSearchBtn must expose aria-pressed');
+    assert.match(dialogHostTwig, /<dialog[^>]*aria-label=/, 'DialogHost.html.twig <dialog> must expose aria-label');
+});
+
+test('Performance Round 13: single-overlay Escape, defaultVolume, i18n backoff, strict CSP/a11y, crud_modals split, zero-reflow dialog CSS, trash prefetch & CSS/SSR cuts', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const urlGuardMod = await import(pathToFileURL(path.join(assetsDir, 'js/url_guard_module.js')).href);
+    const dialogRuntime = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+    const trashMod = await import(pathToFileURL(path.join(assetsDir, 'js/trash_module.js')).href);
+    const clipMod = await import(pathToFileURL(path.join(assetsDir, 'js/clipboard_bulk_module.js')).href);
+
+    // 1. Paket 1B: onDialogCancel closes strictly ONE innermost overlay per Escape
+    const escCtrl = new BrowserController();
+    let ctxClosed = 0;
+    let settingsClosed = 0;
+    let modalClosed = 0;
+    escCtrl.isContextMenuOpen = () => ctxClosed === 0;
+    escCtrl.isSettingsPopoverOpen = () => settingsClosed === 0;
+    escCtrl.isModalOpen = () => modalClosed === 0;
+    escCtrl.isLightboxOpen = () => false;
+    escCtrl.isMobileSidebarOpen = () => false;
+    escCtrl.hideContextMenu = () => { ctxClosed += 1; };
+    escCtrl.closeSettingsPopover = () => { settingsClosed += 1; };
+    escCtrl.closeModal = () => { modalClosed += 1; };
+    const ev1 = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    escCtrl.onDialogCancel(ev1);
+    assert.equal(ev1.defaultPrevented, true);
+    assert.deepEqual([ctxClosed, settingsClosed, modalClosed], [1, 0, 0], 'First Escape must close only context menu');
+    escCtrl.onDialogCancel(ev1);
+    assert.deepEqual([ctxClosed, settingsClosed, modalClosed], [1, 1, 0], 'Second Escape must close only settings popover');
+    escCtrl.onDialogCancel(ev1);
+    assert.deepEqual([ctxClosed, settingsClosed, modalClosed], [1, 1, 1], 'Third Escape must close only modal');
+
+    // 2. Paket 1B: getAvailableVolumeNames prefers DOM volume order over current volumeValue
+    const volCtrl = new BrowserController();
+    volCtrl.volumeValue = 's3';
+    volCtrl.hasVolumeSelectTarget = true;
+    volCtrl.volumeSelectTarget = { options: [{ value: 'local' }, { value: 's3' }] };
+    volCtrl.hasTreeTarget = false;
+    assert.equal(volCtrl.getAvailableVolumeNames().values().next().value, 'local', 'First profile volume must come from DOM volumeSelect before volumeValue');
+
+    // 3. Paket 1B: ensureFullI18nLoaded enforces 30s retry backoff after failure
+    const i18nCtrl = new BrowserController();
+    i18nCtrl.i18nUrlValue = '/_liveux-file-manager/api/i18n?locale=en';
+    i18nCtrl.localeValue = 'r13_fail_loc';
+    i18nCtrl.profileValue = 'r13_fail_prof';
+    i18nCtrl.isDisconnected = false;
+    let i18nFetches = 0;
+    const origFetchR13 = globalThis.fetch;
+    globalThis.fetch = async () => {
+        i18nFetches += 1;
+        return { ok: false, status: 500, json: async () => null };
+    };
+    try {
+        await i18nCtrl.ensureFullI18nLoaded();
+        await i18nCtrl.ensureFullI18nLoaded();
+        assert.equal(i18nFetches, 1, 'Failed /api/i18n must back off for 30s instead of hammering on every click');
+    } finally {
+        globalThis.fetch = origFetchR13;
+    }
+
+    // 4. Paket 1B: syncDialogFromInnerBrowser syncs data-fm-color-scheme before mount
+    const fakeDlg = createFakeElement('dialog');
+    const fakeRoot = createFakeElement('div');
+    fakeRoot.setAttribute('data-fm-color-scheme', 'light');
+    fakeRoot.setAttribute('data-liveux--file-manager-bundle--browser-profile-value', 'r13_scheme_prof');
+    dialogRuntime.syncDialogFromInnerBrowser(fakeDlg, fakeRoot, '', '');
+    assert.equal(fakeDlg.getAttribute('data-fm-color-scheme'), 'light', 'syncDialogFromInnerBrowser must copy profile color scheme onto <dialog>');
+
+    // 5. Paket 1B: Strict CSP & a11y checks across templates & JS modules
+    const browserTwigR13 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/Browser.html.twig'), 'utf8');
+    const layoutTwigR13 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/layout.html.twig'), 'utf8');
+    const pickerTwigR13 = fs.readFileSync(path.resolve(assetsDir, '../templates/form/picker.html.twig'), 'utf8');
+    const pickerGallerySrc = fs.readFileSync(path.join(assetsDir, 'js/picker_gallery_module.js'), 'utf8');
+    const ctxModSrc = fs.readFileSync(path.join(assetsDir, 'js/context_menu_module.js'), 'utf8');
+    assert.doesNotMatch(browserTwigR13, /\bstyle="/, 'Browser.html.twig must contain zero inline style attributes');
+    assert.doesNotMatch(layoutTwigR13, /\bstyle="/, 'layout.html.twig must contain zero inline style attributes');
+    assert.doesNotMatch(pickerGallerySrc, /\bstyle="/, 'picker_gallery_module.js must contain zero inline style attributes');
+    assert.match(pickerTwigR13, /reservedHiddenAttrs/, 'picker.html.twig must guard reserved hidden input attributes');
+    assert.match(pickerTwigR13, /reservedTextAttrs/, 'picker.html.twig must guard reserved text input attributes');
+    assert.match(ctxModSrc, /role="menuitem"/, 'context_menu_module.js must emit role="menuitem"');
+    assert.match(ctxModSrc, /role="separator"/, 'context_menu_module.js must emit role="separator"');
+    assert.match(ctxModSrc, /aria-haspopup="menu"/, 'context_menu_module.js must expose aria-haspopup="menu" on submenu triggers');
+
+    // 6. Paket 3: shared waitForStylesheetLink, crud_modals_module drops ui_icons_module, zero-reflow DialogController.isBrowserCssLoaded
+    assert.equal(typeof urlGuardMod.waitForStylesheetLink, 'function');
+    const distCrudMod = fs.readFileSync(path.join(assetsDir, 'dist/js/crud_modals_module.js'), 'utf8');
+    assert.doesNotMatch(distCrudMod, /ui_icons_module\.js/, 'crud_modals_module.js must NOT import the 6.8 KB ui_icons_module.js');
+
+    const dlgCssCtrl = new DialogController();
+    const prevDocR13 = globalThis.document;
+    const prevWinR13 = globalThis.window;
+    let computedStyleCalls = 0;
+    globalThis.document = {
+        documentElement: {},
+        querySelectorAll: () => [{ getAttribute: () => '/assets/liveux/file-manager-bundle/styles/dialog-abc.css' }],
+    };
+    globalThis.window = {
+        getComputedStyle: () => {
+            computedStyleCalls += 1;
+            return { getPropertyValue: () => '' };
+        },
+    };
+    try {
+        assert.equal(dlgCssCtrl.isBrowserCssLoaded(), false);
+        assert.equal(computedStyleCalls, 0, 'isBrowserCssLoaded must skip getComputedStyle() when split dialog.css <link> is present');
+    } finally {
+        globalThis.document = prevDocR13;
+        globalThis.window = prevWinR13;
+    }
+
+    // 7. Paket 3: trash_module consumes prefetched response without duplicate fetch; O(depth) pruneClipboardPaths
+    const tCtrl = new BrowserController();
+    tCtrl.isDisconnected = false;
+    tCtrl.trashUrlValue = '/_liveux-file-manager/api/trash';
+    tCtrl.profileValue = 'default';
+    tCtrl.volumeValue = 'local';
+    tCtrl.selectedMap = new Map();
+    tCtrl.hasContentAreaTarget = true;
+    tCtrl.contentAreaTarget = createFakeElement('div');
+    tCtrl.syncTrashUi = () => {};
+    tCtrl.syncNavButtons = () => {};
+    tCtrl.setLoading = () => {};
+    tCtrl.renderQuota = () => {};
+    tCtrl.i18nValue = { 'trash.title': 'Trash', 'trash.empty': 'Empty', 'trash.back': 'Back' };
+    const preAc = new AbortController();
+    tCtrl.trashAbortController = preAc;
+    let extraTrashFetches = 0;
+    globalThis.fetch = async () => { extraTrashFetches += 1; return { ok: true, json: async () => ({ ok: true, entries: [] }) }; };
+    try {
+        await trashMod.enterTrashMode(tCtrl, {
+            controller: preAc,
+            promise: Promise.resolve({ ok: true, json: async () => ({ ok: true, entries: [] }) }),
+        });
+        assert.equal(extraTrashFetches, 0, 'enterTrashMode must consume prefetched /api/trash response without firing a 2nd fetch');
+    } finally {
+        globalThis.fetch = origFetchR13;
+    }
+
+    const clipCtrl = {
+        volumeValue: 'local',
+        clipboard: { mode: 'move', volume: 'local', paths: ['a/b/c.txt', 'a/b/d.txt', 'x/y.txt'] },
+        syncSelectionUi() {},
+    };
+    clipMod.pruneClipboardPaths(clipCtrl, ['a/b'], 'local');
+    assert.deepEqual(clipCtrl.clipboard.paths, ['x/y.txt'], 'pruneClipboardPaths must remove descendant paths via O(depth) lookup');
+
+    // 8. Paket 3 & 4: extractZip default=false, renderFileTypeSvg keys by builtinName, and CSS slicing budgets
+    const capCtrl = new BrowserController();
+    capCtrl.element = { dataset: { fmCapsSparse: '1' } };
+    capCtrl.capabilitiesValue = {};
+    assert.equal(capCtrl.getCapabilities().extractZip, false, 'DEFAULT_CAPABILITIES.extractZip must default to false matching PHP');
+
+    capCtrl.iconSetValue = {};
+    capCtrl.iconSetNameValue = 'classic';
+    const ftClassic = capCtrl.renderFileTypeSvg('pdf', 24);
+    capCtrl.iconSetNameValue = 'windows11';
+    const ftWin = capCtrl.renderFileTypeSvg('pdf', 24);
+    assert.notEqual(ftClassic, ftWin, 'renderFileTypeSvg cache key must include builtinName');
+    assert.ok(
+        capCtrl._fileTypeSvgCache.has('classic|24|pdf|pdf') && capCtrl._fileTypeSvgCache.has('windows11|24|pdf|pdf'),
+        '_fileTypeSvgCache must store distinct keys per builtinName',
+    );
+
+    const distDialogCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/dialog.css'), 'utf8');
+    const distBrowserCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const distOverlaysCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser-overlays.css'), 'utf8');
+    const distPickerCss = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    assert.ok(distDialogCss.length < 7500, `dist/styles/dialog.css must stay under 7.5 KB min (got ${distDialogCss.length} B)`);
+    assert.ok(distBrowserCss.length < 43500, `dist/styles/browser.css must stay under 43.5 KB min (got ${distBrowserCss.length} B)`);
+    assert.doesNotMatch(distDialogCss, /\.liveux-fm-header/, 'dialog.css must offload inner-browser .liveux-fm-header rules to browser.css');
+    assert.doesNotMatch(distBrowserCss, /\.liveux-fm-bulkbar\b/, 'browser.css must offload .liveux-fm-bulkbar to browser-overlays.css');
+    assert.doesNotMatch(distBrowserCss, /\.liveux-fm-drop-overlay\b/, 'browser.css must offload .liveux-fm-drop-overlay to browser-overlays.css');
+    assert.doesNotMatch(distBrowserCss, /\.liveux-fm-btn-danger\b/, 'browser.css must offload .liveux-fm-btn-danger to browser-overlays.css');
+    assert.doesNotMatch(distBrowserCss, /\.liveux-fm-restore-spinner\b/, 'browser.css must remove duplicate .liveux-fm-restore-spinner');
+    assert.match(distOverlaysCss, /\.liveux-fm-bulkbar\b/, 'browser-overlays.css must own .liveux-fm-bulkbar');
+    assert.match(distOverlaysCss, /\.liveux-fm-drop-overlay\b/, 'browser-overlays.css must own .liveux-fm-drop-overlay');
+    assert.match(distOverlaysCss, /\.liveux-fm-btn-danger\b/, 'browser-overlays.css must own .liveux-fm-btn-danger');
+    assert.match(distPickerCss, /\.liveux-fm-btn-outline-danger\b/, 'picker.css must retain .liveux-fm-btn-outline-danger');
+});
+
+test('Performance Round 14: upload runToken guard, visible modal focus, sidebar aria-expanded, keyboard/trash guards, picker memo & in-place remove, hoisted RFC-3986 & modal labels', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const uploadMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href);
+    const kbMod = await import(pathToFileURL(path.join(assetsDir, 'js/keyboard_module.js')).href);
+    const galleryMod = await import(pathToFileURL(path.join(assetsDir, 'js/picker_gallery_module.js')).href);
+    const crudMod = await import(pathToFileURL(path.join(assetsDir, 'js/crud_modals_module.js')).href);
+    const secMod = await import(pathToFileURL(path.join(assetsDir, 'js/secondary_modals_module.js')).href);
+    const clipMod = await import(pathToFileURL(path.join(assetsDir, 'js/clipboard_bulk_module.js')).href);
+
+    // 1. Upload runToken stale chunk guard ignores late chunk completion after pause/resume
+    let resolveFirstFetch;
+    const origFetchR14 = globalThis.fetch;
+    const origFormDataR14 = globalThis.FormData;
+    let uploadFetchCalls = 0;
+    globalThis.FormData = class { append() {} };
+    globalThis.fetch = () => {
+        uploadFetchCalls += 1;
+        return new Promise((resolve) => { resolveFirstFetch = resolve; });
+    };
+    try {
+        const upCtrl = new BrowserController();
+        upCtrl.isDisconnected = false;
+        upCtrl.uploadUrlValue = '/_liveux-file-manager/api/upload';
+        upCtrl.profileValue = 'default';
+        upCtrl.volumeValue = 'local';
+        upCtrl.localeValue = 'en';
+        upCtrl.chunkSizeValue = 4;
+        upCtrl.maxRetriesValue = 0;
+        upCtrl.csrfHeaders = () => ({});
+        upCtrl.shouldUseDirectUpload = () => false;
+        upCtrl.renderUploadQueue = () => {};
+        upCtrl.maybeFlushPostUploadRefresh = async () => {};
+        upCtrl.showStatus = () => {};
+        upCtrl.t = (k) => k;
+        const job = {
+            id: 'up-r14-1',
+            file: { name: 'big.bin', size: 8, slice: () => new Uint8Array(4) },
+            targetDir: '',
+            volume: 'local',
+            chunkIndex: 0,
+            totalChunks: 2,
+            chunkSize: 4,
+            status: 'uploading',
+            paused: false,
+            cancelled: false,
+            retryCount: 0,
+        };
+        upCtrl.uploadJobs = [job];
+        const runPromise = uploadMod.processUploadJob(upCtrl, job);
+        assert.equal(uploadFetchCalls, 1);
+        const firstToken = job.runToken;
+        // Simulate pause + resume bumping runToken while first chunk fetch is still in flight
+        job.runToken = firstToken + 1;
+        resolveFirstFetch({ ok: true, status: 200, json: async () => ({ ok: true, completed: false }) });
+        await runPromise;
+        assert.equal(job.chunkIndex, 0, 'Stale upload worker with superseded runToken must NOT advance chunkIndex');
+        assert.equal(uploadFetchCalls, 1, 'Stale upload worker must exit without starting next chunk');
+    } finally {
+        globalThis.fetch = origFetchR14;
+        globalThis.FormData = origFormDataR14;
+    }
+
+    // 2. _showModal() skips hidden .liveux-fm-hidden text input (e.g. share link result box)
+    const modalCtrl = new BrowserController();
+    modalCtrl.ensureOverlayCssLoaded = () => {};
+    modalCtrl.captureModalOpener = () => {};
+    modalCtrl.isModalOpen = () => false;
+    modalCtrl.hasModalBackdropTarget = true;
+    modalCtrl.hasModalTitleTarget = true;
+    modalCtrl.hasModalBodyTarget = true;
+    modalCtrl.modalBackdropTarget = createFakeElement('div');
+    modalCtrl.modalTitleTarget = createFakeElement('h2');
+    const focusedEls = [];
+    const hiddenTextInput = createFakeElement('input');
+    hiddenTextInput.closest = (sel) => (sel.includes('.liveux-fm-hidden') ? createFakeElement('div') : null);
+    hiddenTextInput.focus = () => focusedEls.push('hidden-input');
+    const visibleSelect = createFakeElement('select');
+    visibleSelect.closest = () => null;
+    visibleSelect.focus = () => focusedEls.push('visible-select');
+    const modalBodyEl = createFakeElement('div');
+    modalBodyEl.querySelectorAll = (sel) => (sel.startsWith('input[type="text"]') ? [hiddenTextInput] : [hiddenTextInput, visibleSelect]);
+    modalCtrl.modalBodyTarget = modalBodyEl;
+    modalCtrl._showModal('Share Link', '<div></div>', false);
+    assert.deepEqual(focusedEls, ['visible-select'], '_showModal must skip text inputs inside .liveux-fm-hidden and focus first visible control');
+
+    // 3. Sidebar aria-expanded sync on toggleSidebar / closeMobileSidebar
+    const sbCtrl = new BrowserController();
+    const sbEl = createFakeElement('aside');
+    const sbShell = createFakeElement('div');
+    const toggleBtn = createFakeElement('button');
+    sbCtrl.hasSidebarTarget = true;
+    sbCtrl.sidebarTarget = sbEl;
+    sbCtrl.hasShellTarget = true;
+    sbCtrl.shellTarget = sbShell;
+    sbCtrl.showTreeValue = true;
+    sbCtrl.treeCache = new Map([['local', []]]);
+    sbCtrl.volumeValue = 'local';
+    sbCtrl.renderSidebarTree = () => {};
+    sbCtrl.element = { querySelectorAll: (sel) => (sel.includes('#toggleSidebar') ? [toggleBtn] : []) };
+    sbCtrl.toggleSidebar();
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false', 'toggleSidebar hiding sidebar must set aria-expanded="false"');
+    sbCtrl.toggleSidebar();
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'true', 'toggleSidebar showing sidebar must set aria-expanded="true"');
+    sbCtrl.closeMobileSidebar();
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false', 'closeMobileSidebar must set aria-expanded="false"');
+
+    // 4. keyboard_module.js `v` shortcut delegates to setViewMode & skips grid arrows inside [role="tree"]
+    const kbCtrl = new BrowserController();
+    kbCtrl.keyboardShortcutsValue = true;
+    kbCtrl.viewModeValue = 'grid';
+    kbCtrl.trashMode = false;
+    kbCtrl.selectedMap = new Map();
+    kbCtrl.renderedPaths = ['a.jpg', 'b.jpg'];
+    kbCtrl.isModalOpen = () => false;
+    kbCtrl.isLightboxOpen = () => false;
+    kbCtrl.isContextMenuOpen = () => false;
+    kbCtrl.isSettingsPopoverOpen = () => false;
+    kbCtrl.isMobileSidebarOpen = () => false;
+    kbCtrl.getCapabilities = () => ({ showViewToggle: true });
+    let viewSetTo = null;
+    kbCtrl.setViewMode = (ev) => { viewSetTo = ev?.currentTarget?.dataset?.view; };
+    const origDocR14 = globalThis.document;
+    globalThis.document = { activeElement: null };
+    try {
+        let vPrevented = false;
+        kbMod.handleKeydown(kbCtrl, {
+            key: 'v',
+            code: 'KeyV',
+            ctrlKey: false,
+            metaKey: false,
+            altKey: false,
+            shiftKey: false,
+            defaultPrevented: false,
+            target: { closest: () => null },
+            preventDefault: () => { vPrevented = true; },
+        });
+        assert.equal(vPrevented, true);
+        assert.equal(viewSetTo, 'list', 'v shortcut must delegate to setViewMode("list")');
+
+        let arrowPrevented = false;
+        let syncCalledFromTree = 0;
+        kbCtrl.syncSelectionUi = () => { syncCalledFromTree += 1; };
+        kbMod.handleKeydown(kbCtrl, {
+            key: 'ArrowDown',
+            code: 'ArrowDown',
+            ctrlKey: false,
+            metaKey: false,
+            altKey: false,
+            shiftKey: false,
+            defaultPrevented: false,
+            target: { closest: (sel) => (sel === '[role="tree"]' ? {} : null) },
+            preventDefault: () => { arrowPrevented = true; },
+        });
+        assert.equal(arrowPrevented, false, 'ArrowDown inside [role="tree"] must not be intercepted for grid navigation');
+        assert.equal(syncCalledFromTree, 0, 'ArrowDown inside [role="tree"] must not mutate grid selection');
+    } finally {
+        globalThis.document = origDocR14;
+    }
+
+    // 5. Post-mutation refresh guard skips refreshDirectoryAndTree when trashMode === true
+    let trashRefreshCalls = 0;
+    const renameCtrl = {
+        volumeValue: 'local',
+        trashMode: true,
+        isDisconnected: false,
+        modalBodyTarget: {
+            querySelector: (sel) => (sel === '[data-fm-modal-form]' ? { addEventListener: (_e, fn) => { renameSubmit = fn; } } : null),
+        },
+        t: (k) => k,
+        escapeHtml: (s) => String(s ?? ''),
+        escapeAttr: (s) => String(s ?? ''),
+        getActiveItemsByPathMap: () => new Map([['a.jpg', { kind: 'file', path: 'a.jpg' }]]),
+        getCapabilities: () => ({ showFolderItemCount: false }),
+        openModal: () => {},
+        closeModal: () => {},
+        callAction: async () => true,
+        pruneClipboardPaths: () => {},
+        invalidateScope: () => {},
+        refreshDirectoryAndTree: async () => { trashRefreshCalls += 1; },
+    };
+    let renameSubmit = null;
+    const prevFormDataR14b = globalThis.FormData;
+    globalThis.FormData = class { get() { return 'b.jpg'; } };
+    try {
+        crudMod.openRenameModal(renameCtrl, 'a.jpg', 'a.jpg');
+        await renameSubmit({ preventDefault() {} });
+        assert.equal(trashRefreshCalls, 0, 'Rename post-mutation refresh must skip refreshDirectoryAndTree when trashMode === true');
+    } finally {
+        globalThis.FormData = prevFormDataR14b;
+    }
+
+    const pasteCtrl = {
+        volumeValue: 'local',
+        pathValue: '',
+        trashMode: false,
+        isDisconnected: false,
+        isPasting: false,
+        clipboard: { mode: 'copy', volume: 'local', paths: ['docs/a.pdf'], kinds: { 'docs/a.pdf': 'file' } },
+        getCapabilities: () => ({ copy: true, move: true, showFolderItemCount: false }),
+        getActiveItemsByPathMap: () => new Map(),
+        callAction: async () => { pasteCtrl.trashMode = true; return true; },
+        clearSelection: () => {},
+        invalidateScope: () => {},
+        syncClipboardUi: () => {},
+        refreshDirectoryAndTree: async () => { trashRefreshCalls += 1; },
+    };
+    await clipMod.pasteClipboard(pasteCtrl);
+    assert.equal(trashRefreshCalls, 0, 'pasteClipboard post-mutation refresh must skip refreshDirectoryAndTree when trashMode flipped true');
+
+    // 6. PickerController readGalleryValues() memoization & removeGalleryDomInPlace
+    const pCtrl = new PickerController();
+    pCtrl.hasInputTarget = true;
+    pCtrl.inputTarget = { value: JSON.stringify(['/a.jpg', '/b.jpg', '/c.jpg']), disabled: false, dispatchEvent() {} };
+    pCtrl.multipleValue = true;
+    pCtrl.variantValue = 'card';
+    pCtrl.previewValue = true;
+    pCtrl.maxFilesValue = 0;
+    const origJsonParse = JSON.parse;
+    let parseCount = 0;
+    JSON.parse = (...args) => { parseCount += 1; return origJsonParse(...args); };
+    try {
+        const g1 = pCtrl.readGalleryValues();
+        g1.push('/mutated.jpg');
+        const g2 = pCtrl.readGalleryValues();
+        assert.equal(parseCount, 1, 'readGalleryValues must memoize parsed array while input value is unchanged');
+        assert.deepEqual(g2, ['/a.jpg', '/b.jpg', '/c.jpg'], 'readGalleryValues must return a defensive copy');
+        pCtrl.writeGalleryValues(['/a.jpg', '/c.jpg']);
+        const g3 = pCtrl.readGalleryValues();
+        assert.equal(parseCount, 1, 'writeGalleryValues must update memoized cache without triggering JSON.parse');
+        assert.deepEqual(g3, ['/a.jpg', '/c.jpg']);
+    } finally {
+        JSON.parse = origJsonParse;
+    }
+
+    const makeCardNode = (idx) => {
+        const prevBtn = { dataset: { index: String(idx), delta: '-1' }, disabled: idx <= 0 };
+        const nextBtn = { dataset: { index: String(idx), delta: '1' }, disabled: idx >= 2 };
+        const remBtn = { dataset: { index: String(idx) } };
+        const reorderBar = { removed: false, remove() { this.removed = true; } };
+        const node = {
+            dataset: { reorderIndex: String(idx) },
+            attrs: new Map([['draggable', 'true']]),
+            setAttribute(k, v) { this.attrs.set(k, v); },
+            removed: false,
+            remove() { this.removed = true; },
+            querySelector: (sel) => (sel === '.liveux-fm-picker-reorder-bar' ? reorderBar : null),
+            querySelectorAll: (sel) => (sel === '[data-index]' ? [prevBtn, nextBtn, remBtn] : []),
+            _prevBtn: prevBtn,
+            _nextBtn: nextBtn,
+            _remBtn: remBtn,
+            _reorderBar: reorderBar,
+        };
+        return node;
+    };
+    const cards = [makeCardNode(0), makeCardNode(1), makeCardNode(2)];
+    const fakeGrid = {
+        dataset: {},
+        querySelectorAll: (sel) => (sel === '[data-reorder-index]' ? cards.filter((c) => !c.removed) : []),
+    };
+    const fakeCount = { textContent: '' };
+    pCtrl.hasGalleryGridTarget = true;
+    pCtrl.galleryGridTarget = fakeGrid;
+    pCtrl.hasCountLabelTarget = true;
+    pCtrl.countLabelTarget = fakeCount;
+    pCtrl.hasDropzoneTarget = false;
+    pCtrl._galleryModule = galleryMod;
+    pCtrl.inputTarget.value = JSON.stringify(['/a.jpg', '/b.jpg', '/c.jpg']);
+    let fullSyncCalls = 0;
+    pCtrl.syncView = () => { fullSyncCalls += 1; };
+    pCtrl.removeGalleryItem({ currentTarget: { dataset: { index: '1' } } });
+    assert.equal(fullSyncCalls, 0, 'removeGalleryItem must patch DOM in-place without full syncView rebuild');
+    assert.equal(cards[1].removed, true, 'Removed gallery card must be detached from DOM');
+    assert.equal(cards[2].dataset.reorderIndex, '1', 'Remaining gallery card index must shift down');
+    assert.equal(cards[2]._remBtn.dataset.index, '1', 'Remaining remove button data-index must shift down');
+    assert.equal(cards[2]._nextBtn.disabled, true, 'Last remaining card next button must be disabled');
+    assert.equal(fakeCount.textContent, '2', 'Count label must update in-place');
+
+    // 7. expandCompactItems hoisted baseDir RFC-3986 encoding parity
+    const expCtrl = new BrowserController();
+    expCtrl.profileValue = 'default';
+    expCtrl.volumeValue = 'local';
+    const expandedR14 = expCtrl.expandCompactItems(
+        [
+            { name: "pic !(1)*'a.jpg", size: 123, lastModified: 1700000000 },
+            { name: 'explicit.jpg', path: '/leading/sub/my (file)!.jpg', size: 50, lastModified: 1700000001 },
+        ],
+        {
+            dir: '2026/summer (trips)!',
+            publicPrefix: '/uploads',
+            download: '/dl',
+            thumb: '/th',
+        },
+        'local',
+    );
+    assert.equal(
+        expandedR14[0].url,
+        '/uploads/2026/summer%20%28trips%29%21/pic%20%21%281%29%2A%27a.jpg',
+        'Hoisted baseDir public URL must match RFC-3986 segment encoding byte-for-byte',
+    );
+    assert.equal(
+        expandedR14[0].downloadUrl,
+        '/dl?profile=default&volume=local&path=2026%2Fsummer%20%28trips%29%21%2Fpic%20%21%281%29%2A%27a.jpg',
+        'Hoisted baseDir downloadUrl must match RFC-3986 path encoding byte-for-byte',
+    );
+    assert.equal(
+        expandedR14[1].url,
+        '/uploads/leading/sub/my%20%28file%29%21.jpg',
+        'Explicit item.path with leading slash must still normalize and encode identically',
+    );
+
+    // 8. Modal for/id label associations + saveFileMetadata in-place renderInspector without applyClientView
+    const capturedModals = [];
+    const labelCtrl = {
+        volumeValue: 'local',
+        volumeLabelValue: 'Local',
+        pathValue: '',
+        modalBodyTarget: createFakeElement('div'),
+        t: (k) => k,
+        escapeHtml: (s) => String(s ?? ''),
+        escapeAttr: (s) => String(s ?? ''),
+        sanitizeHexColor: (c) => c || '',
+        sanitizeInlineSvg: (s) => s,
+        renderFolderSvg: () => '<svg></svg>',
+        resolveInlineImageUrl: () => '',
+        getCapabilities: () => ({ aiEnrich: false }),
+        getIconSet: () => ({ defaultFolderColor: '#2563eb', badges: {} }),
+        openModal: (_title, html) => { capturedModals.push(html); },
+        closeModal: () => {},
+    };
+    crudMod.openNewFolderModal(labelCtrl);
+    crudMod.openRenameModal(labelCtrl, 'a.jpg', 'a.jpg');
+    crudMod.openCloneModal(labelCtrl, 'a.jpg', 'a.jpg');
+    secMod.openFileMetadataModal(labelCtrl, { path: 'a.jpg', name: 'a.jpg', meta: {} });
+    await secMod.openFolderColorModal(labelCtrl, 'docs', 'docs', '#2563eb', '');
+    secMod.openShareLinkModal(labelCtrl, { path: 'a.jpg', name: 'a.jpg' });
+
+    assert.match(capturedModals[0], /for="liveux-fm-new-folder-name"[\s\S]*id="liveux-fm-new-folder-name"/);
+    assert.match(capturedModals[1], /for="liveux-fm-rename-input"[\s\S]*id="liveux-fm-rename-input"/);
+    assert.match(capturedModals[2], /for="liveux-fm-clone-input"[\s\S]*id="liveux-fm-clone-input"/);
+    assert.match(capturedModals[3], /for="liveux-fm-meta-alt"[\s\S]*id="liveux-fm-meta-alt"/);
+    assert.match(capturedModals[3], /for="liveux-fm-meta-title"[\s\S]*id="liveux-fm-meta-title"/);
+    assert.match(capturedModals[3], /for="liveux-fm-meta-caption"[\s\S]*id="liveux-fm-meta-caption"/);
+    assert.match(capturedModals[3], /for="liveux-fm-meta-tags"[\s\S]*id="liveux-fm-meta-tags"/);
+    assert.match(capturedModals[4], /<label[^>]*for="liveux-fm-folder-color-hex"[\s\S]*id="liveux-fm-folder-color-hex"/);
+    assert.match(capturedModals[5], /for="liveux-fm-share-ttl"[\s\S]*id="liveux-fm-share-ttl"/);
+
+    // saveFileMetadata skips full applyClientView when searchQuery is empty and calls renderInspector in-place
+    let metaApplyCalls = 0;
+    let metaInspectorCalls = 0;
+    let metaSubmit = null;
+    const metaCtrl = {
+        volumeValue: 'local',
+        searchQuery: '',
+        modalBodyTarget: {
+            querySelector: (sel) => (sel === '[data-fm-file-meta-form]' ? { addEventListener: (_e, fn) => { metaSubmit = fn; } } : null),
+            querySelectorAll: () => [],
+        },
+        t: (k) => k,
+        escapeHtml: (s) => String(s ?? ''),
+        escapeAttr: (s) => String(s ?? ''),
+        getCapabilities: () => ({ aiEnrich: false }),
+        resolveInlineImageUrl: () => '',
+        openModal: () => {},
+        closeModal: () => {},
+        callAction: async () => true,
+        invalidateScope: () => {},
+        applyClientView: () => { metaApplyCalls += 1; },
+        renderInspector: () => { metaInspectorCalls += 1; },
+    };
+    const prevFormDataR14c = globalThis.FormData;
+    globalThis.FormData = class { get(k) { return k === 'alt' ? 'Hero' : ''; } };
+    try {
+        secMod.openFileMetadataModal(metaCtrl, { path: 'a.jpg', name: 'a.jpg', meta: {} });
+        await metaSubmit({ preventDefault() {} });
+        assert.equal(metaApplyCalls, 0, 'saveFileMetadata must skip full applyClientView when searchQuery is empty');
+        assert.equal(metaInspectorCalls, 1, 'saveFileMetadata must refresh inspector in-place');
+    } finally {
+        globalThis.FormData = prevFormDataR14c;
+    }
+
+    // 9. Cached _isExternalFileDragActive skips isExternalFileDrag on subsequent dragover ticks
+    const dragCtrl = new BrowserController();
+    dragCtrl.trashMode = false;
+    dragCtrl.dragging = null;
+    dragCtrl.externalDragDepth = 0;
+    dragCtrl.pathValue = '';
+    dragCtrl.showDropOverlay = () => {};
+    dragCtrl.loadDragDropModule = () => Promise.resolve();
+    let extDragChecks = 0;
+    dragCtrl.isExternalFileDrag = () => { extDragChecks += 1; return true; };
+    const fakeDragEv = { preventDefault() {}, dataTransfer: { types: ['Files'], dropEffect: '' } };
+    dragCtrl.onDropZoneDragEnter(fakeDragEv);
+    dragCtrl.onDropZoneDragOver(fakeDragEv);
+    dragCtrl.onDropZoneDragOver(fakeDragEv);
+    assert.equal(extDragChecks, 1, 'onDropZoneDragOver must reuse cached _isExternalFileDragActive without re-checking types');
+    dragCtrl.hideDropOverlay();
+    assert.equal(dragCtrl._isExternalFileDragActive, false, 'hideDropOverlay must clear _isExternalFileDragActive');
+});
+
+test('Performance Round 15: P0 race/SWR/a11y/FOUC fixes, single-RTT trash exit, derived API URLs, and hot-DOM optimizations', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const navAsyncMod = await import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href);
+    const trashMod = await import(pathToFileURL(path.join(assetsDir, 'js/trash_module.js')).href);
+    const moveModalMod = await import(pathToFileURL(path.join(assetsDir, 'js/move_modal_module.js')).href);
+    const pickerGalleryMod = await import(pathToFileURL(path.join(assetsDir, 'js/picker_gallery_module.js')).href);
+
+    // 1. _pendingSessionTrees invalidation + cold readSessionTree (without sidebar_async_module loaded)
+    const swrStore = new Map();
+    const prevSessionStorage = globalThis.sessionStorage;
+    globalThis.sessionStorage = {
+        get length() { return swrStore.size; },
+        getItem: (k) => (swrStore.has(k) ? swrStore.get(k) : null),
+        setItem: (k, v) => { swrStore.set(k, String(v)); },
+        removeItem: (k) => { swrStore.delete(k); },
+        key: (i) => Array.from(swrStore.keys())[i] ?? null,
+    };
+    try {
+        const swrCtrl = new BrowserController();
+        swrCtrl.profileValue = 'r15_prof';
+        swrCtrl.volumeValue = 'volA';
+        swrCtrl.getAvailableVolumeNames = () => new Set(['volA', 'volB']);
+        swrCtrl.persistSessionTree('volA', [{ path: 'docs', name: 'docs' }], 'etag-1');
+        assert.equal(swrCtrl._pendingSessionTrees.has('volA'), true);
+        const fromPending = swrCtrl.readSessionTree('volA');
+        assert.equal(fromPending?.folders?.length, 1, 'Cold readSessionTree must read from _pendingSessionTrees');
+        swrCtrl.invalidateScope('volA', [], { tree: true });
+        assert.equal(swrCtrl._pendingSessionTrees.has('volA'), false, 'invalidateScope(tree:true) must delete targetVol from _pendingSessionTrees');
+        swrStore.set('liveux_fm_swr_tree:r15_prof:volB', JSON.stringify({ folders: [{ path: 'img', name: 'img' }], etag: 'e2', ts: Date.now() }));
+        assert.equal(swrCtrl.readSessionTree('volB')?.folders?.[0]?.path, 'img', 'Cold readSessionTree must read fresh sessionStorage entry without sidebar_async_module');
+        swrStore.set('liveux_fm_swr_tree:r15_prof:volOld', JSON.stringify({ folders: [{ path: 'old' }], etag: '', ts: Date.now() - 120000 }));
+        assert.equal(swrCtrl.readSessionTree('volOld'), null, 'Cold readSessionTree must expire entries older than 60s');
+        swrCtrl.persistSessionTree('volB', [{ path: 'img' }], '');
+        swrCtrl.clearSessionTrees();
+        assert.equal(swrCtrl._pendingSessionTrees.size, 0, 'clearSessionTrees must clear _pendingSessionTrees');
+    } finally {
+        globalThis.sessionStorage = prevSessionStorage;
+    }
+
+    // 2. toggleRecursiveSearch Trash recovery & trashAbortController abort
+    let exitedTrash = 0;
+    let fetchedRec = 0;
+    let trashAborted = 0;
+    const recCtrl = {
+        trashMode: true,
+        recursiveSearch: false,
+        pageValue: 1,
+        hasRecursiveSearchBtnTarget: false,
+        trashAbortController: { abort: () => { trashAborted += 1; } },
+        cancelSearchTimers: () => {},
+        cancelRecursiveSearch: () => {},
+        isRecursiveQueryReady: () => false,
+        syncTrashUi: () => {},
+        exitTrashAndRestoreView: async () => { exitedTrash += 1; recCtrl.trashMode = false; },
+        fetchRecursiveSearch: () => { fetchedRec += 1; },
+    };
+    await navAsyncMod.toggleRecursiveSearch(recCtrl);
+    assert.equal(exitedTrash, 1, 'toggleRecursiveSearch from Trash with empty query must call exitTrashAndRestoreView()');
+    assert.equal(fetchedRec, 0);
+    recCtrl.trashMode = true;
+    recCtrl.recursiveSearch = false;
+    recCtrl.isRecursiveQueryReady = () => true;
+    recCtrl.trashAbortController = { abort: () => { trashAborted += 1; } };
+    await navAsyncMod.toggleRecursiveSearch(recCtrl);
+    assert.equal(trashAborted, 1, 'toggleRecursiveSearch with ready query must abort in-flight trashAbortController');
+    assert.equal(fetchedRec, 1);
+
+    // 3. openPreview / openLightbox stale token cancellation
+    const lbCtrl = new BrowserController();
+    lbCtrl.isDisconnected = false;
+    lbCtrl.navToken = 1;
+    lbCtrl.trashMode = false;
+    let previewExecuted = 0;
+    let resolveLbMod;
+    lbCtrl.loadPreviewLightbox = () => new Promise((resolve) => {
+        resolveLbMod = () => resolve({
+            openPreview: () => { previewExecuted += 1; },
+            openLightbox: () => { previewExecuted += 1; },
+        });
+    });
+    const pOpen = lbCtrl.openPreview('a.png');
+    lbCtrl.closeLightbox();
+    resolveLbMod();
+    await pOpen;
+    assert.equal(previewExecuted, 0, 'closeLightbox() during lazy load must cancel stale openPreview()');
+
+    let resolveLbMod2;
+    lbCtrl.loadPreviewLightbox = () => new Promise((resolve) => {
+        resolveLbMod2 = () => resolve({ openLightbox: () => { previewExecuted += 1; } });
+    });
+    const pLb = lbCtrl.openLightbox('/uploads/a.png', 'a.png');
+    lbCtrl.trashMode = true;
+    resolveLbMod2();
+    await pLb;
+    assert.equal(previewExecuted, 0, 'Entering trashMode during lazy load must cancel stale openLightbox()');
+
+    // 4. onKeydown disabled-shortcuts skip & overlay state replay guard
+    const kbCtrl = new BrowserController();
+    kbCtrl.isFileManagerActive = () => true;
+    kbCtrl.keyboardShortcutsValue = false;
+    kbCtrl.hasModalBackdropTarget = false;
+    kbCtrl.hasLightboxTarget = false;
+    kbCtrl.hasContextMenuTarget = false;
+    kbCtrl.hasSettingsPopoverTarget = false;
+    kbCtrl.isMobileSidebarOpen = () => false;
+    kbCtrl.capabilitiesValue = { showSearch: true };
+    let kbLoadCalls = 0;
+    kbCtrl.loadKeyboardModule = async () => { kbLoadCalls += 1; return { handleKeydown: () => {} }; };
+    kbCtrl.onKeydown({ key: 'a', code: 'KeyA', ctrlKey: true, preventDefault() {} });
+    assert.equal(kbLoadCalls, 0, 'onKeydown must skip loadKeyboardModule() when keyboardShortcuts=false and context menu is closed');
+
+    kbCtrl.keyboardShortcutsValue = true;
+    let replayed = 0;
+    let resolveKb;
+    kbCtrl.loadKeyboardModule = () => new Promise((resolve) => {
+        resolveKb = () => resolve({ handleKeydown: () => { replayed += 1; } });
+    });
+    let lbOpenNow = false;
+    kbCtrl.isLightboxOpen = () => lbOpenNow;
+    const prevDocKb = globalThis.document;
+    globalThis.document = { activeElement: null };
+    try {
+        const pKey = kbCtrl.onKeydown({ key: 'ArrowRight', code: 'ArrowRight', preventDefault() {} });
+        lbOpenNow = true;
+        resolveKb();
+        await pKey;
+        assert.equal(replayed, 0, 'onKeydown must NOT replay stale keypress if lightbox opened during lazy load');
+    } finally {
+        globalThis.document = prevDocKb;
+    }
+
+    // 5. onTreeRowKeydown chevron arrow handling & depth-1 ArrowLeft fallback to volume root + move_modal Arrow nav
+    const treeCtrl = new BrowserController();
+    treeCtrl.volumeValue = 'local';
+    let focusedTarget = null;
+    const volRootRow = { dataset: { volume: 'local', path: '' }, focus: () => { focusedTarget = 'volRoot'; } };
+    const childRow = {
+        dataset: { volume: 'local', path: 'docs' },
+        getAttribute: () => null,
+        querySelector: () => null,
+        closest: (sel) => (sel === 'li' ? { parentElement: { closest: () => null } } : null),
+    };
+    treeCtrl.hasTreeTarget = true;
+    treeCtrl.treeTarget = { querySelectorAll: () => [volRootRow] };
+    treeCtrl.findTreeNodeRow = (_root, _v, p) => (p === '' ? volRootRow : null);
+    let navCalled = 0;
+    treeCtrl.navigate = () => { navCalled += 1; };
+    const chevronEl = { closest: (sel) => (sel === '.liveux-fm-tree-chevron' ? chevronEl : null) };
+    treeCtrl.onTreeRowKeydown({ key: 'Enter', target: chevronEl, currentTarget: childRow, preventDefault() {}, stopPropagation() {} });
+    assert.equal(navCalled, 0, 'Enter on tree chevron must still be ignored by onTreeRowKeydown');
+    treeCtrl.onTreeRowKeydown({ key: 'ArrowLeft', target: chevronEl, currentTarget: childRow, preventDefault() {}, stopPropagation() {} });
+    assert.equal(focusedTarget, 'volRoot', 'ArrowLeft from chevron on depth-1 node must focus volume root row');
+
+    // Move modal ArrowDown navigation
+    let mvFocused = null;
+    const mvRow0 = { dataset: { mpPick: '' }, getAttribute: () => null, querySelector: () => null, closest: () => null, focus: () => { mvFocused = 'root'; } };
+    const mvRow1 = { dataset: { mpPick: 'sub' }, getAttribute: () => 'false', querySelector: () => null, closest: () => null, focus: () => { mvFocused = 'sub'; } };
+    let mvKeyHandler = null;
+    const mvTreeBox = {
+        innerHTML: '',
+        contains: () => true,
+        querySelector: (sel) => (sel === '[data-mp-pick=""]' ? mvRow0 : null),
+        querySelectorAll: (sel) => (sel === '[role="treeitem"]' ? [mvRow0, mvRow1] : []),
+        addEventListener: (ev, fn) => { if (ev === 'keydown') { mvKeyHandler = fn; } },
+    };
+    const mvCtrl2 = new BrowserController();
+    mvCtrl2.isDisconnected = false;
+    mvCtrl2.volumeValue = 'local';
+    mvCtrl2.pathValue = '';
+    mvCtrl2.treeCache = new Map([['local', [{ path: 'sub', name: 'sub', parent: '' }]]]);
+    mvCtrl2.capabilitiesValue = { move: true, copy: true };
+    mvCtrl2.i18nValue = { 'actions.move': 'Move', 'actions.cancel': 'Cancel', 'actions.move_verb': 'Move', 'actions.copy_verb': 'Copy', 'modals.location': 'Location', 'modals.target': 'Target' };
+    mvCtrl2.hasModalBackdropTarget = true;
+    mvCtrl2.hasModalTitleTarget = true;
+    mvCtrl2.hasModalBodyTarget = true;
+    mvCtrl2.modalBackdropTarget = createFakeElement('div');
+    mvCtrl2.modalTitleTarget = createFakeElement('h6');
+    mvCtrl2.modalBodyTarget = {
+        querySelector: (sel) => (sel === '[data-move-tree-box]' ? mvTreeBox : null),
+        querySelectorAll: () => [],
+    };
+    moveModalMod.openMoveModal(mvCtrl2, ['a.txt'], 'a.txt', false);
+    mvKeyHandler({ key: 'ArrowDown', target: { closest: (sel) => (sel === '[data-mp-pick]' ? mvRow0 : null) }, preventDefault() {} });
+    assert.equal(mvFocused, 'sub', 'Move modal tree must support ArrowDown focus navigation');
+
+    // 6. syncSharedAssetCache merges existing keys + DialogController omitShared=1 gate
+    const prevWinShared = globalThis.window;
+    globalThis.window = {};
+    try {
+        const sCtrl1 = new BrowserController();
+        sCtrl1.profileValue = 'r15_merge';
+        sCtrl1.localeValue = 'en';
+        sCtrl1.iconSetNameValue = 'classic';
+        sCtrl1.i18nValue = { 'footer.hint': 'Click to select', 'actions.open': 'Open' };
+        sCtrl1.iconSetValue = { builtin: 'classic', defaultFolderColor: '#2563eb' };
+        sCtrl1.syncSharedAssetCache();
+
+        const sCtrl2 = new BrowserController();
+        sCtrl2.profileValue = 'r15_merge';
+        sCtrl2.localeValue = 'en';
+        sCtrl2.iconSetNameValue = 'classic';
+        sCtrl2.i18nValue = { 'actions.open': 'Open', 'actions.rename': 'Rename' };
+        sCtrl2.iconSetValue = { builtin: 'classic', defaultFolderColor: '#2563eb' };
+        sCtrl2.syncSharedAssetCache();
+        const mergedMap = globalThis.window.__liveuxFmSharedAssets.i18n['r15_merge|en'];
+        assert.equal(mergedMap['footer.hint'], 'Click to select', 'syncSharedAssetCache must merge existing keys instead of overwriting');
+        assert.equal(mergedMap['actions.rename'], 'Rename');
+
+        // DialogController omitShared=1 must NOT be emitted when cached map lacks footer.hint & fullI18n
+        globalThis.window.__liveuxFmSharedAssets = {
+            i18n: { 'r15_inline|en': { 'actions.open': 'Open' } },
+            iconSets: { classic: { builtin: 'classic' } },
+            profileDefaults: { r15_inline: { locale: 'en', iconSet: 'classic', docLang: '' } },
+        };
+        const dlg = new DialogController();
+        dlg.frameUrlValue = '/_liveux-file-manager/dialog';
+        dlg.profileValue = 'r15_inline';
+        dlg.hasDialogTarget = true;
+        dlg.dialogTarget = createFakeElement('dialog');
+        dlg.dialogTarget.showModal = () => { dlg.dialogTarget.open = true; };
+        dlg.hasBodyTarget = true;
+        dlg.bodyTarget = createFakeElement('div');
+        dlg.renderLoading = () => {};
+        dlg.renderError = () => {};
+        dlg.loadRuntimeModule = () => Promise.reject(new Error('stop'));
+        let fetchedUrl = '';
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = async (url) => { fetchedUrl = String(url); throw new Error('abort'); };
+        try {
+            await dlg.open({ profile: 'r15_inline', locale: 'en', iconSet: 'classic' });
+            assert.doesNotMatch(fetchedUrl, /omitShared=1/, 'DialogController must NOT emit omitShared=1 when inline-pruned i18n lacks footer.hint/fullI18n');
+            globalThis.window.__liveuxFmSharedAssets.i18n['r15_inline|en']['footer.hint'] = 'Select';
+            await dlg.open({ profile: 'r15_inline', locale: 'en', iconSet: 'classic' });
+            assert.match(fetchedUrl, /omitShared=1/, 'DialogController must emit omitShared=1 when footer.hint is present');
+        } finally {
+            globalThis.fetch = prevFetch;
+        }
+    } finally {
+        globalThis.window = prevWinShared;
+    }
+
+    // 7. exitTrashAndRestoreView single-request coalescing
+    let coalescedOpts = null;
+    let separateTreeCalls = 0;
+    const trCtrl = {
+        trashMode: true,
+        navToken: 3,
+        volumeValue: 's3',
+        pathValue: 'docs',
+        listUrlValue: '/fm/api/list',
+        treeUrlValue: '/fm/api/tree',
+        dirCache: new Map(),
+        treeCache: new Map(),
+        cacheKey: (v, p) => `${v}::${p}`,
+        syncTrashUi: () => {},
+        refreshDirectoryAndTree: async (opts) => { coalescedOpts = opts; return true; },
+        refreshFullTree: async () => { separateTreeCalls += 1; },
+        applyClientView: () => {},
+    };
+    await trashMod.exitTrashAndRestoreView(trCtrl);
+    assert.deepEqual(coalescedOpts, { allowFallback: true, includeTree: true }, 'exitTrashAndRestoreView must coalesce dir+tree miss into single refreshDirectoryAndTree call');
+    assert.equal(separateTreeCalls, 0);
+
+    // 8. isExternalFileDrag non-alloc DOMStringList.contains() + window blur cleanup
+    const prevWinDrag = globalThis.window;
+    const winListeners = new Map();
+    globalThis.window = {
+        addEventListener: (ev, fn) => { winListeners.set(ev, fn); },
+        removeEventListener: (ev) => { winListeners.delete(ev); },
+    };
+    try {
+        const dCtrl = new BrowserController();
+        dCtrl.dragging = null;
+        dCtrl.trashMode = false;
+        dCtrl.capabilitiesValue = { upload: true, allowDropzoneUpload: true };
+        dCtrl.externalDragDepth = 0;
+        dCtrl.pathValue = '';
+        dCtrl.showDropOverlay = () => {};
+        dCtrl.loadDragDropModule = () => Promise.resolve();
+        const domStringList = { contains: (t) => t === 'Files' };
+        assert.equal(dCtrl.isExternalFileDrag({ dataTransfer: { types: domStringList } }), true, 'isExternalFileDrag must support DOMStringList.contains without Array.from');
+        dCtrl.onDropZoneDragEnter({ preventDefault() {}, dataTransfer: { types: domStringList } });
+        assert.equal(dCtrl._isExternalFileDragActive, true);
+        assert.equal(winListeners.has('blur'), true, 'onDropZoneDragEnter must attach one-shot window blur/dragend/drop cleanup');
+        winListeners.get('blur')();
+        assert.equal(dCtrl._isExternalFileDragActive, false, 'Aborted OS drag blur must reset _isExternalFileDragActive');
+        assert.equal(winListeners.size, 0, 'hideDropOverlay must detach window cleanup listeners');
+    } finally {
+        globalThis.window = prevWinDrag;
+    }
+
+    // 9. toggleFullscreen awaits overlay CSS before adding .is-fullscreen & body overflow hidden
+    const prevDocFs = globalThis.document;
+    const prevWinFs = globalThis.window;
+    let resolveOverlayCss;
+    globalThis.document = { body: { style: { overflow: '' } } };
+    globalThis.window = { __liveuxFmOverlayCssLoaded: false };
+    try {
+        const fsRoot = createFakeElement('div');
+        fsRoot.closest = () => null;
+        const fsCtrl = {
+            element: fsRoot,
+            isDisconnected: false,
+            prevBodyOverflow: null,
+            ensureOverlayCssLoaded: () => new Promise((r) => { resolveOverlayCss = r; }),
+            syncFullscreenButton: () => {},
+            _detachFullscreenListener: () => {},
+        };
+        const fsPromise = navAsyncMod.toggleFullscreen(fsCtrl);
+        assert.equal(fsRoot.classList.contains('is-fullscreen'), false, 'toggleFullscreen must NOT add .is-fullscreen before overlay CSS loads');
+        assert.equal(globalThis.document.body.style.overflow, '', 'toggleFullscreen must NOT lock body overflow before overlay CSS loads');
+        resolveOverlayCss();
+        await fsPromise;
+        assert.equal(fsRoot.classList.contains('is-fullscreen'), true, 'toggleFullscreen must add .is-fullscreen once overlay CSS resolves');
+        assert.equal(globalThis.document.body.style.overflow, 'hidden');
+    } finally {
+        globalThis.document = prevDocFs;
+        globalThis.window = prevWinFs;
+    }
+
+    // 10. Derived API URLs from listUrlValue ending in /api/list (0 DOM writes) & picker_gallery_module formatCount
+    const urlCtrl = new BrowserController();
+    let setAttrCalls = 0;
+    urlCtrl.element = { setAttribute: () => { setAttrCalls += 1; }, getAttribute: () => null };
+    urlCtrl.listUrlValue = '/admin/fm/api/list';
+    urlCtrl.showTreeValue = true;
+    urlCtrl.capabilitiesValue = { upload: true, editImage: false, downloadZip: true, trashEnabled: true };
+    urlCtrl.directUploadValue = { enabled: true };
+    urlCtrl.treeUrlValue = '';
+    urlCtrl.trashUrlValue = '';
+    urlCtrl.previewTextUrlValue = '';
+    urlCtrl.actionUrlValue = '';
+    urlCtrl.uploadUrlValue = '';
+    urlCtrl.imageEditUrlValue = '';
+    urlCtrl.zipUrlValue = '/custom/zip';
+    urlCtrl.presignUrlValue = '';
+    urlCtrl.presignCompleteUrlValue = '';
+    urlCtrl.presignAbortUrlValue = '';
+    urlCtrl._deriveMissingApiUrls();
+    assert.equal(setAttrCalls, 0, '_deriveMissingApiUrls must perform zero setAttribute DOM writes');
+    assert.equal(urlCtrl._getApiUrl('treeUrlValue'), '/admin/fm/api/tree');
+    assert.equal(urlCtrl._getApiUrl('trashUrlValue'), '/admin/fm/api/trash');
+    assert.equal(urlCtrl._getApiUrl('previewTextUrlValue'), '/admin/fm/api/preview-text');
+    assert.equal(urlCtrl._getApiUrl('actionUrlValue'), '/admin/fm/api/action');
+    assert.equal(urlCtrl._getApiUrl('uploadUrlValue'), '/admin/fm/upload');
+    assert.equal(urlCtrl._getApiUrl('imageEditUrlValue'), '', 'Disabled capability must not derive imageEditUrlValue');
+    assert.equal(urlCtrl._getApiUrl('zipUrlValue'), '/custom/zip', 'Explicit URL attribute must never be overwritten');
+    assert.equal(urlCtrl._getApiUrl('presignUrlValue'), '/admin/fm/upload/presign');
+    assert.equal(urlCtrl._getApiUrl('presignCompleteUrlValue'), '/admin/fm/upload/presign/complete');
+    assert.equal(urlCtrl._getApiUrl('presignAbortUrlValue'), '/admin/fm/upload/presign/abort');
+
+    const pCtrl = new PickerController();
+    pCtrl.localeValue = 'en';
+    pCtrl._galleryModule = pickerGalleryMod;
+    assert.equal(pCtrl.formatCount(1234), '1,234', 'PickerController.formatCount must delegate to picker_gallery_module when loaded');
+
+    // 11. Round 15 CSS/SSR invariants: :where() dialog spinner precedence, eager pager/pinned CSS, lazy picker-gallery.css & Twig SSR trims
+    const distDialogCssR15 = fs.readFileSync(path.join(assetsDir, 'dist/styles/dialog.css'), 'utf8');
+    const distBrowserCssR15 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser.css'), 'utf8');
+    const distOverlaysCssR15 = fs.readFileSync(path.join(assetsDir, 'dist/styles/browser-overlays.css'), 'utf8');
+    const distPickerCssR15 = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker.css'), 'utf8');
+    const distPickerGalleryCssR15 = fs.readFileSync(path.join(assetsDir, 'dist/styles/picker-gallery.css'), 'utf8');
+    const baseSpinnerPos = distDialogCssR15.indexOf(':where(dialog.liveux-fm-dialog) .liveux-fm-spinner');
+    const lgSpinnerPos = distDialogCssR15.indexOf('.liveux-fm-spinner.is-lg');
+    assert.ok(baseSpinnerPos >= 0 && lgSpinnerPos > baseSpinnerPos, 'dialog.css must place :where(dialog.liveux-fm-dialog) .liveux-fm-spinner before .liveux-fm-spinner.is-lg');
+    assert.match(distBrowserCssR15, /\[data-page-jump-input\]/, 'browser.css must retain pager jump input styles to prevent FOUC/CLS');
+    assert.match(distBrowserCssR15, /\.liveux-fm-pinned-label\b/, 'browser.css must retain .liveux-fm-pinned-label to prevent first-paint FOUC');
+    assert.doesNotMatch(distBrowserCssR15, /\.liveux-fm-banner\b/, 'browser.css must offload .liveux-fm-banner to browser-overlays.css');
+    assert.match(distOverlaysCssR15, /\.liveux-fm-banner\b/, 'browser-overlays.css must own .liveux-fm-banner');
+    assert.ok(distPickerCssR15.length < 11500, `dist/styles/picker.css must stay under 11.5 KB min after gallery split (got ${distPickerCssR15.length} B)`);
+    assert.match(distPickerGalleryCssR15, /--liveux-fm-picker-gallery-css:1/, 'picker-gallery.css must declare sentinel --liveux-fm-picker-gallery-css:1');
+    assert.match(distPickerGalleryCssR15, /\.liveux-fm-picker-card\b/, 'picker-gallery.css must own multi-picker gallery item rules');
+
+    const browserTwigR15 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/Browser.html.twig'), 'utf8');
+    const dialogHostTwigR15 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/DialogHost.html.twig'), 'utf8');
+    const mainPartTwigR15 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_main.html.twig'), 'utf8');
+    assert.match(browserTwigR15, /apiPrefix/, 'Browser.html.twig must derive canonical sibling API URLs via apiPrefix');
+    assert.match(dialogHostTwigR15, /app\.request is not null/, 'DialogHost.html.twig must guard app.request is not null when resolving request locale');
+    assert.doesNotMatch(mainPartTwigR15, /footerStatus">\{\{\s*t\['footer\.hint'\]\s*\}\}/, '_main.html.twig must not pre-fill footer.hint inside inline footerStatus');
+});
+
+test('Performance Round 16: Paket 1B P0 FOUC/SWR/a11y/URL fixes, Paket 2 disabled-feature gating, and Paket 3 JS modularization', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const navAsyncMod = await import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href);
+    const inspectorMod = await import(pathToFileURL(path.join(assetsDir, 'js/inspector_module.js')).href);
+    const crudMod = await import(pathToFileURL(path.join(assetsDir, 'js/crud_modals_module.js')).href);
+    const sidebarAsyncMod = await import(pathToFileURL(path.join(assetsDir, 'js/sidebar_async_module.js')).href);
+
+    // 1. Paket 1B #1: package.json exports ./styles/picker-gallery.css + sheet === null stylesheet FOUC wait
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(assetsDir, 'package.json'), 'utf8'));
+    assert.equal(pkgJson.exports['./styles/picker-gallery.css'], './dist/styles/picker-gallery.css');
+
+    const makePendingLink = (href) => {
+        const listeners = new Map();
+        return {
+            href,
+            sheet: null,
+            getAttribute: (k) => (k === 'href' ? href : null),
+            addEventListener: (ev, fn) => listeners.set(ev, fn),
+            removeEventListener: (ev) => listeners.delete(ev),
+            fireLoad() { this.sheet = {}; listeners.get('load')?.(); },
+        };
+    };
+    const prevDocCss = globalThis.document;
+    const prevWinCss = globalThis.window;
+    try {
+        const pgLink = makePendingLink('/assets/@liveux/file-manager-bundle/styles/picker-gallery.css');
+        globalThis.window = {};
+        globalThis.document = {
+            querySelector: (sel) => (sel.includes('picker-gallery') ? pgLink : null),
+            querySelectorAll: () => [pgLink],
+        };
+        const pCtrlCss = new PickerController();
+        let pgResolved = false;
+        const pgPromise = pCtrlCss.ensurePickerGalleryCssLoaded().then(() => { pgResolved = true; });
+        await Promise.resolve();
+        assert.equal(pgResolved, false, 'ensurePickerGalleryCssLoaded must await load when link.sheet === null');
+        pgLink.fireLoad();
+        await pgPromise;
+        assert.equal(pgResolved, true);
+
+        const ovLink = makePendingLink('/assets/@liveux/file-manager-bundle/styles/browser-overlays.css');
+        globalThis.window = {};
+        globalThis.document = {
+            querySelector: (sel) => (sel.includes('browser-overlays') ? ovLink : null),
+            querySelectorAll: () => [ovLink],
+        };
+        const bCtrlCss = new BrowserController();
+        let ovResolved = false;
+        const ovPromise = bCtrlCss.ensureOverlayCssLoaded().then(() => { ovResolved = true; });
+        assert.ok(globalThis.window.__liveuxFmOverlayCssPromise, 'ensureOverlayCssLoaded must track in-flight promise while link.sheet === null');
+        await Promise.resolve();
+        assert.equal(ovResolved, false, 'ensureOverlayCssLoaded must await load when link.sheet === null');
+        ovLink.fireLoad();
+        await ovPromise;
+        assert.equal(ovResolved, true);
+        assert.equal(globalThis.window.__liveuxFmOverlayCssPromise, null);
+    } finally {
+        globalThis.document = prevDocCss;
+        globalThis.window = prevWinCss;
+    }
+
+    // 2. Paket 1B #2: omitShared=1 requires non-empty <html lang> when locale omitted + syncSharedAssetCache empty-i18n recovery
+    const prevDocOmit = globalThis.document;
+    const prevWinOmit = globalThis.window;
+    const prevFetchOmit = globalThis.fetch;
+    try {
+        globalThis.window = {
+            __liveuxFmSharedAssets: {
+                i18n: { 'r16_p|en': { 'footer.hint': 'Select' } },
+                iconSets: { classic: { builtin: 'classic' } },
+                profileDefaults: { r16_p: { locale: 'en', iconSet: 'classic', docLang: '' } },
+            },
+        };
+        globalThis.document = { documentElement: { lang: '' } };
+        let lastUrl = '';
+        globalThis.fetch = async (u) => { lastUrl = String(u); throw new Error('stop'); };
+        const dlg = new DialogController();
+        dlg.frameUrlValue = '/_liveux-file-manager/dialog';
+        dlg.profileValue = 'r16_p';
+        dlg.hasDialogTarget = true;
+        dlg.dialogTarget = createFakeElement('dialog');
+        dlg.dialogTarget.showModal = () => { dlg.dialogTarget.open = true; };
+        dlg.hasBodyTarget = true;
+        dlg.bodyTarget = createFakeElement('div');
+        dlg.renderLoading = () => {};
+        dlg.renderError = () => {};
+        dlg.loadRuntimeModule = () => Promise.reject(new Error('stop'));
+
+        await dlg.open({ profile: 'r16_p' });
+        assert.doesNotMatch(lastUrl, /omitShared=1/, 'Empty <html lang=""> without explicit locale must NOT emit omitShared=1');
+
+        globalThis.window.__liveuxFmSharedAssets.profileDefaults.r16_p.docLang = 'en';
+        globalThis.document.documentElement.lang = 'en';
+        await dlg.open({ profile: 'r16_p' });
+        assert.match(lastUrl, /omitShared=1/, 'Matching non-empty <html lang="en"> must emit omitShared=1');
+
+        // syncSharedAssetCache empty i18n recovery
+        globalThis.window.__liveuxFmSharedAssets = { i18n: Object.create(null), iconSets: Object.create(null), profileDefaults: Object.create(null) };
+        const missCtrl = new BrowserController();
+        missCtrl.isDisconnected = false;
+        missCtrl.profileValue = 'r16_miss';
+        missCtrl.localeValue = 'tr';
+        missCtrl.i18nValue = {};
+        missCtrl.iconSetValue = {};
+        missCtrl.iconSetNameValue = 'classic';
+        missCtrl.i18nUrlValue = '/_liveux-file-manager/api/i18n?locale=tr';
+        let fullI18nCalled = 0;
+        let rerenders = 0;
+        missCtrl.ensureFullI18nLoaded = async () => { fullI18nCalled += 1; };
+        missCtrl.applyClientView = () => { rerenders += 1; };
+        missCtrl.syncSortDirButton = () => { rerenders += 1; };
+        missCtrl.syncFullscreenButton = () => { rerenders += 1; };
+        missCtrl.syncSharedAssetCache();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(fullI18nCalled, 1, 'syncSharedAssetCache must fetch full i18n immediately on empty cache miss');
+        assert.equal(rerenders, 3, 'syncSharedAssetCache recovery must re-render view, sortDir & fullscreen buttons');
+    } finally {
+        globalThis.document = prevDocOmit;
+        globalThis.window = prevWinOmit;
+        globalThis.fetch = prevFetchOmit;
+    }
+
+    // 3. Paket 1B #3: _pendingSessionTrees TTL, invalidateScope/clearSessionTrees timer cancellation & disconnect() flush
+    const swrStore = new Map();
+    const prevSS = globalThis.sessionStorage;
+    globalThis.sessionStorage = {
+        get length() { return swrStore.size; },
+        getItem: (k) => (swrStore.has(k) ? swrStore.get(k) : null),
+        setItem: (k, v) => { swrStore.set(k, String(v)); },
+        removeItem: (k) => { swrStore.delete(k); },
+        key: (i) => Array.from(swrStore.keys())[i] ?? null,
+    };
+    try {
+        const swrCtrl = new BrowserController();
+        swrCtrl.profileValue = 'r16_swr';
+        swrCtrl.volumeValue = 'vol1';
+        swrCtrl.getAvailableVolumeNames = () => new Set(['vol1', 'vol2']);
+        swrCtrl.persistSessionTree('vol1', [{ path: 'docs', name: 'docs' }], 'e1');
+        const entry = swrCtrl._pendingSessionTrees.get('vol1');
+        assert.ok(entry && typeof entry.ts === 'number' && entry.etag === 'e1', '_pendingSessionTrees must store { folders, etag, ts }');
+
+        // Expired pending entry must be evicted by readSessionTree
+        entry.ts = Date.now() - 120000;
+        assert.equal(swrCtrl.readSessionTree('vol1'), null, 'readSessionTree must expire _pendingSessionTrees entries older than 60s');
+        assert.equal(swrCtrl._pendingSessionTrees.has('vol1'), false);
+
+        // invalidateScope(tree:true) must cancel pending persist timer
+        let timerFired = false;
+        const tId = setTimeout(() => { timerFired = true; }, 20);
+        swrCtrl._sessionTreePersistTimers = new Map([['vol1', { type: 'timeout', id: tId }]]);
+        swrCtrl.invalidateScope('vol1', [], { tree: true });
+        assert.equal(swrCtrl._sessionTreePersistTimers.has('vol1'), false, 'invalidateScope(tree:true) must cancel & delete pending persist timer');
+        assert.equal(timerFired, false);
+
+        // clearSessionTrees must cancel all timers (both BrowserController and sidebar_async_module)
+        const tId2 = setTimeout(() => { timerFired = true; }, 20);
+        swrCtrl._sessionTreePersistTimers.set('vol2', { type: 'timeout', id: tId2 });
+        sidebarAsyncMod.clearSessionTrees(swrCtrl);
+        assert.equal(swrCtrl._sessionTreePersistTimers.size, 0, 'sidebar_async_module.clearSessionTrees must cancel pending timers');
+
+        // disconnect() flushes non-expired <=2000 _pendingSessionTrees to sessionStorage even without sidebar_async_module
+        swrCtrl.persistSessionTree('vol1', [{ path: 'fresh', pinned: true }], 'e-fresh');
+        swrCtrl._pendingSessionTrees.set('volExpired', { folders: [{ path: 'old' }], etag: '', ts: Date.now() - 90000 });
+        swrCtrl._pendingSessionTrees.set('volHuge', { folders: new Array(2001).fill('x'), etag: '', ts: Date.now() });
+        swrCtrl.disconnect();
+        assert.ok(swrStore.has('liveux_fm_swr_tree:r16_swr:vol1'), 'disconnect() must flush fresh _pendingSessionTrees to sessionStorage');
+        assert.equal(swrStore.has('liveux_fm_swr_tree:r16_swr:volExpired'), false, 'disconnect() must skip expired _pendingSessionTrees');
+        assert.equal(swrStore.has('liveux_fm_swr_tree:r16_swr:volHuge'), false, 'disconnect() must skip >2000 folder _pendingSessionTrees');
+    } finally {
+        globalThis.sessionStorage = prevSS;
+    }
+
+    // 4. Paket 1B #4: toggleFullscreen cold double-click cancel, sync requestFullscreen on user gesture, syncFullscreenButton a11y
+    const fsCold = new BrowserController();
+    let resolveNavMod;
+    let modFsCalls = 0;
+    fsCold.ensureOverlayCssLoaded = () => Promise.resolve();
+    fsCold.loadNavigationAsyncModule = () => new Promise((r) => {
+        resolveNavMod = () => r({ toggleFullscreen: () => { modFsCalls += 1; } });
+    });
+    const coldP1 = fsCold.toggleFullscreen();
+    assert.equal(fsCold._pendingFullscreen, true);
+    fsCold.toggleFullscreen(); // cold double-click cancels
+    assert.equal(fsCold._pendingFullscreen, false);
+    resolveNavMod();
+    await coldP1;
+    assert.equal(modFsCalls, 0, 'Cold double-click on toggleFullscreen must cancel pending fullscreen enter');
+
+    // Sync requestFullscreen on user gesture before overlay CSS resolves
+    const prevDocFs16 = globalThis.document;
+    const prevWinFs16 = globalThis.window;
+    try {
+        let resolveFsCss;
+        let nativeReqCount = 0;
+        const ancestor = { parentElement: null };
+        const fsEl = createFakeElement('div');
+        fsEl.parentElement = ancestor;
+        fsEl.closest = () => null;
+        fsEl.requestFullscreen = () => { nativeReqCount += 1; return Promise.resolve(); };
+        globalThis.document = { body: { style: { overflow: '' } }, documentElement: {}, addEventListener: () => {}, removeEventListener: () => {} };
+        globalThis.window = {
+            __liveuxFmOverlayCssLoaded: false,
+            getComputedStyle: (el) => (el === ancestor ? { transform: 'translateX(1px)' } : { transform: 'none' }),
+        };
+        const fsGestureCtrl = {
+            element: fsEl,
+            isDisconnected: false,
+            prevBodyOverflow: null,
+            ensureOverlayCssLoaded: () => new Promise((r) => { resolveFsCss = r; }),
+            syncFullscreenButton: () => {},
+            onNativeFullscreenChange: () => {},
+            _detachFullscreenListener: () => {},
+        };
+        const gp = navAsyncMod.toggleFullscreen(fsGestureCtrl);
+        assert.equal(nativeReqCount, 1, 'toggleFullscreen must invoke requestFullscreen synchronously on user gesture before awaiting overlay CSS');
+        assert.equal(fsEl.classList.contains('is-fullscreen'), false, 'is-fullscreen class must still wait for overlay CSS');
+        resolveFsCss();
+        await gp;
+        assert.equal(fsEl.classList.contains('is-fullscreen'), true);
+    } finally {
+        globalThis.document = prevDocFs16;
+        globalThis.window = prevWinFs16;
+    }
+
+    // syncFullscreenButton a11y
+    const fsBtnCtrl = new BrowserController();
+    const fsBtn = createFakeElement('button');
+    fsBtnCtrl.hasFullscreenBtnTarget = true;
+    fsBtnCtrl.fullscreenBtnTarget = fsBtn;
+    fsBtnCtrl.i18nValue = { 'actions.fullscreen': 'Fullscreen', 'actions.exit_fullscreen': 'Exit Fullscreen' };
+    fsBtnCtrl.iconSetValue = {};
+    fsBtnCtrl.keyboardShortcutsValue = false;
+    fsBtnCtrl.isFullscreen = false;
+    fsBtnCtrl.syncFullscreenButton();
+    assert.equal(fsBtn.title, 'Fullscreen', 'title must omit (F) when keyboardShortcutsValue is false');
+    assert.equal(fsBtn.getAttribute('aria-label'), 'Fullscreen');
+    assert.equal(fsBtn.getAttribute('aria-pressed'), 'false');
+    fsBtnCtrl.keyboardShortcutsValue = true;
+    fsBtnCtrl.isFullscreen = true;
+    fsBtnCtrl.syncFullscreenButton();
+    assert.equal(fsBtn.title, 'Exit Fullscreen (F)');
+    assert.equal(fsBtn.getAttribute('aria-label'), 'Exit Fullscreen');
+    assert.equal(fsBtn.getAttribute('aria-pressed'), 'true');
+
+    // 5. Paket 1B #5: toggleRecursiveSearch awaits errors + fetchRecursiveSearch triggers ensureOverlayCssLoaded
+    const recErrCtrl = new BrowserController();
+    recErrCtrl.isDisconnected = false;
+    recErrCtrl.i18nValue = { 'errors.action_failed': 'Failed' };
+    let recErrStatus = null;
+    recErrCtrl.showStatus = (m, t) => { recErrStatus = { m, t }; };
+    recErrCtrl.loadNavigationAsyncModule = async () => ({ toggleRecursiveSearch: async () => { throw new Error('boom'); } });
+    await recErrCtrl.toggleRecursiveSearch();
+    assert.deepEqual(recErrStatus, { m: 'Failed', t: 'danger' }, 'toggleRecursiveSearch must await mod.toggleRecursiveSearch so rejections are caught');
+
+    let recOverlayCalled = 0;
+    const prevFetchRec = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true, items: [] }) });
+    try {
+        await navAsyncMod.fetchRecursiveSearch({
+            isDisconnected: false,
+            trashMode: false,
+            listUrlValue: '/fm/api/list',
+            rawSearchQuery: 'invoice',
+            searchQuery: 'invoice',
+            volumeValue: 'local',
+            pathValue: '',
+            typeFilterValue: 'all',
+            localeValue: 'en',
+            profileValue: 'default',
+            isRecursiveQueryReady: () => true,
+            ensureOverlayCssLoaded: () => { recOverlayCalled += 1; },
+            setLoading: () => {},
+            expandCompactItems: (x) => x,
+            updatePerfBadge: () => {},
+            applyClientView: () => {},
+        });
+        assert.equal(recOverlayCalled, 1, 'fetchRecursiveSearch must ensure overlay CSS is loaded');
+    } finally {
+        globalThis.fetch = prevFetchRec;
+    }
+
+    // 6. Paket 1B #6: showStatus A11y live region + CSS-aware auto-hide timer
+    const prevWinSt = globalThis.window;
+    try {
+        const stCtrl = new BrowserController();
+        stCtrl.isDisconnected = false;
+        stCtrl.hasStatusBannerTarget = true;
+        let hiddenWrites = [];
+        const stEl = createFakeElement('div');
+        Object.defineProperty(stEl, 'hidden', {
+            get() { return this._h ?? false; },
+            set(v) { this._h = v; hiddenWrites.push(v); },
+        });
+        stCtrl.statusBannerTarget = stEl;
+        stCtrl.ensureOverlayCssLoaded = () => Promise.resolve();
+        globalThis.window = { __liveuxFmOverlayCssLoaded: true, __liveuxFmOverlayCssPromise: null };
+
+        stCtrl.showStatus('Error!', 'danger');
+        assert.equal(stEl.getAttribute('role'), 'alert');
+        assert.equal(stEl.getAttribute('aria-live'), 'assertive');
+        assert.equal(stEl.textContent, 'Error!');
+        assert.equal(hiddenWrites.includes(true), false, 'showStatus must not set hidden=true when overlay CSS is already loaded');
+        clearTimeout(stCtrl.statusTimer);
+
+        // Pending overlay CSS defers textContent & timer until CSS ready
+        let resolveStCss;
+        const pendingCss = new Promise((r) => { resolveStCss = r; });
+        globalThis.window = { __liveuxFmOverlayCssLoaded: true, __liveuxFmOverlayCssPromise: pendingCss };
+        stEl.textContent = '';
+        stCtrl.statusTimer = null;
+        stCtrl.showStatus('Saved!', 'success');
+        assert.equal(stEl.getAttribute('role'), 'status');
+        assert.equal(stEl.getAttribute('aria-live'), 'polite');
+        assert.equal(stEl.textContent, '', 'showStatus must defer textContent while overlay CSS is pending');
+        assert.equal(stCtrl.statusTimer, null, 'showStatus must defer auto-hide timer while overlay CSS is pending');
+        resolveStCss();
+        await pendingCss;
+        await Promise.resolve();
+        assert.equal(stEl.textContent, 'Saved!');
+        assert.equal(stEl.hidden, false);
+        assert.ok(stCtrl.statusTimer !== null, 'showStatus must start auto-hide timer once overlay CSS resolves');
+        clearTimeout(stCtrl.statusTimer);
+    } finally {
+        globalThis.window = prevWinSt;
+    }
+
+    // 7. Paket 2: Inspector thumbnailsEnabledValue=false, toggleThumbnails, showSearch=false tags, dead listener & matchMedia gating, toggleTrash guard, smart runIdlePrewarm
+    const prevImg = globalThis.Image;
+    let imgProbed = 0;
+    globalThis.Image = class { constructor() { imgProbed += 1; } };
+    try {
+        const inspEl = createFakeElement('aside');
+        const inspCtrl = new BrowserController();
+        inspCtrl.hasInspectorTarget = true;
+        inspCtrl.inspectorTarget = inspEl;
+        inspCtrl.inspectorModeValue = 'always';
+        inspCtrl.thumbnailsEnabledValue = false;
+        inspCtrl.capabilitiesValue = { showSearch: false, download: false };
+        inspCtrl.i18nValue = { 'inspector.title': 'Details', 'inspector.size': 'Size', 'inspector.type': 'Type', 'inspector.modified': 'Modified', 'inspector.path': 'Path' };
+        inspCtrl.iconSetValue = { builtin: 'classic' };
+        inspCtrl.imageDimsCache = null;
+        inspectorMod.renderInspectorPanel(inspCtrl, ['photo.jpg'], {
+            kind: 'file', name: 'photo.jpg', path: 'photo.jpg', extension: 'jpg', isImage: true,
+            size: 1024, url: '/uploads/photo.jpg', thumbUrl: '/thumb?path=photo.jpg', lastModified: 1700000000,
+            meta: { tags: ['hero'] },
+        });
+        assert.doesNotMatch(inspEl.innerHTML, /<img\b/, 'Inspector must NOT render <img> when thumbnailsEnabledValue is false');
+        assert.equal(imgProbed, 0, 'Inspector must skip image dimension probe when thumbnailsEnabledValue is false');
+        assert.equal(inspCtrl.imageDimsCache, null, 'imageDimsCache must stay null until first write');
+        assert.match(inspEl.innerHTML, /<span class="liveux-fm-tag">#hero<\/span>/, 'Inspector must render non-interactive tag span when caps.showSearch === false');
+        assert.doesNotMatch(inspEl.innerHTML, /data-insp-filter-tag/, 'Inspector must not render clickable tag filter buttons when caps.showSearch === false');
+
+        // crud_modals_module.toggleThumbnails refreshes inspector
+        let inspRefreshed = 0;
+        crudMod.toggleThumbnails({
+            trashMode: false,
+            hasInspectorTarget: true,
+            inspectorModeValue: 'always',
+            selectedMap: new Map([['photo.jpg', {}]]),
+            applyClientView: () => {},
+            renderInspector: () => { inspRefreshed += 1; },
+        }, false);
+        assert.equal(inspRefreshed, 1, 'toggleThumbnails must refresh inspector so stale thumbnails clear immediately');
+    } finally {
+        globalThis.Image = prevImg;
+    }
+
+    // Minimal read-only picker: zero dead listeners, zero matchMedia, null imageDimsCache, empty expandedFolders, zero idle prewarm, toggleTrash guarded
+    const docListeners = new Set();
+    const elListeners = new Set();
+    const caListeners = new Set();
+    let matchMediaCalls = 0;
+    const prevDocGate = globalThis.document;
+    const prevWinGate = globalThis.window;
+    globalThis.document = {
+        documentElement: { lang: 'en' },
+        addEventListener: (ev) => docListeners.add(ev),
+        removeEventListener: (ev) => docListeners.delete(ev),
+        querySelector: () => null,
+    };
+    globalThis.window = {
+        matchMedia: () => { matchMediaCalls += 1; return { matches: false, addEventListener() {}, removeEventListener() {} }; },
+        requestIdleCallback: () => 999,
+        cancelIdleCallback: () => {},
+    };
+    try {
+        const minCtrl = new BrowserController();
+        const rootEl = createFakeElement('div');
+        rootEl.addEventListener = (ev) => elListeners.add(ev);
+        rootEl.removeEventListener = (ev) => elListeners.delete(ev);
+        const caEl = createFakeElement('div');
+        caEl.addEventListener = (ev) => caListeners.add(ev);
+        caEl.removeEventListener = (ev) => caListeners.delete(ev);
+        minCtrl.element = rootEl;
+        minCtrl.hasContentAreaTarget = true;
+        minCtrl.contentAreaTarget = caEl;
+        minCtrl.hasSidebarTarget = false;
+        minCtrl.hasInspectorTarget = false;
+        minCtrl.hasSettingsPopoverTarget = false;
+        minCtrl.inspectorModeValue = 'hidden';
+        minCtrl.pathValue = 'a/b';
+        minCtrl.volumeValue = 'local';
+        minCtrl.profileValue = 'readonly';
+        minCtrl.rememberLastDirValue = false;
+        minCtrl.capabilitiesValue = {
+            upload: false, copy: false, move: false, allowContextMenu: false, showSettingsButton: false,
+            allowDragMove: false, allowDropzoneUpload: false, showFolderTree: false, trashEnabled: false,
+            createFolder: false, rename: false, delete: false, editImage: false, editMetadata: false,
+            share: false, showFullscreenButton: false, showQuotaDetails: false,
+        };
+        minCtrl.i18nValue = { 'empty.folder': 'Empty' };
+        minCtrl.iconSetValue = { builtin: 'classic' };
+        minCtrl.initialItemsValue = [];
+        minCtrl.initialTreeValue = [];
+        minCtrl.connect();
+        assert.equal(docListeners.has('paste'), false, 'Read-only picker must NOT attach document paste listener');
+        assert.equal(docListeners.has('click'), false, 'Read-only picker must NOT attach document outsideClick listener');
+        assert.equal(elListeners.has('contextmenu'), false, 'Read-only picker must NOT attach contextmenu listener');
+        assert.equal(caListeners.has('dragstart'), false, 'Disabled allowDragMove must NOT attach dragstart listener');
+        assert.equal(caListeners.has('drop'), false, 'Disabled dragMove & upload must NOT attach drop listener');
+        assert.equal(matchMediaCalls, 0, 'Disabled sidebar & hidden inspector must NOT call window.matchMedia');
+        assert.equal(minCtrl.imageDimsCache, null, 'connect() must lazy-allocate imageDimsCache as null');
+        assert.equal(minCtrl.expandedFolders.size, 0, 'showFolderTree=false must skip populating expandedFolders');
+        assert.equal(minCtrl._idlePrewarmHandle, null, 'Minimal read-only picker must skip idle overlay CSS + i18n prewarm');
+
+        // toggleTrash guard
+        let trashLoaded = 0;
+        minCtrl.loadTrashModule = async () => { trashLoaded += 1; return { enterTrashMode: async () => {} }; };
+        await minCtrl.toggleTrash();
+        assert.equal(trashLoaded, 0, 'toggleTrash must be a no-op when capabilities.trashEnabled === false');
+        minCtrl.disconnect();
+    } finally {
+        globalThis.document = prevDocGate;
+        globalThis.window = prevWinGate;
+    }
+
+    // 8. Paket 3: dead hasDangerousUrlSegments removed, action_runtime_module built & functional
+    assert.equal(typeof BrowserController.prototype.hasDangerousUrlSegments, 'undefined', 'Dead hasDangerousUrlSegments must be removed from BrowserController');
+    assert.ok(fs.existsSync(path.join(assetsDir, 'dist/js/action_runtime_module.js')), 'dist/js/action_runtime_module.js must be built');
+    const actCtrl = new BrowserController();
+    actCtrl.isDisconnected = false;
+    actCtrl.listUrlValue = '/fm/api/list';
+    actCtrl.profileValue = 'default';
+    actCtrl.volumeValue = 'local';
+    actCtrl.capabilitiesValue = {};
+    actCtrl._deriveMissingApiUrls();
+    const prevFetchAct = globalThis.fetch;
+    let actUrlSeen = '';
+    globalThis.fetch = async (u) => { actUrlSeen = String(u); return { ok: true, json: async () => ({ ok: true }) }; };
+    try {
+        const res = await actCtrl.callActionJson('ping', {}, { silent: true });
+        assert.equal(res?.ok, true);
+        assert.equal(actUrlSeen, '/fm/api/action', 'Lazy action_runtime_module.callActionJson must resolve derived actionUrlValue via _getApiUrl');
+    } finally {
+        globalThis.fetch = prevFetchAct;
+    }
+});
+
+
+
+
 

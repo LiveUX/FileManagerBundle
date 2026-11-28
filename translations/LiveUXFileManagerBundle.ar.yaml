@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "إنهاء ملء الشاشة"
     edit_image: "تعديل الصورة"
     import_url: "استيراد من رابط"
-    group_edit: "تحرير"
-    group_share: "مشاركة"
-    group_organize: "تنظيم"
-    group_folder_content: "إضافة إلى المجلد"
     ai_suggest: "اقتراح بالذكاء الاصطناعي"
     ai_generating: "جارٍ التحليل بالذكاء الاصطناعي…"
     more: "المزيد من الإجراءات"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "تم نسخ %count% عنصر إلى الحافظة."
     clipboard_cut: "تم قص %count% عنصر إلى الحافظة."
     upload_paused: "متوقف مؤقتاً"
+    restoring_last_dir: "جارٍ فتح آخر مجلد تمت زيارته..."
     folder_pinned: "تم تثبيت المجلد في الوصول السريع."
     folder_unpinned: "تمت إزالة المجلد من الوصول السريع."
     deleted_to_trash: "تم نقل %count% عنصر إلى سلة المهملات."
@@ -391,6 +388,17 @@ errors:
     action_failed: "فشل تنفيذ الإجراء."
     zip_failed: "فشل تنزيل أرشيف ZIP."
     upload_failed: "فشل الرفع."
+    direct_upload_disabled: "تم تعطيل الرفع المباشر إلى السحابة لهذا الملف الشخصي."
+    direct_upload_unsupported: "الرفع المباشر إلى السحابة غير مدعوم لهذا القرص أو نوع الملف."
+    cloud_auth_failed: 'فشلت مصادقة التخزين السحابي. تحقق من صلاحية مفاتيح الوصول وعدم انتهاء صلاحيتها.'
+    cloud_access_denied: 'تم رفض الوصول إلى التخزين السحابي. تحقق من أذونات القراءة والكتابة للحاوية.'
+    cloud_bucket_not_found: 'تعذر العثور على حاوية التخزين السحابي (Bucket/Container) المكونة.'
+    cloud_connection_failed: 'تعذر الاتصال بخادم التخزين السحابي. تحقق من عنوان Endpoint والشبكة وإعدادات SSL.'
+    cloud_rate_limited: 'خدمة التخزين السحابي مشغولة مؤقتاً. يرجى المحاولة مرة أخرى بعد قليل.'
+    cloud_quota_exceeded: 'تم تجاوز حصة التخزين السحابي أو الحد الأقصى لحجم الملف.'
+    cloud_mime_rejected: 'رفضت حاوية التخزين السحابي هذا النوع من الملفات (نوع MIME غير مسموح به).'
+    cloud_cors_failed: 'منعت إعدادات CORS التحميل المباشر من المتصفح. اسمح بطلبات PUT وأظهر ترويسة ETag.'
+    cloud_storage_error: 'فشلت عملية التخزين السحابي.'
     upload_network: "خطأ في الشبكة. انقر لإعادة المحاولة."
     file_too_large: "يتجاوز الملف \"%name%\" (%actual%) الحد الأقصى المسموح به (%max%)."
     file_type_denied: "نوع الملف \"%type%\" غير مسموح به للملف \"%name%\"."

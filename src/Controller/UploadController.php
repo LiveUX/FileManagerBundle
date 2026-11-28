@@ -10,14 +10,18 @@ use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\UploadManager;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
+use RuntimeException;
 use Symfony\Component\HttpFoundation\File\Exception\FileException;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Throwable;
 
 final readonly class UploadController
@@ -27,6 +31,8 @@ final readonly class UploadController
         private UploadManager $uploadManager,
         private CsrfRequestValidator $csrfValidator,
         private MessageTranslator $messageTranslator = new MessageTranslator(),
+        private CloudErrorClassifier $cloudErrorClassifier = new CloudErrorClassifier(),
+        private ?TokenStorageInterface $tokenStorage = null,
     ) {
     }
 
@@ -78,6 +84,9 @@ final readonly class UploadController
                 return $this->buildPhpUploadErrorResponse($file, $locale);
             }
 
+            // Release PHP session lock after CSRF validation (warming lazy security token first) so parallel_uploads run concurrently.
+            SessionLockReleaser::release($request, $this->tokenStorage);
+
             $result = $this->uploadManager->handleUpload(
                 profile: $profile,
                 uploadedFile: $file,
@@ -96,7 +105,7 @@ final readonly class UploadController
             return $this->buildExceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
         } catch (FileException $e) {
             return $this->buildUploadFailureResponse($e, $request, $profile);
-        } catch (FilesystemException $e) {
+        } catch (FilesystemException|RuntimeException $e) {
             return $this->buildUploadFailureResponse($e, $request, $profile);
         }
     }
@@ -155,11 +164,27 @@ final readonly class UploadController
         ?ProfileConfig $profile,
     ): JsonResponse {
         $locale = $this->messageTranslator->resolveLocale($request, $profile);
+        $volumeName = $request->request->get('volume');
+        $classified = $this->cloudErrorClassifier->classifyAndLog(
+            $exception,
+            'upload',
+            is_string($volumeName) && $volumeName !== '' ? $volumeName : null,
+        );
 
-        return $this->privateJsonResponse([
+        $body = [
             'ok' => false,
-            'error' => $this->messageTranslator->trans('errors.upload_failed', [], $locale, 'Upload failed.'),
-        ], Response::HTTP_UNPROCESSABLE_ENTITY);
+            'error' => $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']),
+            'code' => $classified['translationKey'],
+        ];
+        if ($classified['debugHint'] !== null) {
+            $body['debug'] = $classified['debugHint'];
+        }
+
+        $status = $classified['translationKey'] === 'errors.cloud_storage_error'
+            ? Response::HTTP_UNPROCESSABLE_ENTITY
+            : $classified['httpStatus'];
+
+        return $this->privateJsonResponse($body, $status);
     }
 
     /**

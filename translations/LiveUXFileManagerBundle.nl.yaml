@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Volledig scherm verlaten"
     edit_image: "Afbeelding bewerken"
     import_url: "Importeren via URL"
-    group_edit: "Bewerken"
-    group_share: "Delen"
-    group_organize: "Organiseren"
-    group_folder_content: "Toevoegen aan map"
     ai_suggest: "Voorstellen met AI"
     ai_generating: "Analyseren met AI…"
     more: "Meer acties"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% item(s) gekopieerd naar klembord."
     clipboard_cut: "%count% item(s) geknipt naar klembord."
     upload_paused: "Gepauzeerd"
+    restoring_last_dir: "Laatst bezochte map wordt geopend..."
     folder_pinned: "Map vastgemaakt aan Snelle toegang."
     folder_unpinned: "Map losgemaakt van Snelle toegang."
     deleted_to_trash: "%count% item(s) verplaatst naar de prullenbak."
@@ -391,6 +388,17 @@ errors:
     action_failed: "Actie mislukt."
     zip_failed: "ZIP-download mislukt."
     upload_failed: "Uploaden mislukt."
+    direct_upload_disabled: "Direct uploaden naar de cloud is uitgeschakeld voor dit profiel."
+    direct_upload_unsupported: "Direct uploaden naar de cloud wordt niet ondersteund voor dit volume of bestandstype."
+    cloud_auth_failed: 'Authenticatie bij cloudopslag mislukt. Controleer of de toegangssleutels geldig en niet verlopen zijn.'
+    cloud_access_denied: 'Toegang tot cloudopslag geweigerd. Controleer de lees-/schrijfrechten van de bucket.'
+    cloud_bucket_not_found: 'De geconfigureerde cloudopslag-bucket of container is niet gevonden.'
+    cloud_connection_failed: 'Kan geen verbinding maken met de cloudopslagserver. Controleer endpoint, netwerk en SSL.'
+    cloud_rate_limited: 'De cloudopslagdienst is tijdelijk overbelast. Probeer het zo opnieuw.'
+    cloud_quota_exceeded: 'Het cloudopslagquotum of de maximale bestandsgrootte is overschreden.'
+    cloud_mime_rejected: 'De cloudopslag-bucket heeft dit bestandstype geweigerd (MIME-type niet toegestaan).'
+    cloud_cors_failed: 'Cloud-CORS-instellingen blokkeerden directe upload. Sta PUT toe en geef de ETag-header vrij.'
+    cloud_storage_error: 'Cloudopslagbewerking mislukt.'
     upload_network: "Netwerkfout. Klik op \"Opnieuw proberen\"."
     file_too_large: "\"%name%\" (%actual%) overschrijdt de maximaal toegestane grootte (%max%)."
     file_type_denied: "Bestandstype \"%type%\" is niet toegestaan voor \"%name%\"."

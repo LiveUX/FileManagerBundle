@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Tests\Unit\Translation;
 
 use FilesystemIterator;
+use LiveUX\FileManagerBundle\Twig\Components\BrowserComponent;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -112,19 +113,12 @@ final class TranslationParityTest extends TestCase
         self::assertIsArray($parsed);
         $enKeys = array_flip($this->flattenKeys($parsed));
 
-        $componentFile = $this->bundleRoot . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Twig' . DIRECTORY_SEPARATOR . 'Components' . DIRECTORY_SEPARATOR . 'BrowserComponent.php';
-        $source = (string) file_get_contents($componentFile);
+        $requestedKeys = array_values(array_unique(array_merge(
+            BrowserComponent::ALL_JS_I18N_KEYS,
+            BrowserComponent::CORE_SSR_I18N_KEYS,
+        )));
 
-        $start = strpos($source, 'public function getI18nJson()');
-        self::assertNotFalse($start, 'BrowserComponent::getI18nJson() not found.');
-        $end = strpos($source, 'return $map;', $start);
-        self::assertNotFalse($end, 'End of BrowserComponent::getI18nJson() not found.');
-
-        $methodBody = substr($source, $start, $end - $start);
-        preg_match_all("/'([a-z0-9_]+\.[a-z0-9_]+)'/", $methodBody, $matches);
-        $requestedKeys = array_unique($matches[1]);
-
-        self::assertNotEmpty($requestedKeys, 'Expected i18n keys in BrowserComponent::getI18nJson().');
+        self::assertNotEmpty($requestedKeys, 'Expected i18n keys in BrowserComponent::ALL_JS_I18N_KEYS.');
 
         $missing = [];
         foreach ($requestedKeys as $key) {
@@ -136,7 +130,17 @@ final class TranslationParityTest extends TestCase
         self::assertSame(
             [],
             $missing,
-            sprintf('BrowserComponent::getI18nJson() requests undefined translation key(s): %s', implode(', ', $missing)),
+            sprintf('BrowserComponent i18n constants request undefined translation key(s): %s', implode(', ', $missing)),
+        );
+
+        $unknownCoreKeys = array_values(array_diff(
+            BrowserComponent::CORE_SSR_I18N_KEYS,
+            BrowserComponent::ALL_JS_I18N_KEYS,
+        ));
+        self::assertSame(
+            [],
+            $unknownCoreKeys,
+            sprintf('BrowserComponent::CORE_SSR_I18N_KEYS must be a subset of ALL_JS_I18N_KEYS: %s', implode(', ', $unknownCoreKeys)),
         );
     }
 
@@ -159,12 +163,21 @@ final class TranslationParityTest extends TestCase
             }
 
             $content = (string) file_get_contents($file->getPathname());
-            preg_match_all("/'([a-z0-9_]+(?:\.[a-z0-9_]+)*)'\|liveux_fm_trans/", $content, $matches);
-            foreach ($matches[1] as $key) {
+            preg_match_all("/(?:'([a-z0-9_]+(?:\.[a-z0-9_]+)*)'\|liveux_fm_trans|\bt\['([a-z0-9_]+(?:\.[a-z0-9_]+)*)'\])/", $content, $matches);
+            foreach (array_merge($matches[1], $matches[2]) as $key) {
+                if ($key === '') {
+                    continue;
+                }
                 ++$checkedKeys;
                 if (!isset($enKeys[$key])) {
                     $missing[] = basename($file->getPathname()) . ':' . $key;
                 }
+            }
+        }
+        foreach (BrowserComponent::CHROME_SSR_I18N_KEYS as $key) {
+            ++$checkedKeys;
+            if (!isset($enKeys[$key])) {
+                $missing[] = 'BrowserComponent::CHROME_SSR_I18N_KEYS:' . $key;
             }
         }
 

@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Quitter le plein écran"
     edit_image: "Éditer l'image"
     import_url: "Importer URL"
-    group_edit: "Modifier"
-    group_share: "Partager"
-    group_organize: "Organiser"
-    group_folder_content: "Ajouter au dossier"
     ai_suggest: "Suggérer avec l'IA"
     ai_generating: "Analyse IA en cours…"
     more: "Plus d'actions"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% élément(s) copié(s) dans le presse-papiers."
     clipboard_cut: "%count% élément(s) coupé(s)."
     upload_paused: "En pause"
+    restoring_last_dir: "Ouverture du dernier dossier consulté..."
     folder_pinned: "Dossier épinglé dans l'accès rapide."
     folder_unpinned: "Dossier retiré de l'accès rapide."
     deleted_to_trash: "%count% élément(s) déplacé(s) vers la corbeille."
@@ -391,6 +388,17 @@ errors:
     action_failed: "L'opération a échoué."
     zip_failed: "Échec du téléchargement ZIP."
     upload_failed: "Échec du téléversement."
+    direct_upload_disabled: "Le téléversement direct vers le cloud est désactivé pour ce profil."
+    direct_upload_unsupported: "Le téléversement direct vers le cloud n'est pas pris en charge pour ce volume ou ce type de fichier."
+    cloud_auth_failed: 'Échec de l’authentification au stockage cloud. Vérifiez que la clé d’accès est valide et non expirée.'
+    cloud_access_denied: 'Accès au stockage cloud refusé. Vérifiez les permissions du bucket et les droits lecture/écriture.'
+    cloud_bucket_not_found: 'Le bucket ou conteneur de stockage cloud configuré est introuvable.'
+    cloud_connection_failed: 'Impossible de se connecter au serveur de stockage cloud. Vérifiez l’endpoint, le réseau et SSL.'
+    cloud_rate_limited: 'Le service de stockage cloud est temporairement saturé. Veuillez réessayer dans un instant.'
+    cloud_quota_exceeded: 'Le quota de stockage cloud ou la taille maximale de fichier a été dépassé.'
+    cloud_mime_rejected: 'Le bucket de stockage cloud a rejeté ce type de fichier (type MIME non autorisé).'
+    cloud_cors_failed: 'La configuration CORS du cloud a bloqué l’envoi direct. Autorisez PUT et exposez l’en-tête ETag.'
+    cloud_storage_error: 'L’opération de stockage cloud a échoué.'
     upload_network: "Erreur réseau. Cliquez sur réessayer."
     file_too_large: "« %name% » (%actual%) dépasse la taille maximale autorisée (%max%)."
     file_type_denied: "Le type de fichier « %type% » n'est pas autorisé pour « %name% »."

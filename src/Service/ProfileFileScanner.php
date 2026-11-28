@@ -13,6 +13,7 @@ use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 
 /**
@@ -96,6 +97,35 @@ final readonly class ProfileFileScanner
         $cleanSubPath = $this->pathNormalizer->normalize($subPath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanSubPath, $profile);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+
+        $localGen = ManagedLocalScanner::iterate(
+            $this->volumeRegistry,
+            $this->pathNormalizer,
+            $volume,
+            $filesystem,
+            $cleanSubPath,
+            fn (string $relPath, string $name): bool => $this->fileSecurityGuard->isChildSegmentIgnored($relPath, $name, $profile),
+        );
+        foreach ($localGen as $entry) {
+            if ($entry['isDir']) {
+                continue;
+            }
+            $ext = PathNormalizer::extensionUtf8($entry['name']);
+            if ($ext === '' || !in_array($ext, $allowedExtensions, true)) {
+                continue;
+            }
+
+            yield [
+                'path' => $entry['path'],
+                'canonical' => PathNormalizer::joinCanonicalRoot($rootPrefix, $entry['path']),
+                'extension' => $ext,
+                'size' => $entry['size'],
+            ];
+        }
+        if ($localGen->getReturn() === true) {
+            return;
+        }
 
         foreach ($filesystem->listContents($cleanSubPath, true) as $attr) {
             if (!$attr instanceof FileAttributes) {
@@ -118,7 +148,7 @@ final readonly class ProfileFileScanner
 
             yield [
                 'path' => $relPath,
-                'canonical' => $this->pathNormalizer->buildCanonicalKey($volume, $relPath, $profile->basePath),
+                'canonical' => PathNormalizer::joinCanonicalRoot($rootPrefix, $relPath),
                 'extension' => $ext,
                 'size' => (int) ($attr->fileSize() ?? 0),
             ];
@@ -143,36 +173,99 @@ final readonly class ProfileFileScanner
     }
 
     /**
+     * @param (callable(array{path: string, canonical: string, extension: string, size: int}): void)|null $onImage
+     * @param list<string>                                                                                $allowedExtensions
+     *
      * @return array{files: int, folders: int, bytes: int}
      */
-    public function scanStorageSummary(ProfileConfig $profile, VolumeConfig $volume): array
-    {
+    public function scanStorageSummary(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        ?callable $onImage = null,
+        array $allowedExtensions = FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS,
+    ): array {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $files = 0;
         $seenFolders = [];
         $bytes = 0;
 
-        foreach ($filesystem->listContents('', true) as $attr) {
-            try {
-                $relPath = $this->pathNormalizer->normalize($attr->path());
-            } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
-                continue;
-            }
-            if ($this->shouldSkipPath($relPath, $profile)) {
-                continue;
-            }
+        $handledLocal = ManagedLocalScanner::walk(
+            $this->volumeRegistry,
+            $this->pathNormalizer,
+            $volume,
+            $filesystem,
+            '',
+            fn (string $relPath, string $name): bool => $this->fileSecurityGuard->isChildSegmentIgnored($relPath, $name, $profile),
+            static function (string $relPath, string $name, bool $isDir, int $size) use (
+                &$files,
+                &$seenFolders,
+                &$bytes,
+                $onImage,
+                $allowedExtensions,
+                $rootPrefix,
+            ): bool {
+                if ($isDir) {
+                    if ($relPath !== '') {
+                        $seenFolders[$relPath] = true;
+                    }
 
-            if ($attr instanceof DirectoryAttributes) {
-                if ($relPath !== '') {
-                    $seenFolders[$relPath] = true;
+                    return true;
                 }
-                continue;
-            }
-
-            if ($attr instanceof FileAttributes) {
                 ++$files;
-                $bytes += (int) ($attr->fileSize() ?? 0);
-                $this->registerVirtualAncestors($relPath, $seenFolders);
+                $bytes += $size;
+                if ($onImage !== null) {
+                    $ext = PathNormalizer::extensionUtf8($name);
+                    if ($ext !== '' && in_array($ext, $allowedExtensions, true)) {
+                        $onImage([
+                            'path' => $relPath,
+                            'canonical' => PathNormalizer::joinCanonicalRoot($rootPrefix, $relPath),
+                            'extension' => $ext,
+                            'size' => $size,
+                        ]);
+                    }
+                }
+
+                return true;
+            },
+            PHP_INT_MAX,
+        );
+
+        if (!$handledLocal) {
+            foreach ($filesystem->listContents('', true) as $attr) {
+                try {
+                    $relPath = $this->pathNormalizer->normalize($attr->path());
+                } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
+                    continue;
+                }
+                if ($this->shouldSkipPath($relPath, $profile)) {
+                    continue;
+                }
+
+                if ($attr instanceof DirectoryAttributes) {
+                    if ($relPath !== '') {
+                        $seenFolders[$relPath] = true;
+                    }
+                    continue;
+                }
+
+                if ($attr instanceof FileAttributes) {
+                    ++$files;
+                    $size = (int) ($attr->fileSize() ?? 0);
+                    $bytes += $size;
+                    $this->registerVirtualAncestors($relPath, $seenFolders);
+                    if ($onImage !== null) {
+                        $ext = PathNormalizer::extensionUtf8($relPath);
+                        if ($ext !== '' && in_array($ext, $allowedExtensions, true)) {
+                            $onImage([
+                                'path' => $relPath,
+                                'canonical' => PathNormalizer::joinCanonicalRoot($rootPrefix, $relPath),
+                                'extension' => $ext,
+                                'size' => $size,
+                            ]);
+                        }
+                    }
+                }
             }
         }
 
@@ -195,53 +288,20 @@ final readonly class ProfileFileScanner
         VolumeConfig $volume,
         array $allowedExtensions = FileSecurityGuard::SAFE_RASTER_EXTENSIONS,
     ): array {
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        $files = 0;
-        $seenFolders = [];
-        $bytes = 0;
         $images = [];
-
-        foreach ($filesystem->listContents('', true) as $attr) {
-            try {
-                $relPath = $this->pathNormalizer->normalize($attr->path());
-            } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
-                continue;
-            }
-            if ($this->shouldSkipPath($relPath, $profile)) {
-                continue;
-            }
-
-            if ($attr instanceof DirectoryAttributes) {
-                if ($relPath !== '') {
-                    $seenFolders[$relPath] = true;
-                }
-                continue;
-            }
-
-            if (!$attr instanceof FileAttributes) {
-                continue;
-            }
-
-            ++$files;
-            $size = (int) ($attr->fileSize() ?? 0);
-            $bytes += $size;
-            $this->registerVirtualAncestors($relPath, $seenFolders);
-
-            $ext = PathNormalizer::extensionUtf8($relPath);
-            if ($ext !== '' && in_array($ext, $allowedExtensions, true)) {
-                $images[] = [
-                    'path' => $relPath,
-                    'canonical' => $this->pathNormalizer->buildCanonicalKey($volume, $relPath, $profile->basePath),
-                    'extension' => $ext,
-                    'size' => $size,
-                ];
-            }
-        }
+        $summary = $this->scanStorageSummary(
+            $profile,
+            $volume,
+            static function (array $img) use (&$images): void {
+                $images[] = $img;
+            },
+            $allowedExtensions,
+        );
 
         return [
-            'files' => $files,
-            'folders' => count($seenFolders),
-            'bytes' => $bytes,
+            'files' => $summary['files'],
+            'folders' => $summary['folders'],
+            'bytes' => $summary['bytes'],
             'images' => $images,
         ];
     }

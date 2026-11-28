@@ -6,6 +6,7 @@ namespace LiveUX\FileManagerBundle\Service;
 
 use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
+use League\Flysystem\FilesystemOperator;
 use League\Flysystem\StorageAttributes;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
@@ -19,6 +20,8 @@ use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
+use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
@@ -28,8 +31,17 @@ use Throwable;
 final class DirectoryLister implements ResetInterface
 {
     public const string TREE_CACHE_KEY = '__tree_v2__';
-    private const array IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico'];
-    private const array VIDEO_EXTENSIONS = ['mp4', 'webm', 'ogv', 'mov', 'avi', 'mkv', 'm4v'];
+    public const string DEEP_INDEX_CACHE_KEY = '__cloud_deep_index__';
+    public const array IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico'];
+    public const array VIDEO_EXTENSIONS = ['mp4', 'webm', 'ogv', 'mov', 'avi', 'mkv', 'm4v'];
+    private const array IMAGE_EXTENSION_MAP = [
+        'jpg' => true, 'jpeg' => true, 'png' => true, 'gif' => true, 'webp' => true,
+        'avif' => true, 'svg' => true, 'bmp' => true, 'ico' => true,
+    ];
+    private const array VIDEO_EXTENSION_MAP = [
+        'mp4' => true, 'webm' => true, 'ogv' => true, 'mov' => true, 'avi' => true,
+        'mkv' => true, 'm4v' => true,
+    ];
     private const int MAX_RECURSIVE_SCAN = 5000;
     private const int MAX_RECURSIVE_ITERATIONS = 50000;
     private const int MAX_TREE_NODES = 2000;
@@ -38,6 +50,7 @@ final class DirectoryLister implements ResetInterface
     private const int MAX_COUNT_DEPTH = 16;
     private const int MAX_COUNT_DIRS = 5000;
     private const int MAX_CLOUD_TREE_ENTRIES = 25000;
+    private const int MAX_CLOUD_PREWARM_DIRS = 250;
 
     private FileManagerAuthorizer $authorizer;
 
@@ -56,6 +69,13 @@ final class DirectoryLister implements ResetInterface
      */
     private array $requestResolvedTreeCache = [];
 
+    /**
+     * Canonical directory keys pre-warmed by scanCloudFolderTree() during the current request.
+     *
+     * @var array<string, true>
+     */
+    private array $requestPrewarmedDirCanonicals = [];
+
     public function __construct(
         private readonly VolumeRegistry $volumeRegistry,
         private readonly PathNormalizer $pathNormalizer,
@@ -64,8 +84,11 @@ final class DirectoryLister implements ResetInterface
         private readonly FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
         private readonly ?AuthorizationCheckerInterface $authChecker = null,
         private readonly bool $hasExternalVoters = true,
+        ?FlysystemStorageFactory $storageFactory = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker, $hasExternalVoters);
+        unset($storageFactory);
     }
 
     public function reset(): void
@@ -73,6 +96,14 @@ final class DirectoryLister implements ResetInterface
         $this->requestTreeCache = [];
         $this->requestGrantCache = [];
         $this->requestResolvedTreeCache = [];
+        $this->requestPrewarmedDirCanonicals = [];
+    }
+
+    public function wasDirectoryPrewarmedInRequest(ProfileConfig $profile, VolumeConfig $volume, string $cleanPath): bool
+    {
+        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
+
+        return isset($this->requestPrewarmedDirCanonicals[$canonical]);
     }
 
     public function hasExternalVoters(): bool
@@ -91,6 +122,9 @@ final class DirectoryLister implements ResetInterface
         ?string $sortBy = null,
         ?string $sortDirection = null,
         bool $forceRefresh = false,
+        bool $treeAlreadyRefreshed = false,
+        ?int $hybridLimit = null,
+        ?int $hybridFallbackPerPage = null,
     ): DirectoryListing {
         $startTime = microtime(true);
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
@@ -109,20 +143,23 @@ final class DirectoryLister implements ResetInterface
         $cached = $this->cacheManager->remember(
             $profile,
             $canonicalDir,
-            fn (): array => $this->scanRawDirectory($profile, $volume, $cleanPath),
+            fn (): array => $this->attachSortKeys($this->scanRawDirectory($profile, $volume, $cleanPath), $profile->locale),
             $volume->cacheTtl,
             $volumeScope,
         );
 
-        $needsFolderCounts = $this->shouldResolveFolderCounts($profile)
-            && ($typeFilter === 'all' || $typeFilter === 'folder')
-            && $this->hasFolderEntry($cached['data']);
-        $folderCounts = $needsFolderCounts
-            ? $this->getFolderCountMapForDirectory($profile, $volume, $cached['data'], $forceRefresh)
-            : [];
-        $items = $this->hydrateAndFilter($profile, $volume, $cached['data'], $typeFilter, $search, $folderCounts);
-        $items = $this->sortItems(
-            $items,
+        $switchedToHybridServerPage = false;
+        if ($hybridLimit !== null) {
+            $unfilteredRaw = $this->filterRawEntries($profile, $volume, $cached['data'], 'all', '');
+            $switchedToHybridServerPage = count($unfilteredRaw) > $hybridLimit;
+            $filteredRaw = ($switchedToHybridServerPage && ($typeFilter !== 'all' || $search !== ''))
+                ? $this->filterAuthorizedRawEntriesByTypeAndSearch($unfilteredRaw, $typeFilter, $search)
+                : $unfilteredRaw;
+        } else {
+            $filteredRaw = $this->filterRawEntries($profile, $volume, $cached['data'], $typeFilter, $search);
+        }
+        $sortedRaw = $this->sortRawEntries(
+            $filteredRaw,
             $sortBy ?? $profile->sortBy,
             $sortDirection ?? $profile->sortDirection,
             $profile->foldersFirst,
@@ -130,10 +167,26 @@ final class DirectoryLister implements ResetInterface
         );
 
         $resolvedPerPage = max(1, $perPage ?? (int) ($profile->ui['per_page'] ?? 24));
-        $total = count($items);
-        $totalPages = max(1, (int) ceil($total / $resolvedPerPage));
-        $safePage = min(max(1, $page), $totalPages);
-        $slice = array_slice($items, ($safePage - 1) * $resolvedPerPage, $resolvedPerPage);
+        $total = count($sortedRaw);
+        if ($switchedToHybridServerPage) {
+            // Switch to server-paginated page size BEFORE metadata preloading, lstat(), and hydration
+            // so large folders (>500 items) never hydrate 500–5,000 items only to discard 95–99% of them.
+            $resolvedPerPage = max(1, $hybridFallbackPerPage ?? (int) ($profile->ui['per_page'] ?? 24));
+            $totalPages = max(1, (int) ceil($total / $resolvedPerPage));
+            $safePage = 1;
+        } else {
+            $totalPages = max(1, (int) ceil($total / $resolvedPerPage));
+            $safePage = min(max(1, $page), $totalPages);
+        }
+        $rawSlice = array_slice($sortedRaw, ($safePage - 1) * $resolvedPerPage, $resolvedPerPage);
+
+        $needsFolderCounts = $this->shouldResolveFolderCounts($profile)
+            && (!$switchedToHybridServerPage || $typeFilter === 'all' || $typeFilter === 'folder')
+            && $this->hasFolderEntry($rawSlice);
+        $folderCounts = $needsFolderCounts
+            ? $this->getFolderCountMapForDirectory($profile, $volume, $rawSlice, $forceRefresh && !$treeAlreadyRefreshed)
+            : [];
+        $slice = $this->hydrateRawEntries($profile, $volume, $rawSlice, $folderCounts);
 
         return new DirectoryListing(
             items: $slice,
@@ -143,6 +196,7 @@ final class DirectoryLister implements ResetInterface
             totalPages: $totalPages,
             fromCache: $cached['hit'],
             durationMs: round((microtime(true) - $startTime) * 1000, 2),
+            serverPaginated: $switchedToHybridServerPage,
         );
     }
 
@@ -162,14 +216,14 @@ final class DirectoryLister implements ResetInterface
             return ['path' => '', 'fallbackApplied' => false];
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        if ($filesystem->directoryExists($cleanPath)) {
+        $directoryExists = $this->buildDirectoryExistsProbe($profile, $volume);
+        if ($directoryExists($cleanPath)) {
             return ['path' => $cleanPath, 'fallbackApplied' => false];
         }
 
         $candidate = PathNormalizer::dirnameUtf8($cleanPath);
         while ($candidate !== '') {
-            if ($filesystem->directoryExists($candidate)) {
+            if ($directoryExists($candidate)) {
                 if ($invalidateCaches) {
                     $this->invalidateFallbackCaches($profile, $volume, $cleanPath, $candidate);
                 }
@@ -186,6 +240,30 @@ final class DirectoryLister implements ResetInterface
         return ['path' => '', 'fallbackApplied' => true];
     }
 
+    /**
+     * Managed-local volumes probe directories with a confined `is_dir()` against the pre-resolved
+     * volume root (zero Flysystem construction; one realpath per call instead of a Flysystem check).
+     *
+     * @return callable(string): bool
+     */
+    private function buildDirectoryExistsProbe(ProfileConfig $profile, VolumeConfig $volume): callable
+    {
+        if ($this->volumeRegistry->isManagedLocalVolume($volume)) {
+            $rootReal = $this->volumeRegistry->resolveManagedLocalDirectoryDirect($volume);
+            if ($rootReal !== null) {
+                return fn (string $dir): bool => $this->volumeRegistry->resolveManagedLocalDirectoryDirect($volume, $dir, $rootReal) !== null;
+            }
+        }
+
+        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $rootReal = $this->volumeRegistry->resolveManagedLocalDirectory($volume, $filesystem);
+        if ($rootReal === null) {
+            return static fn (string $dir): bool => $filesystem->directoryExists($dir);
+        }
+
+        return fn (string $dir): bool => $this->volumeRegistry->resolveManagedLocalDirectory($volume, $filesystem, $dir, $rootReal) !== null;
+    }
+
     public function invalidateFallbackCaches(
         ProfileConfig $profile,
         VolumeConfig $volume,
@@ -197,14 +275,14 @@ final class DirectoryLister implements ResetInterface
             return;
         }
 
-        $staleCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $originalPath, $profile->basePath);
-        $resolvedCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $resolvedPath, $profile->basePath);
-        $this->cacheManager->invalidateDirectory($staleCanonical);
+        $keys = [
+            $this->pathNormalizer->buildCanonicalKey($volume, $originalPath, $profile->basePath),
+            $this->pathNormalizer->buildCanonicalKey($volume, $resolvedPath, $profile->basePath),
+        ];
         if ($invalidateTree) {
-            $treeCanonical = $this->pathNormalizer->buildCanonicalKey($volume, self::TREE_CACHE_KEY, $profile->basePath);
-            $this->cacheManager->invalidateDirectory($treeCanonical);
+            $keys[] = $this->pathNormalizer->buildCanonicalKey($volume, self::TREE_CACHE_KEY, $profile->basePath);
         }
-        $this->cacheManager->invalidateDirectory($resolvedCanonical);
+        $this->cacheManager->invalidateBatch($keys);
     }
 
     /**
@@ -254,8 +332,6 @@ final class DirectoryLister implements ResetInterface
         if (!$this->isPathAndAncestorsViewGranted($profile, $volume, '', $cleanBase)) {
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-
         $query = UnicodeHelper::foldForSearch(UnicodeHelper::trimSpaces($search));
         $maxResults = min(max(1, $maxResults), 1000);
         $rawMatches = [];
@@ -263,51 +339,111 @@ final class DirectoryLister implements ResetInterface
         $scanned = 0;
         $iterations = 0;
         $canPreloadMeta = method_exists($this->metadataStorage, 'preload');
-        $cachedRootReal = ($volume->driver === 'LocalFileSystem' && $volume->path !== null && $volume->path !== '')
-            ? (@realpath($volume->path) ?: null)
+
+        $usedDeepCache = false;
+        $isManagedLocal = false;
+        $cachedCloudIndex = (!$volume->isLocalFilesystem() && ($profile->cache['enabled'] ?? true) === true)
+            ? $this->loadCachedCloudDeepIndex($profile, $volume)
             : null;
 
-        /** @var StorageAttributes $attributes */
-        foreach ($filesystem->listContents($cleanBase, true) as $attributes) {
-            ++$iterations;
-            if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $maxResults) {
-                break;
+        if ($cachedCloudIndex !== null) {
+            $usedDeepCache = $cachedCloudIndex['hit'];
+            $basePrefix = $cleanBase !== '' ? $cleanBase . '/' : '';
+            foreach ($cachedCloudIndex['entries'] as $entry) {
+                ++$iterations;
+                if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $maxResults) {
+                    break;
+                }
+                $itemPath = (string) ($entry['path'] ?? '');
+                if ($itemPath === '' || ($basePrefix !== '' && !str_starts_with($itemPath, $basePrefix))) {
+                    continue;
+                }
+                if ($this->hasIgnoredSegment($itemPath, $profile)) {
+                    continue;
+                }
+                if (!$this->isPathAndAncestorsViewGranted($profile, $volume, $cleanBase, $itemPath)) {
+                    continue;
+                }
+                ++$scanned;
+                if ($scanned > self::MAX_RECURSIVE_SCAN) {
+                    break;
+                }
+                if (!$this->matchesRawTypeFilter($entry, $typeFilter)) {
+                    continue;
+                }
+                $name = (string) ($entry['name'] ?? '');
+                if ($query === '' || str_contains(UnicodeHelper::foldForSearch($name), $query)) {
+                    $rawMatches[] = $entry;
+                    continue;
+                }
+                $pendingMetaCandidates[] = $entry;
+                if (count($pendingMetaCandidates) >= 250) {
+                    $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
+                    $pendingMetaCandidates = [];
+                }
             }
+        } else {
+            $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+            $isManagedLocal = $this->volumeRegistry->isManagedLocalFilesystem($volume, $filesystem);
+            if (
+                !$isManagedLocal
+                || !$this->searchManagedLocalRecursive(
+                    $profile,
+                    $volume,
+                    $filesystem,
+                    $cleanBase,
+                    $query,
+                    $typeFilter,
+                    $maxResults,
+                    $canPreloadMeta,
+                    $rawMatches,
+                    $pendingMetaCandidates,
+                )
+            ) {
+                $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+                /** @var StorageAttributes $attributes */
+                foreach ($filesystem->listContents($cleanBase, true) as $attributes) {
+                    ++$iterations;
+                    if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $maxResults) {
+                        break;
+                    }
 
-            try {
-                $itemPath = $this->pathNormalizer->normalize($attributes->path());
-            } catch (InvalidPathException) {
-                continue;
-            }
+                    try {
+                        $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
+                    } catch (InvalidPathException) {
+                        continue;
+                    }
 
-            if ($this->hasIgnoredSegment($itemPath, $profile)) {
-                continue;
-            }
+                    if ($this->hasIgnoredSegment($itemPath, $profile)) {
+                        continue;
+                    }
 
-            if (!$this->isPathAndAncestorsViewGranted($profile, $volume, $cleanBase, $itemPath)) {
-                continue;
-            }
+                    if (!$this->isPathAndAncestorsViewGranted($profile, $volume, $cleanBase, $itemPath)) {
+                        continue;
+                    }
 
-            ++$scanned;
-            if ($scanned > self::MAX_RECURSIVE_SCAN) {
-                break;
-            }
+                    ++$scanned;
+                    if ($scanned > self::MAX_RECURSIVE_SCAN) {
+                        break;
+                    }
 
-            $name = PathNormalizer::basenameUtf8($itemPath);
-            if (!$this->matchesTypeFilter($attributes, $name, $typeFilter)) {
-                continue;
-            }
+                    $name = PathNormalizer::basenameUtf8($itemPath);
+                    if (!$this->matchesTypeFilter($attributes, $name, $typeFilter)) {
+                        continue;
+                    }
 
-            $entry = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, $cachedRootReal);
-            if ($query === '' || str_contains(UnicodeHelper::foldForSearch($name), $query)) {
-                $rawMatches[] = $entry;
-                continue;
-            }
+                    $entry = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+                    if ($query === '' || str_contains(UnicodeHelper::foldForSearch($name), $query)) {
+                        $rawMatches[] = $entry;
+                        continue;
+                    }
 
-            $pendingMetaCandidates[] = $entry;
-            if (count($pendingMetaCandidates) >= 250) {
-                $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
-                $pendingMetaCandidates = [];
+                    $pendingMetaCandidates[] = $entry;
+                    if (count($pendingMetaCandidates) >= 250) {
+                        $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
+                        $pendingMetaCandidates = [];
+                    }
+                }
             }
         }
 
@@ -315,25 +451,13 @@ final class DirectoryLister implements ResetInterface
             $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
         }
 
-        foreach ($rawMatches as &$match) {
-            if (($match['kind'] ?? '') === 'file' && !array_key_exists('createdAt', $match)) {
-                $match['createdAt'] = $this->resolveLocalCreatedAt(
-                    $volume,
-                    (string) $match['path'],
-                    (int) ($match['lastModified'] ?? 0),
-                    $cachedRootReal,
-                );
-            }
-        }
-        unset($match);
-
         $needsFolderCounts = $this->shouldResolveFolderCounts($profile)
             && ($typeFilter === 'all' || $typeFilter === 'folder')
             && $this->hasFolderEntry($rawMatches);
         $folderCounts = $needsFolderCounts
             ? $this->getFolderCountMap($profile, $volume)
             : [];
-        $items = $this->hydrateAndFilter($profile, $volume, $rawMatches, $typeFilter, '', $folderCounts);
+        $items = $this->hydrateRawEntries($profile, $volume, $rawMatches, $folderCounts, $isManagedLocal);
         $items = $this->sortItems($items, $sortBy ?? $profile->sortBy, $sortDirection ?? $profile->sortDirection, $profile->foldersFirst, $profile->locale);
 
         return new DirectoryListing(
@@ -342,9 +466,127 @@ final class DirectoryLister implements ResetInterface
             page: 1,
             perPage: max(1, count($items)),
             totalPages: 1,
-            fromCache: false,
+            fromCache: $usedDeepCache,
             durationMs: round((microtime(true) - $startTime) * 1000, 2),
         );
+    }
+
+    /**
+     * @param array<string, mixed> $entry
+     */
+    private function matchesRawTypeFilter(array $entry, string $typeFilter): bool
+    {
+        if ($typeFilter === 'all' || $typeFilter === '') {
+            return true;
+        }
+
+        if (($entry['kind'] ?? '') === 'folder') {
+            return $typeFilter === 'folder';
+        }
+
+        return (string) ($entry['category'] ?? '') === $typeFilter;
+    }
+
+    /**
+     * Loads or warms the volume-wide raw cloud search index so repeated recursive search keystrokes
+     * and searches after initial tree load require 0 extra S3 ListObjectsV2 calls.
+     *
+     * @return array{entries: list<array<string, mixed>>, hit: bool}|null
+     */
+    private function loadCachedCloudDeepIndex(ProfileConfig $profile, VolumeConfig $volume): ?array
+    {
+        $deepKey = $this->pathNormalizer->buildCanonicalKey($volume, self::DEEP_INDEX_CACHE_KEY, $profile->basePath);
+        $volumeScope = $this->resolveVolumeCacheScope($profile, $volume);
+        try {
+            $cached = $this->cacheManager->remember(
+                $profile,
+                $deepKey,
+                fn (): array => $this->scanCloudDeepIndex($profile, $volume),
+                $volume->cacheTtl,
+                $volumeScope,
+            );
+        } catch (Throwable) {
+            return null;
+        }
+
+        $data = $cached['data'];
+        if (!is_array($data) || ($data['complete'] ?? false) !== true || !is_array($data['entries'] ?? null)) {
+            return null;
+        }
+
+        /** @var list<array<string, mixed>> $entries */
+        $entries = $data['entries'];
+
+        return ['entries' => $entries, 'hit' => $cached['hit']];
+    }
+
+    /**
+     * @return array{complete: bool, entries: list<array<string, mixed>>}
+     */
+    private function scanCloudDeepIndex(ProfileConfig $profile, VolumeConfig $volume): array
+    {
+        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $folders = [];
+        $folderMtimes = [];
+        $directFolders = [];
+        $files = [];
+        $seen = 0;
+
+        foreach ($filesystem->listContents('', true) as $attributes) {
+            if (++$seen > self::MAX_CLOUD_TREE_ENTRIES) {
+                return ['complete' => false, 'entries' => []];
+            }
+            try {
+                $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
+            } catch (InvalidPathException) {
+                continue;
+            }
+            if ($itemPath === '' || $this->hasIgnoredSegment($itemPath, $profile)) {
+                continue;
+            }
+
+            $parent = PathNormalizer::dirnameUtf8($itemPath);
+            $this->registerCloudAncestors($profile, $volume, $parent, $folders, $directFolders, $rootPrefix);
+            if ($attributes instanceof DirectoryAttributes) {
+                $this->registerCloudAncestors($profile, $volume, $itemPath, $folders, $directFolders, $rootPrefix);
+                $folderMtimes[$itemPath] = $attributes->lastModified() ?? 0;
+            } else {
+                $name = PathNormalizer::basenameUtf8($itemPath);
+                $files[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+            }
+        }
+
+        return [
+            'complete' => true,
+            'entries' => $this->assembleCloudDeepEntries($folders, $folderMtimes, $files),
+        ];
+    }
+
+    /**
+     * @param array<string, array{name: string, path: string, parent: string, canonicalPath: string}> $folders
+     * @param array<string, int>                                                                      $folderMtimes
+     * @param list<array<string, mixed>>                                                              $files
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function assembleCloudDeepEntries(array $folders, array $folderMtimes, array $files): array
+    {
+        $entries = [];
+        foreach ($folders as $path => $meta) {
+            $entries[] = [
+                'kind' => 'folder',
+                'name' => $meta['name'],
+                'path' => $meta['path'],
+                'canonicalPath' => $meta['canonicalPath'],
+                'lastModified' => $folderMtimes[$path] ?? 0,
+            ];
+        }
+        foreach ($files as $fileEntry) {
+            $entries[] = $fileEntry;
+        }
+
+        return $entries;
     }
 
     private function isPathAndAncestorsViewGranted(
@@ -661,8 +903,8 @@ final class DirectoryLister implements ResetInterface
             if ($parentPath !== '' && !isset($allowedByPath[$parentPath])) {
                 continue;
             }
-            // Defense-in-depth on cached trees: re-enforce current profile ignore/exclude/trash policy.
-            if ($this->fileSecurityGuard->isPathIgnored($folderPath, $profile)) {
+            // Defense-in-depth on cached trees: parent was already verified above, so check only the leaf segment.
+            if ($this->fileSecurityGuard->isChildSegmentIgnored($folderPath, $raw['name'], $profile)) {
                 continue;
             }
             if ($needsPerNodeVoter && !$this->isViewGrantedCached($profile, $volume, $folderPath)) {
@@ -900,43 +1142,78 @@ final class DirectoryLister implements ResetInterface
         int $maxDepth,
         int &$nodeCount = 0,
         int &$countBudget = self::MAX_COUNT_DIRS,
+        ?string $resolvedRootReal = null,
+        ?string $currentDirAbs = null,
     ): array {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        if ($resolvedRootReal === null && $volume->isLocalFilesystem() && $volume->path !== null && $volume->path !== '') {
+            $real = @realpath($volume->path);
+            if (is_string($real)) {
+                $resolvedRootReal = $real;
+            }
+        }
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $childFolders = [];
         $directFiles = 0;
         $truncated = false;
 
         try {
-            /** @var StorageAttributes $attributes */
-            foreach ($filesystem->listContents($dirPath, false) as $attributes) {
-                try {
-                    $itemPath = $this->pathNormalizer->normalize($attributes->path());
-                } catch (InvalidPathException) {
-                    continue;
+            $localStep = $this->scanManagedLocalFolderStep(
+                $profile,
+                $volume,
+                $filesystem,
+                $dirPath,
+                $resolvedRootReal,
+                $currentDirAbs,
+                $nodeCount,
+                false,
+                true,
+            );
+            if ($localStep !== null) {
+                $directFiles = $localStep['directFiles'];
+                $truncated = $localStep['truncated'];
+                foreach ($localStep['childFolders'] as $cf) {
+                    $childFolders[] = [
+                        'name' => $cf['name'],
+                        'path' => $cf['path'],
+                        'parent' => $dirPath,
+                        'canonicalPath' => PathNormalizer::joinCanonicalRoot($rootPrefix, $cf['path']),
+                        'abs' => $cf['abs'],
+                    ];
                 }
+            } else {
+                /** @var StorageAttributes $attributes */
+                foreach ($filesystem->listContents($dirPath, false) as $attributes) {
+                    try {
+                        $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
+                    } catch (InvalidPathException) {
+                        continue;
+                    }
 
-                $name = PathNormalizer::basenameUtf8($itemPath);
-                if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $name, $profile)) {
-                    continue;
+                    $name = PathNormalizer::basenameUtf8($itemPath);
+                    if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $name, $profile)) {
+                        continue;
+                    }
+
+                    if (!$attributes instanceof DirectoryAttributes) {
+                        ++$directFiles;
+                        continue;
+                    }
+
+                    if ($nodeCount >= self::MAX_GRAPH_NODES) {
+                        $truncated = true;
+                        continue;
+                    }
+                    ++$nodeCount;
+
+                    $childFolders[] = [
+                        'name' => $name,
+                        'path' => $itemPath,
+                        'parent' => $dirPath,
+                        'canonicalPath' => PathNormalizer::joinCanonicalRoot($rootPrefix, $itemPath),
+                        'abs' => null,
+                    ];
                 }
-
-                if (!$attributes instanceof DirectoryAttributes) {
-                    ++$directFiles;
-                    continue;
-                }
-
-                if ($nodeCount >= self::MAX_GRAPH_NODES) {
-                    $truncated = true;
-                    continue;
-                }
-                ++$nodeCount;
-
-                $childFolders[] = [
-                    'name' => $name,
-                    'path' => $itemPath,
-                    'parent' => $dirPath,
-                    'canonicalPath' => $this->pathNormalizer->buildCanonicalKey($volume, $itemPath, $profile->basePath),
-                ];
             }
         } catch (Throwable $e) {
             if ($depth === 0) {
@@ -952,7 +1229,7 @@ final class DirectoryLister implements ResetInterface
             ];
         }
 
-        usort($childFolders, static fn (array $a, array $b): int => UnicodeHelper::compareNatural($a['name'], $b['name'], $profile->locale));
+        $this->sortNamedRowsNaturally($childFolders, $profile->locale);
 
         $allNodes = [];
         $recursiveFiles = $directFiles;
@@ -961,10 +1238,11 @@ final class DirectoryLister implements ResetInterface
         $hasNullSubtree = $localTruncated;
 
         foreach ($childFolders as $folder) {
+            $childAbs = is_string($folder['abs'] ?? null) ? $folder['abs'] : null;
             if ($depth + 1 < $maxDepth) {
-                $sub = $this->scanFullFolderTree($profile, $volume, $folder['path'], $depth + 1, $maxDepth, $nodeCount, $countBudget);
+                $sub = $this->scanFullFolderTree($profile, $volume, $folder['path'], $depth + 1, $maxDepth, $nodeCount, $countBudget, $resolvedRootReal, $childAbs);
             } else {
-                $sub = $this->countDeepSubtree($filesystem, $profile, $folder['path'], 0, $countBudget);
+                $sub = $this->countDeepSubtree($filesystem, $profile, $volume, $folder['path'], 0, $countBudget, $resolvedRootReal, $childAbs);
             }
 
             if ($sub['truncated']) {
@@ -1010,11 +1288,14 @@ final class DirectoryLister implements ResetInterface
      * @return array{directFiles: ?int, directFolders: ?int, recursiveFiles: ?int, truncated: bool}
      */
     private function countDeepSubtree(
-        \League\Flysystem\FilesystemOperator $filesystem,
+        FilesystemOperator $filesystem,
         ProfileConfig $profile,
+        VolumeConfig $volume,
         string $dirPath,
         int $relDepth,
         int &$budget,
+        ?string $resolvedRootReal = null,
+        ?string $currentDirAbs = null,
     ): array {
         if ($relDepth > self::MAX_COUNT_DEPTH || $budget <= 0) {
             return ['directFiles' => null, 'directFolders' => null, 'recursiveFiles' => null, 'truncated' => true];
@@ -1022,23 +1303,43 @@ final class DirectoryLister implements ResetInterface
         --$budget;
 
         $directFiles = 0;
+        /** @var list<array{path: string, abs: ?string}> $childDirs */
         $childDirs = [];
 
         try {
-            /** @var StorageAttributes $attributes */
-            foreach ($filesystem->listContents($dirPath, false) as $attributes) {
-                try {
-                    $itemPath = $this->pathNormalizer->normalize($attributes->path());
-                } catch (InvalidPathException) {
-                    continue;
+            $unusedNodes = 0;
+            $localStep = $this->scanManagedLocalFolderStep(
+                $profile,
+                $volume,
+                $filesystem,
+                $dirPath,
+                $resolvedRootReal,
+                $currentDirAbs,
+                $unusedNodes,
+                false,
+                false,
+            );
+            if ($localStep !== null) {
+                $directFiles = $localStep['directFiles'];
+                foreach ($localStep['childFolders'] as $cf) {
+                    $childDirs[] = ['path' => $cf['path'], 'abs' => $cf['abs']];
                 }
-                if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, PathNormalizer::basenameUtf8($itemPath), $profile)) {
-                    continue;
-                }
-                if (!$attributes instanceof DirectoryAttributes) {
-                    ++$directFiles;
-                } else {
-                    $childDirs[] = $itemPath;
+            } else {
+                /** @var StorageAttributes $attributes */
+                foreach ($filesystem->listContents($dirPath, false) as $attributes) {
+                    try {
+                        $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
+                    } catch (InvalidPathException) {
+                        continue;
+                    }
+                    if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, PathNormalizer::basenameUtf8($itemPath), $profile)) {
+                        continue;
+                    }
+                    if (!$attributes instanceof DirectoryAttributes) {
+                        ++$directFiles;
+                    } else {
+                        $childDirs[] = ['path' => $itemPath, 'abs' => null];
+                    }
                 }
             }
         } catch (Throwable) {
@@ -1048,7 +1349,7 @@ final class DirectoryLister implements ResetInterface
         $recursiveFiles = $directFiles;
         $truncated = false;
         foreach ($childDirs as $childDir) {
-            $sub = $this->countDeepSubtree($filesystem, $profile, $childDir, $relDepth + 1, $budget);
+            $sub = $this->countDeepSubtree($filesystem, $profile, $volume, $childDir['path'], $relDepth + 1, $budget, $resolvedRootReal, $childDir['abs']);
             if ($sub['truncated'] || $sub['recursiveFiles'] === null) {
                 $truncated = true;
             } else {
@@ -1062,6 +1363,281 @@ final class DirectoryLister implements ResetInterface
             'recursiveFiles' => $truncated ? null : $recursiveFiles,
             'truncated' => $truncated,
         ];
+    }
+
+    /**
+     * Single-pass managed-local folder scanner for tree and deep-count operations: avoids per-subfolder
+     * `realpath()`, prunes ignored/dotfile/.trash entries BEFORE `@lstat()`, counts files inline without
+     * per-file array allocations, and forwards verified child `$abs` paths down the recursion.
+     *
+     * @return array{directFiles: int, childFolders: list<array{name: string, path: string, abs: string}>, truncated: bool}|null
+     */
+    private function scanManagedLocalFolderStep(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $dirPath,
+        ?string $resolvedRootReal,
+        ?string $currentDirAbs,
+        int &$nodeCount,
+        bool $checkVoters,
+        bool $enforceNodeCap,
+    ): ?array {
+        $dirReal = $currentDirAbs ?? $this->volumeRegistry->resolveManagedLocalDirectory($volume, $filesystem, $dirPath, $resolvedRootReal);
+        if ($dirReal === null) {
+            return null;
+        }
+
+        $rawEntries = @scandir($dirReal, SCANDIR_SORT_NONE);
+        if (!is_array($rawEntries)) {
+            return null;
+        }
+
+        $dirAbsPrefix = rtrim($dirReal, '/\\') . DIRECTORY_SEPARATOR;
+        $trimmedDir = trim(str_replace('\\', '/', $dirPath), '/');
+        $parentDepth = $trimmedDir === '' ? 0 : (substr_count($trimmedDir, '/') + 1);
+        if ($parentDepth >= 32) {
+            return [
+                'directFiles' => 0,
+                'childFolders' => [],
+                'truncated' => false,
+            ];
+        }
+        $relPrefix = $trimmedDir !== '' ? $trimmedDir . '/' : '';
+        $directFiles = 0;
+        $childFolders = [];
+        $truncated = false;
+
+        foreach ($rawEntries as $rawName) {
+            if ($rawName === '.' || $rawName === '..' || str_starts_with($rawName, ' ') || str_ends_with($rawName, ' ')) {
+                continue;
+            }
+            try {
+                $normalizedName = $this->pathNormalizer->normalizeSingleSegment($rawName);
+            } catch (InvalidPathException) {
+                continue;
+            }
+            $itemPath = $relPrefix . $normalizedName;
+            if (strlen($itemPath) > 1024 && (strlen($itemPath) > 3072 || mb_strlen($itemPath, 'UTF-8') > 1024)) {
+                continue;
+            }
+            if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $normalizedName, $profile)) {
+                continue;
+            }
+
+            $childAbs = $dirAbsPrefix . $rawName;
+            $stat = $this->statConfinedLocalChild($childAbs);
+            if ($stat === null) {
+                continue;
+            }
+
+            if (!$stat['isDir']) {
+                if (!$checkVoters || !$this->hasExternalVoters || $this->isViewGrantedCached($profile, $volume, $itemPath)) {
+                    ++$directFiles;
+                }
+                continue;
+            }
+
+            if ($checkVoters && !$this->isViewGrantedCached($profile, $volume, $itemPath)) {
+                continue;
+            }
+            if ($enforceNodeCap) {
+                if ($nodeCount >= self::MAX_GRAPH_NODES) {
+                    $truncated = true;
+                    continue;
+                }
+                ++$nodeCount;
+            }
+
+            $childFolders[] = [
+                'name' => $normalizedName,
+                'path' => $itemPath,
+                'abs' => $childAbs,
+            ];
+        }
+
+        return [
+            'directFiles' => $directFiles,
+            'childFolders' => $childFolders,
+            'truncated' => $truncated,
+        ];
+    }
+
+    /**
+     * Stats a direct child of a verified local directory using a single `@lstat()` syscall, accepting
+     * strictly regular files and non-junction directories (skipping symlinks, NTFS junctions, FIFOs,
+     * Unix sockets, and device nodes).
+     *
+     * @return array{isDir: bool, size: int, mtime: int, ctime: int}|null
+     */
+    private function statConfinedLocalChild(string $childAbs): ?array
+    {
+        return ManagedLocalScanner::statConfinedChild($childAbs);
+    }
+
+    /**
+     * Managed-local pruned BFS recursive search: skips `.trash`, dotfiles, `exclude_patterns`, and
+     * Voter-denied subdirectories BEFORE descending so excluded trees never exhaust `MAX_RECURSIVE_ITERATIONS`.
+     *
+     * @param list<array<string, mixed>> $rawMatches
+     * @param list<array<string, mixed>> $pendingMetaCandidates
+     */
+    private function searchManagedLocalRecursive(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanBase,
+        string $query,
+        string $typeFilter,
+        int $maxResults,
+        bool $canPreloadMeta,
+        array &$rawMatches,
+        array &$pendingMetaCandidates,
+    ): bool {
+        $baseDirReal = $this->volumeRegistry->resolveManagedLocalDirectory($volume, $filesystem, $cleanBase);
+        if ($baseDirReal === null) {
+            return false;
+        }
+
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $baseDepth = $cleanBase === '' ? 0 : (substr_count($cleanBase, '/') + 1);
+        $queue = [['rel' => $cleanBase, 'abs' => $baseDirReal, 'depth' => $baseDepth]];
+        $qIdx = 0;
+        $iterations = 0;
+        $scanned = 0;
+        $rawVisited = 0;
+        $maxRawVisited = self::MAX_RECURSIVE_ITERATIONS * 4;
+
+        while (isset($queue[$qIdx])) {
+            $current = $queue[$qIdx];
+            unset($queue[$qIdx]);
+            ++$qIdx;
+
+            if ($rawVisited >= $maxRawVisited || $iterations >= self::MAX_RECURSIVE_ITERATIONS || $scanned >= self::MAX_RECURSIVE_SCAN || count($rawMatches) >= $maxResults) {
+                break;
+            }
+            if ($current['depth'] >= 32) {
+                continue;
+            }
+
+            $rawNames = @scandir($current['abs'], SCANDIR_SORT_NONE);
+            if (!is_array($rawNames)) {
+                continue;
+            }
+
+            $absPrefix = rtrim($current['abs'], '/\\') . DIRECTORY_SEPARATOR;
+            $relPrefix = $current['rel'] !== '' ? $current['rel'] . '/' : '';
+            $childDepth = $current['depth'] + 1;
+
+            foreach ($rawNames as $name) {
+                if ($name === '.' || $name === '..' || str_starts_with($name, ' ') || str_ends_with($name, ' ')) {
+                    continue;
+                }
+                if (++$rawVisited > $maxRawVisited || $iterations >= self::MAX_RECURSIVE_ITERATIONS || $scanned >= self::MAX_RECURSIVE_SCAN || count($rawMatches) >= $maxResults) {
+                    break;
+                }
+
+                try {
+                    $normalizedName = $this->pathNormalizer->normalizeSingleSegment($name);
+                } catch (InvalidPathException) {
+                    continue;
+                }
+                $itemPath = $relPrefix . $normalizedName;
+                if (strlen($itemPath) > 1024 && (strlen($itemPath) > 3072 || mb_strlen($itemPath, 'UTF-8') > 1024)) {
+                    continue;
+                }
+
+                // Prune ignored/dotfile/.trash directories BEFORE stat/descent and before consuming scan budget.
+                if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $normalizedName, $profile)) {
+                    continue;
+                }
+
+                $childAbs = $absPrefix . $name;
+                $stat = $this->statConfinedLocalChild($childAbs);
+                if ($stat === null) {
+                    continue;
+                }
+
+                if (!$this->isViewGrantedCached($profile, $volume, $itemPath)) {
+                    continue;
+                }
+
+                ++$iterations;
+                ++$scanned;
+
+                if ($stat['isDir'] && $childDepth < 32) {
+                    $queue[] = ['rel' => $itemPath, 'abs' => $childAbs, 'depth' => $childDepth];
+                }
+
+                $entry = $this->buildManagedLocalRawEntry($volume, $profile, $itemPath, $normalizedName, $stat, $rootPrefix);
+                if (!$this->matchesRawTypeFilter($entry, $typeFilter)) {
+                    continue;
+                }
+
+                if ($query === '' || str_contains(UnicodeHelper::foldForSearch($normalizedName), $query)) {
+                    $rawMatches[] = $entry;
+                    continue;
+                }
+
+                $pendingMetaCandidates[] = $entry;
+                if (count($pendingMetaCandidates) >= 250) {
+                    $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
+                    $pendingMetaCandidates = [];
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array{isDir: bool, size: int, mtime: int, ctime: int} $stat
+     *
+     * @return array<string, mixed>
+     */
+    private function buildManagedLocalRawEntry(
+        VolumeConfig $volume,
+        ProfileConfig $profile,
+        string $itemPath,
+        string $name,
+        array $stat,
+        ?string $rootPrefix = null,
+    ): array {
+        $canonicalPath = $rootPrefix !== null
+            ? PathNormalizer::joinCanonicalRoot($rootPrefix, $itemPath)
+            : $this->pathNormalizer->buildCanonicalKey($volume, $itemPath, $profile->basePath);
+        if ($stat['isDir']) {
+            return [
+                'kind' => 'folder',
+                'name' => $name,
+                'path' => $itemPath,
+                'canonicalPath' => $canonicalPath,
+                'lastModified' => $stat['mtime'],
+            ];
+        }
+
+        $ext = PathNormalizer::extensionUtf8($name);
+
+        return [
+            'kind' => 'file',
+            'name' => $name,
+            'path' => $itemPath,
+            'canonicalPath' => $canonicalPath,
+            'size' => $stat['size'],
+            'extension' => $ext,
+            'category' => $this->detectCategory($ext),
+            'lastModified' => $stat['mtime'],
+            'createdAt' => $stat['ctime'] > 0 ? $stat['ctime'] : null,
+        ];
+    }
+
+    private function isManagedLocalVolume(ProfileConfig $profile, VolumeConfig $volume): bool
+    {
+        if (!$volume->isLocalFilesystem() || $volume->path === null || $volume->path === '') {
+            return false;
+        }
+
+        return $this->volumeRegistry->isManagedLocalFilesystem($volume, $this->volumeRegistry->getFilesystem($profile, $volume->name));
     }
 
     /**
@@ -1086,12 +1662,14 @@ final class DirectoryLister implements ResetInterface
      * @return array{directFiles: ?int, directFolders: ?int, recursiveFiles: ?int, truncated: bool}
      */
     private function countDeepSubtreeVoterAware(
-        \League\Flysystem\FilesystemOperator $filesystem,
+        FilesystemOperator $filesystem,
         ProfileConfig $profile,
         VolumeConfig $volume,
         string $dirPath,
         int $relDepth,
         int &$budget,
+        ?string $resolvedRootReal = null,
+        ?string $currentDirAbs = null,
     ): array {
         if ($relDepth > self::MAX_COUNT_DEPTH || $budget <= 0) {
             return ['directFiles' => null, 'directFolders' => null, 'recursiveFiles' => null, 'truncated' => true];
@@ -1099,24 +1677,44 @@ final class DirectoryLister implements ResetInterface
         --$budget;
 
         $directFiles = 0;
+        /** @var list<array{path: string, abs: ?string}> $childDirs */
         $childDirs = [];
         try {
-            /** @var StorageAttributes $attributes */
-            foreach ($filesystem->listContents($dirPath, false) as $attributes) {
-                try {
-                    $itemPath = $this->pathNormalizer->normalize($attributes->path());
-                } catch (InvalidPathException) {
-                    continue;
+            $unusedNodes = 0;
+            $localStep = $this->scanManagedLocalFolderStep(
+                $profile,
+                $volume,
+                $filesystem,
+                $dirPath,
+                $resolvedRootReal,
+                $currentDirAbs,
+                $unusedNodes,
+                true,
+                false,
+            );
+            if ($localStep !== null) {
+                $directFiles = $localStep['directFiles'];
+                foreach ($localStep['childFolders'] as $cf) {
+                    $childDirs[] = ['path' => $cf['path'], 'abs' => $cf['abs']];
                 }
-                if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, PathNormalizer::basenameUtf8($itemPath), $profile)) {
-                    continue;
-                }
-                if (!$attributes instanceof DirectoryAttributes) {
-                    if (!$this->hasExternalVoters || $this->isViewGrantedCached($profile, $volume, $itemPath)) {
-                        ++$directFiles;
+            } else {
+                /** @var StorageAttributes $attributes */
+                foreach ($filesystem->listContents($dirPath, false) as $attributes) {
+                    try {
+                        $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
+                    } catch (InvalidPathException) {
+                        continue;
                     }
-                } elseif ($this->isViewGrantedCached($profile, $volume, $itemPath)) {
-                    $childDirs[] = $itemPath;
+                    if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, PathNormalizer::basenameUtf8($itemPath), $profile)) {
+                        continue;
+                    }
+                    if (!$attributes instanceof DirectoryAttributes) {
+                        if (!$this->hasExternalVoters || $this->isViewGrantedCached($profile, $volume, $itemPath)) {
+                            ++$directFiles;
+                        }
+                    } elseif ($this->isViewGrantedCached($profile, $volume, $itemPath)) {
+                        $childDirs[] = ['path' => $itemPath, 'abs' => null];
+                    }
                 }
             }
         } catch (Throwable) {
@@ -1126,7 +1724,7 @@ final class DirectoryLister implements ResetInterface
         $recursiveFiles = $directFiles;
         $truncated = false;
         foreach ($childDirs as $childDir) {
-            $sub = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $childDir, $relDepth + 1, $budget);
+            $sub = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $childDir['path'], $relDepth + 1, $budget, $resolvedRootReal, $childDir['abs']);
             if ($sub['truncated'] || $sub['recursiveFiles'] === null) {
                 $truncated = true;
             } else {
@@ -1149,12 +1747,21 @@ final class DirectoryLister implements ResetInterface
      */
     private function scanCloudFolderTree(ProfileConfig $profile, VolumeConfig $volume, int $maxDepth): array
     {
+        $volumeScope = $this->resolveVolumeCacheScope($profile, $volume);
+        $writeToken = $this->cacheManager->captureWriteToken($profile, $volumeScope, $volume->cacheTtl);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $trashDir = $this->resolveCloudTrashDirectory($profile);
         $folders = [];
+        $folderMtimes = [];
         $directFiles = [];
         $directFolders = [];
+        $filesByDir = [];
+        $allCloudFiles = [];
         $seen = 0;
         $truncated = false;
+        $quotaBytes = 0;
+        $quotaFiles = 0;
 
         foreach ($filesystem->listContents('', true) as $attributes) {
             if (++$seen > self::MAX_CLOUD_TREE_ENTRIES) {
@@ -1162,19 +1769,56 @@ final class DirectoryLister implements ResetInterface
                 break;
             }
             try {
-                $itemPath = $this->pathNormalizer->normalize($attributes->path());
+                $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
             } catch (InvalidPathException) {
                 continue;
             }
-            if ($itemPath === '' || $this->hasIgnoredSegment($itemPath, $profile)) {
+            if ($itemPath === '') {
                 continue;
             }
-            $this->registerCloudAncestors($profile, $volume, PathNormalizer::dirnameUtf8($itemPath), $folders, $directFolders);
+
+            if ($attributes instanceof FileAttributes) {
+                $lowerPath = UnicodeHelper::isPrintableAscii($itemPath)
+                    ? strtolower($itemPath)
+                    : mb_strtolower($itemPath, 'UTF-8');
+                $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
+                if ($inTrash) {
+                    $quotaBytes += (int) ($attributes->fileSize() ?? 0);
+                    ++$quotaFiles;
+                    continue;
+                }
+                if ($this->hasIgnoredSegment($itemPath, $profile)) {
+                    continue;
+                }
+                $quotaBytes += (int) ($attributes->fileSize() ?? 0);
+                ++$quotaFiles;
+            } elseif ($this->hasIgnoredSegment($itemPath, $profile)) {
+                continue;
+            }
+            $parent = PathNormalizer::dirnameUtf8($itemPath);
+            $this->registerCloudAncestors($profile, $volume, $parent, $folders, $directFolders, $rootPrefix);
             if ($attributes instanceof DirectoryAttributes) {
-                $this->registerCloudAncestors($profile, $volume, $itemPath, $folders, $directFolders);
-            } else {
-                $parent = PathNormalizer::dirnameUtf8($itemPath);
+                $this->registerCloudAncestors($profile, $volume, $itemPath, $folders, $directFolders, $rootPrefix);
+                $folderMtimes[$itemPath] = $attributes->lastModified() ?? 0;
+            }
+            if (count($folders) > self::MAX_CLOUD_PREWARM_DIRS && $filesByDir !== []) {
+                $filesByDir = [];
+            }
+            if ($attributes instanceof FileAttributes) {
                 $directFiles[$parent] = ($directFiles[$parent] ?? 0) + 1;
+                $name = PathNormalizer::basenameUtf8($itemPath);
+                $canCollectRaw = count($allCloudFiles) <= 2500;
+                if ($canCollectRaw) {
+                    $rawFile = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+                    $allCloudFiles[] = $rawFile;
+                    if (count($folders) <= self::MAX_CLOUD_PREWARM_DIRS && count($allCloudFiles) <= 2500) {
+                        $filesByDir[$parent][] = $rawFile;
+                    } elseif ($filesByDir !== []) {
+                        $filesByDir = [];
+                    }
+                } elseif ($filesByDir !== []) {
+                    $filesByDir = [];
+                }
             }
         }
 
@@ -1182,6 +1826,32 @@ final class DirectoryLister implements ResetInterface
         foreach ($folders as $path => $meta) {
             $childrenByParent[$meta['parent']][] = $meta;
         }
+
+        // Warm `__quota__`, `__cloud_deep_index__` (for <=2,500-file buckets; larger buckets build lazily on
+        // first recursive search to avoid 2–10 MB cache serialization churn after every mutation), and <=250
+        // per-folder raw listings (also capped at <=2,500 total files) in ONE batched cache write.
+        if (!$truncated) {
+            $batchEntries = [];
+            if ($quotaFiles <= self::MAX_CLOUD_TREE_ENTRIES) {
+                $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, StorageQuotaChecker::QUOTA_CACHE_KEY, $profile->basePath);
+                $batchEntries[$quotaKey] = ['bytes' => $quotaBytes, 'capped' => false];
+            }
+            $withinFilePrewarmCap = count($allCloudFiles) <= 2500;
+            if ($withinFilePrewarmCap) {
+                $deepKey = $this->pathNormalizer->buildCanonicalKey($volume, self::DEEP_INDEX_CACHE_KEY, $profile->basePath);
+                $batchEntries[$deepKey] = [
+                    'complete' => true,
+                    'entries' => $this->assembleCloudDeepEntries($folders, $folderMtimes, $allCloudFiles),
+                ];
+            }
+            if ($withinFilePrewarmCap && count($folders) <= self::MAX_CLOUD_PREWARM_DIRS) {
+                $batchEntries += $this->buildPrewarmedCloudDirectoryEntries($profile, $volume, $folders, $childrenByParent, $folderMtimes, $filesByDir);
+            }
+            if ($batchEntries !== []) {
+                $this->cacheManager->putMany($profile, $batchEntries, $volume->cacheTtl, $volumeScope, null, $writeToken);
+            }
+        }
+
         $recursiveTotals = [];
         $nodes = [];
         $nodeCount = 0;
@@ -1191,11 +1861,69 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
+     * @param array<string, array{name: string, path: string, parent: string, canonicalPath: string}>       $folders
+     * @param array<string, list<array{name: string, path: string, parent: string, canonicalPath: string}>> $childrenByParent
+     * @param array<string, int>                                                                            $folderMtimes
+     * @param array<string, list<array<string, mixed>>>                                                     $filesByDir
+     *
+     * @return array<string, list<array<string, mixed>>>
+     */
+    private function buildPrewarmedCloudDirectoryEntries(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        array $folders,
+        array $childrenByParent,
+        array $folderMtimes,
+        array $filesByDir,
+    ): array {
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $dirPaths = array_merge([''], array_keys($folders));
+        $batchEntries = [];
+        foreach ($dirPaths as $dirPath) {
+            $entries = [];
+            foreach ($childrenByParent[$dirPath] ?? [] as $childMeta) {
+                $entries[] = [
+                    'kind' => 'folder',
+                    'name' => $childMeta['name'],
+                    'path' => $childMeta['path'],
+                    'canonicalPath' => $childMeta['canonicalPath'],
+                    'lastModified' => $folderMtimes[$childMeta['path']] ?? 0,
+                ];
+            }
+            foreach ($filesByDir[$dirPath] ?? [] as $fileEntry) {
+                $entries[] = $fileEntry;
+            }
+            $dirCanonical = PathNormalizer::joinCanonicalRoot($rootPrefix, $dirPath);
+            $batchEntries[$dirCanonical] = $this->attachSortKeys($entries, $profile->locale);
+            $this->requestPrewarmedDirCanonicals[$dirCanonical] = true;
+        }
+
+        return $batchEntries;
+    }
+
+    private function resolveCloudTrashDirectory(ProfileConfig $profile): string
+    {
+        $raw = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
+        try {
+            return mb_strtolower($this->pathNormalizer->normalize($raw), 'UTF-8');
+        } catch (Throwable) {
+            return '.trash';
+        }
+    }
+
+    /**
      * @param array<string, array{name: string, path: string, parent: string, canonicalPath: string}> $folders
      * @param array<string, int>                                                                      $directFolders
      */
-    private function registerCloudAncestors(ProfileConfig $profile, VolumeConfig $volume, string $folderPath, array &$folders, array &$directFolders): void
-    {
+    private function registerCloudAncestors(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $folderPath,
+        array &$folders,
+        array &$directFolders,
+        ?string $rootPrefix = null,
+    ): void {
+        $resolvedRoot = $rootPrefix ?? $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $cursor = $folderPath;
         while ($cursor !== '' && !isset($folders[$cursor])) {
             $parent = PathNormalizer::dirnameUtf8($cursor);
@@ -1203,7 +1931,7 @@ final class DirectoryLister implements ResetInterface
                 'name' => PathNormalizer::basenameUtf8($cursor),
                 'path' => $cursor,
                 'parent' => $parent,
-                'canonicalPath' => $this->pathNormalizer->buildCanonicalKey($volume, $cursor, $profile->basePath),
+                'canonicalPath' => PathNormalizer::joinCanonicalRoot($resolvedRoot, $cursor),
             ];
             $directFolders[$parent] = ($directFolders[$parent] ?? 0) + 1;
             $cursor = $parent;
@@ -1231,7 +1959,7 @@ final class DirectoryLister implements ResetInterface
         bool $cloudTruncated = false,
     ): ?int {
         $children = $childrenByParent[$parentPath] ?? [];
-        usort($children, static fn (array $a, array $b): int => UnicodeHelper::compareNatural($a['name'], $b['name'], $locale));
+        $this->sortNamedRowsNaturally($children, $locale);
 
         /** @var int|null $sumRecursive */
         $sumRecursive = $cloudTruncated ? null : ($directFiles[$parentPath] ?? 0);
@@ -1274,27 +2002,116 @@ final class DirectoryLister implements ResetInterface
      */
     private function scanRawDirectory(ProfileConfig $profile, VolumeConfig $volume, string $cleanPath): array
     {
+        if ($this->volumeRegistry->isManagedLocalVolume($volume)) {
+            $directDirReal = $this->volumeRegistry->resolveManagedLocalDirectoryDirect($volume, $cleanPath);
+            if ($directDirReal !== null) {
+                $localEntries = $this->scanManagedLocalRawDirectoryAt($profile, $volume, $cleanPath, $directDirReal);
+                if ($localEntries !== null) {
+                    return $localEntries;
+                }
+            }
+        }
+
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $localEntries = $this->tryScanManagedLocalRawDirectory($profile, $volume, $filesystem, $cleanPath);
+        if ($localEntries !== null) {
+            return $localEntries;
+        }
+
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $entries = [];
-        $cachedRootReal = ($volume->driver === 'LocalFileSystem' && $volume->path !== null && $volume->path !== '')
-            ? (@realpath($volume->path) ?: null)
-            : null;
 
         /** @var StorageAttributes $attributes */
         foreach ($filesystem->listContents($cleanPath, false) as $attributes) {
             try {
-                $itemPath = $this->pathNormalizer->normalize($attributes->path());
+                $itemPath = $this->pathNormalizer->normalizeFastCloudKey($attributes->path());
             } catch (InvalidPathException) {
                 continue;
             }
 
             $name = PathNormalizer::basenameUtf8($itemPath);
 
-            if ($this->hasIgnoredSegment($itemPath, $profile)) {
+            if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $name, $profile)) {
                 continue;
             }
 
-            $entries[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, true, false, $cachedRootReal);
+            // Defer local createdAt (lstat) resolution until hydrateRawEntries() so large cold folders only
+            // lstat the 24..200 sliced page items instead of all N entries in the directory.
+            $entries[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Fast-path managed-local directory scan avoiding Flysystem `DirectoryIterator`/`SplFileInfo` overhead
+     * while capturing `size`, `mtime`, and `ctime` in a single `@lstat()` per child entry.
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    private function tryScanManagedLocalRawDirectory(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanPath,
+    ): ?array {
+        $dirReal = $this->volumeRegistry->resolveManagedLocalDirectory($volume, $filesystem, $cleanPath);
+        if ($dirReal === null) {
+            return null;
+        }
+
+        return $this->scanManagedLocalRawDirectoryAt($profile, $volume, $cleanPath, $dirReal);
+    }
+
+    /**
+     * @return list<array<string, mixed>>|null
+     */
+    private function scanManagedLocalRawDirectoryAt(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $cleanPath,
+        string $dirReal,
+    ): ?array {
+        $rawNames = @scandir($dirReal, SCANDIR_SORT_NONE);
+        if (!is_array($rawNames)) {
+            return null;
+        }
+
+        $parentDepth = $cleanPath === '' ? 0 : (substr_count($cleanPath, '/') + 1);
+        if ($parentDepth >= 32) {
+            return [];
+        }
+
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $absPrefix = rtrim($dirReal, '/\\') . DIRECTORY_SEPARATOR;
+        $relPrefix = $cleanPath !== '' ? $cleanPath . '/' : '';
+        $entries = [];
+
+        foreach ($rawNames as $name) {
+            if ($name === '.' || $name === '..' || str_starts_with($name, ' ') || str_ends_with($name, ' ')) {
+                continue;
+            }
+
+            try {
+                $normalizedName = $this->pathNormalizer->normalizeSingleSegment($name);
+            } catch (InvalidPathException) {
+                continue;
+            }
+
+            $itemPath = $relPrefix . $normalizedName;
+            if (strlen($itemPath) > 1024 && (strlen($itemPath) > 3072 || mb_strlen($itemPath, 'UTF-8') > 1024)) {
+                continue;
+            }
+            if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $normalizedName, $profile)) {
+                continue;
+            }
+
+            $stat = $this->statConfinedLocalChild($absPrefix . $name);
+            if ($stat === null) {
+                continue;
+            }
+
+            $entries[] = $this->buildManagedLocalRawEntry($volume, $profile, $itemPath, $normalizedName, $stat, $rootPrefix);
         }
 
         return $entries;
@@ -1312,8 +2129,12 @@ final class DirectoryLister implements ResetInterface
         bool $includeCreatedAt = true,
         bool $includePublicUrl = false,
         ?string $cachedRootReal = null,
+        ?string $cachedDirReal = null,
+        ?string $rootPrefix = null,
     ): array {
-        $canonicalPath = $this->pathNormalizer->buildCanonicalKey($volume, $itemPath, $profile->basePath);
+        $canonicalPath = $rootPrefix !== null
+            ? PathNormalizer::joinCanonicalRoot($rootPrefix, $itemPath)
+            : $this->pathNormalizer->buildCanonicalKey($volume, $itemPath, $profile->basePath);
 
         if ($attributes instanceof DirectoryAttributes) {
             return [
@@ -1340,7 +2161,7 @@ final class DirectoryLister implements ResetInterface
             'lastModified' => $lastModified,
         ];
         if ($includeCreatedAt) {
-            $entry['createdAt'] = $this->resolveLocalCreatedAt($volume, $itemPath, $lastModified, $cachedRootReal);
+            $entry['createdAt'] = $this->resolveLocalCreatedAt($volume, $itemPath, $lastModified, $cachedRootReal, $cachedDirReal);
         }
         if ($includePublicUrl) {
             $entry['publicUrl'] = $this->buildPublicUrl($volume, $itemPath);
@@ -1368,42 +2189,55 @@ final class DirectoryLister implements ResetInterface
         return $this->fileSecurityGuard->isPathIgnored($cleanPath, $profile);
     }
 
-    private function detectCategory(string $extension): string
+    public static function detectCategoryForExtension(string $extension): string
     {
-        if (in_array($extension, self::IMAGE_EXTENSIONS, true)) {
+        if (isset(self::IMAGE_EXTENSION_MAP[$extension])) {
             return 'image';
         }
 
-        if (in_array($extension, self::VIDEO_EXTENSIONS, true)) {
+        if (isset(self::VIDEO_EXTENSION_MAP[$extension])) {
             return 'video';
         }
 
         return 'doc';
     }
 
-    private function resolveLocalCreatedAt(VolumeConfig $volume, string $relativePath, int $knownMtime = 0, ?string $cachedRootReal = null): ?int
+    private function detectCategory(string $extension): string
     {
+        return self::detectCategoryForExtension($extension);
+    }
+
+    private function resolveLocalCreatedAt(
+        VolumeConfig $volume,
+        string $relativePath,
+        int $knownMtime = 0,
+        ?string $cachedRootReal = null,
+        ?string $cachedDirReal = null,
+    ): ?int {
+        unset($cachedRootReal);
         if ($volume->driver !== 'LocalFileSystem' || $volume->path === null || $volume->path === '') {
             return null;
         }
 
-        $rootReal = $cachedRootReal ?? realpath($volume->path);
-        if (!is_string($rootReal) || $rootReal === '') {
-            return null;
+        // Fast-path when parent directory realpath was already verified inside volume root:
+        // avoids repeated per-file realpath() ancestor traversals (5x-8x fewer syscalls on Windows/NTFS).
+        if ($cachedDirReal !== null) {
+            $absDirect = $cachedDirReal . DIRECTORY_SEPARATOR . PathNormalizer::basenameUtf8($relativePath);
+            $stat = $this->statConfinedLocalChild($absDirect);
+            if ($stat === null || $stat['isDir'] || $stat['ctime'] <= 0) {
+                return null;
+            }
+
+            $ctime = $stat['ctime'];
+            if (\PHP_OS_FAMILY !== 'Windows' && $knownMtime > 0 && $ctime > $knownMtime) {
+                return $knownMtime;
+            }
+
+            return $ctime;
         }
 
-        $absPath = rtrim($volume->path, '/\\') . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, ltrim($relativePath, '/'));
-        if (is_link($absPath)) {
-            return null;
-        }
-
-        $targetReal = realpath($absPath);
-        if ($targetReal === false) {
-            return null;
-        }
-
-        $rootPrefix = rtrim($rootReal, '/\\') . DIRECTORY_SEPARATOR;
-        if (!str_starts_with($targetReal, $rootPrefix)) {
+        $targetReal = PathNormalizer::resolveConfinedLocalFile($volume->path, $relativePath);
+        if ($targetReal === null) {
             return null;
         }
 
@@ -1439,72 +2273,301 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
-     * @param list<array<string, mixed>> $rawItems
-     * @param array<string, int>         $folderCounts
+     * Filters raw cached entries (security, voter, type, and optional search) BEFORE sorting, slicing,
+     * and hydrating objects so large paginated folders only preload metadata & instantiate objects for the active page.
      *
-     * @return list<FolderItem|FileItem>
+     * @param list<array<string, mixed>> $rawItems
+     *
+     * @return list<array<string, mixed>>
      */
-    private function hydrateAndFilter(
+    private function filterRawEntries(
         ProfileConfig $profile,
         VolumeConfig $volume,
         array $rawItems,
         string $typeFilter,
         string $search,
-        array $folderCounts = [],
     ): array {
         $query = UnicodeHelper::foldForSearch(UnicodeHelper::trimSpaces($search));
-        if (method_exists($this->metadataStorage, 'preload')) {
-            $canonicalKeys = [];
-            foreach ($rawItems as $raw) {
-                $canonicalKeys[] = (string) $raw['canonicalPath'];
-            }
-            $this->metadataStorage->preload($canonicalKeys);
-        }
-        $result = [];
+        $filtered = [];
+        $pendingMeta = [];
 
         foreach ($rawItems as $raw) {
             $itemPath = (string) $raw['path'];
-            if ($this->fileSecurityGuard->isPathIgnored($itemPath, $profile)) {
+            $name = (string) $raw['name'];
+            if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $name, $profile)) {
                 continue;
             }
             if (!$this->isViewGrantedCached($profile, $volume, $itemPath)) {
                 continue;
             }
-
-            $name = (string) $raw['name'];
-            $canonical = (string) $raw['canonicalPath'];
-            if ($query !== '' && !$this->matchesNameOrMetadata($name, $canonical, $query)) {
+            if (!$this->matchesRawTypeFilter($raw, $typeFilter)) {
                 continue;
             }
 
-            if ($raw['kind'] === 'folder') {
-                if ($typeFilter !== 'all' && $typeFilter !== 'folder') {
-                    continue;
+            if ($query === '') {
+                $filtered[] = $raw;
+                continue;
+            }
+
+            if (str_contains(UnicodeHelper::foldForSearch($name), $query)) {
+                $filtered[] = $raw;
+            } else {
+                $pendingMeta[] = $raw;
+            }
+        }
+
+        if ($pendingMeta !== []) {
+            if (method_exists($this->metadataStorage, 'preload')) {
+                $keys = [];
+                foreach ($pendingMeta as $raw) {
+                    $keys[] = (string) $raw['canonicalPath'];
                 }
+                $this->metadataStorage->preload($keys);
+            }
+            foreach ($pendingMeta as $raw) {
+                $meta = $this->metadataStorage->get((string) $raw['canonicalPath']);
+                if (!$meta->isEmpty() && $meta->matchesSearch($query)) {
+                    $filtered[] = $raw;
+                }
+            }
+        }
+
+        return $filtered;
+    }
+
+    /**
+     * Filters already security- & voter-authorized entries by type and search without re-running
+     * `isChildSegmentIgnored()` or `isViewGrantedCached()` across all N entries in hybrid mode.
+     *
+     * @param list<array<string, mixed>> $authorizedItems
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function filterAuthorizedRawEntriesByTypeAndSearch(
+        array $authorizedItems,
+        string $typeFilter,
+        string $search,
+    ): array {
+        $query = UnicodeHelper::foldForSearch(UnicodeHelper::trimSpaces($search));
+        $filtered = [];
+        $pendingMeta = [];
+
+        foreach ($authorizedItems as $raw) {
+            if (!$this->matchesRawTypeFilter($raw, $typeFilter)) {
+                continue;
+            }
+            if ($query === '') {
+                $filtered[] = $raw;
+                continue;
+            }
+            if (str_contains(UnicodeHelper::foldForSearch((string) $raw['name']), $query)) {
+                $filtered[] = $raw;
+            } else {
+                $pendingMeta[] = $raw;
+            }
+        }
+
+        if ($pendingMeta !== []) {
+            if (method_exists($this->metadataStorage, 'preload')) {
+                $keys = [];
+                foreach ($pendingMeta as $raw) {
+                    $keys[] = (string) $raw['canonicalPath'];
+                }
+                $this->metadataStorage->preload($keys);
+            }
+            foreach ($pendingMeta as $raw) {
+                $meta = $this->metadataStorage->get((string) $raw['canonicalPath']);
+                if (!$meta->isEmpty() && $meta->matchesSearch($query)) {
+                    $filtered[] = $raw;
+                }
+            }
+        }
+
+        return $filtered;
+    }
+
+    /**
+     * Sorts raw directory entries using a Schwartzian transform (O(N) Collator::getSortKey() calls
+     * instead of O(N log N) Collator::compare() calls) prior to pagination slicing.
+     *
+     * @param list<array<string, mixed>> $rawItems
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function sortRawEntries(
+        array $rawItems,
+        string $sortBy,
+        string $sortDirection,
+        bool $foldersFirst,
+        ?string $locale = null,
+    ): array {
+        if (count($rawItems) <= 1) {
+            return $rawItems;
+        }
+
+        $multiplier = strtolower($sortDirection) === 'desc' ? -1 : 1;
+        $needsNameKey = $sortBy !== 'size' && $sortBy !== 'date';
+        $decorated = [];
+        $useBinaryKey = true;
+
+        foreach ($rawItems as $raw) {
+            $name = (string) $raw['name'];
+            $nameKey = null;
+            if ($needsNameKey) {
+                if ($useBinaryKey) {
+                    $nameKey = self::readCachedSortKey($raw, $locale) ?? UnicodeHelper::getSortKey($name, $locale);
+                    if ($nameKey === null) {
+                        $useBinaryKey = false;
+                        // Re-key already-decorated entries so strnatcmp never compares ICU binary keys against folded UTF-8 strings.
+                        foreach ($decorated as &$prev) {
+                            $prev['nameKey'] = UnicodeHelper::foldForSearch((string) $prev['raw']['name']);
+                        }
+                        unset($prev);
+                        $nameKey = UnicodeHelper::foldForSearch($name);
+                    }
+                } else {
+                    $nameKey = UnicodeHelper::foldForSearch($name);
+                }
+            }
+            $decorated[] = [
+                'raw' => $raw,
+                'isFolder' => ($raw['kind'] ?? '') === 'folder',
+                'size' => ($raw['kind'] ?? '') === 'folder' ? 0 : (int) ($raw['size'] ?? 0),
+                'date' => (int) ($raw['lastModified'] ?? 0),
+                'ext' => ($raw['kind'] ?? '') === 'folder' ? '' : (string) ($raw['extension'] ?? ''),
+                'nameKey' => $nameKey ?? '',
+            ];
+        }
+
+        usort($decorated, static function (array $a, array $b) use ($sortBy, $multiplier, $foldersFirst, $useBinaryKey): int {
+            if ($foldersFirst && $a['isFolder'] !== $b['isFolder']) {
+                return $a['isFolder'] ? -1 : 1;
+            }
+
+            $cmp = match ($sortBy) {
+                'size' => $a['size'] <=> $b['size'],
+                'date' => $a['date'] <=> $b['date'],
+                'type' => ($a['ext'] <=> $b['ext']) ?: ($useBinaryKey ? ($a['nameKey'] <=> $b['nameKey']) : strnatcmp($a['nameKey'], $b['nameKey'])),
+                default => $useBinaryKey ? ($a['nameKey'] <=> $b['nameKey']) : strnatcmp($a['nameKey'], $b['nameKey']),
+            };
+
+            return $cmp * $multiplier;
+        });
+
+        $sorted = [];
+        foreach ($decorated as $entry) {
+            $sorted[] = $entry['raw'];
+        }
+
+        return $sorted;
+    }
+
+    /**
+     * Precomputes the ICU collation key once at scan time and stores it in the cached raw entry
+     * (`_sk` + `_skl` locale tag) so every paging/sorting request reuses it instead of recomputing
+     * `Collator::getSortKey()` for all N entries. Leaves entries untouched when intl is unavailable.
+     *
+     * @param list<array<string, mixed>> $entries
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function attachSortKeys(array $entries, ?string $locale): array
+    {
+        $localeTag = $locale ?? '';
+        foreach ($entries as $idx => $entry) {
+            $key = UnicodeHelper::getSortKey((string) $entry['name'], $locale);
+            if ($key === null) {
+                return $entries;
+            }
+            $entries[$idx]['_sk'] = $key;
+            $entries[$idx]['_skl'] = $localeTag;
+        }
+
+        return $entries;
+    }
+
+    /**
+     * @param array<string, mixed> $raw
+     */
+    private static function readCachedSortKey(array $raw, ?string $locale): ?string
+    {
+        $key = $raw['_sk'] ?? null;
+
+        return is_string($key) && ($raw['_skl'] ?? null) === ($locale ?? '') ? $key : null;
+    }
+
+    /**
+     * Hydrates ONLY the sliced page of raw entries into `FolderItem`/`FileItem` objects,
+     * preloading metadata strictly for the page's canonical keys.
+     *
+     * @param list<array<string, mixed>> $rawSlice
+     * @param array<string, int>         $folderCounts
+     *
+     * @return list<FolderItem|FileItem>
+     */
+    private function hydrateRawEntries(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        array $rawSlice,
+        array $folderCounts = [],
+        ?bool $isManagedLocal = null,
+    ): array {
+        if ($rawSlice === []) {
+            return [];
+        }
+
+        if (method_exists($this->metadataStorage, 'preload')) {
+            $canonicalKeys = [];
+            foreach ($rawSlice as $raw) {
+                $canonicalKeys[] = (string) $raw['canonicalPath'];
+            }
+            $this->metadataStorage->preload($canonicalKeys);
+        }
+
+        $cachedDirRealByDir = [];
+        $hasLocalPath = $volume->isLocalFilesystem() && $volume->path !== null && $volume->path !== '';
+        $canResolveLocalCreatedAt = $isManagedLocal !== null ? ($isManagedLocal && $hasLocalPath) : null;
+
+        $result = [];
+        foreach ($rawSlice as $raw) {
+            $itemPath = (string) $raw['path'];
+            $name = (string) $raw['name'];
+            $canonical = (string) $raw['canonicalPath'];
+            $meta = $this->metadataStorage->get($canonical);
+
+            if ($raw['kind'] === 'folder') {
                 $result[] = new FolderItem(
                     name: $name,
                     path: $itemPath,
                     canonicalPath: $canonical,
-                    metadata: $this->metadataStorage->get($canonical),
+                    metadata: $meta,
                     lastModified: (int) $raw['lastModified'],
                     itemCount: $folderCounts[$itemPath] ?? null,
                 );
             } else {
-                $category = (string) $raw['category'];
-                if ($typeFilter !== 'all' && $typeFilter !== $category) {
-                    continue;
+                $lastModified = (int) $raw['lastModified'];
+                $createdAt = is_int($raw['createdAt'] ?? null) ? $raw['createdAt'] : null;
+                if ($createdAt === null && $hasLocalPath) {
+                    $canResolveLocalCreatedAt ??= $this->isManagedLocalVolume($profile, $volume);
+                    if ($canResolveLocalCreatedAt && $volume->path !== null) {
+                        $parentDir = PathNormalizer::dirnameUtf8($itemPath);
+                        if (!array_key_exists($parentDir, $cachedDirRealByDir)) {
+                            $cachedDirRealByDir[$parentDir] = PathNormalizer::resolveConfinedLocalDirectory($volume->path, $parentDir);
+                        }
+                        $createdAt = $this->resolveLocalCreatedAt($volume, $itemPath, $lastModified, null, $cachedDirRealByDir[$parentDir]);
+                    }
                 }
-                $meta = $this->metadataStorage->get($canonical);
+
                 $result[] = new FileItem(
                     name: $name,
                     path: $itemPath,
                     canonicalPath: $canonical,
                     size: (int) $raw['size'],
                     extension: (string) $raw['extension'],
-                    category: $category,
-                    lastModified: (int) $raw['lastModified'],
+                    category: (string) $raw['category'],
+                    lastModified: $lastModified,
                     publicUrl: is_string($raw['publicUrl'] ?? null) ? $raw['publicUrl'] : $this->buildPublicUrl($volume, $itemPath),
-                    createdAt: is_int($raw['createdAt'] ?? null) ? $raw['createdAt'] : null,
+                    createdAt: $createdAt,
                     metadata: $meta->isEmpty() ? null : $meta,
                 );
             }
@@ -1513,16 +2576,45 @@ final class DirectoryLister implements ResetInterface
         return $result;
     }
 
-    private function matchesNameOrMetadata(string $name, string $canonicalPath, string $normalizedQuery): bool
+    /**
+     * @template TRow of array{name: string, path: string, parent: string, canonicalPath: string}
+     *
+     * @param list<TRow> $rows
+     */
+    private function sortNamedRowsNaturally(array &$rows, ?string $locale): void
     {
-        $foldedQuery = UnicodeHelper::foldForSearch($normalizedQuery);
-        if (str_contains(UnicodeHelper::foldForSearch($name), $foldedQuery)) {
-            return true;
+        if (count($rows) <= 1) {
+            return;
         }
 
-        $meta = $this->metadataStorage->get($canonicalPath);
+        $decorated = [];
+        $useBinaryKey = true;
+        foreach ($rows as $row) {
+            if ($useBinaryKey) {
+                $key = UnicodeHelper::getSortKey($row['name'], $locale);
+                if ($key === null) {
+                    $useBinaryKey = false;
+                    foreach ($decorated as &$prev) {
+                        $prev['key'] = UnicodeHelper::foldForSearch($prev['row']['name']);
+                    }
+                    unset($prev);
+                    $key = UnicodeHelper::foldForSearch($row['name']);
+                }
+            } else {
+                $key = UnicodeHelper::foldForSearch($row['name']);
+            }
+            $decorated[] = ['row' => $row, 'key' => $key];
+        }
 
-        return !$meta->isEmpty() && $meta->matchesSearch($foldedQuery);
+        usort(
+            $decorated,
+            static fn (array $a, array $b): int => $useBinaryKey ? ($a['key'] <=> $b['key']) : strnatcmp($a['key'], $b['key']),
+        );
+
+        $rows = [];
+        foreach ($decorated as $entry) {
+            $rows[] = $entry['row'];
+        }
     }
 
     /**
@@ -1537,27 +2629,64 @@ final class DirectoryLister implements ResetInterface
         bool $foldersFirst,
         ?string $locale = null,
     ): array {
+        if (count($items) <= 1) {
+            return $items;
+        }
+
         $multiplier = strtolower($sortDirection) === 'desc' ? -1 : 1;
+        $needsNameKey = $sortBy !== 'size' && $sortBy !== 'date';
+        $decorated = [];
+        $useBinaryKey = true;
 
-        usort($items, static function (FolderItem|FileItem $a, FolderItem|FileItem $b) use ($sortBy, $multiplier, $foldersFirst, $locale): int {
-            $aIsFolder = $a instanceof FolderItem;
-            $bIsFolder = $b instanceof FolderItem;
+        foreach ($items as $item) {
+            $nameKey = '';
+            if ($needsNameKey) {
+                if ($useBinaryKey) {
+                    $resolvedKey = UnicodeHelper::getSortKey($item->name, $locale);
+                    if ($resolvedKey === null) {
+                        $useBinaryKey = false;
+                        foreach ($decorated as &$prev) {
+                            $prev['nameKey'] = UnicodeHelper::foldForSearch($prev['item']->name);
+                        }
+                        unset($prev);
+                        $nameKey = UnicodeHelper::foldForSearch($item->name);
+                    } else {
+                        $nameKey = $resolvedKey;
+                    }
+                } else {
+                    $nameKey = UnicodeHelper::foldForSearch($item->name);
+                }
+            }
+            $decorated[] = [
+                'item' => $item,
+                'isFolder' => $item instanceof FolderItem,
+                'size' => $item instanceof FileItem ? $item->size : 0,
+                'date' => $item->lastModified,
+                'ext' => $item instanceof FileItem ? $item->extension : '',
+                'nameKey' => $nameKey,
+            ];
+        }
 
-            if ($foldersFirst && $aIsFolder !== $bIsFolder) {
-                return $aIsFolder ? -1 : 1;
+        usort($decorated, static function (array $a, array $b) use ($sortBy, $multiplier, $foldersFirst, $useBinaryKey): int {
+            if ($foldersFirst && $a['isFolder'] !== $b['isFolder']) {
+                return $a['isFolder'] ? -1 : 1;
             }
 
             $cmp = match ($sortBy) {
-                'size' => ($a instanceof FileItem ? $a->size : 0) <=> ($b instanceof FileItem ? $b->size : 0),
-                'date' => $a->lastModified <=> $b->lastModified,
-                'type' => (($a instanceof FileItem ? $a->extension : '') <=> ($b instanceof FileItem ? $b->extension : ''))
-                    ?: UnicodeHelper::compareNatural($a->name, $b->name, $locale),
-                default => UnicodeHelper::compareNatural($a->name, $b->name, $locale),
+                'size' => $a['size'] <=> $b['size'],
+                'date' => $a['date'] <=> $b['date'],
+                'type' => ($a['ext'] <=> $b['ext']) ?: ($useBinaryKey ? ($a['nameKey'] <=> $b['nameKey']) : strnatcmp($a['nameKey'], $b['nameKey'])),
+                default => $useBinaryKey ? ($a['nameKey'] <=> $b['nameKey']) : strnatcmp($a['nameKey'], $b['nameKey']),
             };
 
             return $cmp * $multiplier;
         });
 
-        return $items;
+        $sorted = [];
+        foreach ($decorated as $entry) {
+            $sorted[] = $entry['item'];
+        }
+
+        return $sorted;
     }
 }

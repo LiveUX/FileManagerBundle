@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
+use League\Flysystem\UnableToRetrieveMetadata;
 use LiveUX\FileManagerBundle\AI\AssetEnricherInterface;
 use LiveUX\FileManagerBundle\AI\AssetEnrichmentResult;
 use LiveUX\FileManagerBundle\AI\NullAssetEnricher;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
@@ -17,6 +20,7 @@ use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use Symfony\Component\Mime\MimeTypes;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
@@ -43,8 +47,10 @@ final readonly class AssetEnrichmentService
         private ?AssetEnricherInterface $enricher = null,
         ?AuthorizationCheckerInterface $authChecker = null,
         private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
+        private ?FlysystemStorageFactory $storageFactory = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
     public function hasActiveEnricher(): bool
@@ -71,6 +77,8 @@ final readonly class AssetEnrichmentService
         ?string $volumeName = null,
         ?string $localeOverride = null,
         bool $skipVoter = false,
+        ?string $localTempPath = null,
+        ?VolumeConfig $resolvedVolume = null,
     ): AssetEnrichmentResult {
         if (!$this->isAvailableForProfile($profile) || $this->enricher === null) {
             throw new FileManagerException('AI enrichment is disabled or no AI enricher is configured.', 'errors.ai_unavailable');
@@ -80,7 +88,7 @@ final readonly class AssetEnrichmentService
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
         $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         if (!$skipVoter) {
             $this->assertEnrichGranted($profile, $cleanPath, $volume->name);
         }
@@ -93,12 +101,34 @@ final readonly class AssetEnrichmentService
             throw new AccessDeniedException('AI enrichment is blocked for private storage volumes by profile security policy.', 'errors.ai_private_blocked');
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        if (!$filesystem->fileExists($cleanPath)) {
-            throw new FileManagerException('File not found.', 'errors.file_not_found');
+        $filesystem = $resolvedVolume !== null
+            ? $this->volumeRegistry->getStorageFactory()->create($resolvedVolume)
+            : $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $knownSize = null;
+        if (!$volume->isLocalFilesystem() && $this->storageFactory !== null) {
+            $s3Head = $this->storageFactory->headS3Object($volume, $cleanPath, $filesystem);
+            if ($s3Head !== null) {
+                if (!$s3Head['exists']) {
+                    throw new FileManagerException('File not found.', 'errors.file_not_found');
+                }
+                $knownSize = $s3Head['size'];
+            }
+        }
+        if ($knownSize === null && $localTempPath !== null && is_file($localTempPath) && is_readable($localTempPath)) {
+            $localSize = @filesize($localTempPath);
+            if (is_int($localSize) && $localSize > 0) {
+                $knownSize = $localSize;
+            }
+        }
+        if ($knownSize === null) {
+            try {
+                $knownSize = $filesystem->fileSize($cleanPath);
+            } catch (UnableToRetrieveMetadata|FilesystemException) {
+                throw new FileManagerException('File not found.', 'errors.file_not_found');
+            }
         }
 
-        return $this->runEnricherOnFile($filesystem, $profile, $cleanPath, $localeOverride);
+        return $this->runEnricherOnFile($filesystem, $profile, $cleanPath, $localeOverride, $knownSize, $localTempPath);
     }
 
     /**
@@ -112,24 +142,35 @@ final readonly class AssetEnrichmentService
         bool $onlyMissing = true,
         ?string $localeOverride = null,
         bool $skipVoter = false,
+        ?string $localTempPath = null,
+        ?VolumeConfig $resolvedVolume = null,
     ): AssetEnrichmentResult {
         if (($profile->metadata['enabled'] ?? true) !== true) {
             throw new AccessDeniedException('Metadata editing is disabled for this profile.', 'errors.access_denied');
         }
 
         $cleanPath = $this->pathNormalizer->normalize($path);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         if (!$skipVoter) {
             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::EDIT_METADATA, $cleanPath, $volume->name);
         }
 
-        $suggestion = $this->suggestMetadata($profile, $cleanPath, $volume->name, $localeOverride, $skipVoter);
+        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
+        $existing = $this->metadataStorage->get($canonical);
+        if (
+            $onlyMissing
+            && $existing->alt !== null
+            && $existing->title !== null
+            && $existing->caption !== null
+            && $existing->tags !== []
+        ) {
+            return new AssetEnrichmentResult();
+        }
+
+        $suggestion = $this->suggestMetadata($profile, $cleanPath, $volume->name, $localeOverride, $skipVoter, $localTempPath, $resolvedVolume);
         if ($suggestion->isEmpty()) {
             return $suggestion;
         }
-
-        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
-        $existing = $this->metadataStorage->get($canonical);
 
         $merged = FolderMetadata::fromArray([
             'color' => $existing->color,
@@ -142,10 +183,12 @@ final readonly class AssetEnrichmentService
             'focalPoint' => $existing->focalPoint,
         ]);
 
-        $this->metadataStorage->save($canonical, $merged);
-        $parentDir = PathNormalizer::dirnameUtf8($cleanPath);
-        $parentCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $parentDir, $profile->basePath);
-        $this->cacheManager->invalidateDirectory($parentCanonical);
+        if ($merged->toArray() !== $existing->toArray()) {
+            $this->metadataStorage->save($canonical, $merged);
+            $parentDir = PathNormalizer::dirnameUtf8($cleanPath);
+            $parentCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $parentDir, $profile->basePath);
+            $this->cacheManager->invalidateDirectory($parentCanonical);
+        }
 
         return $suggestion;
     }
@@ -155,38 +198,68 @@ final readonly class AssetEnrichmentService
         ProfileConfig $profile,
         string $cleanPath,
         ?string $localeOverride,
+        ?int $knownSize = null,
+        ?string $localTempPath = null,
     ): AssetEnrichmentResult {
-        $size = $filesystem->fileSize($cleanPath);
+        if ($this->enricher === null) {
+            throw new FileManagerException('AI enrichment is not supported.', 'errors.ai_unsupported_type');
+        }
+
+        // Pre-check extension-mapped candidate MIMEs before streaming up to 20 MB from cloud/disk storage.
+        $filename = PathNormalizer::basenameUtf8($cleanPath);
+        $ext = PathNormalizer::extensionUtf8($filename);
+        if ($ext !== '') {
+            $candidateMimes = MimeTypes::getDefault()->getMimeTypes($ext);
+            if ($candidateMimes !== []) {
+                $anySupported = false;
+                foreach ($candidateMimes as $candMime) {
+                    if ($this->enricher->supports($candMime)) {
+                        $anySupported = true;
+                        break;
+                    }
+                }
+                if (!$anySupported) {
+                    throw new FileManagerException(sprintf('AI enrichment is not supported for MIME type "%s".', $candidateMimes[0]), 'errors.ai_unsupported_type');
+                }
+            }
+        }
+
+        $size = $knownSize ?? $filesystem->fileSize($cleanPath);
         if ($size <= 0 || $size > self::MAX_SOURCE_BYTES) {
             throw new FileManagerException('File size exceeds safe AI processing limits.', 'errors.ai_file_too_large');
         }
 
-        $tempFile = tempnam(sys_get_temp_dir(), 'liveux_fm_ai_');
+        $tempFile = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_ai_');
         if ($tempFile === false) {
             throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
         }
 
         try {
-            $stream = $filesystem->readStream($cleanPath);
-            if (!is_resource($stream)) {
-                throw new FileManagerException('Unable to read file stream.', 'errors.upload_stream_unreadable');
-            }
-            $out = fopen($tempFile, 'wb');
-            if ($out === false) {
-                fclose($stream);
-                throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
-            }
-            try {
-                stream_copy_to_stream($stream, $out, self::MAX_SOURCE_BYTES);
-            } finally {
-                fclose($stream);
-                fclose($out);
+            $copiedFromLocal = $localTempPath !== null
+                && is_file($localTempPath)
+                && is_readable($localTempPath)
+                && @copy($localTempPath, $tempFile);
+            if (!$copiedFromLocal) {
+                $stream = $filesystem->readStream($cleanPath);
+                if (!is_resource($stream)) {
+                    throw new FileManagerException('Unable to read file stream.', 'errors.upload_stream_unreadable');
+                }
+                $out = fopen($tempFile, 'wb');
+                if ($out === false) {
+                    fclose($stream);
+                    throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
+                }
+                try {
+                    stream_copy_to_stream($stream, $out, self::MAX_SOURCE_BYTES);
+                } finally {
+                    fclose($stream);
+                    fclose($out);
+                }
             }
 
-            $filename = PathNormalizer::basenameUtf8($cleanPath);
             $mime = $this->detectMime($tempFile, $filename);
 
-            if ($this->enricher === null || !$this->enricher->supports($mime)) {
+            if (!$this->enricher->supports($mime)) {
                 throw new FileManagerException(sprintf('AI enrichment is not supported for MIME type "%s".', $mime), 'errors.ai_unsupported_type');
             }
 
@@ -243,7 +316,7 @@ final readonly class AssetEnrichmentService
 
     private function detectMime(string $tempFile, string $filename): string
     {
-        $mimeTypes = new MimeTypes();
+        $mimeTypes = MimeTypes::getDefault();
         $guessed = $mimeTypes->guessMimeType($tempFile);
         if ($guessed !== null && $guessed !== '') {
             return strtolower($guessed);

@@ -7,18 +7,34 @@ namespace LiveUX\FileManagerBundle\Security;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\InvalidPathException;
 use LiveUX\FileManagerBundle\Util\UnicodeHelper;
+use Symfony\Contracts\Service\ResetInterface;
 
-final readonly class PathNormalizer
+final class PathNormalizer implements ResetInterface
 {
     private const int MAX_PATH_LENGTH = 1024;
     private const int MAX_PATH_BYTES = 3072;
     private const int MAX_DEPTH = 32;
+    private const string FAST_CLOUD_KEY_PATTERN = '#^\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?:/\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)*$#';
+    private const string WINDOWS_RESERVED_SEGMENT_PATTERN = '#(?:^|/)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|/|$)#i';
 
-    private const array WINDOWS_RESERVED = [
-        'con', 'prn', 'aux', 'nul', 'conin$', 'conout$',
-        'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
-        'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+    private const array WINDOWS_RESERVED_MAP = [
+        'con' => true, 'prn' => true, 'aux' => true, 'nul' => true, 'conin$' => true, 'conout$' => true,
+        'com1' => true, 'com2' => true, 'com3' => true, 'com4' => true, 'com5' => true, 'com6' => true, 'com7' => true, 'com8' => true, 'com9' => true,
+        'lpt1' => true, 'lpt2' => true, 'lpt3' => true, 'lpt4' => true, 'lpt5' => true, 'lpt6' => true, 'lpt7' => true, 'lpt8' => true, 'lpt9' => true,
     ];
+
+    /**
+     * Memoizes volume canonical root prefixes (`s3::bucket/prefix`, `local::sub`, etc.)
+     * so directory listings and cloud tree walks avoid recomputing volume roots thousands of times.
+     *
+     * @var array<string, string>
+     */
+    private array $volumeRootPrefixCache = [];
+
+    public function reset(): void
+    {
+        $this->volumeRootPrefixCache = [];
+    }
 
     /**
      * Locale-independent UTF-8 basename (immune to PHP C-locale stripping of Japanese/Arabic/Chinese/Korean characters).
@@ -80,10 +96,11 @@ final readonly class PathNormalizer
 
     public function normalize(string $path): string
     {
-        $this->assertSafeRawPath($path);
+        $isAscii = UnicodeHelper::isPrintableAscii($path);
+        $this->assertSafeRawPath($path, $isAscii);
 
-        $normalized = str_replace('\\', '/', UnicodeHelper::trimSpaces($path));
-        $normalized = trim($normalized, '/');
+        $trimmed = $isAscii ? trim($path, ' ') : UnicodeHelper::trimSpaces($path);
+        $normalized = trim(str_replace('\\', '/', $trimmed), '/');
 
         if ($normalized === '') {
             return '';
@@ -91,8 +108,14 @@ final readonly class PathNormalizer
 
         $segments = [];
         foreach (explode('/', $normalized) as $segment) {
-            $cleanSegment = UnicodeHelper::trimSpaces($segment);
+            $cleanSegment = $isAscii ? trim($segment, ' ') : UnicodeHelper::trimSpaces($segment);
             if ($cleanSegment === '' || $cleanSegment === '.') {
+                continue;
+            }
+
+            if ($isAscii) {
+                $this->assertSafeAsciiSegment($cleanSegment);
+                $segments[] = $cleanSegment;
                 continue;
             }
 
@@ -109,6 +132,72 @@ final readonly class PathNormalizer
         }
 
         return implode('/', $segments);
+    }
+
+    /**
+     * Fast-path normalizer for cloud object keys: already-clean printable-ASCII keys without
+     * traversal segments, trailing dots, Windows reserved names, or overlong segments bypass
+     * per-segment splitting/UTF-8 checks while preserving 100% parity with `normalize()`.
+     */
+    public function normalizeFastCloudKey(string $path): string
+    {
+        if ($path === '') {
+            return '';
+        }
+
+        $len = strlen($path);
+        if (
+            $len <= self::MAX_PATH_LENGTH
+            && ($len <= 255 || $this->allSegmentsWithinByteLimit($path))
+            && substr_count($path, '/') < self::MAX_DEPTH
+            && preg_match(self::FAST_CLOUD_KEY_PATTERN, $path) === 1
+            && preg_match(self::WINDOWS_RESERVED_SEGMENT_PATTERN, $path) !== 1
+        ) {
+            return $path;
+        }
+
+        return $this->normalize($path);
+    }
+
+    private function allSegmentsWithinByteLimit(string $path): bool
+    {
+        foreach (explode('/', $path) as $segment) {
+            if (strlen($segment) > 255) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Fast single-segment normalizer for managed-local directory walkers whose parent prefix
+     * was already validated. Avoids O(depth) re-splitting and re-validating every ancestor.
+     */
+    public function normalizeSingleSegment(string $segment): string
+    {
+        if ($segment === '' || str_contains($segment, '/') || str_contains($segment, '\\')) {
+            throw new InvalidPathException('Path segment must not be empty or contain separators.', 'errors.invalid_path');
+        }
+
+        $isAscii = UnicodeHelper::isPrintableAscii($segment);
+        if (!$isAscii) {
+            $normalized = $this->normalize($segment);
+            if ($normalized === '' || str_contains($normalized, '/')) {
+                throw new InvalidPathException('Path segment must not be empty or contain separators.', 'errors.invalid_path');
+            }
+
+            return $normalized;
+        }
+
+        $clean = trim($segment, ' ');
+        if ($clean === '' || $clean === '.' || $clean === '..') {
+            throw new InvalidPathException('Path traversal or empty segment is forbidden.', 'errors.invalid_path');
+        }
+
+        $this->assertSafeAsciiSegment($clean);
+
+        return $clean;
     }
 
     public function join(string ...$parts): string
@@ -131,56 +220,137 @@ final readonly class PathNormalizer
 
     public function buildCanonicalKey(VolumeConfig $volume, string $relativePath, string $basePath = ''): string
     {
-        $cleanRelative = UnicodeHelper::toNfc($this->normalize($relativePath));
-
-        if ($volume->driver === 'AwsS3') {
-            $bucket = is_string($volume->driverOptions['bucket'] ?? null) ? $volume->driverOptions['bucket'] : $volume->name;
-            $endpoint = is_string($volume->driverOptions['endpoint'] ?? null) ? self::normalizeS3Endpoint($volume->driverOptions['endpoint']) : '';
-            $bucketScope = $endpoint !== '' ? substr(md5($endpoint), 0, 8) . ':' . $bucket : $bucket;
-            $prefix = is_string($volume->driverOptions['prefix'] ?? null) ? UnicodeHelper::toNfc($this->normalize($volume->driverOptions['prefix'])) : '';
-            $full = $this->join($prefix, $cleanRelative);
-
-            return UnicodeHelper::toNfc($full === '' ? sprintf('s3::%s', $bucketScope) : sprintf('s3::%s/%s', $bucketScope, $full));
-        }
-
-        if ($volume->driver === 'LocalFileSystem' && $volume->path !== null) {
-            $relativeToBase = $this->computeRelativeToBase(UnicodeHelper::toNfc($volume->path), UnicodeHelper::toNfc($basePath));
-            if ($relativeToBase === '') {
-                return UnicodeHelper::toNfc('local::' . $cleanRelative);
-            }
-            $full = $cleanRelative !== '' ? $relativeToBase . '/' . $cleanRelative : $relativeToBase;
-
-            return UnicodeHelper::toNfc('local::' . $full);
-        }
-
-        return UnicodeHelper::toNfc(
-            $cleanRelative === ''
-                ? sprintf('%s::%s', strtolower($volume->driver), $volume->name)
-                : sprintf('%s::%s/%s', strtolower($volume->driver), $volume->name, $cleanRelative),
+        // normalize() already produces NFC segments joined by '/' (combining class 0).
+        return self::joinCanonicalRoot(
+            $this->resolveRootPrefix($volume, $basePath),
+            $this->normalize($relativePath),
         );
     }
 
-    private function assertSafeRawPath(string $path): void
+    /**
+     * Resolves and memoizes the canonical volume root prefix once outside directory/tree loops.
+     */
+    public function resolveRootPrefix(VolumeConfig $volume, string $basePath = ''): string
     {
-        if (!mb_check_encoding($path, 'UTF-8')) {
-            throw new InvalidPathException('Invalid UTF-8 byte sequence in file path.', 'errors.path_control_chars');
+        return $this->resolveVolumeRootPrefix($volume, $basePath);
+    }
+
+    /**
+     * Combines a pre-resolved canonical root prefix with an already-normalized relative path
+     * without re-running `normalize()` or `resolveVolumeRootPrefix()` inside hot loops.
+     */
+    public static function joinCanonicalRoot(string $rootPrefix, string $normalizedRelative): string
+    {
+        if ($normalizedRelative === '') {
+            return $rootPrefix;
+        }
+        if ($rootPrefix === '') {
+            return $normalizedRelative;
         }
 
-        if (strlen($path) > self::MAX_PATH_BYTES || mb_strlen($path, 'UTF-8') > self::MAX_PATH_LENGTH) {
-            throw new InvalidPathException('Path exceeds maximum allowed length.', 'errors.path_too_long');
+        return str_ends_with($rootPrefix, '::')
+            ? $rootPrefix . $normalizedRelative
+            : $rootPrefix . '/' . $normalizedRelative;
+    }
+
+    private function resolveVolumeRootPrefix(VolumeConfig $volume, string $basePath): string
+    {
+        $bucket = is_string($volume->driverOptions['bucket'] ?? null) ? $volume->driverOptions['bucket'] : '';
+        $endpoint = is_string($volume->driverOptions['endpoint'] ?? null) ? $volume->driverOptions['endpoint'] : '';
+        $prefix = is_string($volume->driverOptions['prefix'] ?? null) ? $volume->driverOptions['prefix'] : '';
+        $cacheKey = $volume->driver . "\0" . $volume->name . "\0" . ($volume->path ?? '') . "\0" . $bucket . "\0" . $endpoint . "\0" . $prefix . "\0" . $basePath;
+
+        if (isset($this->volumeRootPrefixCache[$cacheKey])) {
+            return $this->volumeRootPrefixCache[$cacheKey];
         }
 
-        // Block ASCII/C1 control characters, null bytes, line separators, and BiDi override/isolate spoofing chars
-        if (UnicodeHelper::hasForbiddenControls($path)) {
-            throw new InvalidPathException('Control characters and null bytes are not allowed in file paths.', 'errors.path_control_chars');
+        if ($volume->driver === 'AwsS3') {
+            $resolvedBucket = $bucket !== '' ? $bucket : $volume->name;
+            $normEndpoint = $endpoint !== '' ? self::normalizeS3Endpoint($endpoint) : '';
+            $bucketScope = $normEndpoint !== '' ? substr(md5($normEndpoint), 0, 8) . ':' . $resolvedBucket : $resolvedBucket;
+            $cleanPrefix = $prefix !== '' ? $this->normalize($prefix) : '';
+            $resolved = UnicodeHelper::toNfc($cleanPrefix === '' ? sprintf('s3::%s', $bucketScope) : sprintf('s3::%s/%s', $bucketScope, $cleanPrefix));
+        } elseif ($volume->driver === 'LocalFileSystem' && $volume->path !== null) {
+            $relativeToBase = $this->computeRelativeToBase(UnicodeHelper::toNfc($volume->path), UnicodeHelper::toNfc($basePath));
+            $resolved = UnicodeHelper::toNfc($relativeToBase === '' ? 'local::' : 'local::' . $relativeToBase);
+        } else {
+            $resolved = UnicodeHelper::toNfc(sprintf('%s::%s', strtolower($volume->driver), $volume->name));
         }
 
-        if (preg_match('#^[a-zA-Z]+://#', ltrim($path)) === 1) {
-            throw new InvalidPathException('Stream wrappers and schemes are not allowed in paths.', 'errors.path_schemes_forbidden');
+        if (count($this->volumeRootPrefixCache) >= 256) {
+            $this->volumeRootPrefixCache = array_slice($this->volumeRootPrefixCache, -128, null, true);
         }
 
-        if (preg_match('#^[a-zA-Z]:#', ltrim($path)) === 1) {
-            throw new InvalidPathException('Absolute drive paths are not allowed.', 'errors.path_drive_forbidden');
+        return $this->volumeRootPrefixCache[$cacheKey] = $resolved;
+    }
+
+    private function assertSafeRawPath(string $path, bool $isAscii = false): void
+    {
+        if ($isAscii) {
+            if (strlen($path) > self::MAX_PATH_LENGTH) {
+                throw new InvalidPathException('Path exceeds maximum allowed length.', 'errors.path_too_long');
+            }
+        } else {
+            if (!mb_check_encoding($path, 'UTF-8')) {
+                throw new InvalidPathException('Invalid UTF-8 byte sequence in file path.', 'errors.path_control_chars');
+            }
+
+            if (strlen($path) > self::MAX_PATH_BYTES || mb_strlen($path, 'UTF-8') > self::MAX_PATH_LENGTH) {
+                throw new InvalidPathException('Path exceeds maximum allowed length.', 'errors.path_too_long');
+            }
+
+            // Block ASCII/C1 control characters, null bytes, line separators, and BiDi override/isolate spoofing chars
+            if (UnicodeHelper::hasForbiddenControls($path)) {
+                throw new InvalidPathException('Control characters and null bytes are not allowed in file paths.', 'errors.path_control_chars');
+            }
+        }
+
+        if (str_contains($path, ':')) {
+            $ltrimmed = ltrim($path);
+            if (preg_match('#^[a-zA-Z]+://#', $ltrimmed) === 1) {
+                throw new InvalidPathException('Stream wrappers and schemes are not allowed in paths.', 'errors.path_schemes_forbidden');
+            }
+
+            if (preg_match('#^[a-zA-Z]:#', $ltrimmed) === 1) {
+                throw new InvalidPathException('Absolute drive paths are not allowed.', 'errors.path_drive_forbidden');
+            }
+        }
+    }
+
+    private function assertSafeAsciiSegment(string $segment): void
+    {
+        $len = strlen($segment);
+        if ($len > 255) {
+            throw new InvalidPathException('Path segment exceeds maximum filesystem length (255 bytes).', 'errors.path_too_long');
+        }
+
+        if (strpbrk($segment, ':<>"|?*\\/') !== false) {
+            throw new InvalidPathException('Illegal filesystem characters (e.g. ":", "<", ">", "|", "?", "*") are not allowed in paths.', 'errors.path_control_chars');
+        }
+
+        if ($segment === '..' || ($len >= 2 && strspn($segment, '.') === $len)) {
+            throw new InvalidPathException('Path traversal ("..") is not allowed.', 'errors.path_traversal');
+        }
+
+        if ($segment[$len - 1] === '.' && $segment !== '.') {
+            throw new InvalidPathException('Path segments ending with a dot are not allowed.', 'errors.path_trailing_dot');
+        }
+
+        if ($segment[0] === ' ' || $segment[$len - 1] === ' ') {
+            throw new InvalidPathException('Invisible or trailing dot/space characters are not allowed in path segments.', 'errors.path_trailing_dot');
+        }
+
+        $hasSpace = str_contains($segment, ' ');
+        $skeleton = $hasSpace ? str_replace(' ', '', $segment) : $segment;
+        $skelLen = strlen($skeleton);
+        if ($skeleton === '' || $skeleton === '.' || $skeleton === '..' || ($skelLen >= 2 && strspn($skeleton, '.') === $skelLen)) {
+            throw new InvalidPathException('Invisible or spoofed traversal path segment is not allowed.', 'errors.path_traversal');
+        }
+
+        $firstPart = strtolower(explode('.', $segment, 2)[0]);
+        $skeletonFirstPart = $hasSpace ? strtolower(explode('.', $skeleton, 2)[0]) : $firstPart;
+        if (isset(self::WINDOWS_RESERVED_MAP[$firstPart]) || isset(self::WINDOWS_RESERVED_MAP[$skeletonFirstPart])) {
+            throw new InvalidPathException(sprintf('Reserved system name "%s" is not allowed in path.', $segment), 'errors.path_reserved_name', ['%name%' => $segment]);
         }
     }
 
@@ -214,14 +384,14 @@ final readonly class PathNormalizer
             throw new InvalidPathException('Invisible or trailing dot/space characters are not allowed in path segments.', 'errors.path_trailing_dot');
         }
 
-        $skeleton = UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton(UnicodeHelper::toNfkc($segment)));
+        $skeleton = UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton($nfkc));
         if ($skeleton === '' || $skeleton === '.' || $skeleton === '..' || preg_match('/^\.{2,}$/', $skeleton) === 1) {
             throw new InvalidPathException('Invisible or spoofed traversal path segment is not allowed.', 'errors.path_traversal');
         }
 
         $firstPart = strtolower(explode('.', UnicodeHelper::foldDotEquivalents($segment), 2)[0]);
         $skeletonFirstPart = strtolower(explode('.', $skeleton, 2)[0]);
-        if (in_array($firstPart, self::WINDOWS_RESERVED, true) || in_array($skeletonFirstPart, self::WINDOWS_RESERVED, true)) {
+        if (isset(self::WINDOWS_RESERVED_MAP[$firstPart]) || isset(self::WINDOWS_RESERVED_MAP[$skeletonFirstPart])) {
             throw new InvalidPathException(sprintf('Reserved system name "%s" is not allowed in path.', $segment), 'errors.path_reserved_name', ['%name%' => $segment]);
         }
     }
@@ -307,6 +477,103 @@ final readonly class PathNormalizer
         }
 
         return str_ends_with($prefix, '/') ? $prefix . $joined : $prefix . '/' . $joined;
+    }
+
+    /**
+     * Resolves a verified local file path strictly confined under `$volumeRoot`, rejecting both
+     * leaf and intermediate ancestor symlinks/junctions inside the volume root so fast-path readers
+     * can never bypass `ConfinedLocalFilesystemAdapter` or traverse into sibling restricted folders.
+     */
+    public static function resolveConfinedLocalFile(string $volumeRoot, string $cleanPath, ?string $resolvedRootReal = null): ?string
+    {
+        return self::resolveConfinedLocalNode($volumeRoot, $cleanPath, false, $resolvedRootReal);
+    }
+
+    /**
+     * Resolves a verified local directory path strictly confined under `$volumeRoot`, rejecting
+     * leaf and intermediate ancestor symlinks/junctions inside the volume root.
+     */
+    public static function resolveConfinedLocalDirectory(string $volumeRoot, string $cleanDir = '', ?string $resolvedRootReal = null): ?string
+    {
+        return self::resolveConfinedLocalNode($volumeRoot, $cleanDir, true, $resolvedRootReal);
+    }
+
+    private static function resolveConfinedLocalNode(
+        string $volumeRoot,
+        string $cleanPath,
+        bool $expectDir,
+        ?string $resolvedRootReal = null,
+    ): ?string {
+        if ($volumeRoot === '' || str_contains($volumeRoot, "\0") || str_contains($cleanPath, "\0")) {
+            return null;
+        }
+
+        $rootReal = ($resolvedRootReal !== null && $resolvedRootReal !== '' && !str_contains($resolvedRootReal, "\0"))
+            ? $resolvedRootReal
+            : @realpath($volumeRoot);
+        if (!is_string($rootReal)) {
+            return null;
+        }
+
+        $normalizedClean = trim(str_replace('\\', '/', $cleanPath), '/');
+        if ($normalizedClean === '') {
+            return $expectDir && is_dir($rootReal) ? $rootReal : null;
+        }
+
+        $segments = explode('/', $normalizedClean);
+        foreach ($segments as $segment) {
+            if ($segment === '' || $segment === '.' || $segment === '..') {
+                return null;
+            }
+        }
+
+        $rootClean = rtrim($rootReal, '/\\');
+        $rootPrefix = $rootClean . DIRECTORY_SEPARATOR;
+        $abs = $rootPrefix . implode(DIRECTORY_SEPARATOR, $segments);
+        if (is_link($abs)) {
+            return null;
+        }
+
+        $targetReal = @realpath($abs);
+        if (!is_string($targetReal)) {
+            return null;
+        }
+
+        if ($expectDir ? !is_dir($targetReal) : !is_file($targetReal)) {
+            return null;
+        }
+
+        $isDarwin = \PHP_OS_FAMILY === 'Darwin';
+        $isCaseInsensitive = \PHP_OS_FAMILY === 'Windows' || $isDarwin;
+        $targetNorm = $isDarwin ? UnicodeHelper::toNfc($targetReal) : $targetReal;
+        $prefixNorm = $isDarwin ? UnicodeHelper::toNfc($rootPrefix) : $rootPrefix;
+        $cmpTarget = $isCaseInsensitive ? mb_strtolower($targetNorm, 'UTF-8') : $targetNorm;
+        $cmpPrefix = $isCaseInsensitive ? mb_strtolower($prefixNorm, 'UTF-8') : $prefixNorm;
+        if (!str_starts_with($cmpTarget, $cmpPrefix)) {
+            return null;
+        }
+
+        // On Windows, comparing UTF-8 case-folded `$targetReal === $abs` also rejects NTFS directory
+        // junctions inside `$rootReal` where `is_link()` returns false while `realpath()` redirects.
+        if (\PHP_OS_FAMILY === 'Windows') {
+            return $cmpTarget === mb_strtolower($abs, 'UTF-8') ? $targetReal : null;
+        }
+
+        // On case-sensitive POSIX systems, `$targetReal === $abs` proves no ancestor segment inside
+        // `$rootReal` is a symlink in zero extra syscalls. Otherwise verify each intermediate segment.
+        if (DIRECTORY_SEPARATOR === '/' && !$isDarwin && $targetReal === $abs) {
+            return $targetReal;
+        }
+
+        $cursor = $rootClean;
+        foreach ($segments as $segment) {
+            $cursor .= DIRECTORY_SEPARATOR . $segment;
+            if (is_link($cursor)) {
+                return null;
+            }
+        }
+
+        return $targetReal;
     }
 
     private function normalizeDriveLetter(string $path): string

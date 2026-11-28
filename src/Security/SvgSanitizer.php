@@ -181,34 +181,65 @@ final readonly class SvgSanitizer
 
     private function hasDangerousCss(string $css): bool
     {
-        $rawDecoded = $this->decodeCssEscapes($css);
-        if ($rawDecoded === null || $this->matchesDangerousCssTokens($css) || $this->matchesDangerousCssTokens($rawDecoded)) {
+        $trimmed = trim($css);
+        if ($trimmed === '' || preg_match('/^(?:#[0-9a-f]{3,8}|[a-z-]{1,32})$/i', $trimmed) === 1) {
+            return false;
+        }
+
+        $hasBackslash = str_contains($css, '\\');
+        $rawDecoded = $hasBackslash ? $this->decodeCssEscapes($css) : $css;
+        if ($rawDecoded === null) {
             return true;
         }
 
-        $withoutComments = $this->stripCssCommentsPreservingStrings($css);
+        if ($this->matchesDangerousCssTokens($css)) {
+            return true;
+        }
+        if ($rawDecoded !== $css && $this->matchesDangerousCssTokens($rawDecoded)) {
+            return true;
+        }
+
+        $hasComments = str_contains($css, '/*') || str_contains($css, '*/');
+        $rawDecodedHasComments = $rawDecoded !== $css && (str_contains($rawDecoded, '/*') || str_contains($rawDecoded, '*/'));
+        if (!$hasComments && !$rawDecodedHasComments) {
+            return false;
+        }
+
+        $withoutComments = $hasComments ? $this->stripCssCommentsPreservingStrings($css) : $css;
         if ($withoutComments === null || str_contains($withoutComments, '/*') || str_contains($withoutComments, '*/')) {
             return true;
         }
 
-        $rawDecodedWithoutComments = $this->stripCssCommentsPreservingStrings($rawDecoded);
+        $rawDecodedWithoutComments = $rawDecoded === $css
+            ? $withoutComments
+            : ($rawDecodedHasComments ? $this->stripCssCommentsPreservingStrings($rawDecoded) : $rawDecoded);
         if ($rawDecodedWithoutComments === null || str_contains($rawDecodedWithoutComments, '/*') || str_contains($rawDecodedWithoutComments, '*/')) {
             return true;
         }
 
-        $decoded = $this->decodeCssEscapes($withoutComments);
+        $decoded = str_contains($withoutComments, '\\') ? $this->decodeCssEscapes($withoutComments) : $withoutComments;
         if ($decoded === null) {
             return true;
         }
-        $decodedAgain = preg_replace('/\/\*.*?\*\//s', '', $decoded);
+        $decodedAgain = (str_contains($decoded, '/*') || str_contains($decoded, '*/'))
+            ? preg_replace('/\/\*.*?\*\//s', '', $decoded)
+            : $decoded;
         if (!is_string($decodedAgain)) {
             return true;
         }
 
-        return $this->matchesDangerousCssTokens($withoutComments)
-            || $this->matchesDangerousCssTokens($rawDecodedWithoutComments)
-            || $this->matchesDangerousCssTokens($decoded)
-            || $this->matchesDangerousCssTokens($decodedAgain);
+        $checked = [$css => true, $rawDecoded => true];
+        foreach ([$withoutComments, $rawDecodedWithoutComments, $decoded, $decodedAgain] as $candidate) {
+            if (isset($checked[$candidate])) {
+                continue;
+            }
+            $checked[$candidate] = true;
+            if ($this->matchesDangerousCssTokens($candidate)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private const array FRAGMENT_URI_ELEMENTS = [
@@ -638,6 +669,16 @@ final readonly class SvgSanitizer
 
     private function isDangerousAttributeValue(string $elementLocalName, string $nodeName, string $localName, string $value): bool
     {
+        $isStyle = $localName === 'style';
+        $isUrlPresentation = in_array($localName, self::URL_PRESENTATION_ATTRIBUTES, true);
+        $isUriAttr = in_array($nodeName, self::URI_ATTRIBUTES, true) || in_array($localName, self::URI_ATTRIBUTES, true);
+
+        // Fast-path for non-URI, non-style/presentation attributes (e.g. multi-KB SVG `d="..."` paths):
+        // scheme payloads (`javascript:`, `vbscript:`, `data:`) all require `:`.
+        if (!$isStyle && !$isUrlPresentation && !$isUriAttr && !str_contains($value, ':')) {
+            return false;
+        }
+
         $normalized = strtolower(preg_replace('/[\x00-\x20]+/', '', $value) ?? $value);
 
         if (
@@ -649,15 +690,15 @@ final readonly class SvgSanitizer
             return true;
         }
 
-        if ($localName === 'style' && $this->hasDangerousCss($value)) {
+        if ($isStyle && $this->hasDangerousCss($value)) {
             return true;
         }
 
-        if (in_array($localName, self::URL_PRESENTATION_ATTRIBUTES, true) && $this->hasDangerousCss($value)) {
+        if ($isUrlPresentation && $this->hasDangerousCss($value)) {
             return true;
         }
 
-        if (in_array($nodeName, self::URI_ATTRIBUTES, true) || in_array($localName, self::URI_ATTRIBUTES, true)) {
+        if ($isUriAttr) {
             if ($normalized === '') {
                 return false;
             }

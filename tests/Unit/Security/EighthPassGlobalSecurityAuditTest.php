@@ -278,6 +278,7 @@ SVG;
                     'upload_allow' => ['text/plain'],
                     'zip' => ['enabled' => true, 'allow_extract' => true],
                     'duplicate_detection' => ['enabled' => true, 'policy' => 'reject'],
+                    'security' => ['voter_enabled' => false],
                 ],
             ],
         );
@@ -303,6 +304,7 @@ SVG;
                     'upload_allow' => ['text/plain'],
                     'zip' => ['enabled' => true, 'allow_extract' => true],
                     'duplicate_detection' => ['enabled' => true, 'policy' => 'reject'],
+                    'security' => ['voter_enabled' => false],
                 ],
             ],
         );

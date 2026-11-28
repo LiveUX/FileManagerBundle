@@ -15,6 +15,7 @@ use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use Symfony\Component\HttpFoundation\Exception\ExpiredSignedUriException;
 use Symfony\Component\HttpFoundation\Exception\SignedUriException;
@@ -43,8 +44,10 @@ final readonly class ShareLinkService
         ?AuthorizationCheckerInterface $authChecker = null,
         private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
         private DynamicPathResolver $pathResolver = new DynamicPathResolver(),
+        private ?FlysystemStorageFactory $storageFactory = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
     public function isAvailableForProfile(ProfileConfig $profile): bool
@@ -88,15 +91,30 @@ final readonly class ShareLinkService
             throw new FileManagerException('File not found.', 'errors.file_not_found');
         }
 
-        $filesystem = ($usesUserToken || $usesDateToken)
-            ? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $usesDateToken ? $now : null, $resolvedUserId)
-            : $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        if (!$filesystem->fileExists($cleanPath)) {
+        $filesystem = null;
+        $localStat = false;
+        $s3Head = null;
+        if ($this->volumeRegistry->isManagedLocalVolume($volume)) {
+            $localReal = $this->volumeRegistry->resolveManagedLocalFileDirect($volume, $cleanPath);
+            $localStat = $localReal !== null ? @stat($localReal) : false;
+            $exists = is_array($localStat);
+        } else {
+            $filesystem = ($usesUserToken || $usesDateToken)
+                ? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $usesDateToken ? $now : null, $resolvedUserId)
+                : $this->volumeRegistry->getFilesystem($profile, $volume->name);
+            $localReal = $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $cleanPath);
+            $localStat = $localReal !== null ? @stat($localReal) : false;
+            $s3Head = is_array($localStat) ? null : $this->storageFactory?->headS3Object($volume, $cleanPath, $filesystem);
+            $exists = is_array($localStat)
+                ? true
+                : ($s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($cleanPath));
+        }
+        if (!$exists) {
             throw new FileManagerException('File not found.', 'errors.file_not_found');
         }
 
-        $defaultTtl = max(self::MIN_TTL_SECONDS, (int) ($profile->share['default_ttl'] ?? 86400));
-        $maxTtl = max($defaultTtl, (int) ($profile->share['max_ttl'] ?? 2592000));
+        $maxTtl = max(self::MIN_TTL_SECONDS, (int) ($profile->share['max_ttl'] ?? 2592000));
+        $defaultTtl = min($maxTtl, max(self::MIN_TTL_SECONDS, (int) ($profile->share['default_ttl'] ?? 86400)));
         $requestedTtl = $ttlSeconds ?? $defaultTtl;
         $effectiveTtl = min($maxTtl, max(self::MIN_TTL_SECONDS, $requestedTtl));
         $expiresAt = $now->getTimestamp() + $effectiveTtl;
@@ -104,12 +122,20 @@ final readonly class ShareLinkService
         $allowInline = ($profile->share['allow_inline_preview'] ?? true) === true;
         $effectiveInline = ($inline && $allowInline) ? 1 : 0;
 
+        $version = is_array($localStat)
+            ? self::computeFileVersionFingerprintFromMetadata((int) $localStat['size'], (int) $localStat['mtime'])
+            : ($s3Head !== null
+                ? self::computeFileVersionFingerprintFromMetadata($s3Head['size'], $s3Head['lastModified'])
+                : ($filesystem !== null
+                    ? $this->computeFileVersionFingerprint($filesystem, $cleanPath)
+                    : self::computeFileVersionFingerprintFromMetadata(-1, -1)));
+
         $params = [
             'profile' => $profile->name,
             'volume' => $volume->name,
             'path' => $cleanPath,
             'inline' => $effectiveInline,
-            'v' => $this->computeFileVersionFingerprint($filesystem, $cleanPath),
+            'v' => $version,
         ];
 
         // Cryptographically bind resolved dynamic {user_id} and {Y}/{m}/{d} context into the signed URL
@@ -197,7 +223,12 @@ final readonly class ShareLinkService
             $mtime = -1;
         }
 
-        return substr(hash('sha256', $size . ':' . $mtime), 0, 16);
+        return self::computeFileVersionFingerprintFromMetadata($size, $mtime);
+    }
+
+    public static function computeFileVersionFingerprintFromMetadata(int $size, int $lastModified): string
+    {
+        return substr(hash('sha256', $size . ':' . $lastModified), 0, 16);
     }
 
     public static function volumeUsesUserIdToken(VolumeConfig $rawVolume): bool

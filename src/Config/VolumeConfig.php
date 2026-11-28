@@ -20,6 +20,7 @@ final readonly class VolumeConfig
         public array $driverOptions = [],
         public ?string $icon = null,
         public ?int $cacheTtl = null,
+        public ?string $uploadMaxSize = null,
     ) {
     }
 

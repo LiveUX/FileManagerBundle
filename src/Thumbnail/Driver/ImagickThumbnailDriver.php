@@ -6,9 +6,10 @@ namespace LiveUX\FileManagerBundle\Thumbnail\Driver;
 
 use Imagick;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailDriverInterface;
+use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use Throwable;
 
-final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
+final class ImagickThumbnailDriver implements ThumbnailDriverInterface
 {
     private const int MAX_DIMENSION = 8192;
     private const int MAX_PIXELS = 40_000_000;
@@ -20,6 +21,9 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
         IMAGETYPE_BMP,
     ];
 
+    private static ?bool $cachedAvailable = null;
+    private static ?bool $cachedSupportsWebp = null;
+
     public function getName(): string
     {
         return 'imagick';
@@ -27,19 +31,27 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
 
     public function isAvailable(): bool
     {
-        return extension_loaded('imagick') && class_exists(Imagick::class);
+        if (self::$cachedAvailable !== null) {
+            return self::$cachedAvailable;
+        }
+
+        return self::$cachedAvailable = extension_loaded('imagick') && class_exists(Imagick::class);
     }
 
     public function supportsWebp(): bool
     {
+        if (self::$cachedSupportsWebp !== null) {
+            return self::$cachedSupportsWebp;
+        }
+
         if (!$this->isAvailable()) {
-            return false;
+            return self::$cachedSupportsWebp = false;
         }
 
         try {
-            return Imagick::queryFormats('WEBP') !== [];
+            return self::$cachedSupportsWebp = Imagick::queryFormats('WEBP') !== [];
         } catch (Throwable) {
-            return false;
+            return self::$cachedSupportsWebp = false;
         }
     }
 
@@ -52,34 +64,102 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
         int $quality,
         string $fit,
     ): bool {
-        if (!$this->isAvailable() || !$this->isSafeRasterImage($sourceBinary)) {
+        if (!$this->isAvailable()) {
             return false;
         }
 
-        $safeW = max(1, $width);
-        $safeH = max(1, $height);
-        $sourceInfo = @getimagesizefromstring($sourceBinary);
-        $coder = is_array($sourceInfo) ? $this->resolveCoder((int) $sourceInfo[2]) : null;
+        $coder = $this->inspectSafeRasterCoder($sourceBinary);
         if ($coder === null) {
             return false;
         }
-        $tmpInput = tempnam(sys_get_temp_dir(), 'liveux_imk_in_');
+
+        $tmpInput = PrivateTempDirectory::createTempFile('liveux_imk_in_');
         if ($tmpInput === false) {
             return false;
         }
-
-        $tmpFile = null;
-        $imagick = null;
 
         try {
             if (@file_put_contents($tmpInput, $sourceBinary) === false) {
                 return false;
             }
 
+            return $this->renderFromSafePath($tmpInput, $coder, $targetFilePath, $width, $height, $format, $quality, $fit);
+        } finally {
+            @unlink($tmpInput);
+        }
+    }
+
+    /**
+     * Generates a thumbnail directly from a verified local file on disk without loading up to 25 MB
+     * into a PHP string or copying it back to `/tmp` (copies to a safe temp path only when the filename
+     * contains ImageMagick coder/frame metacharacters).
+     */
+    public function generateFromFile(
+        string $sourceFilePath,
+        string $targetFilePath,
+        int $width,
+        int $height,
+        string $format,
+        int $quality,
+        string $fit,
+    ): bool {
+        if (!$this->isAvailable() || !is_file($sourceFilePath) || is_link($sourceFilePath)) {
+            return false;
+        }
+
+        $coder = $this->inspectSafeRasterCoderFromFile($sourceFilePath);
+        if ($coder === null) {
+            return false;
+        }
+
+        $pathWithoutDrive = \PHP_OS_FAMILY === 'Windows'
+            ? (preg_replace('/^[A-Za-z]:[\\\\\/]/', '', $sourceFilePath) ?? $sourceFilePath)
+            : $sourceFilePath;
+        $needsSafeCopy = preg_match('/[:\[\]%@\x00]/', $pathWithoutDrive) === 1;
+        if (!$needsSafeCopy) {
+            return $this->renderFromSafePath($sourceFilePath, $coder, $targetFilePath, $width, $height, $format, $quality, $fit);
+        }
+
+        $tmpInput = PrivateTempDirectory::createTempFile('liveux_imk_in_');
+        if ($tmpInput === false) {
+            return false;
+        }
+
+        try {
+            if (!@copy($sourceFilePath, $tmpInput)) {
+                return false;
+            }
+
+            return $this->renderFromSafePath($tmpInput, $coder, $targetFilePath, $width, $height, $format, $quality, $fit);
+        } finally {
+            @unlink($tmpInput);
+        }
+    }
+
+    private function renderFromSafePath(
+        string $safeInputPath,
+        string $coder,
+        string $targetFilePath,
+        int $width,
+        int $height,
+        string $format,
+        int $quality,
+        string $fit,
+    ): bool {
+        $safeW = max(1, $width);
+        $safeH = max(1, $height);
+        $tmpFile = null;
+        $imagick = null;
+
+        try {
             $imagick = new Imagick();
             $this->applyResourceLimits($imagick);
+            // Enable libjpeg DCT shrink-on-load after true dimensions were already verified above.
+            if ($coder === 'jpeg') {
+                $imagick->setOption('jpeg:size', ($safeW * 2) . 'x' . ($safeH * 2));
+            }
             // Force raster coder and decode ONLY frame [0] so delegate/MVG/PDF payloads and multi-frame bombs cannot bypass raster guard.
-            $imagick->readImage($coder . ':' . $tmpInput . '[0]');
+            $imagick->readImage($coder . ':' . $safeInputPath . '[0]');
             if (!$this->areDimensionsWithinBounds($imagick->getImageWidth(), $imagick->getImageHeight())) {
                 return false;
             }
@@ -122,9 +202,11 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
             }
 
             if (!@rename($tmpFile, $targetFilePath)) {
+                $copied = @copy($tmpFile, $targetFilePath);
                 @unlink($tmpFile);
+                $tmpFile = null;
 
-                return is_file($targetFilePath);
+                return $copied && is_file($targetFilePath);
             }
 
             $tmpFile = null;
@@ -140,7 +222,6 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
             if ($imagick instanceof Imagick) {
                 $imagick->clear();
             }
-            @unlink($tmpInput);
         }
     }
 
@@ -191,15 +272,15 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
         return $w > 0 && $h > 0 && $w <= self::MAX_DIMENSION && $h <= self::MAX_DIMENSION && ($w * $h) <= self::MAX_PIXELS;
     }
 
-    private function isSafeRasterImage(string $sourceBinary): bool
+    private function inspectSafeRasterCoder(string $sourceBinary): ?string
     {
         if ($sourceBinary === '') {
-            return false;
+            return null;
         }
 
         $info = @getimagesizefromstring($sourceBinary);
         if (!is_array($info)) {
-            return false;
+            return null;
         }
 
         $w = (int) $info[0];
@@ -208,10 +289,30 @@ final readonly class ImagickThumbnailDriver implements ThumbnailDriverInterface
 
         $isAllowed = in_array($type, self::ALLOWED_TYPES, true)
             || (defined('IMAGETYPE_AVIF') && $type === \IMAGETYPE_AVIF);
-        if (!$isAllowed) {
-            return false;
+        if (!$isAllowed || !$this->areDimensionsWithinBounds($w, $h)) {
+            return null;
         }
 
-        return $w > 0 && $h > 0 && $w <= self::MAX_DIMENSION && $h <= self::MAX_DIMENSION && ($w * $h) <= self::MAX_PIXELS;
+        return $this->resolveCoder($type);
+    }
+
+    private function inspectSafeRasterCoderFromFile(string $filePath): ?string
+    {
+        $info = @getimagesize($filePath);
+        if (!is_array($info)) {
+            return null;
+        }
+
+        $w = (int) $info[0];
+        $h = (int) $info[1];
+        $type = (int) $info[2];
+
+        $isAllowed = in_array($type, self::ALLOWED_TYPES, true)
+            || (defined('IMAGETYPE_AVIF') && $type === \IMAGETYPE_AVIF);
+        if (!$isAllowed || !$this->areDimensionsWithinBounds($w, $h)) {
+            return null;
+        }
+
+        return $this->resolveCoder($type);
     }
 }

@@ -28,6 +28,8 @@ final readonly class ProfileConfig
      * @param array<string, mixed> $ai
      * @param array<string, mixed> $usageGuard
      * @param array<string, mixed> $imageConstraints
+     * @param array<string, mixed> $directUpload
+     * @param array<string, mixed> $directDownload
      */
     public function __construct(
         public string $name,
@@ -67,6 +69,8 @@ final readonly class ProfileConfig
         public array $ai = [],
         public array $usageGuard = [],
         public array $imageConstraints = [],
+        public array $directUpload = [],
+        public array $directDownload = [],
     ) {
     }
 
@@ -131,6 +135,8 @@ final readonly class ProfileConfig
             ai: $this->ai,
             usageGuard: $this->usageGuard,
             imageConstraints: $this->imageConstraints,
+            directUpload: $this->directUpload,
+            directDownload: $this->directDownload,
         );
     }
 }

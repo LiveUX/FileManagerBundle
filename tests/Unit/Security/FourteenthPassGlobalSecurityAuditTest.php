@@ -601,7 +601,7 @@ final class FourteenthPassGlobalSecurityAuditTest extends TestCase
         array $cache = ['enabled' => false],
         array $ui = [],
         array $permissions = [],
-        array $security = [],
+        array $security = ['voter_enabled' => false],
         array $share = ['enabled' => true],
         array $trash = ['enabled' => true, 'directory' => '.trash'],
         array $naming = [],

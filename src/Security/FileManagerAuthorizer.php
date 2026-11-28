@@ -7,20 +7,40 @@ namespace LiveUX\FileManagerBundle\Security;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Contracts\Service\ResetInterface;
+use WeakMap;
 
 /**
  * Centralized fail-closed authorization gate for FileManager operations.
  *
- * - When `security.voter_enabled` is true and Symfony Security is installed, delegates
+ * - When `security.voter_enabled` is true (default) and Symfony Security is installed, delegates
  *   to `AuthorizationCheckerInterface` (supporting both FileManagerVoter and custom voters).
- * - When Symfony Security is absent or `voter_enabled` is false, explicit `permissions.<key>: false`
- *   rules ALWAYS deny, and role-based rules (string/array) ALWAYS fail closed instead of failing open.
+ * - When `security.voter_enabled` is true and Symfony Security is ABSENT (`authChecker === null`),
+ *   ALWAYS fails closed (denies all operations) so boolean `true` rules never expose anonymous access.
+ * - Only when a profile explicitly opts out via `security.voter_enabled: false`, static boolean
+ *   `permissions.<key>: true` rules grant access while `false` and role rules still fail closed.
+ *
+ * Voter decisions are memoized per request (keyed by profile instance, attribute, path, volume and
+ * target) so ancestor walks repeated across listing, upload and quota code paths hit the voter chain
+ * once; the memo is cleared on `kernel.reset`.
  */
-final readonly class FileManagerAuthorizer
+final class FileManagerAuthorizer implements ResetInterface
 {
+    private const int MAX_MEMO_ENTRIES_PER_PROFILE = 4096;
+
+    /** @var WeakMap<ProfileConfig, array<string, bool>> */
+    private WeakMap $decisionMemo;
+
     public function __construct(
-        private ?AuthorizationCheckerInterface $authChecker = null,
+        private readonly ?AuthorizationCheckerInterface $authChecker = null,
+        private readonly bool $hasExternalVoters = true,
     ) {
+        $this->decisionMemo = new WeakMap();
+    }
+
+    public function reset(): void
+    {
+        $this->decisionMemo = new WeakMap();
     }
 
     public function isGranted(
@@ -34,10 +54,12 @@ final readonly class FileManagerAuthorizer
             return false;
         }
 
-        if ($profile->isVoterEnabled() && $this->authChecker !== null) {
-            $subject = new FileManagerSubject($profile, $path, $volumeName, $targetPath);
+        if ($profile->isVoterEnabled()) {
+            if ($this->authChecker === null) {
+                return false;
+            }
 
-            return $this->authChecker->isGranted($attribute, $subject);
+            return $this->isGrantedByVoterMemoized($this->authChecker, $profile, $attribute, $path, $volumeName, $targetPath);
         }
 
         $configKey = FileManagerPermissions::toConfigKey($attribute);
@@ -51,6 +73,30 @@ final readonly class FileManagerAuthorizer
 
         // Only explicit boolean `true` grants access without a security voter; `false` and role rules fail closed.
         return $profile->getPermissionRule($configKey) === true;
+    }
+
+    private function isGrantedByVoterMemoized(
+        AuthorizationCheckerInterface $authChecker,
+        ProfileConfig $profile,
+        string $attribute,
+        string $path,
+        ?string $volumeName,
+        ?string $targetPath,
+    ): bool {
+        $memoKey = $attribute . "\0" . $path . "\0" . ($volumeName ?? "\1") . "\0" . ($targetPath ?? "\1");
+        $profileMemo = $this->decisionMemo[$profile] ?? [];
+        if (isset($profileMemo[$memoKey])) {
+            return $profileMemo[$memoKey];
+        }
+
+        $granted = $authChecker->isGranted($attribute, new FileManagerSubject($profile, $path, $volumeName, $targetPath));
+        if (count($profileMemo) >= self::MAX_MEMO_ENTRIES_PER_PROFILE) {
+            $profileMemo = [];
+        }
+        $profileMemo[$memoKey] = $granted;
+        $this->decisionMemo[$profile] = $profileMemo;
+
+        return $granted;
     }
 
     /**
@@ -67,6 +113,11 @@ final readonly class FileManagerAuthorizer
     ): bool {
         if ($path === '' || !$profile->isVoterEnabled() || $this->authChecker === null) {
             return $this->isGranted($profile, $attribute, $path, $volumeName, $targetPath);
+        }
+
+        // Built-in FileManagerVoter evaluates profile-level rules only; skip O(depth * 2) ancestor checks when no custom voter is installed.
+        if (!$this->hasExternalVoters) {
+            return $this->isGranted($profile, $attribute, '', $volumeName, $targetPath);
         }
 
         $segments = array_values(array_filter(explode('/', $path), static fn (string $s): bool => $s !== ''));

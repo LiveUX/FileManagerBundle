@@ -200,7 +200,7 @@ final class ShareLinkServiceTest extends TestCase
 
         [$provider, $registry, $normalizer, $signer] = $this->buildStack(
             shareCfg: ['enabled' => true],
-            securityCfg: ['enable_voter' => true],
+            securityCfg: ['voter_enabled' => true],
         );
 
         $service = new ShareLinkService($registry, $normalizer, $this->createFakeUrlGenerator(), $signer, $denyAuth);
@@ -215,7 +215,7 @@ final class ShareLinkServiceTest extends TestCase
      *
      * @return array{0: YamlConfigProvider, 1: VolumeRegistry, 2: PathNormalizer, 3: UriSigner, 4: ShareLinkService}
      */
-    private function buildStack(array $shareCfg = ['enabled' => true], array $securityCfg = ['enable_voter' => false]): array
+    private function buildStack(array $shareCfg = ['enabled' => true], array $securityCfg = ['voter_enabled' => false]): array
     {
         $provider = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'en', 'base_path' => $this->storageDir, 'url_prefix' => '/uploads'],

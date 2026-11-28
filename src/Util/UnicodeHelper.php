@@ -15,13 +15,24 @@ use Throwable;
 final class UnicodeHelper
 {
     /**
+     * All printable ASCII bytes (0x20..0x7E): zero C0/C1 controls, already NFC & NFKC,
+     * zero Unicode dot equivalents, zero BiDi overrides, zero invisible fillers other than ASCII space.
+     */
+    private const string PRINTABLE_ASCII_MASK = ' !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
+
+    /**
      * @var array<string, Collator>
      */
     private static array $collators = [];
 
+    public static function isPrintableAscii(string $value): bool
+    {
+        return $value === '' || strspn($value, self::PRINTABLE_ASCII_MASK) === strlen($value);
+    }
+
     public static function toNfc(string $value): string
     {
-        if ($value === '' || !class_exists(Normalizer::class)) {
+        if ($value === '' || self::isPrintableAscii($value) || !class_exists(Normalizer::class)) {
             return $value;
         }
 
@@ -32,8 +43,8 @@ final class UnicodeHelper
 
     public static function toNfkc(string $value): string
     {
-        if ($value === '') {
-            return '';
+        if ($value === '' || self::isPrintableAscii($value)) {
+            return $value;
         }
 
         if (class_exists(Normalizer::class)) {
@@ -52,11 +63,19 @@ final class UnicodeHelper
             return '';
         }
 
+        if (self::isPrintableAscii($value)) {
+            return trim($value, ' ');
+        }
+
         return preg_replace('/^[\s\p{Z}]+|[\s\p{Z}]+$/u', '', $value) ?? trim($value);
     }
 
     public static function hasForbiddenControls(string $value): bool
     {
+        if (self::isPrintableAscii($value)) {
+            return false;
+        }
+
         // Block C0/C1 controls (\p{Cc}), line/paragraph separators (\p{Zl}, \p{Zp}),
         // BiDi marks/overrides/isolates, and interlinear/tag controls.
         return preg_match(
@@ -67,8 +86,8 @@ final class UnicodeHelper
 
     public static function foldDotEquivalents(string $value): string
     {
-        if ($value === '') {
-            return '';
+        if ($value === '' || self::isPrintableAscii($value)) {
+            return $value;
         }
 
         return str_replace(["\u{3002}", "\u{FF0E}", "\u{FF61}", "\u{FE52}", "\u{2024}"], '.', $value);
@@ -76,8 +95,8 @@ final class UnicodeHelper
 
     public static function stripIgnorableFillers(string $value): string
     {
-        if ($value === '') {
-            return '';
+        if ($value === '' || self::isPrintableAscii($value)) {
+            return $value;
         }
 
         return preg_replace(
@@ -91,6 +110,10 @@ final class UnicodeHelper
     {
         if ($value === '') {
             return '';
+        }
+
+        if (self::isPrintableAscii($value)) {
+            return rtrim(ltrim($value, ' '), ' .');
         }
 
         $trimmed = $value;
@@ -125,6 +148,10 @@ final class UnicodeHelper
             return false;
         }
 
+        if (self::isPrintableAscii($segment)) {
+            return $segment[0] === ' ' || $segment[-1] === ' ' || $segment[-1] === '.';
+        }
+
         if (preg_match(
             '/^[\s\p{Z}\x{00AD}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}-\x{200D}\x{2060}-\x{2064}\x{206A}-\x{206F}\x{2800}\x{3164}\x{FE00}-\x{FE0F}\x{FEFF}\x{FFA0}\x{E0100}-\x{E01EF}]/u',
             $segment,
@@ -157,6 +184,14 @@ final class UnicodeHelper
 
     public static function visibleSkeleton(string $value): string
     {
+        if ($value === '') {
+            return '';
+        }
+
+        if (self::isPrintableAscii($value)) {
+            return str_replace(' ', '', $value);
+        }
+
         return preg_replace(
             '/[\s\p{Z}\p{Cf}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180D}\x{180F}\x{206A}-\x{206F}\x{2800}\x{3164}\x{FFA0}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]+/u',
             '',
@@ -170,6 +205,10 @@ final class UnicodeHelper
             return '';
         }
 
+        if (self::isPrintableAscii($value)) {
+            return strtolower($value);
+        }
+
         // NFKC folds fullwidth ASCII, halfwidth/fullwidth Katakana (ｶﾀｶﾅ <-> カタカナ), and canonical NFD/NFC marks.
         $nfkc = self::toNfkc($value);
         $folded = mb_convert_case($nfkc, \MB_CASE_FOLD, 'UTF-8');
@@ -181,6 +220,22 @@ final class UnicodeHelper
             "\u{0643}" => "\u{06A9}", // Arabic Kaf -> Persian/Urdu Keheh
             "\u{064A}" => "\u{06CC}", // Arabic Yeh -> Persian/Urdu Farsi Yeh
         ]);
+    }
+
+    /**
+     * Generates a locale-aware binary ICU collation sort key (with numeric collation enabled)
+     * for O(N) Schwartzian transform sorting instead of O(N log N) Collator::compare() calls.
+     */
+    public static function getSortKey(string $value, ?string $locale = null): ?string
+    {
+        $collator = self::resolveCollator($locale);
+        if ($collator === null) {
+            return null;
+        }
+
+        $key = $collator->getSortKey(self::toNfc($value));
+
+        return is_string($key) ? $key : null;
     }
 
     public static function compareNatural(string $a, string $b, ?string $locale = null): int

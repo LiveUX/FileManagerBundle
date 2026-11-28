@@ -9,6 +9,9 @@ use LiveUX\FileManagerBundle\Config\VolumeConfig;
 
 final class ItemMovedEvent extends AbstractFileManagerEvent
 {
+    /**
+     * @param list<string> $childPaths
+     */
     public function __construct(
         ProfileConfig $profile,
         public readonly VolumeConfig $sourceVolume,
@@ -19,6 +22,7 @@ final class ItemMovedEvent extends AbstractFileManagerEvent
         public readonly string $targetCanonicalPath,
         public readonly bool $isFolder,
         public readonly bool $isCopy = false,
+        public readonly array $childPaths = [],
     ) {
         parent::__construct($profile, $sourceVolume, $sourcePath, $sourceCanonicalPath);
     }

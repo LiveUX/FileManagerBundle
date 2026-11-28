@@ -57,18 +57,20 @@ final readonly class DynamicPathResolver
             return $template;
         }
 
-        $date = $now ?? new DateTimeImmutable();
-        $safeUser = $overrideUserId !== null
-            ? $this->sanitizeOverrideIdentifier($overrideUserId, 'guest')
-            : $this->resolveUserId();
-        $replacements = [
-            '{Y}' => $date->format('Y'),
-            '{m}' => $date->format('m'),
-            '{d}' => $date->format('d'),
-            '{user_id}' => $safeUser,
-        ];
+        $replacements = [];
+        if (self::containsDateTokens($template)) {
+            $date = $now ?? new DateTimeImmutable();
+            $replacements['{Y}'] = $date->format('Y');
+            $replacements['{m}'] = $date->format('m');
+            $replacements['{d}'] = $date->format('d');
+        }
+        if (str_contains($template, '{user_id}')) {
+            $replacements['{user_id}'] = $overrideUserId !== null
+                ? $this->sanitizeOverrideIdentifier($overrideUserId, 'guest')
+                : $this->resolveUserId();
+        }
 
-        return strtr($template, $replacements);
+        return $replacements === [] ? $template : strtr($template, $replacements);
     }
 
     public function getCurrentUserId(): string

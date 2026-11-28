@@ -166,3 +166,10 @@ If you encounter `cURL error 60: unable to get local issuer certificate` on your
 ---
 
 [← 07 — Cloud Storage & Dynamic Configuration](../07-cloud-storage-and-dynamic-config.md) | [Next: AWS S3 Guide →](aws-s3.md)
+
+
+---
+
+## Presigned Direct-to-S3 & Multipart Direct Uploads (November 2026)
+
+To upload large files directly from the browser without passing through PHP, enable `direct_upload` on your profile (files >= 20 MB automatically use 3-way parallel S3 Multipart; bucket CORS must allow `PUT` and `ExposeHeaders: ["ETag"]`). For full options and Admin Panel database-backed setup without `.env`, see [02 — Configuration & Profiles](../02-configuration-and-profiles.md).

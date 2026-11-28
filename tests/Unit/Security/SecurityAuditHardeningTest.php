@@ -94,11 +94,13 @@ final class SecurityAuditHardeningTest extends TestCase
                 'volumes' => ['local'],
                 'storage_quota' => '100M',
                 'ui' => ['show_quota' => false, 'show_quota_details' => true],
+                'security' => ['voter_enabled' => false],
             ],
             'bar_only' => [
                 'volumes' => ['local'],
                 'storage_quota' => '100M',
                 'ui' => ['show_quota' => true, 'show_quota_details' => false],
+                'security' => ['voter_enabled' => false],
             ],
         ]);
 
@@ -545,7 +547,7 @@ final class SecurityAuditHardeningTest extends TestCase
 
         $controller = new ZipDownloadController(
             configProvider: $provider,
-            zipArchiveService: new ZipArchiveService($registry, new PathNormalizer()),
+            zipArchiveService: new ZipArchiveService($registry, new PathNormalizer(), authChecker: $authChecker),
             csrfValidator: new CsrfRequestValidator(),
             authChecker: $authChecker,
         );

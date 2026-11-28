@@ -799,3 +799,323 @@ liveux_file_manager:
 ---
 
 [← Önceki: 01 — Gereksinimler ve Kurulum](01-gereksinimler-ve-kurulum.md) | [Ana İndeks](README.md) | [Sonraki: 03 — Kullanım Modları & JS API →](03-kullanim-modlari-ve-js-api.md)
+
+
+---
+
+## Presigned Direct-to-S3 & Parçalı (S3 Multipart) Doğrudan Yükleme (Kasım 2026)
+
+Büyük dosyaları (50 MB – 5 GB+) PHP sunucunuzdan hiç geçirmeden tarayıcıdan **doğrudan** buluta (`AWS S3`, `Cloudflare R2`, `Backblaze B2`, `MinIO / RustFS`, `GCS S3 Interop`, `Supabase Storage`) yüklemek için profil altında `direct_upload` bölümünü etkinleştirebilirsiniz:
+
+```yaml
+liveux_file_manager:
+    profiles:
+        cloud_media:
+            volumes: [backblaze_b2]
+            upload_max_size: '200M'       # Sunucu içi (PHP) yükleme limiti
+            direct_upload:
+                enabled: true
+                min_size: '5M'            # 5 MB altı PHP'den, 5 MB+ doğrudan buluta gider
+                max_size: '5G'            # Doğrudan bulut üst limiti (Multipart ile 5T'ye kadar)
+                multipart_threshold: '20M' # 20 MB+ dosyalarda otomatik S3 Multipart (parçalı paralel)
+                part_size: '10M'          # Her parça boyutu (S3/R2/B2 standardı: min 5 MiB)
+                expires: 900              # İmzalı URL geçerlilik süresi (60–3600 sn)
+                fallback_to_server: true  # Yerel disklerde veya CORS/SVG durumunda sunucuya düşer
+```
+
+### Nasıl Çalışır?
+- **5 MB – 20 MB arası:** Tek istekli imzalı `PutObject` (`S3 • %` canlı ilerleme çubuğu).
+- **20 MB ve üzeri (ör. 308 MB arşiv / 2 GB video):** Otomatik **S3 Multipart Direct Upload** (`CreateMultipartUpload` → 3 paralel `UploadPart` PUT + **Duraklat / Devam Et** + parça bazlı otomatik retry + **İptal'de `AbortMultipartUpload`** → `CompleteMultipartUpload` + HMAC kullanıcı doğrulamalı boyut kontrolü + `FileUploadedEvent`).
+- **Güvenlik:** `.svg` dosyaları `SvgSanitizer`'dan geçmesi için her zaman sunucuya yönlendirilir; tehlikeli uzantılar, kota (`storage_quota`) ve Symfony Voter RBAC (`FILE_MANAGER_UPLOAD`) imzalı URL üretilmeden önce doğrulanır; tamamlama token'ı aktif kullanıcıya (`u`) kriptografik olarak bağlıdır.
+
+### Kasım 2026 Güncel Bulut Sağlayıcı Matrisi & Tam Ayarlar
+
+| Sağlayıcı | Tek PUT / Multipart Limiti | `use_path_style_endpoint` | Önemli 2026 Notu |
+| :--- | :--- | :---: | :--- |
+| **AWS S3** | 5 GiB / 5 TiB | `false` | Bucket CORS kuralında `ExposeHeaders: ["ETag"]` zorunlu. |
+| **Cloudflare R2** | 5 GiB / 5 TiB *(10 GB ücretsiz, 0 \$ egress)* | `true` | `region: auto`, endpoint `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`. |
+| **Backblaze B2** | 5 GiB / 10 TiB *(10 GB ücretsiz, kartsız)* | `true` | **Master Key S3 API'de 403 verir!** Mutlaka *Add a New Application Key* (Read & Write) oluşturun ve S3 `PutBucketCors` ile `ExposeHeaders: ["ETag"]` ekleyin. |
+| **Supabase Storage** | Free: **50 MB** / Pro: **50 GB** | `true` | Endpoint `https://<REF>.supabase.co/storage/v1/s3`; MIME kısıtlı bucket'larda `.trash` sidecar otomatik çalışır. |
+| **MinIO / RustFS** | 5 GiB / 5 TiB | `true` | `aws/aws-sdk-php >= 3.337` için `request_checksum_calculation: when_required` (bundle özel endpoint'lerde bunu otomatik uygular). |
+| **Google Cloud Storage (GCS)** | 5 GiB / 5 TiB | `false` | GCS **HMAC Key** + `endpoint: https://storage.googleapis.com` ile S3 Interop üzerinden çalışır. |
+| **SFTP / Özel Flysystem** | Sunucu limiti | — | `AwsS3` olmadığı için `fallback_to_server: true` ile otomatik parçalı sunucu yüklemesi (`chunk_upload`) kullanılır. |
+
+### Tarayıcıdan Doğrudan Yükleme İçin Zorunlu Bucket CORS Kuralı (S3 / R2 / B2 / MinIO)
+
+Multipart yüklemede tarayıcının her parçanın `ETag` başlığını okuyabilmesi için **`ExposeHeaders: ["ETag"]`** mutlaka tanımlı olmalıdır:
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://siteniz.com"],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+> **Backblaze B2 Notu:** B2 web panelindeki varsayılan CORS butonu bazen S3 `PUT` + `ETag` başlıklarını açmayabilir. Tek seferlik PHP komutuyla S3 CORS kuralını doğrudan uygulayabilirsiniz:
+> ```php
+> $s3Client->putBucketCors([
+>     'Bucket' => 'bucket-adiniz',
+>     'CORSConfiguration' => ['CORSRules' => [[
+>         'AllowedOrigins' => ['https://siteniz.com'],
+>         'AllowedMethods' => ['GET', 'PUT', 'HEAD'],
+>         'AllowedHeaders' => ['*'],
+>         'ExposeHeaders' => ['ETag'],
+>         'MaxAgeSeconds' => 3600,
+>     ]]],
+> ]);
+> ```
+
+---
+
+## Admin Yönetim Panelinden `.env` Yazmadan Dinamik Bulut Ayarları (Adım Adım)
+
+Müşterilerinizin veya site yöneticilerinizin **`.env` dosyasına dokunmadan** doğrudan Admin Panelinden AWS S3 / Cloudflare R2 / Backblaze B2 / Supabase bilgilerini girip anında aktif edebilmesi için bundle yerleşik **`ConfigProviderInterface` + `ChainConfigProvider`** mimarisini sunar.
+
+### Adım 1: Veritabanı Tablosunu (Entity) Oluşturun
+
+```php
+// src/Entity/CloudStorageSetting.php
+namespace App\Entity;
+
+use Doctrine\ORM\Mapping as ORM;
+
+#[ORM\Entity]
+#[ORM\Table(name: 'cloud_storage_settings')]
+class CloudStorageSetting
+{
+    #[ORM\Id, ORM\GeneratedValue, ORM\Column]
+    private ?int $id = null;
+
+    #[ORM\Column(length: 64, unique: true)]
+    private string $volumeKey = 'cloud_media'; // ör. backblaze_b2, r2_media
+
+    #[ORM\Column(length: 120)]
+    private string $label = 'Bulut Depolama';
+
+    #[ORM\Column(length: 40)]
+    private string $providerIcon = 'backblaze_b2'; // aws_s3 | cloudflare_r2 | backblaze_b2 | supabase | minio | gcs
+
+    #[ORM\Column(length: 120)]
+    private string $bucket = '';
+
+    #[ORM\Column(length: 64)]
+    private string $region = 'auto';
+
+    #[ORM\Column(length: 255, nullable: true)]
+    private ?string $endpoint = null;
+
+    #[ORM\Column(length: 255)]
+    private string $accessKey = '';
+
+    /** Veritabanında şifreli (örn. sodium_crypto_secretbox) saklayın */
+    #[ORM\Column(type: 'text')]
+    private string $encryptedSecret = '';
+
+    #[ORM\Column]
+    private bool $private = true;
+
+    #[ORM\Column]
+    private bool $directUploadEnabled = true;
+
+    #[ORM\Column]
+    private bool $active = false;
+
+    // ... getter ve setter metodları
+}
+```
+
+### Adım 2: Secret Anahtarını Şifreleyen Küçük Bir Servis Yazın
+
+Veritabanında S3 `secret` anahtarını asla düz metin saklamayın; Symfony'nin `APP_SECRET` anahtarından türetilen bir `sodium` şifreleyici kullanın:
+
+```php
+// src/Service/StorageSecretCipher.php
+namespace App\Service;
+
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+
+final readonly class StorageSecretCipher
+{
+    private string $key;
+
+    public function __construct(#[Autowire('%kernel.secret%')] string $appSecret)
+    {
+        $this->key = hash('sha256', 'liveux_storage_cipher::' . $appSecret, true);
+    }
+
+    public function encrypt(string $plain): string
+    {
+        $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+        $cipher = sodium_crypto_secretbox($plain, $nonce, $this->key);
+
+        return base64_encode($nonce . $cipher);
+    }
+
+    public function decrypt(string $encoded): string
+    {
+        $raw = base64_decode($encoded, true);
+        if (!is_string($raw) || strlen($raw) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES) {
+            return '';
+        }
+        $nonce = substr($raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+        $cipher = substr($raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+        $plain = sodium_crypto_secretbox_open($cipher, $nonce, $this->key);
+
+        return is_string($plain) ? $plain : '';
+    }
+}
+```
+
+### Adım 3: `ConfigProviderInterface` ile Veritabanı Ayarlarını Bundle'a Bağlayın
+
+`#[AutoconfigureTag('liveux_file_manager.config_provider', ['priority' => 10])]` etiketi sayesinde sizin sağlayıcınız YAML'dan (`priority: 0`) önce çalışır ve aktif bulut disklerini otomatik olarak `default` profiline ekler — **`.env` düzenlemesi veya PHP restart gerekmez!**
+
+```php
+// src/FileManager/DatabaseCloudConfigProvider.php
+namespace App\FileManager;
+
+use App\Repository\CloudStorageSettingRepository;
+use App\Service\StorageSecretCipher;
+use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
+use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
+use LiveUX\FileManagerBundle\Config\YamlConfigProvider;
+use Symfony\Component\DependencyInjection\Attribute\AutoconfigureTag;
+
+#[AutoconfigureTag('liveux_file_manager.config_provider', ['priority' => 10])]
+final readonly class DatabaseCloudConfigProvider implements ConfigProviderInterface
+{
+    public function __construct(
+        private YamlConfigProvider $yamlProvider,
+        private CloudStorageSettingRepository $repository,
+        private StorageSecretCipher $cipher,
+    ) {
+    }
+
+    public function hasVolume(string $name): bool
+    {
+        return $this->repository->findOneBy(['volumeKey' => $name, 'active' => true]) !== null;
+    }
+
+    public function getVolume(string $name): VolumeConfig
+    {
+        $setting = $this->repository->findOneBy(['volumeKey' => $name, 'active' => true]);
+        if ($setting === null) {
+            return $this->yamlProvider->getVolume($name);
+        }
+
+        return new VolumeConfig(
+            name: $setting->getVolumeKey(),
+            label: $setting->getLabel(),
+            group: 'network',
+            driver: 'AwsS3',
+            path: null,
+            urlPrefix: null,
+            private: $setting->isPrivate(),
+            driverOptions: [
+                'bucket' => $setting->getBucket(),
+                'region' => $setting->getRegion(),
+                'endpoint' => $setting->getEndpoint(),
+                'use_path_style_endpoint' => $setting->getEndpoint() !== null,
+                'key' => $setting->getAccessKey(),
+                'secret' => $this->cipher->decrypt($setting->getEncryptedSecret()),
+            ],
+            icon: $setting->getProviderIcon(),
+            cacheTtl: 60,
+        );
+    }
+
+    public function hasProfile(string $name): bool
+    {
+        return $name === 'default' && $this->repository->count(['active' => true]) > 0;
+    }
+
+    public function getProfile(string $name): ProfileConfig
+    {
+        $base = $this->yamlProvider->getProfile($name);
+        $activeSettings = $this->repository->findBy(['active' => true]);
+
+        $volumes = $base->volumes;
+        $enableDirect = false;
+        foreach ($activeSettings as $setting) {
+            if (!in_array($setting->getVolumeKey(), $volumes, true)) {
+                $volumes[] = $setting->getVolumeKey();
+            }
+            if ($setting->isDirectUploadEnabled()) {
+                $enableDirect = true;
+            }
+        }
+
+        return new ProfileConfig(
+            name: $base->name,
+            basePath: $base->basePath,
+            theme: $base->theme,
+            locale: $base->locale,
+            volumes: $volumes,
+            driver: $base->driver,
+            path: $base->path,
+            urlPrefix: $base->urlPrefix,
+            private: $base->private,
+            driverOptions: $base->driverOptions,
+            ignoreDotFiles: $base->ignoreDotFiles,
+            excludePatterns: $base->excludePatterns,
+            sortBy: $base->sortBy,
+            sortDirection: $base->sortDirection,
+            foldersFirst: $base->foldersFirst,
+            uploadSubfolder: $base->uploadSubfolder,
+            uploadAllow: $base->uploadAllow,
+            uploadDeny: $base->uploadDeny,
+            uploadMaxSize: $base->uploadMaxSize,
+            overwritePolicy: $base->overwritePolicy,
+            chunkUpload: $base->chunkUpload,
+            naming: $base->naming,
+            imageOptimization: $base->imageOptimization,
+            thumbnail: $base->thumbnail,
+            trash: $base->trash,
+            zip: $base->zip,
+            ui: $base->ui,
+            permissions: $base->permissions,
+            security: $base->security,
+            cache: $base->cache,
+            metadata: $base->metadata,
+            storageQuota: $base->storageQuota,
+            duplicateDetection: $base->duplicateDetection,
+            share: $base->share,
+            ai: $base->ai,
+            usageGuard: $base->usageGuard,
+            imageConstraints: $base->imageConstraints,
+            directUpload: $enableDirect
+                ? ['enabled' => true, 'min_size' => '5M', 'max_size' => '5G', 'multipart_threshold' => '20M', 'part_size' => '10M', 'expires' => 900, 'fallback_to_server' => true]
+                : $base->directUpload,
+        );
+    }
+
+    public function getProfileNames(): array
+    {
+        return $this->yamlProvider->getProfileNames();
+    }
+
+    public function getVolumeNames(): array
+    {
+        $names = $this->yamlProvider->getVolumeNames();
+        foreach ($this->repository->findBy(['active' => true]) as $setting) {
+            if (!in_array($setting->getVolumeKey(), $names, true)) {
+                $names[] = $setting->getVolumeKey();
+            }
+        }
+
+        return $names;
+    }
+}
+```
+
+### Adım 4: Admin Panel Formunda Kaydetme & Anında Aktif Etme
+
+Admin formunuzda (standart Symfony Form veya EasyAdmin CRUD) ayarlar kaydedildiğinde yalnızca şu 2 şeyi yapın:
+1. Secret alanı doldurulduysa `$setting->setEncryptedSecret($cipher->encrypt($plainSecret))` ile şifreleyip veritabanına kaydedin (boş bırakıldıysa mevcut şifreli değeri koruyun).
+2. `$directoryCacheManager->clearAll()` çağırın — **bir sonraki sayfa yenilemesinde yeni bulut diski File Manager sol menüsünde anında görünür ve doğrudan yükleme aktif olur!**

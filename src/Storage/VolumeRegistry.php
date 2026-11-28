@@ -11,14 +11,118 @@ use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use Symfony\Contracts\Service\ResetInterface;
+use WeakMap;
 
-final readonly class VolumeRegistry
+final class VolumeRegistry implements ResetInterface
 {
+    private const int MAX_DYNAMIC_MEMO_PER_VOLUME = 64;
+
+    /** @var WeakMap<ProfileConfig, VolumeConfig> */
+    private WeakMap $implicitVolumeMemo;
+
+    /**
+     * Resolved dynamic volumes keyed by raw volume instance, then `userId|Y-m-d`.
+     *
+     * @var WeakMap<VolumeConfig, array<string, VolumeConfig>>
+     */
+    private WeakMap $dynamicVolumeMemo;
+
     public function __construct(
-        private ConfigProviderInterface $configProvider,
-        private StorageFactoryInterface $storageFactory,
-        private DynamicPathResolver $pathResolver = new DynamicPathResolver(),
+        private readonly ConfigProviderInterface $configProvider,
+        private readonly StorageFactoryInterface $storageFactory,
+        private readonly DynamicPathResolver $pathResolver = new DynamicPathResolver(),
     ) {
+        $this->implicitVolumeMemo = new WeakMap();
+        $this->dynamicVolumeMemo = new WeakMap();
+    }
+
+    public function reset(): void
+    {
+        $this->implicitVolumeMemo = new WeakMap();
+        $this->dynamicVolumeMemo = new WeakMap();
+    }
+
+    /**
+     * Resolves dynamic tokens on an already-fetched raw volume (from `getRawVolumeForProfile()`)
+     * so callers needing both raw and resolved definitions avoid a second profile/config lookup.
+     */
+    public function resolveRawVolume(VolumeConfig $rawVolume): VolumeConfig
+    {
+        return $this->resolveDynamicVolume($rawVolume);
+    }
+
+    public function getStorageFactory(): StorageFactoryInterface
+    {
+        return $this->storageFactory;
+    }
+
+    public function isManagedLocalVolume(VolumeConfig $volume): bool
+    {
+        return $volume->isLocalFilesystem()
+            && $volume->path !== null
+            && $volume->path !== ''
+            && $this->storageFactory instanceof FlysystemStorageFactory;
+    }
+
+    public function resolveManagedLocalFileDirect(
+        VolumeConfig $volume,
+        string $cleanPath,
+        ?string $resolvedRootReal = null,
+    ): ?string {
+        if (!$this->isManagedLocalVolume($volume) || $volume->path === null) {
+            return null;
+        }
+
+        return PathNormalizer::resolveConfinedLocalFile($volume->path, $cleanPath, $resolvedRootReal);
+    }
+
+    public function resolveManagedLocalDirectoryDirect(
+        VolumeConfig $volume,
+        string $cleanDir = '',
+        ?string $resolvedRootReal = null,
+    ): ?string {
+        if (!$this->isManagedLocalVolume($volume) || $volume->path === null) {
+            return null;
+        }
+
+        return PathNormalizer::resolveConfinedLocalDirectory($volume->path, $cleanDir, $resolvedRootReal);
+    }
+
+    public function isManagedLocalFilesystem(VolumeConfig $volume, FilesystemOperator $filesystem): bool
+    {
+        return $volume->isLocalFilesystem()
+            && $volume->path !== null
+            && $volume->path !== ''
+            && $this->storageFactory instanceof FlysystemStorageFactory
+            && $this->storageFactory->isManagedLocalFilesystem($filesystem);
+    }
+
+    public function resolveManagedLocalFile(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanPath,
+        ?string $resolvedRootReal = null,
+    ): ?string {
+        if (!$this->isManagedLocalFilesystem($volume, $filesystem) || $volume->path === null) {
+            return null;
+        }
+
+        return PathNormalizer::resolveConfinedLocalFile($volume->path, $cleanPath, $resolvedRootReal);
+    }
+
+    public function resolveManagedLocalDirectory(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanDir = '',
+        ?string $resolvedRootReal = null,
+    ): ?string {
+        if (!$this->isManagedLocalFilesystem($volume, $filesystem) || $volume->path === null) {
+            return null;
+        }
+
+        return PathNormalizer::resolveConfinedLocalDirectory($volume->path, $cleanDir, $resolvedRootReal);
     }
 
     /**
@@ -74,31 +178,26 @@ final readonly class VolumeRegistry
 
     public function getVolumeForProfile(ProfileConfig $profile, ?string $volumeName = null): VolumeConfig
     {
-        $volumes = $this->getVolumesForProfile($profile);
-        if ($volumeName === null || $volumeName === '') {
-            return $volumes[0];
-        }
-
-        foreach ($volumes as $volume) {
-            if ($volume->name === $volumeName) {
-                return $volume;
-            }
-        }
-
-        throw new FileManagerException(sprintf('Volume "%s" is not attached to profile "%s".', $volumeName, $profile->name), 'errors.volume_not_attached', ['%volume%' => $volumeName, '%profile%' => $profile->name]);
+        return $this->resolveDynamicVolume($this->getRawVolumeForProfile($profile, $volumeName));
     }
 
     public function getRawVolumeForProfile(ProfileConfig $profile, ?string $volumeName = null): VolumeConfig
     {
-        $rawVolumes = $this->getRawVolumesForProfile($profile);
-        if ($volumeName === null || $volumeName === '') {
-            return $rawVolumes[0];
+        if ($profile->volumes === []) {
+            $implicit = $this->createImplicitVolume($profile);
+            if ($volumeName === null || $volumeName === '' || $volumeName === $implicit->name) {
+                return $implicit;
+            }
+
+            throw new FileManagerException(sprintf('Volume "%s" is not attached to profile "%s".', $volumeName, $profile->name), 'errors.volume_not_attached', ['%volume%' => $volumeName, '%profile%' => $profile->name]);
         }
 
-        foreach ($rawVolumes as $volume) {
-            if ($volume->name === $volumeName) {
-                return $volume;
-            }
+        if ($volumeName === null || $volumeName === '') {
+            return $this->configProvider->getVolume($profile->volumes[0]);
+        }
+
+        if (in_array($volumeName, $profile->volumes, true)) {
+            return $this->configProvider->getVolume($volumeName);
         }
 
         throw new FileManagerException(sprintf('Volume "%s" is not attached to profile "%s".', $volumeName, $profile->name), 'errors.volume_not_attached', ['%volume%' => $volumeName, '%profile%' => $profile->name]);
@@ -145,8 +244,37 @@ final readonly class VolumeRegistry
             return $volume;
         }
 
+        if ($fixedDate !== null || $overrideUserId !== null) {
+            return $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, $fixedDate, $overrideUserId);
+        }
+
+        $memoKey = $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+        $perVolume = $this->dynamicVolumeMemo[$volume] ?? [];
+        if (isset($perVolume[$memoKey])) {
+            return $perVolume[$memoKey];
+        }
+
+        $resolved = $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, null, null);
+        if (count($perVolume) >= self::MAX_DYNAMIC_MEMO_PER_VOLUME) {
+            $perVolume = [];
+        }
+        $perVolume[$memoKey] = $resolved;
+        $this->dynamicVolumeMemo[$volume] = $perVolume;
+
+        return $resolved;
+    }
+
+    private function buildResolvedVolume(
+        VolumeConfig $volume,
+        bool $hasDynamicPath,
+        bool $hasDynamicUrl,
+        bool $hasDynamicPrefix,
+        ?DateTimeImmutable $fixedDate,
+        ?string $overrideUserId,
+    ): VolumeConfig {
         $options = $volume->driverOptions;
-        if ($hasDynamicPrefix) {
+        $rawPrefix = $options['prefix'] ?? null;
+        if ($hasDynamicPrefix && is_string($rawPrefix)) {
             $options['prefix'] = $this->pathResolver->resolve($rawPrefix, $fixedDate, $overrideUserId);
         }
 
@@ -155,20 +283,25 @@ final readonly class VolumeRegistry
             label: $volume->label,
             group: $volume->group,
             driver: $volume->driver,
-            path: $hasDynamicPath ? $this->pathResolver->resolve($volume->path, $fixedDate, $overrideUserId) : $volume->path,
-            urlPrefix: $hasDynamicUrl ? $this->pathResolver->resolve($volume->urlPrefix, $fixedDate, $overrideUserId) : $volume->urlPrefix,
+            path: $hasDynamicPath && $volume->path !== null ? $this->pathResolver->resolve($volume->path, $fixedDate, $overrideUserId) : $volume->path,
+            urlPrefix: $hasDynamicUrl && $volume->urlPrefix !== null ? $this->pathResolver->resolve($volume->urlPrefix, $fixedDate, $overrideUserId) : $volume->urlPrefix,
             private: $volume->private,
             driverOptions: $options,
             icon: $volume->icon,
             cacheTtl: $volume->cacheTtl,
+            uploadMaxSize: $volume->uploadMaxSize,
         );
     }
 
     private function createImplicitVolume(ProfileConfig $profile): VolumeConfig
     {
+        if (isset($this->implicitVolumeMemo[$profile])) {
+            return $this->implicitVolumeMemo[$profile];
+        }
+
         $group = $profile->driver === 'LocalFileSystem' ? 'local' : 'network';
 
-        return new VolumeConfig(
+        $implicit = new VolumeConfig(
             name: $profile->name,
             label: \LiveUX\FileManagerBundle\Util\UnicodeHelper::mbUcfirst(str_replace(['_', '-'], ' ', $profile->name)),
             group: $group,
@@ -178,5 +311,8 @@ final readonly class VolumeRegistry
             private: $profile->private,
             driverOptions: $profile->driverOptions,
         );
+        $this->implicitVolumeMemo[$profile] = $implicit;
+
+        return $implicit;
     }
 }

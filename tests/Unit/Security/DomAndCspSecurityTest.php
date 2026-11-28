@@ -182,7 +182,7 @@ final class DomAndCspSecurityTest extends TestCase
                     'options' => [],
                 ],
             ],
-            ['default' => ['volumes' => ['local'], 'share' => ['enabled' => true, 'allow_inline_preview' => true]]],
+            ['default' => ['volumes' => ['local'], 'share' => ['enabled' => true, 'allow_inline_preview' => true], 'security' => ['voter_enabled' => false]]],
         );
 
         $normalizer = new PathNormalizer();

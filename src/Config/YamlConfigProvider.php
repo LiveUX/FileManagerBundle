@@ -5,19 +5,32 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Config;
 
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use Symfony\Contracts\Service\ResetInterface;
 
-final readonly class YamlConfigProvider implements ConfigProviderInterface
+final class YamlConfigProvider implements ConfigProviderInterface, ResetInterface
 {
+    /** @var array<string, ProfileConfig> */
+    private array $profileCache = [];
+
+    /** @var array<string, VolumeConfig> */
+    private array $volumeCache = [];
+
     /**
      * @param array<string, mixed>                $defaults
      * @param array<string, array<string, mixed>> $volumes
      * @param array<string, array<string, mixed>> $profiles
      */
     public function __construct(
-        private array $defaults,
-        private array $volumes,
-        private array $profiles,
+        private readonly array $defaults,
+        private readonly array $volumes,
+        private readonly array $profiles,
     ) {
+    }
+
+    public function reset(): void
+    {
+        // Compiled container parameters and hydrated ProfileConfig/VolumeConfig DTOs are immutable;
+        // retain them across FrankenPHP / RoadRunner worker requests.
     }
 
     public function hasProfile(string $name): bool
@@ -27,11 +40,15 @@ final readonly class YamlConfigProvider implements ConfigProviderInterface
 
     public function getProfile(string $name): ProfileConfig
     {
+        if (isset($this->profileCache[$name])) {
+            return $this->profileCache[$name];
+        }
+
         if (!isset($this->profiles[$name])) {
             throw new FileManagerException(sprintf('FileManager profile "%s" is not configured.', $name), 'errors.profile_not_found', ['%profile%' => $name]);
         }
 
-        return $this->hydrateProfile($name, $this->profiles[$name]);
+        return $this->profileCache[$name] = $this->hydrateProfile($name, $this->profiles[$name]);
     }
 
     public function getProfileNames(): array
@@ -46,18 +63,22 @@ final readonly class YamlConfigProvider implements ConfigProviderInterface
 
     public function getVolume(string $name): VolumeConfig
     {
+        if (isset($this->volumeCache[$name])) {
+            return $this->volumeCache[$name];
+        }
+
         if (!isset($this->volumes[$name])) {
             throw new FileManagerException(sprintf('FileManager volume "%s" is not configured.', $name), 'errors.volume_not_found', ['%volume%' => $name]);
         }
 
-        return $this->hydrateVolume($name, $this->volumes[$name]);
+        return $this->volumeCache[$name] = $this->hydrateVolume($name, $this->volumes[$name]);
     }
 
     public function getVolumes(): array
     {
         $result = [];
         foreach ($this->volumes as $name => $raw) {
-            $result[$name] = $this->hydrateVolume($name, $raw);
+            $result[$name] = $this->volumeCache[$name] ??= $this->hydrateVolume($name, $raw);
         }
 
         return $result;
@@ -85,6 +106,7 @@ final readonly class YamlConfigProvider implements ConfigProviderInterface
             driverOptions: is_array($raw['driver_options'] ?? null) ? $raw['driver_options'] : [],
             icon: is_string($raw['icon'] ?? null) && trim($raw['icon']) !== '' ? trim($raw['icon']) : null,
             cacheTtl: is_int($raw['cache_ttl'] ?? null) ? max(0, $raw['cache_ttl']) : null,
+            uploadMaxSize: is_string($raw['upload_max_size'] ?? null) && trim($raw['upload_max_size']) !== '' ? trim($raw['upload_max_size']) : null,
         );
     }
 
@@ -170,6 +192,8 @@ final readonly class YamlConfigProvider implements ConfigProviderInterface
             ai: is_array($raw['ai'] ?? null) ? $raw['ai'] : [],
             usageGuard: is_array($raw['usage_guard'] ?? null) ? $raw['usage_guard'] : [],
             imageConstraints: is_array($raw['image_constraints'] ?? null) ? $raw['image_constraints'] : [],
+            directUpload: is_array($raw['direct_upload'] ?? null) ? $raw['direct_upload'] : [],
+            directDownload: is_array($raw['direct_download'] ?? null) ? $raw['direct_download'] : [],
         );
     }
 

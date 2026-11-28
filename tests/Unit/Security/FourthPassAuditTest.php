@@ -539,7 +539,7 @@ final class FourthPassAuditTest extends TestCase
         array $thumbnail = [],
         array $trash = ['enabled' => true, 'directory' => '.trash'],
         array $naming = [],
-        array $security = [],
+        array $security = ['voter_enabled' => false],
     ): ProfileConfig {
         $resolvedBase = $basePath !== '' ? $basePath : $this->tempDir;
 

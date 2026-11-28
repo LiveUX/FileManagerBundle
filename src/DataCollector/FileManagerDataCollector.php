@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\DataCollector;
 
+use Imagick;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\FileManagerBundle;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
@@ -14,14 +15,15 @@ use Symfony\Bundle\FrameworkBundle\DataCollector\AbstractDataCollector;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
+use ZipArchive;
 
 final class FileManagerDataCollector extends AbstractDataCollector
 {
     public function __construct(
         private readonly ConfigProviderInterface $configProvider,
-        private readonly ThumbnailManager $thumbnailManager,
-        private readonly ZipArchiveService $zipArchiveService,
-        private readonly IconSetRegistry $iconSetRegistry,
+        private readonly ?ThumbnailManager $thumbnailManager = null,
+        private readonly ?ZipArchiveService $zipArchiveService = null,
+        private readonly ?IconSetRegistry $iconSetRegistry = null,
     ) {
     }
 
@@ -67,10 +69,14 @@ final class FileManagerDataCollector extends AbstractDataCollector
             'profiles' => $profiles,
             'volumes' => $volumes,
             'diagnostics' => [
-                ...$this->thumbnailManager->getDiagnostics(),
-                'zip' => $this->zipArchiveService->isZipArchiveAvailable(),
+                ...($this->thumbnailManager !== null ? $this->thumbnailManager->getDiagnostics() : self::detectThumbnailDiagnostics()),
+                'zip' => $this->zipArchiveService !== null
+                    ? $this->zipArchiveService->isZipArchiveAvailable()
+                    : class_exists(ZipArchive::class),
             ],
-            'iconSets' => $this->iconSetRegistry->getAvailableSets(),
+            'iconSets' => $this->iconSetRegistry !== null
+                ? $this->iconSetRegistry->getAvailableSets()
+                : ['classic', 'windows11', 'macos', 'linux', 'minimal', 'vscode'],
         ];
     }
 
@@ -111,5 +117,41 @@ final class FileManagerDataCollector extends AbstractDataCollector
     public function getIconSets(): array
     {
         return is_array($this->data['iconSets'] ?? null) ? array_values($this->data['iconSets']) : [];
+    }
+
+    /** @var array{activeDriver: string, imagick: bool, gd: bool, webp: bool}|null */
+    private static ?array $cachedThumbnailDiagnostics = null;
+
+    /**
+     * Lightweight fallback avoiding eager ThumbnailManager + Flysystem service graph construction
+     * on every Symfony dev/profiler request.
+     *
+     * @return array{activeDriver: string, imagick: bool, gd: bool, webp: bool}
+     */
+    private static function detectThumbnailDiagnostics(): array
+    {
+        if (self::$cachedThumbnailDiagnostics !== null) {
+            return self::$cachedThumbnailDiagnostics;
+        }
+
+        $hasImagick = extension_loaded('imagick') && class_exists(Imagick::class);
+        $hasGd = extension_loaded('gd') && function_exists('imagecreatetruecolor');
+        $imagickWebp = false;
+        if ($hasImagick) {
+            try {
+                $formats = Imagick::queryFormats('WEBP');
+                $imagickWebp = $formats !== [];
+            } catch (Throwable) {
+                $imagickWebp = false;
+            }
+        }
+        $gdWebp = $hasGd && function_exists('imagewebp') && ((imagetypes() & \IMG_WEBP) !== 0);
+
+        return self::$cachedThumbnailDiagnostics = [
+            'activeDriver' => $hasImagick ? 'imagick' : ($hasGd ? 'gd' : 'none'),
+            'imagick' => $hasImagick,
+            'gd' => $hasGd,
+            'webp' => $imagickWebp || $gdWebp,
+        ];
     }
 }

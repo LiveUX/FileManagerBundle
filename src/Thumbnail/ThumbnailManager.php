@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Thumbnail;
 use FilesystemIterator;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Thumbnail\Driver\GdThumbnailDriver;
 use LiveUX\FileManagerBundle\Thumbnail\Driver\ImagickThumbnailDriver;
 use Psr\Log\LoggerInterface;
@@ -119,17 +120,124 @@ final class ThumbnailManager implements ResetInterface
             return $targetPath;
         }
 
-        $ok = $driver->generate(
-            sourceBinary: $sourceBinary,
-            targetFilePath: $targetPath,
-            width: max(1, (int) ($profile->thumbnail['width'] ?? 320)),
-            height: max(1, (int) ($profile->thumbnail['height'] ?? 240)),
-            format: $this->resolveEffectiveFormat($profile, $driver),
-            quality: min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80))),
-            fit: (string) ($profile->thumbnail['fit'] ?? 'contain'),
-        );
+        return $this->withThumbnailLock($targetPath, function () use ($driver, $profile, $targetPath, $sourceBinary): ?string {
+            clearstatcache(true, $targetPath);
+            if (is_file($targetPath)) {
+                return $targetPath;
+            }
 
-        return $ok ? $targetPath : null;
+            $ok = $driver->generate(
+                sourceBinary: $sourceBinary,
+                targetFilePath: $targetPath,
+                width: max(1, (int) ($profile->thumbnail['width'] ?? 320)),
+                height: max(1, (int) ($profile->thumbnail['height'] ?? 240)),
+                format: $this->resolveEffectiveFormat($profile, $driver),
+                quality: min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80))),
+                fit: (string) ($profile->thumbnail['fit'] ?? 'contain'),
+            );
+
+            return $ok ? $targetPath : null;
+        });
+    }
+
+    /**
+     * Generates a thumbnail from a local file path (loaded lazily INSIDE the per-hash lock)
+     * so concurrent cold requests for the same cloud image never stampede S3 bandwidth or PHP RAM.
+     *
+     * @param callable(): (?string) $loadLocalSourceFile Returns a verified local file path (or null to abort)
+     *
+     * @return array{path: ?string, loadedFile: ?string}
+     */
+    public function generateFromLazyFile(
+        ProfileConfig $profile,
+        string $canonicalPath,
+        callable $loadLocalSourceFile,
+        bool $forceRegenerate = false,
+        ?int $minMtime = null,
+    ): array {
+        $driver = $this->resolveDriver($profile);
+        if ($driver === null) {
+            return ['path' => null, 'loadedFile' => null];
+        }
+
+        $targetPath = $this->getCachedPath($profile, $canonicalPath);
+        if ($targetPath === '') {
+            return ['path' => null, 'loadedFile' => null];
+        }
+
+        if (!$forceRegenerate && is_file($targetPath)) {
+            return ['path' => $targetPath, 'loadedFile' => null];
+        }
+
+        return $this->withThumbnailLock($targetPath, function () use ($driver, $profile, $canonicalPath, $targetPath, $loadLocalSourceFile, $forceRegenerate, $minMtime): array {
+            clearstatcache(true, $targetPath);
+            if ($this->isCachedFileFresh($targetPath, $forceRegenerate, $minMtime)) {
+                return ['path' => $targetPath, 'loadedFile' => null];
+            }
+
+            $sourceFile = $loadLocalSourceFile();
+            if (!is_string($sourceFile) || $sourceFile === '' || !is_file($sourceFile)) {
+                return ['path' => null, 'loadedFile' => $sourceFile];
+            }
+
+            $ok = $this->invokeDriverFromFile($driver, $profile, $sourceFile, $targetPath);
+            if ($ok && $forceRegenerate) {
+                $this->deleteAlternateCachedThumbnails($profile, $canonicalPath, $targetPath);
+            }
+
+            return ['path' => $ok ? $targetPath : null, 'loadedFile' => $sourceFile];
+        });
+    }
+
+    private function isCachedFileFresh(string $targetPath, bool $forceRegenerate, ?int $minMtime): bool
+    {
+        if (!is_file($targetPath)) {
+            return false;
+        }
+        if (!$forceRegenerate) {
+            return true;
+        }
+        if ($minMtime === null) {
+            return false;
+        }
+        $existingMtime = @filemtime($targetPath);
+
+        return is_int($existingMtime) && $existingMtime >= $minMtime;
+    }
+
+    public function regenerateFromFile(ProfileConfig $profile, string $canonicalPath, string $sourceFilePath): ?string
+    {
+        if (!is_file($sourceFilePath)) {
+            return null;
+        }
+
+        $result = $this->generateFromLazyFile($profile, $canonicalPath, static fn (): string => $sourceFilePath, true);
+
+        return $result['path'];
+    }
+
+    private function invokeDriverFromFile(
+        ThumbnailDriverInterface $driver,
+        ProfileConfig $profile,
+        string $sourceFilePath,
+        string $targetPath,
+    ): bool {
+        $w = max(1, (int) ($profile->thumbnail['width'] ?? 320));
+        $h = max(1, (int) ($profile->thumbnail['height'] ?? 240));
+        $fmt = $this->resolveEffectiveFormat($profile, $driver);
+        $quality = min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80)));
+        $fit = (string) ($profile->thumbnail['fit'] ?? 'contain');
+
+        if (method_exists($driver, 'generateFromFile')) {
+            return (bool) $driver->generateFromFile($sourceFilePath, $targetPath, $w, $h, $fmt, $quality, $fit);
+        }
+
+        $binary = @file_get_contents($sourceFilePath);
+        if (!is_string($binary) || $binary === '') {
+            return false;
+        }
+
+        return $driver->generate($binary, $targetPath, $w, $h, $fmt, $quality, $fit);
     }
 
     public function hasCachedThumbnail(ProfileConfig $profile, string $canonicalPath): bool
@@ -145,24 +253,205 @@ final class ThumbnailManager implements ResetInterface
 
     public function regenerate(ProfileConfig $profile, string $canonicalPath, string $sourceBinary): ?string
     {
-        $this->deleteCachedThumbnail($profile, $canonicalPath);
+        $driver = $this->resolveDriver($profile);
+        if ($driver === null) {
+            return null;
+        }
 
-        return $this->generateIfMissing($profile, $canonicalPath, $sourceBinary);
+        $targetPath = $this->getCachedPath($profile, $canonicalPath);
+        if ($targetPath === '') {
+            return null;
+        }
+
+        return $this->withThumbnailLock($targetPath, function () use ($driver, $profile, $canonicalPath, $targetPath, $sourceBinary): ?string {
+            $ok = $driver->generate(
+                sourceBinary: $sourceBinary,
+                targetFilePath: $targetPath,
+                width: max(1, (int) ($profile->thumbnail['width'] ?? 320)),
+                height: max(1, (int) ($profile->thumbnail['height'] ?? 240)),
+                format: $this->resolveEffectiveFormat($profile, $driver),
+                quality: min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80))),
+                fit: (string) ($profile->thumbnail['fit'] ?? 'contain'),
+            );
+            if ($ok) {
+                $this->deleteAlternateCachedThumbnails($profile, $canonicalPath, $targetPath);
+            }
+
+            return $ok ? $targetPath : null;
+        });
+    }
+
+    /**
+     * Prevents thumbnail cache stampedes when concurrent requests hit an uncached image simultaneously:
+     * only one PHP worker runs GD/Imagick while peers wait on the per-hash lock and reuse the result.
+     *
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T
+     */
+    private function withThumbnailLock(string $targetPath, callable $callback): mixed
+    {
+        $lockDir = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::resolve('liveux_fm_thumblocks', true);
+        if ($lockDir === null) {
+            return $callback();
+        }
+
+        // Bounded 256-stripe lock pool prevents unbounded /tmp inode growth on long-lived servers.
+        $lockPath = $lockDir . DIRECTORY_SEPARATOR . 'thumb_' . substr(hash('sha256', $targetPath), 0, 2) . '.lock';
+        if (is_link($lockPath)) {
+            return $callback();
+        }
+        $lockFp = @fopen($lockPath, 'c');
+        if ($lockFp === false) {
+            return $callback();
+        }
+
+        $locked = @flock($lockFp, LOCK_EX);
+        try {
+            return $callback();
+        } finally {
+            if ($locked) {
+                @flock($lockFp, LOCK_UN);
+            }
+            fclose($lockFp);
+        }
     }
 
     public function deleteCachedThumbnail(ProfileConfig $profile, string $canonicalPath): void
     {
+        $this->deleteCachedThumbnailIfPresent($profile, $canonicalPath, false);
+    }
+
+    public function deleteCachedThumbnailIfPresent(ProfileConfig $profile, string $canonicalPath, bool $dryRun = false): bool
+    {
+        $found = false;
         foreach ($this->getCandidateCachedPaths($profile, $canonicalPath) as $targetPath) {
-            if (is_file($targetPath)) {
+            if (!is_file($targetPath)) {
+                continue;
+            }
+            $found = true;
+            if (!$dryRun) {
                 @unlink($targetPath);
+            }
+        }
+
+        return $found;
+    }
+
+    private function deleteAlternateCachedThumbnails(ProfileConfig $profile, string $canonicalPath, string $keepPath): void
+    {
+        foreach ($this->getCandidateCachedPaths($profile, $canonicalPath) as $candidatePath) {
+            if ($candidatePath !== $keepPath && is_file($candidatePath)) {
+                @unlink($candidatePath);
             }
         }
     }
 
+    public function getCachedSvgPath(ProfileConfig $profile, string $canonicalPath): string
+    {
+        $primary = $this->getCachedPath($profile, $canonicalPath);
+        if ($primary === '') {
+            return '';
+        }
+
+        $dotPos = strrpos($primary, '.');
+        $stem = $dotPos !== false ? substr($primary, 0, $dotPos) : $primary;
+
+        return $stem . '.svg';
+    }
+
+    /**
+     * Atomically writes a sanitized SVG thumbnail into the managed thumbnail cache directory
+     * under the per-hash lock so repeated SVG previews skip S3 reads and DOMDocument sanitization.
+     */
+    public function writeCachedSvg(ProfileConfig $profile, string $canonicalPath, string $sanitizedSvg): ?string
+    {
+        $targetPath = $this->getCachedSvgPath($profile, $canonicalPath);
+        if ($targetPath === '' || $sanitizedSvg === '') {
+            return null;
+        }
+
+        return $this->withThumbnailLock($targetPath, fn (): ?string => $this->writeAtomicSvgFile($targetPath, $sanitizedSvg));
+    }
+
+    /**
+     * Downloads, sanitizes, and caches an SVG thumbnail INSIDE the per-hash lock so concurrent
+     * cold or stale SVG requests never stampede S3 bandwidth or DOMDocument XML parsing.
+     *
+     * @param callable(): (?string) $loadAndSanitize Returns sanitized SVG markup, or null/empty to abort
+     *
+     * @return array{path: ?string, svg: ?string}
+     */
+    public function generateCachedSvgFromLazy(
+        ProfileConfig $profile,
+        string $canonicalPath,
+        callable $loadAndSanitize,
+        bool $forceRegenerate = false,
+        ?int $minMtime = null,
+    ): array {
+        $targetPath = $this->getCachedSvgPath($profile, $canonicalPath);
+        if ($targetPath === '') {
+            $svg = $loadAndSanitize();
+
+            return ['path' => null, 'svg' => is_string($svg) && $svg !== '' ? $svg : null];
+        }
+
+        if (!$forceRegenerate && is_file($targetPath)) {
+            return ['path' => $targetPath, 'svg' => null];
+        }
+
+        return $this->withThumbnailLock($targetPath, function () use ($targetPath, $loadAndSanitize, $forceRegenerate, $minMtime): array {
+            clearstatcache(true, $targetPath);
+            if ($this->isCachedFileFresh($targetPath, $forceRegenerate, $minMtime)) {
+                return ['path' => $targetPath, 'svg' => null];
+            }
+
+            $sanitizedSvg = $loadAndSanitize();
+            if (!is_string($sanitizedSvg) || $sanitizedSvg === '') {
+                return ['path' => null, 'svg' => null];
+            }
+
+            $written = $this->writeAtomicSvgFile($targetPath, $sanitizedSvg);
+
+            return ['path' => $written, 'svg' => $sanitizedSvg];
+        });
+    }
+
+    private function writeAtomicSvgFile(string $targetPath, string $sanitizedSvg): ?string
+    {
+        $dir = \dirname($targetPath);
+        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+            return null;
+        }
+
+        $tmpFile = $targetPath . '.' . bin2hex(random_bytes(4)) . '.tmp';
+        $written = @file_put_contents($tmpFile, $sanitizedSvg);
+        if (!is_int($written) || $written !== strlen($sanitizedSvg)) {
+            @unlink($tmpFile);
+
+            return null;
+        }
+
+        if (!@rename($tmpFile, $targetPath)) {
+            if (@copy($tmpFile, $targetPath)) {
+                @unlink($tmpFile);
+
+                return $targetPath;
+            }
+            @unlink($tmpFile);
+
+            return is_file($targetPath) ? $targetPath : null;
+        }
+
+        return $targetPath;
+    }
+
     /**
      * Returns all possible cached file paths for the given profile & canonical key,
-     * including both `.webp` and `.jpeg` fallback extensions so CLI/Web SAPI differences
-     * in WebP support never orphan cached thumbnails.
+     * including both `.webp` and `.jpeg` fallback extensions plus sanitized `.svg` cache files
+     * so CLI/Web SAPI differences or SVG thumbnails never orphan cached files.
      *
      * @return list<string>
      */
@@ -173,15 +462,28 @@ final class ThumbnailManager implements ResetInterface
             return [];
         }
 
+        $dotPos = strrpos($primary, '.');
+        $stem = $dotPos !== false ? substr($primary, 0, $dotPos) : null;
+        $ext = PathNormalizer::extensionUtf8($canonicalPath);
+        if ($ext === 'svg' && $stem !== null) {
+            return [$stem . '.svg'];
+        }
+
         $paths = [$primary];
         $configured = strtolower((string) ($profile->thumbnail['format'] ?? 'webp'));
-        $dotPos = strrpos($primary, '.');
-        if ($dotPos !== false && in_array($configured, ['webp', 'jpeg', 'jpg'], true)) {
-            $stem = substr($primary, 0, $dotPos);
-            foreach (['webp', 'jpeg'] as $altExt) {
-                $alt = $stem . '.' . $altExt;
-                if ($alt !== $primary) {
-                    $paths[] = $alt;
+        if ($stem !== null) {
+            if (in_array($configured, ['webp', 'jpeg', 'jpg'], true)) {
+                foreach (['webp', 'jpeg'] as $altExt) {
+                    $alt = $stem . '.' . $altExt;
+                    if ($alt !== $primary) {
+                        $paths[] = $alt;
+                    }
+                }
+            }
+            if ($ext === '') {
+                $svgPath = $stem . '.svg';
+                if ($svgPath !== $primary) {
+                    $paths[] = $svgPath;
                 }
             }
         }
@@ -204,6 +506,12 @@ final class ThumbnailManager implements ResetInterface
 
         /** @var SplFileInfo $file */
         foreach ($iterator as $file) {
+            if ($file->isDir()) {
+                if (!$dryRun && !$file->isLink()) {
+                    @rmdir($file->getPathname());
+                }
+                continue;
+            }
             if (!$file->isFile() || !$this->isManagedCacheFile($file)) {
                 continue;
             }
@@ -212,11 +520,38 @@ final class ThumbnailManager implements ResetInterface
             }
         }
 
-        if (!$dryRun) {
-            $this->deleteEmptySubdirs($resolved);
+        return $deleted;
+    }
+
+    /**
+     * Collects all existing managed thumbnail cache files in $cacheDir keyed by normalized real path.
+     * Enables O(cached_thumbs) orphan verification without per-source-image `is_file()`/`realpath()` syscalls.
+     *
+     * @return array<string, true>
+     */
+    public function collectManagedCacheFiles(string $cacheDir): array
+    {
+        $resolved = $this->resolveSafeCacheDir($cacheDir);
+        if ($resolved === null) {
+            return [];
         }
 
-        return $deleted;
+        $files = [];
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::LEAVES_ONLY,
+        );
+
+        /** @var SplFileInfo $file */
+        foreach ($iterator as $file) {
+            if (!$file->isFile() || !$this->isManagedCacheFile($file)) {
+                continue;
+            }
+            $normalized = str_replace('\\', '/', $file->getRealPath() ?: $file->getPathname());
+            $files[$normalized] = true;
+        }
+
+        return $files;
     }
 
     /**
@@ -225,7 +560,101 @@ final class ThumbnailManager implements ResetInterface
      */
     private function isManagedCacheFile(SplFileInfo $file): bool
     {
-        return preg_match('/^(?:[0-9a-f]{32}|[0-9a-f]{64})\.(?:webp|jpe?g|png|gif|avif)$/i', $file->getFilename()) === 1;
+        return preg_match('/^(?:[0-9a-f]{32}|[0-9a-f]{64})\.(?:webp|jpe?g|png|gif|avif|svg)$/i', $file->getFilename()) === 1;
+    }
+
+    /**
+     * Deletes orphaned thumbnails directly from an already-collected cache index (eliminating a
+     * second full RecursiveDirectoryIterator walk over 50k–200k cached thumbnails) and prunes empty dirs.
+     *
+     * @param array<string, true> $existingCacheFiles Map of normalized paths collected via `collectManagedCacheFiles()`
+     * @param array<string, true> $validPathsMap      Map of normalized real/absolute thumbnail paths to keep
+     */
+    public function purgeOrphansFromIndex(string $cacheDir, array $existingCacheFiles, array $validPathsMap, bool $dryRun = false): int
+    {
+        $resolved = $this->resolveSafeCacheDir($cacheDir);
+        if ($resolved === null) {
+            return 0;
+        }
+
+        $deleted = 0;
+        $candidateDirs = [];
+        $comparableRoot = self::normalizeComparableDirPath($resolved);
+        $comparableRootPrefix = $comparableRoot . '/';
+        foreach (array_diff_key($existingCacheFiles, $validPathsMap) as $orphanPath => $_) {
+            if (!$this->isConfinedManagedCachePath($comparableRootPrefix, $orphanPath)) {
+                continue;
+            }
+            if ($dryRun || @unlink($orphanPath)) {
+                ++$deleted;
+                if (!$dryRun) {
+                    $candidateDirs[dirname($orphanPath)] = true;
+                }
+            }
+        }
+
+        if (!$dryRun && $candidateDirs !== []) {
+            $this->pruneEmptyParentDirs($resolved, array_keys($candidateDirs));
+        }
+
+        return $deleted;
+    }
+
+    private function isConfinedManagedCachePath(string $comparableRootPrefix, string $candidatePath): bool
+    {
+        if ($candidatePath === '' || is_link($candidatePath) || !is_file($candidatePath)) {
+            return false;
+        }
+
+        $resolvedFile = realpath($candidatePath);
+        if ($resolvedFile === false) {
+            return false;
+        }
+
+        $comparableFile = self::normalizeComparableDirPath($resolvedFile);
+        if (!str_starts_with($comparableFile, $comparableRootPrefix)) {
+            return false;
+        }
+
+        return preg_match('/^(?:[0-9a-f]{32}|[0-9a-f]{64})\.(?:webp|jpe?g|png|gif|avif|svg)$/i', basename($resolvedFile)) === 1;
+    }
+
+    private static function normalizeComparableDirPath(string $path): string
+    {
+        $normalized = rtrim(str_replace('\\', '/', $path), '/');
+
+        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($normalized, 'UTF-8') : $normalized;
+    }
+
+    /**
+     * Walks up from directories that lost orphan files and removes any now-empty subdirectories
+     * inside `$rootDir` without triggering a second full directory scan.
+     *
+     * @param list<string> $dirs
+     */
+    private function pruneEmptyParentDirs(string $rootDir, array $dirs): void
+    {
+        $comparableRoot = self::normalizeComparableDirPath($rootDir);
+        $comparablePrefix = $comparableRoot . '/';
+        usort($dirs, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+
+        foreach ($dirs as $dir) {
+            $current = rtrim(str_replace('\\', '/', $dir), '/');
+            while (true) {
+                $comparableCurrent = self::normalizeComparableDirPath($current);
+                if ($comparableCurrent === $comparableRoot || !str_starts_with($comparableCurrent, $comparablePrefix)) {
+                    break;
+                }
+                if (is_link($current) || !is_dir($current) || !@rmdir($current)) {
+                    break;
+                }
+                $parent = dirname($current);
+                if ($parent === $current) {
+                    break;
+                }
+                $current = rtrim(str_replace('\\', '/', $parent), '/');
+            }
+        }
     }
 
     /**
@@ -248,6 +677,12 @@ final class ThumbnailManager implements ResetInterface
 
         /** @var SplFileInfo $file */
         foreach ($iterator as $file) {
+            if ($file->isDir()) {
+                if (!$dryRun && !$file->isLink()) {
+                    @rmdir($file->getPathname());
+                }
+                continue;
+            }
             if (!$file->isFile() || !$this->isManagedCacheFile($file)) {
                 continue;
             }
@@ -258,10 +693,6 @@ final class ThumbnailManager implements ResetInterface
             if ($dryRun || @unlink($file->getPathname())) {
                 ++$deleted;
             }
-        }
-
-        if (!$dryRun) {
-            $this->deleteEmptySubdirs($resolved);
         }
 
         return $deleted;
@@ -308,21 +739,6 @@ final class ThumbnailManager implements ResetInterface
         }
 
         return $resolved;
-    }
-
-    private function deleteEmptySubdirs(string $resolvedRoot): void
-    {
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($resolvedRoot, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::CHILD_FIRST,
-        );
-
-        /** @var SplFileInfo $entry */
-        foreach ($iterator as $entry) {
-            if ($entry->isDir()) {
-                @rmdir($entry->getPathname());
-            }
-        }
     }
 
     /**

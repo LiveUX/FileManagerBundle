@@ -4,15 +4,27 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Metadata;
 
+use Normalizer;
 use RuntimeException;
 use Symfony\Contracts\Service\ResetInterface;
 
 final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, ResetInterface
 {
     /**
-     * @var array<string, FolderMetadata>|null
+     * Raw decoded JSON entries kept unhydrated until individual keys are requested.
+     *
+     * @var array<string, array<string, mixed>>|null
      */
-    private ?array $memoryCache = null;
+    private ?array $rawCache = null;
+
+    /**
+     * Lazily hydrated FolderMetadata instances keyed by NFC canonical key.
+     *
+     * @var array<string, FolderMetadata>
+     */
+    private array $hydratedCache = [];
+
+    private bool $allHydrated = false;
 
     public function __construct(
         private readonly string $filePath,
@@ -21,15 +33,20 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     public function reset(): void
     {
-        $this->memoryCache = null;
+        $this->rawCache = null;
+        $this->hydratedCache = [];
+        $this->allHydrated = false;
     }
 
     public function get(string $canonicalKey): FolderMetadata
     {
         $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
-        $all = $this->all();
+        $raw = $this->loadRawCache();
+        if (!isset($raw[$canonicalKey])) {
+            return new FolderMetadata();
+        }
 
-        return $all[$canonicalKey] ?? new FolderMetadata();
+        return $this->hydratedCache[$canonicalKey] ??= FolderMetadata::fromArray($raw[$canonicalKey]);
     }
 
     /**
@@ -39,10 +56,11 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     {
         $canonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalPrefix);
         $childPrefix = self::buildChildPrefix($canonicalPrefix);
+        $raw = $this->loadRawCache();
         $result = [];
-        foreach ($this->all() as $key => $meta) {
+        foreach ($raw as $key => $entry) {
             if ($key === $canonicalPrefix || str_starts_with($key, $childPrefix)) {
-                $result[$key] = $meta;
+                $result[$key] = $this->hydratedCache[$key] ??= FolderMetadata::fromArray($entry);
             }
         }
 
@@ -51,17 +69,24 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     public function all(): array
     {
-        if ($this->memoryCache !== null) {
-            return $this->memoryCache;
+        $raw = $this->loadRawCache();
+        if (!$this->allHydrated) {
+            foreach ($raw as $key => $entry) {
+                if (!isset($this->hydratedCache[$key])) {
+                    $this->hydratedCache[$key] = FolderMetadata::fromArray($entry);
+                }
+            }
+            $this->allHydrated = true;
         }
 
-        $this->memoryCache = $this->readFromDisk();
-
-        return $this->memoryCache;
+        return $this->hydratedCache;
     }
 
     public function save(string $canonicalKey, FolderMetadata $metadata): void
     {
+        if ($metadata->isEmpty() && $this->hasNoPersistedMetadataFiles()) {
+            return;
+        }
         $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
         $this->mutateLocked(static function (array $all) use ($canonicalKey, $metadata): ?array {
             if ($metadata->isEmpty()) {
@@ -73,7 +98,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
                 return $all;
             }
 
-            $all[$canonicalKey] = $metadata;
+            $all[$canonicalKey] = $metadata->toArray();
 
             return $all;
         });
@@ -106,7 +131,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
                     }
                     continue;
                 }
-                $all[$canonicalKey] = $metadata;
+                $all[$canonicalKey] = $metadata->toArray();
                 $changed = true;
             }
 
@@ -116,15 +141,54 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     public function delete(string $canonicalKey): void
     {
-        $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
-        $this->mutateLocked(static function (array $all) use ($canonicalKey): ?array {
-            $prefix = self::buildChildPrefix($canonicalKey);
+        $this->deleteMany([$canonicalKey]);
+    }
+
+    /**
+     * Atomically deletes one or more canonical keys (and their descendant prefixes)
+     * under a single file lock and rewrite.
+     *
+     * @param list<string> $canonicalKeys
+     * @param list<string> $exactCanonicalKeys
+     */
+    public function deleteMany(array $canonicalKeys, array $exactCanonicalKeys = []): void
+    {
+        $targets = [];
+        foreach ($canonicalKeys as $rawKey) {
+            $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            if ($nfc !== '') {
+                $targets[$nfc] = self::buildChildPrefix($nfc);
+            }
+        }
+        $exactTargets = [];
+        foreach ($exactCanonicalKeys as $rawKey) {
+            $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            if ($nfc !== '' && !isset($targets[$nfc])) {
+                $exactTargets[$nfc] = true;
+            }
+        }
+        if ($targets === [] && $exactTargets === []) {
+            return;
+        }
+        if ($this->hasNoPersistedMetadataFiles()) {
+            return;
+        }
+
+        $this->mutateLocked(static function (array $all) use ($targets, $exactTargets): ?array {
             $changed = false;
 
             foreach (array_keys($all) as $key) {
-                if ($key === $canonicalKey || str_starts_with($key, $prefix)) {
+                if (isset($exactTargets[$key])) {
                     unset($all[$key]);
                     $changed = true;
+                    continue;
+                }
+                foreach ($targets as $targetKey => $prefix) {
+                    if ($key === $targetKey || str_starts_with($key, $prefix)) {
+                        unset($all[$key]);
+                        $changed = true;
+                        break;
+                    }
                 }
             }
 
@@ -136,7 +200,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     {
         $oldCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($oldCanonicalPrefix);
         $newCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($newCanonicalPrefix);
-        if ($oldCanonicalPrefix === $newCanonicalPrefix) {
+        if ($oldCanonicalPrefix === $newCanonicalPrefix || $this->hasNoPersistedMetadataFiles()) {
             return;
         }
 
@@ -165,11 +229,82 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         });
     }
 
+    /**
+     * Relocates multiple canonical prefixes in a single locked read-modify-write cycle
+     * (prevents O(N) full JSON lock/parse/encode/rename storms during bulk moves & soft-deletes).
+     *
+     * @param list<array{0: string, 1: string}|array{old: string, new: string}> $oldToNewPrefixes
+     */
+    public function relocatePrefixes(array $oldToNewPrefixes): void
+    {
+        $normalized = [];
+        foreach ($oldToNewPrefixes as $pair) {
+            $rawOld = (string) ($pair['old'] ?? $pair[0] ?? '');
+            $rawNew = (string) ($pair['new'] ?? $pair[1] ?? '');
+            $old = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawOld);
+            $new = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawNew);
+            if ($old !== '' && $new !== '' && $old !== $new) {
+                $normalized[] = [
+                    'old' => $old,
+                    'oldChild' => self::buildChildPrefix($old),
+                    'new' => $new,
+                    'newChild' => self::buildChildPrefix($new),
+                    'exact' => ($pair['exact'] ?? false) === true,
+                ];
+            }
+        }
+        if ($normalized === [] || $this->hasNoPersistedMetadataFiles()) {
+            return;
+        }
+
+        $this->mutateLocked(static function (array $all) use ($normalized): ?array {
+            $state = $all;
+            $changed = false;
+
+            foreach ($normalized as $rule) {
+                if ($rule['exact']) {
+                    if (array_key_exists($rule['old'], $state)) {
+                        $state[$rule['new']] = $state[$rule['old']];
+                        unset($state[$rule['old']]);
+                        $changed = true;
+                    } elseif (array_key_exists($rule['new'], $state)) {
+                        unset($state[$rule['new']]);
+                        $changed = true;
+                    }
+                    continue;
+                }
+
+                $next = [];
+                $ruleChanged = false;
+                foreach ($state as $key => $meta) {
+                    if ($key === $rule['old']) {
+                        $next[$rule['new']] = $meta;
+                        $ruleChanged = true;
+                    } elseif (str_starts_with($key, $rule['oldChild'])) {
+                        $relSuffix = substr($key, strlen($rule['oldChild']));
+                        $next[$rule['newChild'] . $relSuffix] = $meta;
+                        $ruleChanged = true;
+                    } elseif ($key === $rule['new'] || str_starts_with($key, $rule['newChild'])) {
+                        $ruleChanged = true;
+                    } else {
+                        $next[$key] = $meta;
+                    }
+                }
+                if ($ruleChanged) {
+                    $state = $next;
+                    $changed = true;
+                }
+            }
+
+            return $changed ? $state : null;
+        });
+    }
+
     public function copyPrefix(string $sourceCanonicalPrefix, string $targetCanonicalPrefix): void
     {
         $sourceCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($sourceCanonicalPrefix);
         $targetCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($targetCanonicalPrefix);
-        if ($sourceCanonicalPrefix === $targetCanonicalPrefix) {
+        if ($sourceCanonicalPrefix === $targetCanonicalPrefix || $this->hasNoPersistedMetadataFiles()) {
             return;
         }
 
@@ -210,9 +345,25 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     }
 
     /**
-     * @return array<string, FolderMetadata>
+     * @return array<string, array<string, mixed>>
      */
-    private function readFromDisk(): array
+    private function loadRawCache(): array
+    {
+        if ($this->rawCache !== null) {
+            return $this->rawCache;
+        }
+
+        $this->rawCache = $this->readRawFromDisk();
+        $this->hydratedCache = [];
+        $this->allHydrated = false;
+
+        return $this->rawCache;
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    private function readRawFromDisk(): array
     {
         if (!is_file($this->filePath)) {
             return [];
@@ -237,23 +388,27 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             return [];
         }
 
-        return $this->decodePayload($raw);
-    }
-
-    /**
-     * @return array<string, FolderMetadata>
-     */
-    private function decodePayload(string $raw): array
-    {
         $decoded = json_decode($raw, true);
         if (!is_array($decoded)) {
             return [];
         }
 
+        return $this->normalizeDecodedKeys($decoded);
+    }
+
+    /**
+     * @param array<mixed, mixed> $decoded
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function normalizeDecodedKeys(array $decoded): array
+    {
+        $canCheckNfc = class_exists(Normalizer::class);
         $result = [];
         foreach ($decoded as $key => $entry) {
             if (is_string($key) && is_array($entry)) {
-                $result[\LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($key)] = FolderMetadata::fromArray($entry);
+                /** @var array<string, mixed> $entry */
+                $result[$this->normalizeStoredKey($key, $canCheckNfc)] = $entry;
             }
         }
 
@@ -261,9 +416,25 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     }
 
     /**
+     * Keys are persisted already NFC-normalized, so the ICU quick-check (`isNormalized`) avoids a full
+     * `Normalizer::normalize()` allocation per key on every metadata.json read.
+     */
+    private function normalizeStoredKey(string $key, bool $canCheckNfc): string
+    {
+        if (\LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($key)) {
+            return $key;
+        }
+        if ($canCheckNfc && Normalizer::isNormalized($key, Normalizer::FORM_C)) {
+            return $key;
+        }
+
+        return \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($key);
+    }
+
+    /**
      * Holds an exclusive file lock across the full read-modify-write cycle to avoid lost updates.
      *
-     * @param callable(array<string, FolderMetadata>): (array<string, FolderMetadata>|null) $mutator
+     * @param callable(array<string, array<string, mixed>>): (array<string, array<string, mixed>>|null) $mutator
      */
     private function mutateLocked(callable $mutator): void
     {
@@ -282,38 +453,45 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
                 throw new RuntimeException(sprintf('Unable to acquire exclusive lock on "%s.lock".', $this->filePath));
             }
 
-            $current = $this->readCurrentUnderLock();
+            $current = $this->readCurrentRawUnderLock();
             $next = $mutator($current);
             if ($next === null) {
-                $this->memoryCache = $current;
+                if ($this->rawCache !== $current) {
+                    $this->rawCache = $current;
+                    $this->hydratedCache = [];
+                    $this->allHydrated = false;
+                }
 
                 return;
             }
 
-            $payload = [];
-            foreach ($next as $key => $meta) {
-                $payload[$key] = $meta->toArray();
-            }
-
-            $json = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            // Compact JSON (no pretty-print) shrinks metadata.json writes/reads; legacy pretty files still decode.
+            $json = json_encode($next, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
             if (!is_string($json)) {
                 throw new RuntimeException('Failed to encode metadata JSON payload.');
             }
             $this->writeAtomically($json);
 
-            $this->memoryCache = $next;
+            $this->rawCache = $next;
+            $this->hydratedCache = [];
+            $this->allHydrated = false;
         } finally {
             flock($lockFp, LOCK_UN);
             fclose($lockFp);
         }
     }
 
+    private function hasNoPersistedMetadataFiles(): bool
+    {
+        return !is_file($this->filePath) && !is_file($this->filePath . '.lock');
+    }
+
     /**
      * Fails closed instead of wiping existing metadata if the file exists but cannot be read or decoded.
      *
-     * @return array<string, FolderMetadata>
+     * @return array<string, array<string, mixed>>
      */
-    private function readCurrentUnderLock(): array
+    private function readCurrentRawUnderLock(): array
     {
         if (!is_file($this->filePath)) {
             return [];
@@ -332,7 +510,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             throw new RuntimeException(sprintf('Refusing to overwrite unreadable or corrupt metadata JSON file "%s".', $this->filePath));
         }
 
-        return $this->decodePayload($raw);
+        return $this->normalizeDecodedKeys($decoded);
     }
 
     private function writeAtomically(string $json): void

@@ -22,7 +22,7 @@ export async function openFileManagerForTrix(trixElement, options = {}) {
     }
 
     const files = await openFromAdapter(options);
-    if (!Array.isArray(files) || files.length === 0) {
+    if (!Array.isArray(files) || files.length === 0 || trixElement?.isConnected === false) {
         return [];
     }
 

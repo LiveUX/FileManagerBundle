@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Tam Ekrandan Çık"
     edit_image: "Görseli Düzenle"
     import_url: "URL İçe Aktar"
-    group_edit: "Düzenle"
-    group_share: "Paylaş"
-    group_organize: "Organize Et"
-    group_folder_content: "Klasöre Ekle"
     ai_suggest: "AI ile Öner"
     ai_generating: "AI analiz ediyor…"
     more: "Diğer işlemler"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% öğe panoya kopyalandı."
     clipboard_cut: "%count% öğe kesildi."
     upload_paused: "Duraklatıldı"
+    restoring_last_dir: "Son çalışılan dizin açılıyor..."
     folder_pinned: "Klasör Hızlı Erişime sabitlendi."
     folder_unpinned: "Klasör Hızlı Erişimden kaldırıldı."
     deleted_to_trash: "%count% öğe Çöp Kutusuna taşındı."
@@ -391,6 +388,17 @@ errors:
     action_failed: "İşlem başarısız."
     zip_failed: "ZIP indirme başarısız."
     upload_failed: "Yükleme başarısız."
+    direct_upload_disabled: "Doğrudan buluta yükleme bu profil için devre dışı."
+    direct_upload_unsupported: "Doğrudan buluta yükleme bu disk veya dosya türü için desteklenmiyor."
+    cloud_auth_failed: 'Bulut depolama kimlik doğrulaması başarısız. Erişim anahtarının geçerli ve süresinin dolmamış olduğunu kontrol edin.'
+    cloud_access_denied: 'Bulut depolama erişimi reddedildi. Bucket izinlerini ve okuma/yazma yetkilerini kontrol edin.'
+    cloud_bucket_not_found: 'Yapılandırılan bulut depolama alanı (bucket/container) bulunamadı.'
+    cloud_connection_failed: 'Bulut depolama sunucusuna bağlanılamadı. Endpoint adresini, ağı ve SSL ayarlarını kontrol edin.'
+    cloud_rate_limited: 'Bulut depolama servisi geçici olarak meşgul veya hız sınırına ulaştı. Lütfen biraz sonra tekrar deneyin.'
+    cloud_quota_exceeded: 'Bulut depolama kotası veya maksimum dosya boyutu sınırı aşıldı.'
+    cloud_mime_rejected: 'Bulut depolama alanı bu dosya türünü kabul etmiyor (izin verilmeyen MIME türü).'
+    cloud_cors_failed: 'Bulut CORS ayarı tarayıcıdan doğrudan yüklemeyi engelledi. PUT isteğine ve ETag başlığına izin verin.'
+    cloud_storage_error: 'Bulut depolama işlemi başarısız oldu.'
     upload_network: "Ağ hatası. Yeniden deneyin."
     file_too_large: '"%name%" (%actual%) maksimum izin verilen boyutu (%max%) aşıyor.'
     file_type_denied: '"%name%" için "%type%" dosya türüne izin verilmiyor.'

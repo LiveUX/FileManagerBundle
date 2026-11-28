@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "退出全屏"
     edit_image: "编辑图片"
     import_url: "从 URL 导入"
-    group_edit: "编辑"
-    group_share: "分享"
-    group_organize: "整理"
-    group_folder_content: "添加到文件夹"
     ai_suggest: "AI 智能建议"
     ai_generating: "AI 正在分析…"
     more: "更多操作"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "已复制 %count% 个项目到剪贴板。"
     clipboard_cut: "已剪切 %count% 个项目到剪贴板。"
     upload_paused: "已暂停"
+    restoring_last_dir: "正在打开上次访问的文件夹..."
     folder_pinned: "已将文件夹固定到快速访问。"
     folder_unpinned: "已将文件夹从快速访问移除。"
     deleted_to_trash: "已将 %count% 个项目移至回收站。"
@@ -391,6 +388,17 @@ errors:
     action_failed: "操作失败。"
     zip_failed: "ZIP 下载失败。"
     upload_failed: "上传失败。"
+    direct_upload_disabled: "此配置文件已禁用直传云端功能。"
+    direct_upload_unsupported: "此存储卷或文件类型不支持直传云端。"
+    cloud_auth_failed: '云存储身份验证失败。请检查访问密钥是否有效且未过期。'
+    cloud_access_denied: '云存储访问被拒绝。请检查存储桶的读写权限。'
+    cloud_bucket_not_found: '未找到配置的云存储桶或容器。'
+    cloud_connection_failed: '无法连接到云存储服务器。请检查端点地址、网络和 SSL 设置。'
+    cloud_rate_limited: '云存储服务暂时繁忙或触发限流，请稍后重试。'
+    cloud_quota_exceeded: '已超出云存储配额或最大文件大小限制。'
+    cloud_mime_rejected: '云存储桶拒绝了此文件类型（不支持的 MIME 类型）。'
+    cloud_cors_failed: '云存储 CORS 配置阻止了浏览器直传。请允许 PUT 请求并暴露 ETag 响应头。'
+    cloud_storage_error: '云存储操作失败。'
     upload_network: "网络错误，请点击重试。"
     file_too_large: "“%name%”（%actual%）超过允许的最大文件大小（%max%）。"
     file_type_denied: "文件“%name%”不支持“%type%”类型。"

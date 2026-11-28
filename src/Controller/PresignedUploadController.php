@@ -1,0 +1,245 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LiveUX\FileManagerBundle\Controller;
+
+use League\Flysystem\FilesystemException;
+use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
+use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
+use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
+use LiveUX\FileManagerBundle\Service\MessageTranslator;
+use LiveUX\FileManagerBundle\Service\PresignedUploadService;
+use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
+use Throwable;
+
+final readonly class PresignedUploadController
+{
+    private const int MAX_JSON_BODY_BYTES = 2_097_152; // 2 MiB DoS guard
+
+    public function __construct(
+        private ConfigProviderInterface $configProvider,
+        private PresignedUploadService $presignedUploadService,
+        private CsrfRequestValidator $csrfValidator,
+        private MessageTranslator $messageTranslator = new MessageTranslator(),
+        private CloudErrorClassifier $cloudErrorClassifier = new CloudErrorClassifier(),
+        private ?TokenStorageInterface $tokenStorage = null,
+    ) {
+    }
+
+    public function initiate(Request $request): JsonResponse
+    {
+        $profile = null;
+        $volume = null;
+        try {
+            $payload = $this->decodeJsonBody($request);
+            $profileName = $this->requireString($payload, 'profile', 'default');
+            $profile = $this->resolveProfileWithCsrf($request, $profileName);
+            SessionLockReleaser::release($request, $this->tokenStorage);
+
+            $volume = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
+            $directory = $this->requireString($payload, 'path', '');
+            $filename = $this->requireString($payload, 'filename', '');
+            $mime = is_string($payload['mime'] ?? null) && $payload['mime'] !== '' ? $payload['mime'] : null;
+            $rawSize = $payload['size'] ?? null;
+            $fileSize = is_int($rawSize) ? $rawSize : (is_string($rawSize) && ctype_digit($rawSize) ? (int) $rawSize : 0);
+
+            $result = $this->presignedUploadService->initiate(
+                profile: $profile,
+                targetDirectory: $directory,
+                filename: $filename,
+                fileSize: $fileSize,
+                clientMime: $mime,
+                volumeName: $volume,
+            );
+
+            return $this->privateJsonResponse(['ok' => true, ...$result]);
+        } catch (AccessDeniedException $e) {
+            return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
+        } catch (FileManagerException $e) {
+            return $this->errorResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+        } catch (FilesystemException|RuntimeException $e) {
+            return $this->cloudUploadError($e, 'presign_initiate', $request, $profile, $volume);
+        }
+    }
+
+    public function complete(Request $request): JsonResponse
+    {
+        $profile = null;
+        $volume = null;
+        try {
+            $payload = $this->decodeJsonBody($request);
+            $profileName = $this->requireString($payload, 'profile', 'default');
+            $profile = $this->resolveProfileWithCsrf($request, $profileName);
+            SessionLockReleaser::release($request, $this->tokenStorage);
+
+            $volume = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
+            $completionToken = $this->requireString($payload, 'completionToken', '');
+            $rawParts = $payload['parts'] ?? null;
+            $parts = null;
+            if (is_array($rawParts)) {
+                $parts = [];
+                foreach ($rawParts as $item) {
+                    if (is_array($item)) {
+                        /** @var array<string, mixed> $item */
+                        $parts[] = $item;
+                    }
+                }
+            }
+
+            $result = $this->presignedUploadService->complete(
+                profile: $profile,
+                completionToken: $completionToken,
+                volumeName: $volume,
+                parts: $parts,
+            );
+
+            return $this->privateJsonResponse(['ok' => true, ...$result]);
+        } catch (AccessDeniedException $e) {
+            return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
+        } catch (FileManagerException $e) {
+            return $this->errorResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+        } catch (FilesystemException|RuntimeException $e) {
+            return $this->cloudUploadError($e, 'presign_complete', $request, $profile, $volume);
+        }
+    }
+
+    public function abort(Request $request): JsonResponse
+    {
+        $profile = null;
+        $volume = null;
+        try {
+            $payload = $this->decodeJsonBody($request);
+            $profileName = $this->requireString($payload, 'profile', 'default');
+            $profile = $this->resolveProfileWithCsrf($request, $profileName);
+            SessionLockReleaser::release($request, $this->tokenStorage);
+
+            $volume = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
+            $completionToken = $this->requireString($payload, 'completionToken', '');
+
+            $this->presignedUploadService->abort(
+                profile: $profile,
+                completionToken: $completionToken,
+                volumeName: $volume,
+            );
+
+            return $this->privateJsonResponse(['ok' => true, 'aborted' => true]);
+        } catch (AccessDeniedException $e) {
+            return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
+        } catch (FileManagerException $e) {
+            return $this->errorResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+        } catch (FilesystemException|RuntimeException $e) {
+            return $this->cloudUploadError($e, 'presign_abort', $request, $profile, $volume);
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decodeJsonBody(Request $request): array
+    {
+        $rawBody = $request->getContent();
+        if (strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
+            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        }
+
+        $decoded = json_decode($rawBody, true);
+        if (!is_array($decoded)) {
+            throw new FileManagerException('Invalid JSON request payload.', 'errors.invalid_json');
+        }
+
+        return $decoded;
+    }
+
+    private function resolveProfileWithCsrf(Request $request, string $profileName): ProfileConfig
+    {
+        try {
+            $profile = $this->configProvider->getProfile($profileName);
+        } catch (FileManagerException $e) {
+            $this->csrfValidator->assertValid($request, null);
+
+            throw $e;
+        }
+
+        $this->csrfValidator->assertValid($request, $profile);
+
+        return $profile;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function requireString(array $payload, string $key, string $default): string
+    {
+        $val = $payload[$key] ?? null;
+        if (is_string($val)) {
+            return $val;
+        }
+        if ($val === null) {
+            return $default;
+        }
+
+        throw new FileManagerException(sprintf('Parameter "%s" must be a string.', $key), 'errors.invalid_json');
+    }
+
+    private function errorResponse(
+        FileManagerException $exception,
+        int $statusCode,
+        Request $request,
+        ?ProfileConfig $profile,
+    ): JsonResponse {
+        $locale = $this->messageTranslator->resolveLocale($request, $profile);
+
+        return $this->privateJsonResponse([
+            'ok' => false,
+            'error' => $this->messageTranslator->translateException($exception, $locale),
+            'code' => $exception->getTranslationKey(),
+        ], $statusCode);
+    }
+
+    private function cloudUploadError(
+        Throwable $exception,
+        string $operation,
+        Request $request,
+        ?ProfileConfig $profile,
+        ?string $volume = null,
+    ): JsonResponse {
+        $locale = $this->messageTranslator->resolveLocale($request, $profile);
+        $classified = $this->cloudErrorClassifier->classifyAndLog($exception, $operation, $volume, 'AwsS3');
+
+        $body = [
+            'ok' => false,
+            'error' => $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']),
+            'code' => $classified['translationKey'],
+        ];
+        if ($classified['debugHint'] !== null) {
+            $body['debug'] = $classified['debugHint'];
+        }
+
+        $status = $classified['translationKey'] === 'errors.cloud_storage_error'
+            ? Response::HTTP_UNPROCESSABLE_ENTITY
+            : $classified['httpStatus'];
+
+        return $this->privateJsonResponse($body, $status);
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    private function privateJsonResponse(array $data, int $statusCode = Response::HTTP_OK): JsonResponse
+    {
+        $response = new JsonResponse($data, $statusCode);
+        $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $response->headers->set('X-Content-Type-Options', 'nosniff');
+
+        return $response;
+    }
+}

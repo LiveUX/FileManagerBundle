@@ -525,12 +525,14 @@ final class SixteenthPassGlobalSecurityAuditTest extends TestCase
         self::assertFalse($reflIsAllowed->invoke($comp, FileManagerPermissions::UPLOAD));
 
         // 6. ApiController::handlePurgeTrash returns identical 422 errors.trash_entry_not_found with interpolated %id% for missing and unauthorized IDs
+        $allowAllPurge = $this->createStub(AuthorizationCheckerInterface::class);
+        $allowAllPurge->method('isGranted')->willReturn(true);
         $uploadForApi = new UploadManager($registry, new PathNormalizer(), new FilenameNormalizer(), new EventDispatcher());
         $api = new ApiController(
             $provider,
             $registry,
-            new DirectoryLister($registry, new PathNormalizer(), new DirectoryCacheManager(new ArrayAdapter()), new NullMetadataStorage(), new FileSecurityGuard()),
-            new FileOperationsService($registry, new PathNormalizer(), new FilenameNormalizer(), $trashManager, new NullMetadataStorage(), new EventDispatcher()),
+            new DirectoryLister($registry, new PathNormalizer(), new DirectoryCacheManager(new ArrayAdapter()), new NullMetadataStorage(), new FileSecurityGuard(), $allowAllPurge),
+            new FileOperationsService($registry, new PathNormalizer(), new FilenameNormalizer(), $trashManager, new NullMetadataStorage(), new EventDispatcher(), $allowAllPurge),
             new RemoteUrlImporter($uploadForApi, $registry),
             $trashManager,
             new DirectoryCacheManager(new ArrayAdapter()),
@@ -539,7 +541,7 @@ final class SixteenthPassGlobalSecurityAuditTest extends TestCase
             $this->createStub(UrlGeneratorInterface::class),
             new Environment(new ArrayLoader([])),
             new CsrfRequestValidator(null),
-            null,
+            $allowAllPurge,
             null,
             new FileSecurityGuard(),
             null,

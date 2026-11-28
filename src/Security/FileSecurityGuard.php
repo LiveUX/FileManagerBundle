@@ -9,13 +9,25 @@ use LiveUX\FileManagerBundle\Exception\InvalidPathException;
 use LiveUX\FileManagerBundle\Exception\UploadValidationException;
 use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use Symfony\Component\Mime\MimeTypes;
+use Symfony\Contracts\Service\ResetInterface;
 
 /**
  * Centralized security guard blocking dangerous filenames, executable/double extensions,
  * Windows reserved device names, and unauthorized access to hidden/excluded paths (e.g. .trash, .env).
  */
-final readonly class FileSecurityGuard
+final class FileSecurityGuard implements ResetInterface
 {
+    /** @var array<string, string> */
+    private array $trashDirCache = [];
+
+    /** @var array<string, string> */
+    private array $trashSkeletonCache = [];
+
+    public function reset(): void
+    {
+        $this->trashDirCache = [];
+        $this->trashSkeletonCache = [];
+    }
     public const array BLOCKED_EXTENSIONS = [
         'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'phar', 'phps',
         'pht', 'pgif', 'shtml', 'cgi', 'pl', 'py', 'rb', 'jsp', 'jspx', 'asp',
@@ -26,7 +38,22 @@ final readonly class FileSecurityGuard
         'xml', 'rdf', 'js', 'mjs', 'cjs',
     ];
 
-    private const array BLOCKED_ACTIVE_MIMES = [
+    private const array BLOCKED_EXTENSIONS_MAP = [
+        'php' => true, 'php3' => true, 'php4' => true, 'php5' => true, 'php7' => true, 'php8' => true,
+        'phtml' => true, 'phar' => true, 'phps' => true, 'pht' => true, 'pgif' => true, 'shtml' => true,
+        'cgi' => true, 'pl' => true, 'py' => true, 'rb' => true, 'jsp' => true, 'jspx' => true,
+        'asp' => true, 'aspx' => true, 'ashx' => true, 'asmx' => true, 'sh' => true, 'bash' => true,
+        'zsh' => true, 'exe' => true, 'bat' => true, 'cmd' => true, 'com' => true, 'msi' => true,
+        'vbs' => true, 'vbe' => true, 'ps1' => true, 'psm1' => true, 'dll' => true, 'scr' => true,
+        'htaccess' => true, 'htpasswd' => true, 'html' => true, 'htm' => true, 'xhtml' => true,
+        'xhtm' => true, 'jhtml' => true, 'mhtml' => true, 'mht' => true, 'wml' => true, 'svgz' => true,
+        'svg2' => true, 'ini' => true, 'env' => true, 'php2' => true, 'php6' => true, 'phtm' => true,
+        'phpt' => true, 'inc' => true, 'xht' => true, 'shtm' => true, 'stm' => true, 'hta' => true,
+        'jar' => true, 'swf' => true, 'wasm' => true, 'xsl' => true, 'xslt' => true, 'xml' => true,
+        'rdf' => true, 'js' => true, 'mjs' => true, 'cjs' => true,
+    ];
+
+    public const array BLOCKED_ACTIVE_MIMES = [
         'text/html',
         'application/xhtml+xml',
         'application/vnd.pwg-xhtml-print+xml',
@@ -76,8 +103,59 @@ final readonly class FileSecurityGuard
         'application/x-tcl',
     ];
 
-    private const array STRICT_BINARY_EXTENSIONS = [
-        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'ico', 'pdf', 'zip',
+    private const array BLOCKED_ACTIVE_MIME_MAP = [
+        'text/html' => true,
+        'application/xhtml+xml' => true,
+        'application/vnd.pwg-xhtml-print+xml' => true,
+        'application/x-mimearchive' => true,
+        'text/vnd.wap.wml' => true,
+        'text/xml' => true,
+        'application/xml' => true,
+        'text/javascript' => true,
+        'application/javascript' => true,
+        'application/x-javascript' => true,
+        'text/ecmascript' => true,
+        'application/ecmascript' => true,
+        'application/x-httpd-php' => true,
+        'application/x-httpd-php-source' => true,
+        'application/x-php' => true,
+        'text/x-php' => true,
+        'application/x-sh' => true,
+        'text/x-shellscript' => true,
+        'application/x-bash' => true,
+        'text/x-script.python' => true,
+        'text/x-python' => true,
+        'text/x-perl' => true,
+        'text/x-ruby' => true,
+        'text/x-jsp' => true,
+        'application/x-msdownload' => true,
+        'application/x-dosexec' => true,
+        'application/x-msdos-program' => true,
+        'application/x-executable' => true,
+        'application/x-pie-executable' => true,
+        'application/x-sharedlib' => true,
+        'application/x-mach-binary' => true,
+        'application/wasm' => true,
+        'application/java-archive' => true,
+        'image/svg' => true,
+        'text/xsl' => true,
+        'application/xslt+xml' => true,
+        'application/vnd.wap.xhtml+xml' => true,
+        'multipart/related' => true,
+        'application/rdf+xml' => true,
+        'application/x-shockwave-flash' => true,
+        'application/hta' => true,
+        'text/vbscript' => true,
+        'image/svg+xml-compressed' => true,
+        'application/x-csh' => true,
+        'application/x-perl' => true,
+        'application/x-ruby' => true,
+        'application/x-tcl' => true,
+    ];
+
+    private const array STRICT_BINARY_EXTENSION_MAP = [
+        'jpg' => true, 'jpeg' => true, 'png' => true, 'gif' => true, 'webp' => true,
+        'bmp' => true, 'avif' => true, 'ico' => true, 'pdf' => true, 'zip' => true,
     ];
 
     private const array ZIP_CONTAINER_EXTENSIONS = [
@@ -88,6 +166,11 @@ final readonly class FileSecurityGuard
         '.htaccess', '.htpasswd', '.user.ini', '.env', '.meta.json', 'web.config', '.git', '.svn',
     ];
 
+    private const array BLOCKED_FILENAMES_MAP = [
+        '.htaccess' => true, '.htpasswd' => true, '.user.ini' => true, '.env' => true,
+        '.meta.json' => true, 'web.config' => true, '.git' => true, '.svn' => true,
+    ];
+
     public const array SAFE_RASTER_EXTENSIONS = [
         'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'ico',
     ];
@@ -96,10 +179,10 @@ final readonly class FileSecurityGuard
         'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'ico', 'svg',
     ];
 
-    private const array WINDOWS_RESERVED_NAMES = [
-        'con', 'prn', 'aux', 'nul', 'conin$', 'conout$',
-        'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
-        'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+    private const array WINDOWS_RESERVED_NAME_MAP = [
+        'con' => true, 'prn' => true, 'aux' => true, 'nul' => true, 'conin$' => true, 'conout$' => true,
+        'com1' => true, 'com2' => true, 'com3' => true, 'com4' => true, 'com5' => true, 'com6' => true, 'com7' => true, 'com8' => true, 'com9' => true,
+        'lpt1' => true, 'lpt2' => true, 'lpt3' => true, 'lpt4' => true, 'lpt5' => true, 'lpt6' => true, 'lpt7' => true, 'lpt8' => true, 'lpt9' => true,
     ];
 
     public function assertSafeFilename(string $filename, bool $strictOsChars = true): void
@@ -207,7 +290,7 @@ final readonly class FileSecurityGuard
         }
 
         if (
-            in_array($baseLower, self::BLOCKED_FILENAMES, true)
+            isset(self::BLOCKED_FILENAMES_MAP[$baseLower])
             || str_starts_with($baseLower, '.ht')
             || str_starts_with($baseLower, '.env.')
         ) {
@@ -215,7 +298,7 @@ final readonly class FileSecurityGuard
         }
 
         $firstPart = strtolower(explode('.', $baseLower, 2)[0]);
-        if (in_array($firstPart, self::WINDOWS_RESERVED_NAMES, true)) {
+        if (isset(self::WINDOWS_RESERVED_NAME_MAP[$firstPart])) {
             throw new UploadValidationException(sprintf('Reserved system folder name "%s" is blocked.', $displayBase), 'errors.reserved_filename', ['%name%' => $displayBase]);
         }
     }
@@ -227,7 +310,7 @@ final readonly class FileSecurityGuard
         }
 
         if (
-            in_array($baseLower, self::BLOCKED_FILENAMES, true)
+            isset(self::BLOCKED_FILENAMES_MAP[$baseLower])
             || str_starts_with($baseLower, '.ht')
             || str_starts_with($baseLower, '.env.')
         ) {
@@ -235,12 +318,12 @@ final readonly class FileSecurityGuard
         }
 
         $firstPart = strtolower(explode('.', $baseLower, 2)[0]);
-        if (in_array($firstPart, self::WINDOWS_RESERVED_NAMES, true)) {
+        if (isset(self::WINDOWS_RESERVED_NAME_MAP[$firstPart])) {
             throw new UploadValidationException(sprintf('Reserved system filename "%s" is blocked.', $displayBase), 'errors.reserved_filename', ['%name%' => $displayBase]);
         }
 
         $ext = PathNormalizer::extensionUtf8($baseLower);
-        if ($ext !== '' && in_array($ext, self::BLOCKED_EXTENSIONS, true)) {
+        if ($ext !== '' && isset(self::BLOCKED_EXTENSIONS_MAP[$ext])) {
             throw new UploadValidationException(sprintf('File extension ".%s" is blocked for security reasons.', $ext), 'errors.blocked_extension', ['%ext%' => $ext]);
         }
 
@@ -284,12 +367,12 @@ final readonly class FileSecurityGuard
             throw new UploadValidationException(sprintf('SVG content cannot be uploaded with ".%s" extension.', $ext), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
         }
 
-        if (in_array($mime, self::BLOCKED_ACTIVE_MIMES, true)) {
+        if (isset(self::BLOCKED_ACTIVE_MIME_MAP[$mime])) {
             throw new UploadValidationException(sprintf('MIME type "%s" is denied by security policy.', $mime), 'errors.upload_mime_denied', ['%mime%' => $mime]);
         }
 
         if ($mime === '' || $mime === 'application/octet-stream') {
-            if ($mime === 'application/octet-stream' && in_array($ext, self::STRICT_BINARY_EXTENSIONS, true)) {
+            if ($mime === 'application/octet-stream' && isset(self::STRICT_BINARY_EXTENSION_MAP[$ext])) {
                 throw new UploadValidationException(sprintf('File extension ".%s" does not match detected content type "%s".', $ext, $mime), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
             }
 
@@ -297,7 +380,7 @@ final readonly class FileSecurityGuard
         }
 
         if ($mime === 'text/plain') {
-            if (in_array($ext, self::STRICT_BINARY_EXTENSIONS, true)) {
+            if (isset(self::STRICT_BINARY_EXTENSION_MAP[$ext])) {
                 throw new UploadValidationException(sprintf('File extension ".%s" does not match detected content type "%s".', $ext, $mime), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
             }
 
@@ -309,7 +392,7 @@ final readonly class FileSecurityGuard
             $expectedExts = array_values(array_unique(array_merge($expectedExts, self::ZIP_CONTAINER_EXTENSIONS)));
         }
 
-        if (in_array($ext, self::STRICT_BINARY_EXTENSIONS, true) && ($expectedExts === [] || str_starts_with($mime, 'text/'))) {
+        if (isset(self::STRICT_BINARY_EXTENSION_MAP[$ext]) && ($expectedExts === [] || str_starts_with($mime, 'text/'))) {
             throw new UploadValidationException(sprintf('File extension ".%s" does not match detected content type "%s".', $ext, $mime), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
         }
 
@@ -362,17 +445,22 @@ final readonly class FileSecurityGuard
         }
 
         $trashDir = $this->resolveTrashDirectory($profile);
-        $trashSkeleton = $trashDir !== '' ? $this->buildTrashComparisonPath($trashDir) : '';
-        $lowerPath = mb_strtolower(UnicodeHelper::toNfc($cleanPath), 'UTF-8');
-        $skeletonPath = $this->buildTrashComparisonPath($cleanPath);
-        if (
-            $trashDir !== ''
-            && (
-                str_starts_with($trashDir, $lowerPath . '/')
-                || ($skeletonPath !== '' && $trashSkeleton !== '' && str_starts_with($trashSkeleton, $skeletonPath . '/'))
-            )
-        ) {
+        if ($trashDir === '') {
+            return;
+        }
+
+        $isAscii = UnicodeHelper::isPrintableAscii($cleanPath);
+        $lowerPath = $isAscii ? strtolower($cleanPath) : mb_strtolower(UnicodeHelper::toNfc($cleanPath), 'UTF-8');
+        if (str_starts_with($trashDir, $lowerPath . '/')) {
             throw new InvalidPathException('Cannot modify or delete an ancestor folder of the trash directory.', 'errors.trash_access_forbidden');
+        }
+
+        $trashSkeleton = $this->resolveTrashSkeleton($trashDir);
+        if ($trashSkeleton !== '') {
+            $skeletonPath = $isAscii ? str_replace(' ', '', $lowerPath) : $this->buildTrashComparisonPath($cleanPath);
+            if ($skeletonPath !== '' && str_starts_with($trashSkeleton, $skeletonPath . '/')) {
+                throw new InvalidPathException('Cannot modify or delete an ancestor folder of the trash directory.', 'errors.trash_access_forbidden');
+            }
         }
     }
 
@@ -386,13 +474,21 @@ final readonly class FileSecurityGuard
             return false;
         }
 
-        try {
-            $this->assertAccessiblePath($cleanPath, $profile);
-
-            return false;
-        } catch (InvalidPathException) {
+        $isAscii = UnicodeHelper::isPrintableAscii($cleanPath);
+        if ($this->isPathInsideTrash($cleanPath, $profile, $isAscii)) {
             return true;
         }
+
+        foreach (explode('/', $cleanPath) as $segment) {
+            if ($segment === '') {
+                continue;
+            }
+            if (!$this->isSegmentAccessible($segment, $profile, $isAscii)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -404,35 +500,12 @@ final readonly class FileSecurityGuard
             return false;
         }
 
-        $trashDir = $this->resolveTrashDirectory($profile);
-        $trashSkeleton = $trashDir !== '' ? $this->buildTrashComparisonPath($trashDir) : '';
-        $isPureAscii = preg_match('/^[\x21-\x7E]+$/', $cleanFullPath) === 1;
-        try {
-            if ($trashDir !== '') {
-                $lowerFull = $isPureAscii
-                    ? strtolower($cleanFullPath)
-                    : mb_strtolower(UnicodeHelper::toNfc($cleanFullPath), 'UTF-8');
-                if ($lowerFull === $trashDir || str_starts_with($lowerFull, $trashDir . '/')) {
-                    return true;
-                }
-                if (!$isPureAscii) {
-                    $skeletonPath = $this->buildTrashComparisonPath($cleanFullPath);
-                    if (
-                        $skeletonPath !== ''
-                        && $trashSkeleton !== ''
-                        && ($skeletonPath === $trashSkeleton || str_starts_with($skeletonPath, $trashSkeleton . '/'))
-                    ) {
-                        return true;
-                    }
-                }
-            }
-
-            $this->assertSegmentAccessible($leafSegment, $profile);
-
-            return false;
-        } catch (InvalidPathException) {
+        $isAscii = UnicodeHelper::isPrintableAscii($cleanFullPath);
+        if ($this->isPathInsideTrash($cleanFullPath, $profile, $isAscii)) {
             return true;
         }
+
+        return !$this->isSegmentAccessible($leafSegment, $profile, $isAscii);
     }
 
     public function assertAccessiblePath(string $cleanPath, ProfileConfig $profile): void
@@ -441,38 +514,64 @@ final readonly class FileSecurityGuard
             return;
         }
 
-        $trashDir = $this->resolveTrashDirectory($profile);
-        $trashSkeleton = $trashDir !== '' ? $this->buildTrashComparisonPath($trashDir) : '';
-        $isPureAscii = preg_match('/^[\x21-\x7E]+$/', $cleanPath) === 1;
+        $isAscii = UnicodeHelper::isPrintableAscii($cleanPath);
         // Case-insensitive + NFC-normalized + skeleton comparison anchored at volume root
         // (TrashManager always anchors trash at the volume root, so nested `projects/trash/` is legitimate).
-        $lowerPath = $isPureAscii ? strtolower($cleanPath) : mb_strtolower(UnicodeHelper::toNfc($cleanPath), 'UTF-8');
-        if ($trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'))) {
+        if ($this->isPathInsideTrash($cleanPath, $profile, $isAscii)) {
             throw new InvalidPathException('Direct access to the trash directory is forbidden.', 'errors.trash_access_forbidden');
-        }
-        if (!$isPureAscii && $trashDir !== '' && $trashSkeleton !== '') {
-            $skeletonPath = $this->buildTrashComparisonPath($cleanPath);
-            if ($skeletonPath !== '' && ($skeletonPath === $trashSkeleton || str_starts_with($skeletonPath, $trashSkeleton . '/'))) {
-                throw new InvalidPathException('Direct access to the trash directory is forbidden.', 'errors.trash_access_forbidden');
-            }
         }
 
         foreach (explode('/', $cleanPath) as $segment) {
             if ($segment === '') {
                 continue;
             }
-            $this->assertSegmentAccessible($segment, $profile);
+            $this->assertSegmentAccessible($segment, $profile, $isAscii);
         }
     }
 
-    private function assertSegmentAccessible(string $segment, ProfileConfig $profile): void
+    private function isPathInsideTrash(string $cleanPath, ProfileConfig $profile, bool $isAscii): bool
     {
-        if (preg_match('/^[\x21-\x7E]+$/', $segment) === 1) {
-            if ($profile->ignoreDotFiles && $segment[0] === '.') {
+        $trashDir = $this->resolveTrashDirectory($profile);
+        if ($trashDir === '') {
+            return false;
+        }
+
+        $lowerPath = $isAscii ? strtolower($cleanPath) : mb_strtolower(UnicodeHelper::toNfc($cleanPath), 'UTF-8');
+        if ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/')) {
+            return true;
+        }
+        if (!$isAscii || str_contains($lowerPath, ' ')) {
+            $trashSkeleton = $this->resolveTrashSkeleton($trashDir);
+            if ($trashSkeleton !== '') {
+                $skeletonPath = $isAscii
+                    ? str_replace(' ', '', $lowerPath)
+                    : $this->buildTrashComparisonPath($cleanPath);
+                if ($skeletonPath !== '' && ($skeletonPath === $trashSkeleton || str_starts_with($skeletonPath, $trashSkeleton . '/'))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function assertSegmentAccessible(string $segment, ProfileConfig $profile, ?bool $knownAscii = null): void
+    {
+        $isAscii = $knownAscii ?? UnicodeHelper::isPrintableAscii($segment);
+        if ($isAscii) {
+            $hasSpace = str_contains($segment, ' ');
+            $skeletonSeg = $hasSpace ? str_replace(' ', '', $segment) : $segment;
+            if (
+                $profile->ignoreDotFiles
+                && ($segment[0] === '.' || ($skeletonSeg !== '' && $skeletonSeg[0] === '.'))
+            ) {
                 throw new InvalidPathException('Direct access to hidden dot-files or dot-folders is forbidden.', 'errors.hidden_access_forbidden');
             }
             foreach ($profile->excludePatterns as $pattern) {
                 if (@preg_match($pattern, $segment) !== 0) {
+                    throw new InvalidPathException('Access to excluded path is forbidden.', 'errors.excluded_access_forbidden');
+                }
+                if ($hasSpace && $skeletonSeg !== $segment && @preg_match($pattern, $skeletonSeg) !== 0) {
                     throw new InvalidPathException('Access to excluded path is forbidden.', 'errors.excluded_access_forbidden');
                 }
             }
@@ -506,6 +605,59 @@ final readonly class FileSecurityGuard
                 }
             }
         }
+    }
+
+    private function isSegmentAccessible(string $segment, ProfileConfig $profile, ?bool $knownAscii = null): bool
+    {
+        $isAscii = $knownAscii ?? UnicodeHelper::isPrintableAscii($segment);
+        if ($isAscii) {
+            $hasSpace = str_contains($segment, ' ');
+            $skeletonSeg = $hasSpace ? str_replace(' ', '', $segment) : $segment;
+            if (
+                $profile->ignoreDotFiles
+                && ($segment[0] === '.' || ($skeletonSeg !== '' && $skeletonSeg[0] === '.'))
+            ) {
+                return false;
+            }
+            foreach ($profile->excludePatterns as $pattern) {
+                if (@preg_match($pattern, $segment) !== 0) {
+                    return false;
+                }
+                if ($hasSpace && $skeletonSeg !== $segment && @preg_match($pattern, $skeletonSeg) !== 0) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        $nfcSegment = UnicodeHelper::toNfc($segment);
+        $nfkcSegment = UnicodeHelper::toNfkc($segment);
+        $foldedSeg = UnicodeHelper::foldDotEquivalents($nfkcSegment);
+        $skeletonSeg = UnicodeHelper::visibleSkeleton($foldedSeg);
+
+        if (
+            $profile->ignoreDotFiles
+            && (
+                str_starts_with($segment, '.')
+                || str_starts_with($nfkcSegment, '.')
+                || str_starts_with($foldedSeg, '.')
+                || str_starts_with($skeletonSeg, '.')
+            )
+        ) {
+            return false;
+        }
+
+        foreach ($profile->excludePatterns as $pattern) {
+            $variants = array_unique([$segment, $nfcSegment, $nfkcSegment, $skeletonSeg]);
+            foreach ($variants as $variant) {
+                if (@preg_match($pattern, $variant) !== 0) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -605,17 +757,43 @@ final readonly class FileSecurityGuard
     private function resolveTrashDirectory(ProfileConfig $profile): string
     {
         $rawTrash = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
-        $normalized = trim(str_replace('\\', '/', UnicodeHelper::trimSpaces($rawTrash)), '/');
-        if ($normalized === '') {
-            return '';
+        if (isset($this->trashDirCache[$rawTrash])) {
+            return $this->trashDirCache[$rawTrash];
         }
 
-        $segments = array_values(array_filter(
-            explode('/', $normalized),
-            static fn (string $seg): bool => $seg !== '' && $seg !== '.',
-        ));
+        $normalized = trim(str_replace('\\', '/', UnicodeHelper::trimSpaces($rawTrash)), '/');
+        if ($normalized === '') {
+            $resolved = '';
+        } else {
+            $segments = array_values(array_filter(
+                explode('/', $normalized),
+                static fn (string $seg): bool => $seg !== '' && $seg !== '.',
+            ));
+            $joined = implode('/', $segments);
+            $resolved = UnicodeHelper::isPrintableAscii($joined)
+                ? strtolower($joined)
+                : mb_strtolower(UnicodeHelper::toNfc($joined), 'UTF-8');
+        }
 
-        return mb_strtolower(UnicodeHelper::toNfc(implode('/', $segments)), 'UTF-8');
+        if (count($this->trashDirCache) >= 256) {
+            $this->trashDirCache = array_slice($this->trashDirCache, -128, null, true);
+        }
+
+        return $this->trashDirCache[$rawTrash] = $resolved;
+    }
+
+    private function resolveTrashSkeleton(string $trashDir): string
+    {
+        if (isset($this->trashSkeletonCache[$trashDir])) {
+            return $this->trashSkeletonCache[$trashDir];
+        }
+
+        $skeleton = $this->buildTrashComparisonPath($trashDir);
+        if (count($this->trashSkeletonCache) >= 256) {
+            $this->trashSkeletonCache = array_slice($this->trashSkeletonCache, -128, null, true);
+        }
+
+        return $this->trashSkeletonCache[$trashDir] = $skeleton;
     }
 
     private function assertNoUnsafeOsChars(string $rawBase, bool $strictOsChars): void

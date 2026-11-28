@@ -9,6 +9,9 @@ use LiveUX\FileManagerBundle\Config\VolumeConfig;
 
 final class TrashRestoredEvent extends AbstractFileManagerEvent
 {
+    /**
+     * @param list<string> $childPaths
+     */
     public function __construct(
         ProfileConfig $profile,
         VolumeConfig $volume,
@@ -16,6 +19,7 @@ final class TrashRestoredEvent extends AbstractFileManagerEvent
         string $canonicalPath,
         public readonly ?string $originalCanonicalPath = null,
         public readonly ?bool $isFolder = null,
+        public readonly array $childPaths = [],
     ) {
         parent::__construct($profile, $volume, $path, $canonicalPath);
     }

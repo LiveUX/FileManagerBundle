@@ -21,18 +21,27 @@ use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 
-final readonly class ThumbnailCleanupListener implements EventSubscriberInterface
+final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetInterface
 {
     private const int MAX_FOLDER_SCAN = 5000;
 
+    /** @var array<string, list<ProfileConfig>> */
+    private array $uniqueThumbnailProfilesCache = [];
+
     public function __construct(
-        private ThumbnailManager $thumbnailManager,
-        private ?ConfigProviderInterface $configProvider = null,
-        private ?VolumeRegistry $volumeRegistry = null,
-        private PathNormalizer $pathNormalizer = new PathNormalizer(),
+        private readonly ThumbnailManager $thumbnailManager,
+        private readonly ?ConfigProviderInterface $configProvider = null,
+        private readonly ?VolumeRegistry $volumeRegistry = null,
+        private readonly PathNormalizer $pathNormalizer = new PathNormalizer(),
     ) {
+    }
+
+    public function reset(): void
+    {
+        $this->uniqueThumbnailProfilesCache = [];
     }
 
     public static function getSubscribedEvents(): array
@@ -51,6 +60,9 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
 
     public function onFileDeleted(FileDeletedEvent $event): void
     {
+        if (!$this->isThumbnailCandidatePath($event->path)) {
+            return;
+        }
         $this->deleteAcrossProfiles($event->profile, $event->canonicalPath, $event->volume, $event->path);
     }
 
@@ -77,52 +89,73 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
 
     public function onFileUploaded(FileUploadedEvent $event): void
     {
+        if (!$this->isThumbnailCandidatePath($event->path)) {
+            return;
+        }
+
         $this->deleteAcrossProfiles($event->profile, $event->canonicalPath, $event->volume, $event->path);
     }
 
     public function onItemRenamed(ItemRenamedEvent $event): void
     {
         if (!$event->isFolder) {
-            $this->deleteAcrossProfiles($event->profile, $event->canonicalPath, $event->volume, $event->path);
-            $this->deleteAcrossProfiles($event->profile, $event->newCanonicalPath, $event->volume, $event->newPath);
+            if ($this->isThumbnailCandidatePath($event->path)) {
+                $this->deleteAcrossProfiles($event->profile, $event->canonicalPath, $event->volume, $event->path);
+            }
+            if ($this->isThumbnailCandidatePath($event->newPath)) {
+                $this->deleteAcrossProfiles($event->profile, $event->newCanonicalPath, $event->volume, $event->newPath);
+            }
 
             return;
         }
 
-        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->newPath);
+        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->newPath, true, $event->childPaths);
     }
 
     public function onItemMoved(ItemMovedEvent $event): void
     {
         if (!$event->isFolder) {
-            if (!$event->isCopy) {
+            if (!$event->isCopy && $this->isThumbnailCandidatePath($event->path)) {
                 $this->deleteAcrossProfiles($event->profile, $event->canonicalPath, $event->volume, $event->path);
             }
-            $this->deleteAcrossProfiles($event->profile, $event->targetCanonicalPath, $event->targetVolume, $event->targetPath);
+            if ($this->isThumbnailCandidatePath($event->targetPath)) {
+                $this->deleteAcrossProfiles($event->profile, $event->targetCanonicalPath, $event->targetVolume, $event->targetPath);
+            }
 
             return;
         }
 
-        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->targetVolume, $event->targetPath, !$event->isCopy);
+        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->targetVolume, $event->targetPath, !$event->isCopy, $event->childPaths);
     }
 
     public function onItemCloned(ItemClonedEvent $event): void
     {
         if (!$event->isFolder) {
-            $this->deleteAcrossProfiles($event->profile, $event->clonedCanonicalPath, $event->volume, $event->clonedPath);
+            if ($this->isThumbnailCandidatePath($event->clonedPath)) {
+                $this->deleteAcrossProfiles($event->profile, $event->clonedCanonicalPath, $event->volume, $event->clonedPath);
+            }
 
             return;
         }
 
-        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->clonedPath, false);
+        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->clonedPath, false, $event->childPaths);
+    }
+
+    private function isThumbnailCandidatePath(string $path): bool
+    {
+        $ext = PathNormalizer::extensionUtf8($path);
+
+        return $ext === '' || in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true);
     }
 
     public function onTrashRestored(TrashRestoredEvent $event): void
     {
         $targets = $this->resolveUniqueThumbnailProfiles($event->profile);
-        $this->deleteAcrossTargets($targets, $event->canonicalPath, $event->profile, $event->volume, $event->path);
-        if ($event->originalCanonicalPath !== null && $event->originalCanonicalPath !== '') {
-            $this->deleteAcrossTargets($targets, $event->originalCanonicalPath);
+        if ($event->isFolder !== true) {
+            $this->deleteAcrossTargets($targets, $event->canonicalPath, $event->profile, $event->volume, $event->path);
+            if ($event->originalCanonicalPath !== null && $event->originalCanonicalPath !== '') {
+                $this->deleteAcrossTargets($targets, $event->originalCanonicalPath);
+            }
         }
         if ($event->isFolder === false) {
             return;
@@ -136,7 +169,31 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
             } catch (Throwable) {
             }
         }
+        if ($event->childPaths !== []) {
+            $this->cleanupKnownChildThumbnails($targets, $event->profile, $event->volume, $event->childPaths);
+
+            return;
+        }
         $this->cleanupLiveFolderThumbnails($event->profile, $event->volume, $event->path);
+    }
+
+    /**
+     * @param list<ProfileConfig> $targets
+     * @param list<string>        $childPaths
+     */
+    private function cleanupKnownChildThumbnails(
+        array $targets,
+        ProfileConfig $triggerProfile,
+        VolumeConfig $volume,
+        array $childPaths,
+    ): void {
+        foreach ($childPaths as $childPath) {
+            if ($childPath === '' || !$this->isThumbnailCandidatePath($childPath)) {
+                continue;
+            }
+            $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $childPath, $triggerProfile->basePath);
+            $this->deleteAcrossTargets($targets, $canonical, $triggerProfile, $volume, $childPath);
+        }
     }
 
     public function onTrashPurged(TrashPurgedEvent $event): void
@@ -163,11 +220,23 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
      */
     private function resolveUniqueThumbnailProfiles(ProfileConfig $triggerProfile): array
     {
+        $triggerKey = $triggerProfile->name
+            . '|' . $triggerProfile->basePath
+            . '|' . ((($triggerProfile->thumbnail['enabled'] ?? true) === true) ? '1' : '0')
+            . '|' . (string) ($triggerProfile->thumbnail['driver'] ?? 'auto')
+            . '|' . (string) ($triggerProfile->thumbnail['cache_dir'] ?? '');
+        if (isset($this->uniqueThumbnailProfilesCache[$triggerKey])) {
+            return $this->uniqueThumbnailProfilesCache[$triggerKey];
+        }
+
         $targets = [];
         $seen = [];
 
         $addIfUnique = static function (ProfileConfig $profile) use (&$targets, &$seen): void {
             $thumb = $profile->thumbnail;
+            if (($thumb['enabled'] ?? true) !== true || ($thumb['driver'] ?? 'auto') === 'none') {
+                return;
+            }
             $cacheDir = rtrim(trim((string) ($thumb['cache_dir'] ?? '')), '/\\');
             if ($cacheDir === '') {
                 return;
@@ -190,7 +259,7 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
 
         $addIfUnique($triggerProfile);
         if ($this->configProvider === null) {
-            return $targets;
+            return $this->uniqueThumbnailProfilesCache[$triggerKey] = $targets;
         }
 
         foreach ($this->configProvider->getProfileNames() as $name) {
@@ -204,7 +273,11 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
             }
         }
 
-        return $targets;
+        if (count($this->uniqueThumbnailProfilesCache) >= 16) {
+            $this->uniqueThumbnailProfilesCache = [];
+        }
+
+        return $this->uniqueThumbnailProfilesCache[$triggerKey] = $targets;
     }
 
     /**
@@ -250,6 +323,9 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
         }
     }
 
+    /**
+     * @param list<string> $knownNewChildPaths
+     */
     private function cleanupFolderTransition(
         ProfileConfig $profile,
         VolumeConfig $oldVolume,
@@ -257,8 +333,9 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
         VolumeConfig $newVolume,
         string $newFolderPath,
         bool $deleteOld = true,
+        array $knownNewChildPaths = [],
     ): void {
-        if ($this->volumeRegistry === null) {
+        if ($this->volumeRegistry === null && $knownNewChildPaths === []) {
             return;
         }
 
@@ -270,40 +347,46 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
         }
 
         try {
-            $fs = $this->volumeRegistry->getFilesystem($profile, $newVolume->name);
-            if ($newVolume->isLocalFilesystem() && !$fs->directoryExists($cleanNewFolder)) {
-                return;
-            }
-
             $rasterCount = 0;
             $truncated = false;
-            foreach ($fs->listContents($cleanNewFolder, true) as $attr) {
-                if (!$attr instanceof FileAttributes) {
-                    continue;
+
+            if ($knownNewChildPaths !== []) {
+                foreach ($knownNewChildPaths as $childNewPath) {
+                    $ext = PathNormalizer::extensionUtf8($childNewPath);
+                    if (!in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true)) {
+                        continue;
+                    }
+                    if (++$rasterCount > self::MAX_FOLDER_SCAN) {
+                        $truncated = true;
+                        break;
+                    }
+                    $this->deleteTransitionChildThumbnails($targets, $profile, $oldVolume, $cleanOldFolder, $newVolume, $cleanNewFolder, $childNewPath, $deleteOld);
                 }
-                try {
-                    $childNewPath = $this->pathNormalizer->normalize($attr->path());
-                } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
-                    continue;
-                }
-                $ext = PathNormalizer::extensionUtf8($childNewPath);
-                if (!in_array($ext, FileSecurityGuard::SAFE_RASTER_EXTENSIONS, true)) {
-                    continue;
-                }
-                if (++$rasterCount > self::MAX_FOLDER_SCAN) {
-                    $truncated = true;
-                    break;
+            } elseif ($this->volumeRegistry !== null) {
+                $fs = $this->volumeRegistry->getFilesystem($profile, $newVolume->name);
+                if ($newVolume->isLocalFilesystem() && !$fs->directoryExists($cleanNewFolder)) {
+                    return;
                 }
 
-                if ($deleteOld) {
-                    $rel = ltrim(substr($childNewPath, strlen($cleanNewFolder)), '/');
-                    $childOldPath = $this->pathNormalizer->join($cleanOldFolder, $rel);
-                    $oldCanonical = $this->pathNormalizer->buildCanonicalKey($oldVolume, $childOldPath, $profile->basePath);
-                    $this->deleteAcrossTargets($targets, $oldCanonical, $profile, $oldVolume, $childOldPath);
+                foreach ($fs->listContents($cleanNewFolder, true) as $attr) {
+                    if (!$attr instanceof FileAttributes) {
+                        continue;
+                    }
+                    try {
+                        $childNewPath = $this->pathNormalizer->normalize($attr->path());
+                    } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
+                        continue;
+                    }
+                    $ext = PathNormalizer::extensionUtf8($childNewPath);
+                    if (!in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true)) {
+                        continue;
+                    }
+                    if (++$rasterCount > self::MAX_FOLDER_SCAN) {
+                        $truncated = true;
+                        break;
+                    }
+                    $this->deleteTransitionChildThumbnails($targets, $profile, $oldVolume, $cleanOldFolder, $newVolume, $cleanNewFolder, $childNewPath, $deleteOld);
                 }
-
-                $newCanonical = $this->pathNormalizer->buildCanonicalKey($newVolume, $childNewPath, $profile->basePath);
-                $this->deleteAcrossTargets($targets, $newCanonical, $profile, $newVolume, $childNewPath);
             }
 
             if ($truncated && ($oldVolume->isNetwork() || $newVolume->isNetwork())) {
@@ -312,6 +395,30 @@ final readonly class ThumbnailCleanupListener implements EventSubscriberInterfac
         } catch (Throwable) {
             // Best-effort cleanup must never abort completed folder operations.
         }
+    }
+
+    /**
+     * @param list<ProfileConfig> $targets
+     */
+    private function deleteTransitionChildThumbnails(
+        array $targets,
+        ProfileConfig $profile,
+        VolumeConfig $oldVolume,
+        string $cleanOldFolder,
+        VolumeConfig $newVolume,
+        string $cleanNewFolder,
+        string $childNewPath,
+        bool $deleteOld,
+    ): void {
+        if ($deleteOld) {
+            $rel = ltrim(substr($childNewPath, strlen($cleanNewFolder)), '/');
+            $childOldPath = $this->pathNormalizer->join($cleanOldFolder, $rel);
+            $oldCanonical = $this->pathNormalizer->buildCanonicalKey($oldVolume, $childOldPath, $profile->basePath);
+            $this->deleteAcrossTargets($targets, $oldCanonical, $profile, $oldVolume, $childOldPath);
+        }
+
+        $newCanonical = $this->pathNormalizer->buildCanonicalKey($newVolume, $childNewPath, $profile->basePath);
+        $this->deleteAcrossTargets($targets, $newCanonical, $profile, $newVolume, $childNewPath);
     }
 
     private function cleanupLiveFolderThumbnails(ProfileConfig $profile, VolumeConfig $volume, string $folderPath): void

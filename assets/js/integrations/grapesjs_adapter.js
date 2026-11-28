@@ -35,6 +35,7 @@ export function createGrapesJsAssetManagerConfig(options = {}) {
                 try {
                     const files = await openFromAdapter({
                         ...options,
+                        multiple: false,
                         type: typeFilter,
                     });
 
@@ -72,6 +73,10 @@ export async function openFileManagerForGrapesJs(editor, options = {}) {
 
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
+        return [];
+    }
+    const container = typeof editor.getContainer === 'function' ? editor.getContainer() : null;
+    if (container && container.isConnected === false) {
         return [];
     }
 

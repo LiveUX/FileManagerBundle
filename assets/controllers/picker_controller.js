@@ -1,7 +1,37 @@
 import { Controller } from '@hotwired/stimulus';
 import { openFileManager, ensureFileManagerGlobal } from '../js/file_manager_api.js';
+import {
+    SAFE_DATA_IMAGE_RE as PICKER_SAFE_DATA_IMAGE_RE,
+    hasDangerousUrlSegments as checkDangerousUrlSegments,
+    isSafeUrl as checkSafeUrl,
+    isSafeRelativePath as checkSafeRelativePath,
+    escapeHtml as escapeHtmlText,
+    isCoreCssLoaded,
+    ensureLazyThemeCss,
+    waitForStylesheetLink,
+} from '../js/url_guard_module.js';
 
 const IMAGE_REGEX = /\.(jpe?g|png|gif|webp|avif|svg|bmp|ico)(\?.*)?$/i;
+const STRIP_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u061C]+/g;
+const QUERY_HASH_TAIL_RE = /[?#].*$/;
+const PATH_SPLIT_RE = /[\\/]/;
+const URL_PROTO_RE = /^https?:\/\//i;
+const URL_ROOT_RE = /^\/(?![\/\\])/;
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const URL_HAS_PATH_PARAM_RE = /[?&]path=/i;
+const sharedSafeUrlCache = new Map();
+let sharedGraphemeSegmenter = null;
+
+function getGraphemeSegmenter() {
+    if (sharedGraphemeSegmenter === null && typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+        try {
+            sharedGraphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+        } catch (_) {
+            sharedGraphemeSegmenter = false;
+        }
+    }
+    return sharedGraphemeSegmenter || null;
+}
 
 /**
  * Stimulus controller for FileManagerPickerType (Single & Multiple Gallery)
@@ -40,7 +70,10 @@ export default class extends Controller {
         this.lastSyncedSignature = null;
         this.liveRoot = null;
         this.liveComponent = null;
-        this.boundSyncView = () => this.scheduleSync();
+        this.boundSyncView = () => {
+            this._lastDisabled = null;
+            this.scheduleSync();
+        };
         this.boundLiveConnect = (e) => {
             if (this.liveRoot && e?.target && e.target !== this.liveRoot) {
                 return;
@@ -50,12 +83,58 @@ export default class extends Controller {
             this.scheduleSync();
         };
 
+        this.boundFormReset = () => {
+            queueMicrotask(() => {
+                if (!this.isDisconnected) {
+                    this.syncView(true);
+                }
+            });
+        };
+        this._boundForm = null;
+        this._gallerySyncQueued = false;
+        this._lastDisabled = null;
+        this._galleryRaw = null;
+        this._galleryParsed = null;
+        this.bindFormReset(this.hasInputTarget ? this.inputTarget : null);
+        this.ensureThemeCssLoaded(this.themeValue);
+
         this.syncView(true);
         this.attachLiveAndMorphObservers();
+        this._connected = true;
+    }
+
+    themeValueChanged(val) {
+        if (this._connected) {
+            this.ensureThemeCssLoaded(val);
+        }
+    }
+
+    ensureThemeCssLoaded(theme) {
+        return ensureLazyThemeCss(theme);
+    }
+
+    bindFormReset(inputEl) {
+        const nextForm = inputEl?.form || null;
+        if (nextForm === this._boundForm) {
+            return;
+        }
+        if (this._boundForm && this.boundFormReset && typeof this._boundForm.removeEventListener === 'function') {
+            this._boundForm.removeEventListener('reset', this.boundFormReset);
+        }
+        this._boundForm = nextForm;
+        if (nextForm && this.boundFormReset && typeof nextForm.addEventListener === 'function') {
+            nextForm.addEventListener('reset', this.boundFormReset);
+        }
     }
 
     disconnect() {
         this.isDisconnected = true;
+        this._connected = false;
+        this._gallerySyncQueued = false;
+        this._lastDisabled = null;
+        this._galleryRaw = null;
+        this._galleryParsed = null;
+        this.bindFormReset(null);
         if (this.mutationObserver) {
             this.mutationObserver.disconnect();
             this.mutationObserver = null;
@@ -70,30 +149,43 @@ export default class extends Controller {
         }
         this.liveRoot = null;
         this.liveComponent = null;
+        this.detachGalleryReorder();
     }
 
     inputTargetConnected(el) {
+        this._lastDisabled = null;
+        this.bindFormReset(el);
         if (this.mutationObserver && el) {
             this.mutationObserver.observe(el, {
                 attributes: true,
                 attributeFilter: ['value', 'disabled'],
             });
         }
-        this.scheduleSync();
+        if (this._connected) {
+            this.scheduleSync();
+        }
     }
 
     galleryGridTargetConnected(el) {
         if (this.mutationObserver && el) {
             this.mutationObserver.observe(el, { childList: true });
         }
-        this.scheduleSync();
+        if (this._connected) {
+            this.scheduleSync();
+        }
+    }
+
+    galleryGridTargetDisconnected() {
+        this.detachGalleryReorder();
     }
 
     singlePreviewTargetConnected(el) {
         if (this.mutationObserver && el) {
             this.mutationObserver.observe(el, { childList: true });
         }
-        this.scheduleSync();
+        if (this._connected) {
+            this.scheduleSync();
+        }
     }
 
     attachLiveAndMorphObservers() {
@@ -148,11 +240,13 @@ export default class extends Controller {
     }
 
     isDisabled() {
+        if (!this.hasInputTarget) {
+            return false;
+        }
+        const input = this.inputTarget;
         return Boolean(
-            this.hasInputTarget && (
-                this.inputTarget.disabled
-                || (typeof this.inputTarget.matches === 'function' && this.inputTarget.matches(':disabled'))
-            ),
+            input.disabled
+            || (typeof input.matches === 'function' && input.matches(':disabled')),
         );
     }
 
@@ -170,16 +264,23 @@ export default class extends Controller {
         }
     }
 
-    needsDomSync() {
+    computeViewSignature(preDisabled = null, preVal = null) {
+        const currentVal = preVal !== null ? preVal : String(this.inputTarget.value ?? '');
+        const disabled = preDisabled !== null ? Boolean(preDisabled) : this.isDisabled();
+        return `${disabled ? '1' : '0'}|${this.multipleValue ? '1' : '0'}|${this.variantValue || ''}|${this.previewValue ? '1' : '0'}|${Number(this.maxFilesValue) || 0}|${currentVal}`;
+    }
+
+    needsDomSync(preDisabled = null, preVal = null, preSig = null) {
         if (!this.hasInputTarget) {
             return false;
         }
-        const currentVal = String(this.inputTarget.value ?? '');
-        const sig = `${this.isDisabled() ? '1' : '0'}|${currentVal}`;
+        const currentVal = preVal !== null ? preVal : String(this.inputTarget.value ?? '');
+        const disabled = preDisabled !== null ? Boolean(preDisabled) : this.isDisabled();
+        const sig = preSig !== null ? preSig : this.computeViewSignature(disabled, currentVal);
         if (sig !== this.lastSyncedSignature) {
             return true;
         }
-        if (!this.multipleValue && this.hasClearBtnTarget && this.clearBtnTarget.disabled !== (this.isDisabled() || currentVal.trim() === '')) {
+        if (!this.multipleValue && this.hasClearBtnTarget && this.clearBtnTarget.disabled !== (disabled || currentVal.trim() === '')) {
             return true;
         }
         if (this.multipleValue && this.hasGalleryGridTarget) {
@@ -208,10 +309,40 @@ export default class extends Controller {
         if (!this.hasInputTarget) {
             return;
         }
-        const currentVal = String(this.inputTarget.value ?? '');
+        const inputEl = this.inputTarget;
+        const currentVal = String(inputEl.value ?? '');
         const disabled = this.isDisabled();
-        const sig = `${disabled ? '1' : '0'}|${currentVal}`;
-        if (!force && !this.needsDomSync()) {
+        const sig = this.computeViewSignature(disabled, currentVal);
+        if (!force && !this.needsDomSync(disabled, currentVal, sig)) {
+            return;
+        }
+        const singlePreviewEl = !this.multipleValue && this.hasSinglePreviewTarget ? this.singlePreviewTarget : null;
+        const clearBtnEl = !this.multipleValue && this.hasClearBtnTarget ? this.clearBtnTarget : null;
+        // Skip redundant initial mount DOM rewrite when SSR already rendered the exact empty/default single picker state.
+        if (
+            force
+            && !this.multipleValue
+            && !disabled
+            && currentVal.trim() === ''
+            && this.lastSyncedSignature === null
+            && (
+                (this.variantValue === 'input'
+                    && (!clearBtnEl || clearBtnEl.disabled)
+                    && !inputEl.getAttribute?.('dir'))
+                || (
+                    singlePreviewEl
+                    && Boolean(singlePreviewEl.firstElementChild)
+                    && !singlePreviewEl.querySelector?.('img')
+                    && !singlePreviewEl.style?.minHeight
+                    && !singlePreviewEl.classList?.contains?.('is-img-preview')
+                    && (!clearBtnEl || clearBtnEl.disabled)
+                )
+            )
+        ) {
+            if (singlePreviewEl?.dataset) {
+                singlePreviewEl.dataset.fmSynced = sig;
+            }
+            this.lastSyncedSignature = sig;
             return;
         }
         this.isRendering = true;
@@ -220,17 +351,31 @@ export default class extends Controller {
                 this.element.classList.toggle('is-disabled', disabled);
             }
             if (this.multipleValue) {
-                this.renderGallery();
-                if (this.hasGalleryGridTarget && this.galleryGridTarget.dataset) {
-                    this.galleryGridTarget.dataset.fmSynced = sig;
+                if (this._galleryModule) {
+                    this._galleryModule.renderGallery(this, disabled);
+                    const galleryEl = this.hasGalleryGridTarget ? this.galleryGridTarget : null;
+                    if (galleryEl?.dataset) {
+                        galleryEl.dataset.fmSynced = sig;
+                    }
+                    this.lastSyncedSignature = sig;
+                } else if (!this._gallerySyncQueued) {
+                    this._gallerySyncQueued = true;
+                    this.loadGalleryModule().then(() => {
+                        this._gallerySyncQueued = false;
+                        if (!this.isDisconnected && this.multipleValue && this.needsDomSync()) {
+                            this.syncView(false);
+                        }
+                    }).catch(() => {
+                        this._gallerySyncQueued = false;
+                    });
                 }
             } else {
-                this.renderSinglePreview();
-                if (this.hasSinglePreviewTarget && this.singlePreviewTarget.dataset) {
-                    this.singlePreviewTarget.dataset.fmSynced = sig;
+                this.renderSinglePreview(disabled);
+                if (singlePreviewEl?.dataset) {
+                    singlePreviewEl.dataset.fmSynced = sig;
                 }
+                this.lastSyncedSignature = sig;
             }
-            this.lastSyncedSignature = sig;
         } finally {
             // Drain mutation records caused by our own innerHTML write BEFORE re-enabling observer!
             if (this.mutationObserver && typeof this.mutationObserver.takeRecords === 'function') {
@@ -293,12 +438,14 @@ export default class extends Controller {
 
         if (this.multipleValue) {
             const current = this.readGalleryValues();
+            const seen = new Set(current);
             const merged = [...current];
-            pickedValues.forEach((val) => {
-                if (!merged.includes(val)) {
+            for (const val of pickedValues) {
+                if (!seen.has(val)) {
+                    seen.add(val);
                     merged.push(val);
                 }
-            });
+            }
             const capped = this.maxFilesValue > 0 ? merged.slice(0, this.maxFilesValue) : merged;
             this.writeGalleryValues(capped);
             this.syncView();
@@ -329,6 +476,9 @@ export default class extends Controller {
         if (!Number.isNaN(idx) && idx >= 0 && idx < list.length) {
             list.splice(idx, 1);
             this.writeGalleryValues(list);
+            if (this.removeGalleryDomInPlace(idx, list.length)) {
+                return;
+            }
             this.syncView();
         }
     }
@@ -356,10 +506,34 @@ export default class extends Controller {
     }
 
     isUrlValue(raw) {
-        return /^https?:\/\//i.test(raw)
-            || /^\/(?![\/\\])/.test(raw)
-            || /^[a-z][a-z0-9+.-]*:/i.test(raw)
-            || /[?&]path=/i.test(raw);
+        return URL_PROTO_RE.test(raw)
+            || URL_ROOT_RE.test(raw)
+            || URL_SCHEME_RE.test(raw)
+            || URL_HAS_PATH_PARAM_RE.test(raw);
+    }
+
+    _extractQueryPathParam(queryOnly) {
+        if (!queryOnly) {
+            return null;
+        }
+        for (const pair of queryOnly.split('&')) {
+            const eq = pair.indexOf('=');
+            if (eq <= 0 || eq === pair.length - 1) {
+                continue;
+            }
+            const k = pair.slice(0, eq);
+            if (k.trimStart().toLowerCase() === 'path') {
+                return pair.slice(eq + 1);
+            }
+            if (k.includes('%') || k.includes('+')) {
+                try {
+                    if (decodeURIComponent(k.replace(/\+/g, '%20')).trimStart().toLowerCase() === 'path') {
+                        return pair.slice(eq + 1);
+                    }
+                } catch (_) {}
+            }
+        }
+        return null;
     }
 
     extractFilename(val) {
@@ -368,19 +542,20 @@ export default class extends Controller {
             return '';
         }
         if (!this.isUrlValue(raw)) {
-            const noQuery = raw.replace(/[?#].*$/, '');
-            const parts = noQuery.split(/[\\/]/).filter(Boolean);
+            const noQuery = raw.replace(QUERY_HASH_TAIL_RE, '');
+            const parts = noQuery.split(PATH_SPLIT_RE).filter(Boolean);
             return parts.length > 0 ? parts[parts.length - 1] : noQuery;
         }
 
         const stripControls = (name) => String(name ?? '')
-            .replace(/[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u061C]+/g, '')
+            .replace(STRIP_CONTROL_RE, '')
             .trim();
 
-        const pathParamMatch = raw.match(/[?&]path=([^&#]*)/i);
-        if (pathParamMatch && pathParamMatch[1]) {
-            const decodedPath = this.decodeQueryParam(pathParamMatch[1]);
-            const parts = decodedPath.split(/[\\/]/).filter(Boolean);
+        const qIdx = raw.indexOf('?');
+        const rawPathParam = qIdx >= 0 ? this._extractQueryPathParam(raw.slice(qIdx + 1).split('#')[0]) : null;
+        if (rawPathParam) {
+            const decodedPath = this.decodeQueryParam(rawPathParam);
+            const parts = decodedPath.split(PATH_SPLIT_RE).filter(Boolean);
             if (parts.length > 0) {
                 return stripControls(parts[parts.length - 1]);
             }
@@ -390,7 +565,7 @@ export default class extends Controller {
             const parsed = new URL(raw, 'http://localhost');
             const queryPath = parsed.searchParams.get('path');
             if (queryPath) {
-                const seg = queryPath.split(/[\\/]/).filter(Boolean).pop();
+                const seg = queryPath.split(PATH_SPLIT_RE).filter(Boolean).pop();
                 if (seg) {
                     return stripControls(seg);
                 }
@@ -409,32 +584,36 @@ export default class extends Controller {
         return stripControls(raw);
     }
 
-    extractExtension(val) {
+    extractExtensionFromName(name) {
         const fallback = this.fileLabelValue || 'FILE';
-        const name = this.extractFilename(val);
         const dot = name.lastIndexOf('.');
         if (dot <= 0 || dot === name.length - 1) {
             return fallback;
         }
         const rawExt = name.slice(dot + 1).toUpperCase();
-        if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+        const segmenter = getGraphemeSegmenter();
+        if (segmenter) {
             try {
-                const segs = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(rawExt), (s) => s.segment);
+                const segs = Array.from(segmenter.segment(rawExt), (s) => s.segment);
                 return segs.slice(0, 5).join('') || fallback;
             } catch (_) { }
         }
         return Array.from(rawExt).slice(0, 5).join('') || fallback;
     }
 
-    isImageValue(val) {
+    extractExtension(val) {
+        return this.extractExtensionFromName(this.extractFilename(val));
+    }
+
+    isImageValue(val, precomputedName = null) {
         const raw = String(val || '').trim();
         if (!raw) {
             return false;
         }
-        if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(raw)) {
+        if (PICKER_SAFE_DATA_IMAGE_RE.test(raw)) {
             return true;
         }
-        const name = this.extractFilename(raw);
+        const name = precomputedName !== null ? precomputedName : this.extractFilename(raw);
         if (IMAGE_REGEX.test(name)) {
             return true;
         }
@@ -444,310 +623,263 @@ export default class extends Controller {
         return false;
     }
 
-    renderSinglePreview() {
-        const val = (this.inputTarget.value || '').trim();
+    renderSinglePreview(preDisabled = null) {
+        const hasInput = this.hasInputTarget;
+        const inputEl = hasInput !== false ? this.inputTarget : null;
+        const val = (inputEl?.value || '').trim();
         const filename = val ? this.extractFilename(val) : '';
-        const disabled = this.isDisabled();
+        const disabled = preDisabled !== null ? Boolean(preDisabled) : this.isDisabled();
 
         if (this.hasClearBtnTarget) {
             this.clearBtnTarget.disabled = disabled || val === '';
         }
-        if (this.element && typeof this.element.querySelectorAll === 'function') {
-            this.element.querySelectorAll('button[data-action*="picker#open"]').forEach((btn) => {
-                btn.disabled = disabled;
-            });
+        if (this._lastDisabled !== disabled) {
+            this._lastDisabled = disabled;
+            if (this.element && typeof this.element.querySelectorAll === 'function') {
+                this.element.querySelectorAll('button[data-action*="picker#open"]').forEach((btn) => {
+                    btn.disabled = disabled;
+                });
+            }
         }
-        if (this.hasDropzoneTarget && this.dropzoneTarget.getAttribute?.('role') === 'button') {
-            this.dropzoneTarget.setAttribute('aria-disabled', disabled ? 'true' : 'false');
-            this.dropzoneTarget.setAttribute('tabindex', disabled ? '-1' : '0');
+        if (this.hasDropzoneTarget) {
+            const dz = this.dropzoneTarget;
+            if (dz.getAttribute?.('role') === 'button') {
+                dz.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+                dz.setAttribute('tabindex', disabled ? '-1' : '0');
+            }
         }
-        if (this.hasInputTarget && this.inputTarget.type !== 'hidden') {
+        if (hasInput && inputEl && inputEl.type !== 'hidden') {
             if (val) {
-                this.inputTarget.setAttribute('dir', 'ltr');
+                inputEl.setAttribute('dir', 'ltr');
             } else {
-                this.inputTarget.removeAttribute('dir');
+                inputEl.removeAttribute('dir');
             }
         }
         if (this.hasFileLabelTarget) {
-            this.fileLabelTarget.textContent = filename || this.placeholderValue;
-            this.fileLabelTarget.title = val || '';
+            const labelEl = this.fileLabelTarget;
+            labelEl.textContent = filename || this.placeholderValue;
+            labelEl.title = val || '';
             if (val) {
-                this.fileLabelTarget.setAttribute('dir', 'ltr');
+                labelEl.setAttribute('dir', 'ltr');
             } else {
-                this.fileLabelTarget.removeAttribute('dir');
+                labelEl.removeAttribute('dir');
             }
         }
-        if (this.hasSinglePreviewTarget && this.singlePreviewTarget.getAttribute?.('role') === 'button') {
-            this.singlePreviewTarget.setAttribute('aria-disabled', disabled ? 'true' : 'false');
-            this.singlePreviewTarget.setAttribute('tabindex', disabled ? '-1' : '0');
-        }
-        if (!this.hasSinglePreviewTarget) {
+        const previewEl = this.hasSinglePreviewTarget ? this.singlePreviewTarget : null;
+        if (!previewEl) {
             return;
         }
+        if (previewEl.getAttribute?.('role') === 'button') {
+            previewEl.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+            previewEl.setAttribute('tabindex', disabled ? '-1' : '0');
+        }
+        // Clear SSR dropzone min-height reservation once JS owns rendering so CSS :has(img) controls height.
+        if (previewEl.style && previewEl.style.minHeight) {
+            previewEl.style.minHeight = '';
+        }
+        previewEl.classList?.remove?.('is-img-preview');
 
         const variant = this.variantValue;
         if (!val) {
             if (variant === 'avatar') {
-                this.singlePreviewTarget.innerHTML = '<span class="liveux-fm-muted" style="font-size:1.5rem;">👤</span>';
+                previewEl.innerHTML = '<span class="liveux-fm-muted" aria-hidden="true">👤</span>';
             } else if (variant === 'dropzone') {
-                this.singlePreviewTarget.innerHTML = '<svg width="28" height="28" style="color:var(--liveux-fm-accent);" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16.5V9.75m0 0 3 3m-3-3-3 3M6.75 19.5a4.5 4.5 0 0 1-1.41-8.775 5.25 5.25 0 0 1 10.233-2.33 3 3 0 0 1 3.758 3.848A3.752 3.752 0 0 1 18 19.5H6.75Z"/></svg>';
+                previewEl.innerHTML = '<svg width="28" height="28" class="liveux-fm-picker-dz-icon-bare" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16.5V9.75m0 0 3 3m-3-3-3 3M6.75 19.5a4.5 4.5 0 0 1-1.41-8.775 5.25 5.25 0 0 1 10.233-2.33 3 3 0 0 1 3.758 3.848A3.752 3.752 0 0 1 18 19.5H6.75Z"/></svg>';
             } else {
-                this.singlePreviewTarget.innerHTML = '<span class="liveux-fm-muted liveux-fm-text-sm">🖼️</span>';
+                previewEl.innerHTML = '<span class="liveux-fm-muted liveux-fm-text-sm" aria-hidden="true">🖼️</span>';
             }
             return;
         }
 
-        if (this.previewValue !== false && this.isImageValue(val) && this.previewSrc(val) !== '') {
-            const fit = variant === 'avatar' ? 'cover' : 'contain';
-            const style = variant === 'dropzone'
-                ? 'max-height:132px;max-width:100%;object-fit:contain;border-radius:6px;display:block;margin:0 auto;'
-                : `width:100%;height:100%;object-fit:${fit};`;
-            this.singlePreviewTarget.innerHTML = `<img src="${this.escapeAttr(this.previewSrc(val))}" alt="${this.escapeAttr(filename)}" style="${style}">`;
+        const singleImgSrc = (this.previewValue !== false && this.isImageValue(val, filename)) ? this.previewSrc(val) : '';
+        if (singleImgSrc !== '') {
+            const imgClass = variant === 'dropzone'
+                ? 'liveux-fm-picker-preview-img is-dropzone'
+                : (variant === 'avatar' ? 'liveux-fm-picker-preview-img is-cover' : 'liveux-fm-picker-preview-img');
+            previewEl.innerHTML = `<img src="${this.escapeAttr(singleImgSrc)}" alt="${this.escapeAttr(filename)}" class="${imgClass}" loading="lazy" decoding="async">`;
         } else {
-            const ext = this.extractExtension(val);
-            this.singlePreviewTarget.innerHTML = `<span class="liveux-fm-badge is-neutral liveux-fm-mono" style="font-size:0.68rem;">${this.escapeHtml(ext)}</span>`;
+            const ext = this.extractExtensionFromName(filename);
+            previewEl.innerHTML = `<span class="liveux-fm-badge is-neutral liveux-fm-mono">${this.escapeHtml(ext)}</span>`;
         }
     }
 
-    renderGallery() {
-        if (!this.hasGalleryGridTarget) {
-            return;
+    ensurePickerGalleryCssLoaded() {
+        if (typeof document === 'undefined') {
+            return Promise.resolve();
         }
-        const items = this.readGalleryValues();
-        const variant = this.variantValue;
-        const disabled = this.isDisabled();
-        const canAddMore = !disabled && (this.maxFilesValue <= 0 || items.length < this.maxFilesValue);
-
-        if (this.hasCountLabelTarget) {
-            this.countLabelTarget.textContent = this.formatCount(items.length);
+        if (typeof window !== 'undefined' && window.__liveuxFmPickerGalleryCssLoaded) {
+            return window.__liveuxFmPickerGalleryCssPromise || Promise.resolve();
         }
-        if (this.hasDropzoneTarget) {
-            this.dropzoneTarget.classList.toggle('liveux-fm-hidden', !disabled && !canAddMore);
-            this.dropzoneTarget.setAttribute('aria-disabled', disabled ? 'true' : 'false');
-            this.dropzoneTarget.setAttribute('tabindex', disabled ? '-1' : '0');
-        }
-
-        const isRtl = this.isRtl();
-        const prevGlyph = isRtl ? '▶' : '◀';
-        const nextGlyph = isRtl ? '◀' : '▶';
-        const prevLabel = this.escapeAttr(this.movePrevLabelValue || 'Previous');
-        const nextLabel = this.escapeAttr(this.moveNextLabelValue || 'Next');
-        const buildReorderControls = (idx) => {
-            if (disabled || items.length <= 1) {
-                return '';
+        if (typeof document.querySelector === 'function') {
+            const existingLink = document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/core"], link[rel="stylesheet"][href*="file-manager-bundle/styles/picker-gallery"]');
+            if (existingLink) {
+                if (typeof window !== 'undefined') {
+                    window.__liveuxFmPickerGalleryCssLoaded = true;
+                }
+                if (existingLink.sheet === null) {
+                    const p = waitForStylesheetLink(
+                        (href) => href.includes('file-manager-bundle/styles/core') || href.includes('file-manager-bundle/styles/picker-gallery'),
+                        180,
+                    ).finally(() => {
+                        if (typeof window !== 'undefined' && window.__liveuxFmPickerGalleryCssPromise === p) {
+                            window.__liveuxFmPickerGalleryCssPromise = null;
+                        }
+                    });
+                    if (typeof window !== 'undefined') {
+                        window.__liveuxFmPickerGalleryCssPromise = p;
+                    }
+                    return p;
+                }
+                return Promise.resolve();
             }
-            const prevDis = idx <= 0 ? ' disabled' : '';
-            const nextDis = idx >= items.length - 1 ? ' disabled' : '';
-            return `<span class="liveux-fm-picker-reorder-bar">
-                <button type="button" class="liveux-fm-picker-reorder-btn" data-index="${idx}" data-delta="-1" data-action="click->liveux--file-manager-bundle--picker#moveGalleryItem" title="${prevLabel}" aria-label="${prevLabel}"${prevDis}>${prevGlyph}</button>
-                <button type="button" class="liveux-fm-picker-reorder-btn" data-index="${idx}" data-delta="1" data-action="click->liveux--file-manager-bundle--picker#moveGalleryItem" title="${nextLabel}" aria-label="${nextLabel}"${nextDis}>${nextGlyph}</button>
-            </span>`;
-        };
-
-        if (variant === 'input') {
-            const chips = items.map((val, idx) => {
-                const filename = this.extractFilename(val);
-                const removeBtn = disabled
-                    ? ''
-                    : `<button type="button" data-index="${idx}" data-action="click->liveux--file-manager-bundle--picker#removeGalleryItem" title="${this.escapeAttr(this.removeLabelValue)}" aria-label="${this.escapeAttr(this.removeLabelValue)}">✕</button>`;
-                return `<span class="liveux-fm-picker-chip" tabindex="${disabled ? '-1' : '0'}" draggable="${disabled ? 'false' : 'true'}" data-reorder-index="${idx}" style="cursor: ${disabled ? 'default' : 'grab'};" title="${this.escapeAttr(val)}">
-                    ${buildReorderControls(idx)}
-                    <span class="liveux-fm-truncate">${this.escapeHtml(filename)}</span>
-                    ${removeBtn}
-                </span>`;
-            }).join('');
-            const addChip = canAddMore
-                ? `<button type="button" class="liveux-fm-btn liveux-fm-btn-primary liveux-fm-btn-xs" data-action="click->liveux--file-manager-bundle--picker#open">+ ${this.escapeHtml(this.buttonLabelValue)}</button>`
-                : '';
-            this.galleryGridTarget.innerHTML = chips + addChip;
-            this.bindGalleryReorder();
-            return;
+            const hasSplitPicker = Boolean(document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"]:not([href*="picker-gallery"])'));
+            if (!hasSplitPicker) {
+                try {
+                    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && document.documentElement) {
+                        const cs = window.getComputedStyle(document.documentElement);
+                        if (cs.getPropertyValue('--liveux-fm-core-css').trim() === '1' || cs.getPropertyValue('--liveux-fm-picker-gallery-css').trim() === '1') {
+                            window.__liveuxFmPickerGalleryCssLoaded = true;
+                            return Promise.resolve();
+                        }
+                    }
+                } catch (_) {}
+            }
+        } else if (isCoreCssLoaded()) {
+            if (typeof window !== 'undefined') {
+                window.__liveuxFmPickerGalleryCssLoaded = true;
+            }
+            return Promise.resolve();
         }
-
-        if (variant === 'avatar') {
-            const avatars = items.map((val, idx) => {
-                const filename = this.extractFilename(val);
-                const media = this.previewValue !== false && this.isImageValue(val) && this.previewSrc(val) !== ''
-                    ? `<img src="${this.escapeAttr(this.previewSrc(val))}" alt="${this.escapeAttr(filename)}" draggable="false">`
-                    : `<span class="liveux-fm-badge is-neutral liveux-fm-mono">${this.escapeHtml(this.extractExtension(val))}</span>`;
-                const removeBtn = disabled
-                    ? ''
-                    : `<button type="button" class="liveux-fm-picker-remove" style="border-radius:999px;" data-index="${idx}" data-action="click->liveux--file-manager-bundle--picker#removeGalleryItem" title="${this.escapeAttr(this.removeLabelValue)}" aria-label="${this.escapeAttr(this.removeLabelValue)}">✕</button>`;
-                return `<div class="liveux-fm-picker-avatar-chip" tabindex="${disabled ? '-1' : '0'}" draggable="${disabled ? 'false' : 'true'}" data-reorder-index="${idx}" style="cursor: ${disabled ? 'default' : 'grab'};" title="${this.escapeAttr(filename)}">
-                    <div class="liveux-fm-picker-avatar">${media}</div>
-                    ${buildReorderControls(idx)}
-                    ${removeBtn}
-                </div>`;
-            }).join('');
-            const addCircle = canAddMore
-                ? `<button type="button" class="liveux-fm-picker-avatar-add" title="${this.escapeAttr(this.buttonLabelValue)}" aria-label="${this.escapeAttr(this.buttonLabelValue)}" data-action="click->liveux--file-manager-bundle--picker#open">+</button>`
-                : '';
-            this.galleryGridTarget.innerHTML = avatars + addCircle;
-            this.bindGalleryReorder();
-            return;
+        if (typeof window !== 'undefined') {
+            window.__liveuxFmPickerGalleryCssLoaded = true;
         }
-
-        const cards = items.map((val, idx) => {
-            const filename = this.extractFilename(val);
-            const media = this.previewValue !== false && this.isImageValue(val) && this.previewSrc(val) !== ''
-                ? `<img src="${this.escapeAttr(this.previewSrc(val))}" alt="${this.escapeAttr(filename)}" draggable="false" style="width:100%;height:100%;object-fit:cover;">`
-                : `<span class="liveux-fm-badge is-neutral liveux-fm-mono">${this.escapeHtml(this.extractExtension(val))}</span>`;
-            const removeBtn = disabled
-                ? ''
-                : `<button type="button"
-                        class="liveux-fm-picker-remove"
-                        title="${this.escapeAttr(this.removeLabelValue)}"
-                        aria-label="${this.escapeAttr(this.removeLabelValue)}"
-                        data-index="${idx}"
-                        data-action="click->liveux--file-manager-bundle--picker#removeGalleryItem">✕</button>`;
-
-            return `<div class="liveux-fm-picker-card" tabindex="${disabled ? '-1' : '0'}" draggable="${disabled ? 'false' : 'true'}" data-reorder-index="${idx}" style="cursor: ${disabled ? 'default' : 'grab'};">
-                ${buildReorderControls(idx)}
-                ${removeBtn}
-                <div class="liveux-fm-stage is-checker">${media}</div>
-                <div class="liveux-fm-truncate" style="margin-top:4px;padding:0 2px;font-size:0.68rem;" title="${this.escapeAttr(filename)}">${this.escapeHtml(filename)}</div>
-            </div>`;
-        }).join('');
-
-        const addBtn = (canAddMore && variant !== 'dropzone')
-            ? `<button type="button"
-                       class="liveux-fm-picker-add"
-                       data-action="click->liveux--file-manager-bundle--picker#open">
-                   <span style="font-size: 1.3rem; line-height: 1;">+</span>
-                   <span>${this.escapeHtml(this.buttonLabelValue)}</span>
-               </button>`
-            : '';
-
-        this.galleryGridTarget.innerHTML = cards + addBtn;
-        this.bindGalleryReorder();
+        const p = import('../styles/picker-gallery.css')
+            .then(() => waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/picker-gallery'), 180))
+            .catch(() => {
+                if (typeof window !== 'undefined') {
+                    window.__liveuxFmPickerGalleryCssLoaded = false;
+                }
+            })
+            .finally(() => {
+                if (typeof window !== 'undefined' && window.__liveuxFmPickerGalleryCssPromise === p) {
+                    window.__liveuxFmPickerGalleryCssPromise = null;
+                }
+            });
+        if (typeof window !== 'undefined') {
+            window.__liveuxFmPickerGalleryCssPromise = p;
+        }
+        return p;
     }
 
-    isRtl() {
-        const dirAttr = (this.element?.getAttribute?.('dir') || this.element?.dir || '').toLowerCase();
-        if (dirAttr === 'rtl') {
-            return true;
+    loadGalleryModule() {
+        if (this._galleryModule) {
+            return Promise.resolve(this._galleryModule);
         }
-        if (dirAttr === 'ltr') {
-            return false;
+        if (!this._galleryModulePromise) {
+            const cssPromise = this.multipleValue ? this.ensurePickerGalleryCssLoaded() : null;
+            const modPromise = import('../js/picker_gallery_module.js');
+            this._galleryModulePromise = (cssPromise ? Promise.all([modPromise, cssPromise]).then(([mod]) => mod) : modPromise)
+                .then((mod) => {
+                    this._galleryModule = mod;
+                    return mod;
+                }).catch((err) => {
+                    this._galleryModulePromise = null;
+                    throw err;
+                });
         }
-        const docDir = (typeof document !== 'undefined' ? (document.documentElement?.getAttribute?.('dir') || document.documentElement?.dir || '') : '').toLowerCase();
-        return docDir === 'rtl';
+        return this._galleryModulePromise;
     }
+
+    _callGallery(fnName, ...args) {
+        if (this._galleryModule) {
+            return this._galleryModule[fnName](this, ...args);
+        }
+        return this.loadGalleryModule().then((mod) => {
+            if (!this.isDisconnected) {
+                mod[fnName](this, ...args);
+            }
+        }).catch(() => {});
+    }
+
+    renderGallery() { return this._callGallery('renderGallery'); }
 
     moveGalleryItem(event) {
-        if (this.isDisabled()) {
-            return;
+        if (this._galleryModule) {
+            return this._galleryModule.moveGalleryItem(this, event);
         }
+        const btn = event?.currentTarget || null;
         event?.preventDefault?.();
         event?.stopPropagation?.();
-        const btn = event?.currentTarget;
-        const fromIndex = parseInt(btn?.dataset?.index ?? '', 10);
-        const delta = parseInt(btn?.dataset?.delta ?? '', 10);
-        if (Number.isNaN(fromIndex) || Number.isNaN(delta) || delta === 0) {
-            return;
-        }
-        this.reorderGalleryItem(fromIndex, fromIndex + delta, true);
+        const inputSnapshot = this.hasInputTarget ? String(this.inputTarget.value ?? '') : null;
+        return this.loadGalleryModule().then((mod) => {
+            if (
+                !this.isDisconnected
+                && this.multipleValue
+                && (!btn || btn.isConnected !== false)
+                && (inputSnapshot === null || !this.hasInputTarget || String(this.inputTarget.value ?? '') === inputSnapshot)
+            ) {
+                mod.moveGalleryItem(this, { currentTarget: btn });
+            }
+        }).catch(() => {});
     }
 
     reorderGalleryItem(fromIndex, toIndex, restoreFocus = false) {
-        if (this.isDisabled() || Number.isNaN(fromIndex) || Number.isNaN(toIndex) || fromIndex === toIndex) {
-            return;
+        if (this._galleryModule) {
+            return this._galleryModule.reorderGalleryItem(this, fromIndex, toIndex, restoreFocus);
         }
-        const list = this.readGalleryValues();
-        if (fromIndex < 0 || fromIndex >= list.length || toIndex < 0 || toIndex >= list.length) {
-            return;
-        }
-        const [moved] = list.splice(fromIndex, 1);
-        list.splice(toIndex, 0, moved);
-        this.writeGalleryValues(list);
-        this.syncView();
-        if (restoreFocus && this.hasGalleryGridTarget) {
-            const target = this.galleryGridTarget.querySelector?.(`[data-reorder-index="${toIndex}"]`);
-            target?.focus?.({ preventScroll: true });
-        }
+        const inputSnapshot = this.hasInputTarget ? String(this.inputTarget.value ?? '') : null;
+        return this.loadGalleryModule().then((mod) => {
+            if (
+                !this.isDisconnected
+                && this.multipleValue
+                && (inputSnapshot === null || !this.hasInputTarget || String(this.inputTarget.value ?? '') === inputSnapshot)
+            ) {
+                mod.reorderGalleryItem(this, fromIndex, toIndex, restoreFocus);
+            }
+        }).catch(() => {});
     }
 
-    bindGalleryReorder() {
-        if (!this.hasGalleryGridTarget || this.isDisabled()) {
-            return;
-        }
-        let dragFromIndex = null;
-        const nodes = this.galleryGridTarget.querySelectorAll('[data-reorder-index]');
-        nodes.forEach((node) => {
-            node.addEventListener('keydown', (e) => {
-                if (e.target !== node) {
-                    return;
-                }
-                const curIdx = parseInt(node.dataset.reorderIndex, 10);
-                if (Number.isNaN(curIdx)) {
-                    return;
-                }
-                const rtl = this.isRtl();
-                let delta = 0;
-                if (e.key === 'ArrowLeft') {
-                    delta = rtl ? 1 : -1;
-                } else if (e.key === 'ArrowRight') {
-                    delta = rtl ? -1 : 1;
-                }
-                if (delta !== 0) {
-                    e.preventDefault();
-                    this.reorderGalleryItem(curIdx, curIdx + delta, true);
-                }
-            });
-            node.addEventListener('dragstart', (e) => {
-                dragFromIndex = parseInt(node.dataset.reorderIndex, 10);
-                node.style.opacity = '0.45';
-                if (e.dataTransfer) {
-                    e.dataTransfer.effectAllowed = 'move';
-                    e.dataTransfer.setData('text/plain', String(dragFromIndex));
-                }
-            });
-            node.addEventListener('dragover', (e) => {
-                if (dragFromIndex === null) {
-                    return;
-                }
-                e.preventDefault();
-                if (e.dataTransfer) {
-                    e.dataTransfer.dropEffect = 'move';
-                }
-                node.classList.add('is-drag-over');
-            });
-            node.addEventListener('dragleave', (e) => {
-                if (e.relatedTarget && node.contains(e.relatedTarget)) {
-                    return;
-                }
-                node.classList.remove('is-drag-over');
-            });
-            node.addEventListener('drop', (e) => {
-                e.preventDefault();
-                node.classList.remove('is-drag-over');
-                const toIndex = parseInt(node.dataset.reorderIndex, 10);
-                if (dragFromIndex === null || Number.isNaN(dragFromIndex) || Number.isNaN(toIndex) || dragFromIndex === toIndex) {
-                    return;
-                }
-                const from = dragFromIndex;
-                dragFromIndex = null;
-                this.reorderGalleryItem(from, toIndex);
-            });
-            node.addEventListener('dragend', () => {
-                dragFromIndex = null;
-                node.style.opacity = '';
-                this.galleryGridTarget.querySelectorAll('.is-drag-over').forEach((el) => el.classList.remove('is-drag-over'));
-            });
-        });
+    tryMoveGalleryDomInPlace(fromIndex, toIndex, totalCount) {
+        return this._galleryModule
+            ? this._galleryModule.tryMoveGalleryDomInPlace(this, fromIndex, toIndex, totalCount)
+            : false;
     }
+
+    removeGalleryDomInPlace(removedIndex, remainingCount = null) {
+        return this._galleryModule
+            ? this._galleryModule.removeGalleryDomInPlace(this, removedIndex, remainingCount)
+            : false;
+    }
+
+    detachGalleryReorder() {
+        this._galleryModule?.detachGalleryReorder(this);
+    }
+
+    bindGalleryReorder(enableDrag = true) { return this._callGallery('bindGalleryReorder', enableDrag); }
 
     readGalleryValues() {
+        const raw = this.inputTarget.value || '[]';
+        if (this._galleryRaw === raw && Array.isArray(this._galleryParsed)) {
+            return this._galleryParsed.slice();
+        }
         try {
-            const parsed = JSON.parse(this.inputTarget.value || '[]');
-            return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string' && v !== '') : [];
+            const parsed = JSON.parse(raw);
+            const clean = Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string' && v !== '') : [];
+            this._galleryRaw = raw;
+            this._galleryParsed = clean;
+            return clean.slice();
         } catch (_) {
+            this._galleryRaw = raw;
+            this._galleryParsed = [];
             return [];
         }
     }
 
     writeGalleryValues(values) {
+        const clean = Array.isArray(values) ? values.filter((v) => typeof v === 'string' && v !== '') : [];
         this.inputTarget.value = JSON.stringify(values);
+        this._galleryRaw = this.inputTarget.value || '[]';
+        this._galleryParsed = clean;
         this.notifyInputUpdated();
         this.dispatchChanged(values);
     }
@@ -768,123 +900,49 @@ export default class extends Controller {
     }
 
     escapeHtml(str) {
-        return String(str ?? '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
+        return escapeHtmlText(str);
     }
 
     formatCount(num) {
-        const n = Number(num) || 0;
-        const rawLoc = String(this.localeValue || '').trim().split(/[.#@]/)[0].replace(/_/g, '-');
-        if (!rawLoc || typeof Intl === 'undefined' || typeof Intl.NumberFormat !== 'function') {
-            return String(n);
-        }
-        try {
-            return new Intl.NumberFormat(rawLoc).format(n);
-        } catch (_) {
-            return String(n);
-        }
+        return this._galleryModule ? this._galleryModule.formatCount(this, num) : String(Number(num) || 0);
     }
 
     isSafeRelativePath(val) {
-        if (typeof val !== 'string') {
-            return false;
+        return checkSafeRelativePath(val);
+    }
+
+    buildThumbUrl(relPath, versionParam = '') {
+        const rawThumbUrl = String(this.thumbUrlValue || '').trim();
+        if (!rawThumbUrl || !this.isSafeUrl(rawThumbUrl)) {
+            return '';
         }
-        if (/[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u061C]/.test(val)) {
-            return false;
-        }
-        const s = val.trim();
-        if (
-            !s
-            || s.startsWith('/')
-            || s.startsWith('\\')
-            || /[\uFF0F\u2215\u2044\uFF3C?#]/.test(s)
-            || /(?:%0[0-9a-f]|%1[0-9a-f]|%7f|%2f|%5c|%2e|%25(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c|2e))/i.test(s)
-            || /^[a-z]:/i.test(s)
-            || /^[a-z][a-z0-9+.-]*:/i.test(s)
-        ) {
-            return false;
-        }
-        const segments = s.replace(/\\/g, '/').split('/');
-        if (segments.length === 0 || segments.some((seg) => seg === '')) {
-            return false;
-        }
-        for (const seg of segments) {
-            if (seg !== seg.trim()) {
-                return false;
-            }
-            const baseTail = seg.replace(/[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]+$/u, '');
-            if (
-                !baseTail
-                || baseTail !== baseTail.trim()
-                || /^[\u200C\u200D]|[\u200C\u200D]$/.test(seg)
-                || /^[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u.test(seg)
-                || /[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2061-\u2064\u206A-\u206F\u2800\u3164\uFFA0\uFFF9-\uFFFB]|[\u{E0000}-\u{E007F}]/u.test(seg)
-                || /[\u200C\u200D\uFE00-\uFE0F\u{E0100}-\u{E01EF}]$/u.test(baseTail)
-            ) {
-                return false;
-            }
-            const folded = seg.normalize('NFKC').replace(/[\uFF0E\u3002\uFF61\uFE52\u2024]/g, '.');
-            const skeleton = folded.replace(/[\u200C\u200D\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu, '');
-            const lastDot = folded.lastIndexOf('.');
-            if (lastDot >= 0 && /[\u200C\u200D\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u.test(folded.slice(lastDot + 1))) {
-                return false;
-            }
-            if (
-                !skeleton
-                || skeleton === '.'
-                || skeleton === '..'
-                || skeleton.endsWith('.')
-                || skeleton.toLowerCase() === '.trash'
-                || skeleton.startsWith('.')
-                || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)(?:\.|$)/i.test(skeleton)
-            ) {
-                return false;
-            }
-        }
-        return true;
+        const sep = rawThumbUrl.includes('?') ? '&' : '?';
+        const prof = encodeURIComponent(this.profileValue || 'default');
+        const volPart = this.volumeValue ? `&volume=${encodeURIComponent(this.volumeValue)}` : '';
+        const vPart = versionParam ? `&v=${encodeURIComponent(versionParam)}` : '';
+        const thumbCandidate = `${rawThumbUrl}${sep}profile=${prof}${volPart}&path=${encodeURIComponent(relPath)}${vPart}`;
+        return this.isSafeUrl(thumbCandidate) ? thumbCandidate : '';
     }
 
     /**
      * Builds a safe URL for <img src>. Real URLs pass through isSafeUrl; relative storage paths
      * (return_type=path, e.g. "products/a.png") are combined with previewUrlPrefixValue (e.g. "/uploads"
-     * or an S3 CDN URL) when available, falling back to a root-relative path. Returns '' if unsafe.
+     * or an S3 CDN URL) when available, falling back to a root-relative path. Prefers the lightweight
+     * /thumb WebP endpoint whenever thumbUrlValue is configured. Returns '' if unsafe.
      */
     previewSrc(val) {
         const raw = String(val ?? '');
+        const basePrefix = String(this.previewUrlPrefixValue || '').trim().replace(/\/+$/, '');
+        const rawThumbUrl = String(this.thumbUrlValue || '').trim();
         if (this.returnTypeValue !== 'path' && this.isSafeUrl(raw)) {
             const trimmed = raw.trim();
-            if (this.extractExtension(raw) === 'SVG') {
+            if (!PICKER_SAFE_DATA_IMAGE_RE.test(trimmed)) {
                 const qIdx = trimmed.indexOf('?');
                 if (qIdx > 0) {
                     const basePart = trimmed.slice(0, qIdx);
                     const rest = trimmed.slice(qIdx + 1);
                     const queryOnly = rest.split('#')[0];
-                    const hasPathQueryParam = queryOnly.split('&').some((pair) => {
-                        if (!pair) {
-                            return false;
-                        }
-                        const eq = pair.indexOf('=');
-                        if (eq <= 0) {
-                            return false;
-                        }
-                        const k = pair.slice(0, eq);
-                        const v = pair.slice(eq + 1);
-                        if (!v) {
-                            return false;
-                        }
-                        let dk = k;
-                        try {
-                            dk = decodeURIComponent(k.replace(/\+/g, '%20'));
-                        } catch (_) {
-                            return false;
-                        }
-                        return k.trimStart().toLowerCase() === 'path' || dk.trimStart().toLowerCase() === 'path';
-                    });
-                    if (hasPathQueryParam) {
+                    if (this._extractQueryPathParam(queryOnly) !== null) {
                         const isRootRelative = basePart.startsWith('/');
                         let basePathname = basePart;
                         let isSameOrigin = false;
@@ -898,7 +956,7 @@ export default class extends Controller {
                                 isSameOrigin = false;
                             }
                         }
-                        const configuredThumbBase = String(this.thumbUrlValue || '').split(/[?#]/)[0];
+                        const configuredThumbBase = rawThumbUrl.split(/[?#]/)[0];
                         const expectedDownloadBase = configuredThumbBase.endsWith('/thumb')
                             ? `${configuredThumbBase.slice(0, -6)}/download`
                             : '';
@@ -916,6 +974,26 @@ export default class extends Controller {
                         }
                     }
                 }
+                if (rawThumbUrl && basePrefix && trimmed.startsWith(`${basePrefix}/`)) {
+                    const tail = trimmed.slice(basePrefix.length + 1);
+                    const [relRaw, tailQuery = ''] = tail.split('#')[0].split('?');
+                    const rawSegs = relRaw.split('/');
+                    if (!rawSegs.some((seg) => /%2f|%5c/i.test(seg))) {
+                        const decodedRel = rawSegs.map((seg) => this.safeDecodeUriComponent(seg)).join('/');
+                        if (this.isSafeRelativePath(decodedRel)) {
+                            let vParam = '';
+                            if (tailQuery) {
+                                try {
+                                    vParam = new URLSearchParams(tailQuery).get('v') || '';
+                                } catch (_) { }
+                            }
+                            const thumb = this.buildThumbUrl(decodedRel, vParam);
+                            if (thumb !== '') {
+                                return thumb;
+                            }
+                        }
+                    }
+                }
             }
             return trimmed;
         }
@@ -926,14 +1004,11 @@ export default class extends Controller {
         const rawSegments = s.replace(/\\/g, '/').split('/').filter((seg) => seg !== '');
         const cleanRel = rawSegments.join('/');
         const encodedRel = rawSegments.map((seg) => encodeURIComponent(seg)).join('/');
-        const basePrefix = String(this.previewUrlPrefixValue || '').trim().replace(/\/+$/, '');
-        const rawThumbUrl = String(this.thumbUrlValue || '').trim();
-        if ((basePrefix === '' || this.extractExtension(cleanRel) === 'SVG') && rawThumbUrl && this.isSafeUrl(rawThumbUrl)) {
-            const sep = rawThumbUrl.includes('?') ? '&' : '?';
-            const prof = encodeURIComponent(this.profileValue || 'default');
-            const volPart = this.volumeValue ? `&volume=${encodeURIComponent(this.volumeValue)}` : '';
-            const thumbCandidate = `${rawThumbUrl}${sep}profile=${prof}${volPart}&path=${encodeURIComponent(cleanRel)}`;
-            return this.isSafeUrl(thumbCandidate) ? thumbCandidate : '';
+        if (rawThumbUrl && this.isSafeUrl(rawThumbUrl)) {
+            const thumb = this.buildThumbUrl(cleanRel);
+            if (thumb !== '') {
+                return thumb;
+            }
         }
         let candidate = `/${encodedRel}`;
         if (basePrefix && this.isSafeUrl(basePrefix)) {
@@ -948,133 +1023,14 @@ export default class extends Controller {
     }
 
     hasDangerousUrlSegments(rawUrl) {
-        const noHash = rawUrl.split('#')[0];
-        const qIdx = noHash.indexOf('?');
-        let rawPathPart = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
-        const rawQuery = qIdx >= 0 ? noHash.slice(qIdx + 1) : '';
-
-        // Backslashes before ?/# can be coerced into authority/path separators by WHATWG URL parsers.
-        if (rawPathPart.includes('\\')) {
-            return true;
-        }
-
-        if (/^https?:\/\//i.test(rawPathPart)) {
-            const afterProto = rawPathPart.replace(/^https?:\/\//i, '');
-            const slashIdx = afterProto.indexOf('/');
-            rawPathPart = slashIdx >= 0 ? afterProto.slice(slashIdx) : '';
-        }
-
-        const fillerRe = /[\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2060-\u2064\u2066-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB]|[\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
-        const decodeValidTriplets = (s) => s.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
-            try {
-                return decodeURIComponent(seq);
-            } catch (_) {
-                return seq;
-            }
-        });
-        const controlOrBidiRe = /[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u061C]/;
-        const checkPath = (inputPath) => {
-            let once;
-            try {
-                once = decodeURIComponent(inputPath);
-            } catch (_) {
-                return true;
-            }
-            const passes = [inputPath, once];
-            const twice = decodeValidTriplets(once);
-            if (twice !== once) {
-                passes.push(twice);
-            }
-            for (const cand of passes) {
-                if (controlOrBidiRe.test(cand) || /[\uFF0F\u2215\u2044\uFF3C]/.test(cand)) {
-                    return true;
-                }
-                for (const seg of cand.replace(/\\/g, '/').split('/')) {
-                    if (!seg) {
-                        continue;
-                    }
-                    const norm = seg.replace(fillerRe, '').trim().normalize('NFKC').replace(/[\uFF0E\u3002\uFF61\uFE52\u2024]/g, '.').toLowerCase();
-                    if (norm === '' || norm === '.' || norm === '..' || norm === '.trash' || norm.startsWith('.')) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-
-        if (rawPathPart && checkPath(rawPathPart)) {
-            return true;
-        }
-        if (rawQuery) {
-            let pathCount = 0;
-            for (const pair of rawQuery.split('&')) {
-                if (!pair) {
-                    continue;
-                }
-                const eq = pair.indexOf('=');
-                const rawKey = eq >= 0 ? pair.slice(0, eq) : pair;
-                const rawVal = eq >= 0 ? pair.slice(eq + 1) : '';
-                let decodedKey = rawKey;
-                try {
-                    decodedKey = decodeURIComponent(rawKey.replace(/\+/g, '%20'));
-                } catch (_) {
-                    return true;
-                }
-                const normRawKey = rawKey.trimStart().toLowerCase();
-                const normDecodedKey = decodedKey.trimStart().toLowerCase();
-                if (normRawKey.startsWith('path[') || normDecodedKey.startsWith('path[')) {
-                    return true;
-                }
-                if (normRawKey === 'path' || normDecodedKey === 'path') {
-                    pathCount += 1;
-                    if (pathCount > 1) {
-                        return true;
-                    }
-                    const normVal = rawVal.replace(/\+/g, '%20');
-                    if (normVal && checkPath(normVal)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
+        return checkDangerousUrlSegments(rawUrl);
     }
 
     isSafeUrl(url) {
-        const raw = String(url ?? '');
-        if (/[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u061C]/.test(raw)) {
-            return false;
-        }
-        const s = raw.trim();
-        if (!s) {
-            return false;
-        }
-        if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(s)) {
-            return true;
-        }
-        if (/(?:%0[0-9a-f]|%1[0-9a-f]|%7f|%25(?:0[0-9a-f]|1[0-9a-f]|7f))/i.test(s)) {
-            return false;
-        }
-        if (this.hasDangerousUrlSegments(s)) {
-            return false;
-        }
-        if (/^\/(?![\/\\\s]|%2[fF]|%5[cC]|%25(?:2[fF]|5[cC]))/.test(s)) {
-            return true;
-        }
-        if (/^https?:\/\//i.test(s)) {
-            try {
-                const parsed = new URL(s);
-                return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-                    && !parsed.username
-                    && !parsed.password;
-            } catch (_) {
-                return false;
-            }
-        }
-        return false;
+        return checkSafeUrl(url, sharedSafeUrlCache, 2048);
     }
 
     escapeAttr(str) {
-        return this.escapeHtml(str);
+        return escapeHtmlText(str);
     }
 }

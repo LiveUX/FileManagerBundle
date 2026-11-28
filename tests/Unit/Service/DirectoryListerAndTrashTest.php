@@ -117,7 +117,7 @@ final class DirectoryListerAndTrashTest extends TestCase
             zip: ['enabled' => true, 'max_files' => 100, 'max_total_size' => '50M'],
             ui: ['per_page' => 24],
             permissions: [],
-            security: [],
+            security: ['voter_enabled' => false],
             cache: ['enabled' => false, 'ttl' => 0],
             metadata: [],
         );

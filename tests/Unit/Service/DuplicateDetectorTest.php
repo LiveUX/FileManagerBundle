@@ -88,7 +88,8 @@ final class DuplicateDetectorTest extends TestCase
         $provider = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'en', 'base_path' => $this->storageDir, 'url_prefix' => '/uploads'],
             ['local' => ['label' => 'Local', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $this->storageDir, 'url_prefix' => '/uploads', 'private' => false, 'options' => []]],
-            ['default' => ['volumes' => ['local']]],
+            ['default' => ['volumes' => ['local'],
+                'security' => ['voter_enabled' => false], ]],
         );
         $normalizer = new PathNormalizer();
         $registry = new VolumeRegistry($provider, new FlysystemStorageFactory(new DynamicPathResolver()));
@@ -114,7 +115,8 @@ final class DuplicateDetectorTest extends TestCase
         $provider = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'en', 'base_path' => $this->storageDir, 'url_prefix' => '/uploads'],
             ['local' => ['label' => 'Local', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $this->storageDir, 'url_prefix' => '/uploads', 'private' => false, 'options' => []]],
-            ['default' => ['volumes' => ['local'], 'duplicate_detection' => $dupCfg]],
+            ['default' => ['volumes' => ['local'],
+                'security' => ['voter_enabled' => false], 'duplicate_detection' => $dupCfg]],
         );
         $normalizer = new PathNormalizer();
         $registry = new VolumeRegistry($provider, new FlysystemStorageFactory(new DynamicPathResolver()));

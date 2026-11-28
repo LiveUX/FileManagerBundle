@@ -9,6 +9,7 @@ parameters:
         - src/Bridge/SymfonyAI
     ignoreErrors:
         # Optional cloud/image extensions guarded via class_exists() / extension_loaded() at runtime
+        - '#Aws\\CommandPool#'
         - '#Aws\\S3\\S3Client#'
         - '#Doctrine\\Persistence\\ManagerRegistry#'
         - '#League\\Flysystem\\AwsS3V3#'

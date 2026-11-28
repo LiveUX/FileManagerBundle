@@ -13,10 +13,10 @@ use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use Symfony\Component\String\Slugger\AsciiSlugger;
 use Throwable;
 
-final readonly class FilenameNormalizer
+final class FilenameNormalizer
 {
     public function __construct(
-        private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
+        private readonly FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
     ) {
     }
 
@@ -217,11 +217,9 @@ final readonly class FilenameNormalizer
             : ($profileLocale !== null && trim($profileLocale) !== '' ? str_replace('-', '_', trim($profileLocale)) : 'en');
 
         try {
-            $slugger = new AsciiSlugger($configured);
-            $slug = $slugger->slug($nfc, '-')->lower()->toString();
+            $slug = self::getSlugger($configured)->slug($nfc, '-')->lower()->toString();
         } catch (Throwable) {
-            $slugger = new AsciiSlugger('en');
-            $slug = $slugger->slug($nfc, '-')->lower()->toString();
+            $slug = self::getSlugger('en')->slug($nfc, '-')->lower()->toString();
         }
 
         if ($slug !== '') {
@@ -262,6 +260,21 @@ final readonly class FilenameNormalizer
         $trimmedPrefix = rtrim(UnicodeHelper::truncateStemBytes($fullSlug, $budget), '-');
 
         return $trimmedPrefix !== '' ? $trimmedPrefix . '-' . $appendSlug : $appendSlug;
+    }
+
+    /** @var array<string, AsciiSlugger> */
+    private static array $sluggers = [];
+
+    private static function getSlugger(string $locale): AsciiSlugger
+    {
+        if (isset(self::$sluggers[$locale])) {
+            return self::$sluggers[$locale];
+        }
+        if (count(self::$sluggers) >= 16) {
+            self::$sluggers = [];
+        }
+
+        return self::$sluggers[$locale] = new AsciiSlugger($locale);
     }
 
     private function sanitizeUnicodeSlug(string $value, bool $allowFallbackWord = true): string

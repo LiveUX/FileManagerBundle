@@ -4,6 +4,15 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\DependencyInjection\Compiler;
 
+use LiveUX\FileManagerBundle\Config\ChainConfigProvider;
+use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
+use LiveUX\FileManagerBundle\Config\YamlConfigProvider;
+use LiveUX\FileManagerBundle\EventListener\AuditLogListener;
+use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
+use LiveUX\FileManagerBundle\EventListener\DeferredEnrichmentTerminateListener;
+use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
+use LiveUX\FileManagerBundle\EventListener\ThumbnailCleanupListener;
+use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerVoter;
 use LiveUX\FileManagerBundle\Service\DirectoryLister;
 use ReflectionMethod;
@@ -28,7 +37,16 @@ final class DetectExternalVotersPass implements CompilerPassInterface
 
     public function process(ContainerBuilder $container): void
     {
-        if (!$container->hasDefinition(DirectoryLister::class)) {
+        if ($this->usesOnlyStaticYamlConfigProvider($container)) {
+            $this->pruneDisabledAuditLogListener($container);
+            $this->pruneMetadataAndAutoEnrichListeners($container);
+            $this->pruneDisabledThumbnailCleanupListener($container);
+            $this->pruneDisabledCacheInvalidationListener($container);
+        }
+
+        $hasLister = $container->hasDefinition(DirectoryLister::class);
+        $hasAuthorizer = $container->hasDefinition(FileManagerAuthorizer::class);
+        if (!$hasLister && !$hasAuthorizer) {
             return;
         }
 
@@ -45,18 +63,240 @@ final class DetectExternalVotersPass implements CompilerPassInterface
             }
         }
 
-        $this->applyHasExternalVotersArgument(
-            $container->getDefinition(DirectoryLister::class),
-            $hasExternalVoters,
-        );
+        if ($hasLister) {
+            $this->applyHasExternalVotersArgument(
+                $container->getDefinition(DirectoryLister::class),
+                DirectoryLister::class,
+                $hasExternalVoters,
+            );
+        }
+
+        if ($hasAuthorizer) {
+            $this->applyHasExternalVotersArgument(
+                $container->getDefinition(FileManagerAuthorizer::class),
+                FileManagerAuthorizer::class,
+                $hasExternalVoters,
+            );
+        }
+    }
+
+    /**
+     * Unsubscribes AuditLogListener from all 9 FileManager events when static YAML configuration is active
+     * and audit logging is disabled globally and across every configured profile (avoiding eager Logger/Security/RequestStack DI).
+     */
+    private function pruneDisabledAuditLogListener(ContainerBuilder $container): void
+    {
+        if (!$container->hasDefinition(AuditLogListener::class)) {
+            return;
+        }
+        if (!$container->hasParameter('liveux_file_manager.audit_log_enabled')) {
+            return;
+        }
+        if ($container->getParameter('liveux_file_manager.audit_log_enabled') === true) {
+            return;
+        }
+        // Keep listener subscribed if host app replaced ConfigProviderInterface with a custom/DB provider
+        // or registered additional config providers beyond the built-in YamlConfigProvider.
+        $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
+        foreach ($profiles as $profileCfg) {
+            if (is_array($profileCfg) && (($profileCfg['security']['audit_log'] ?? false) === true)) {
+                return;
+            }
+        }
+
+        $container->getDefinition(AuditLogListener::class)->clearTag('kernel.event_subscriber');
+    }
+
+    /**
+     * Unsubscribes `DeferredEnrichmentTerminateListener` whenever no static profile enables
+     * `ai.enabled` + `ai.auto_enrich_on_upload`, and unsubscribes `MetadataSyncListener` entirely
+     * when both metadata storage and AI auto-enrichment are inactive across all static profiles.
+     */
+    private function pruneMetadataAndAutoEnrichListeners(ContainerBuilder $container): void
+    {
+        $hasMetadataListener = $container->hasDefinition(MetadataSyncListener::class);
+        $hasTerminateListener = $container->hasDefinition(DeferredEnrichmentTerminateListener::class);
+        if (!$hasMetadataListener && !$hasTerminateListener) {
+            return;
+        }
+        if (
+            !$container->hasParameter('liveux_file_manager.defaults')
+            && !$container->hasParameter('liveux_file_manager.profiles')
+        ) {
+            return;
+        }
+
+        $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
+        $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
+
+        $defaultsMeta = is_array($defaults['metadata'] ?? null) ? $defaults['metadata'] : [];
+        $metadataEnabled = ($defaultsMeta['enabled'] ?? true) === true
+            && ($defaultsMeta['driver'] ?? 'json_file') !== 'none';
+
+        $autoEnrichActive = $this->hasAnyProfileWithAutoEnrichActive($defaults, $profiles);
+
+        if (!$autoEnrichActive && $hasTerminateListener) {
+            $container->getDefinition(DeferredEnrichmentTerminateListener::class)->clearTag('kernel.event_subscriber');
+        }
+
+        if (!$metadataEnabled && !$autoEnrichActive && $hasMetadataListener) {
+            $container->getDefinition(MetadataSyncListener::class)->clearTag('kernel.event_subscriber');
+        }
+    }
+
+    /**
+     * Unsubscribes `ThumbnailCleanupListener` when effective `thumbnail.enabled === false` or
+     * `thumbnail.driver === 'none'` across every static profile.
+     */
+    private function pruneDisabledThumbnailCleanupListener(ContainerBuilder $container): void
+    {
+        if (!$container->hasDefinition(ThumbnailCleanupListener::class)) {
+            return;
+        }
+        if (
+            !$container->hasParameter('liveux_file_manager.defaults')
+            && !$container->hasParameter('liveux_file_manager.profiles')
+        ) {
+            return;
+        }
+
+        $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
+        $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
+        $defaultsThumb = is_array($defaults['thumbnail'] ?? null) ? $defaults['thumbnail'] : [];
+
+        if ($profiles === []) {
+            $defaultActive = ($defaultsThumb['enabled'] ?? true) === true
+                && ($defaultsThumb['driver'] ?? 'auto') !== 'none';
+            if (!$defaultActive) {
+                $container->getDefinition(ThumbnailCleanupListener::class)->clearTag('kernel.event_subscriber');
+            }
+
+            return;
+        }
+
+        foreach ($profiles as $profileCfg) {
+            if (!is_array($profileCfg)) {
+                continue;
+            }
+            $profileThumb = is_array($profileCfg['thumbnail'] ?? null) ? $profileCfg['thumbnail'] : [];
+            $effectiveThumb = array_merge($defaultsThumb, $profileThumb);
+            if (($effectiveThumb['enabled'] ?? true) === true && ($effectiveThumb['driver'] ?? 'auto') !== 'none') {
+                return;
+            }
+        }
+
+        $container->getDefinition(ThumbnailCleanupListener::class)->clearTag('kernel.event_subscriber');
+    }
+
+    /**
+     * Unsubscribes `CacheInvalidationListener` when effective `cache.enabled === false`
+     * across all static YAML profiles (or `defaults.cache.enabled === false` when no profiles are defined).
+     */
+    private function pruneDisabledCacheInvalidationListener(ContainerBuilder $container): void
+    {
+        if (
+            !$container->hasDefinition(CacheInvalidationListener::class)
+            || !$container->hasParameter('liveux_file_manager.defaults')
+        ) {
+            return;
+        }
+
+        $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
+        $defaultsCache = is_array($defaults['cache'] ?? null) ? $defaults['cache'] : [];
+        $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
+
+        if ($profiles === []) {
+            if (($defaultsCache['enabled'] ?? true) !== false) {
+                return;
+            }
+        } else {
+            foreach ($profiles as $profileCfg) {
+                $profileCache = is_array($profileCfg) && is_array($profileCfg['cache'] ?? null)
+                    ? $profileCfg['cache']
+                    : [];
+                $effective = array_merge($defaultsCache, $profileCache);
+                if (($effective['enabled'] ?? true) !== false) {
+                    return;
+                }
+            }
+        }
+
+        $container->getDefinition(CacheInvalidationListener::class)->clearTag('kernel.event_subscriber');
+    }
+
+    /**
+     * @param array<mixed, mixed> $defaults
+     * @param array<mixed, mixed> $profiles
+     */
+    private function hasAnyProfileWithAutoEnrichActive(array $defaults, array $profiles): bool
+    {
+        $defaultsAi = is_array($defaults['ai'] ?? null) ? $defaults['ai'] : [];
+        if ($profiles === []) {
+            return ($defaultsAi['enabled'] ?? false) === true
+                && ($defaultsAi['auto_enrich_on_upload'] ?? false) === true;
+        }
+
+        foreach ($profiles as $profileCfg) {
+            if (!is_array($profileCfg)) {
+                continue;
+            }
+            $profileAi = is_array($profileCfg['ai'] ?? null) ? $profileCfg['ai'] : [];
+            $effectiveAi = array_merge($defaultsAi, $profileAi);
+            if (($effectiveAi['enabled'] ?? false) === true && ($effectiveAi['auto_enrich_on_upload'] ?? false) === true) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @return array<mixed, mixed>
+     */
+    private function readContainerArrayParameter(ContainerBuilder $container, string $name): array
+    {
+        if (!$container->hasParameter($name)) {
+            return [];
+        }
+        $value = $container->getParameter($name);
+
+        return is_array($value) ? $value : [];
+    }
+
+    private function usesOnlyStaticYamlConfigProvider(ContainerBuilder $container): bool
+    {
+        if (!$container->hasAlias(ConfigProviderInterface::class)) {
+            return false;
+        }
+
+        $aliasTarget = (string) $container->getAlias(ConfigProviderInterface::class);
+        if ($aliasTarget === YamlConfigProvider::class) {
+            return true;
+        }
+
+        if ($aliasTarget !== ChainConfigProvider::class) {
+            return false;
+        }
+
+        $taggedIds = array_keys($container->findTaggedServiceIds('liveux_file_manager.config_provider'));
+        if ($taggedIds !== [YamlConfigProvider::class] || !$container->hasDefinition(YamlConfigProvider::class)) {
+            return false;
+        }
+
+        $yamlDef = $container->getDefinition(YamlConfigProvider::class);
+        $resolvedClass = $this->resolveDefinitionClass($container, $yamlDef, YamlConfigProvider::class);
+
+        return $resolvedClass === YamlConfigProvider::class && $yamlDef->getFactory() === null && !$yamlDef->isSynthetic();
     }
 
     /**
      * Writes the boolean argument using a PhpDumper-safe key because this pass runs at
      * TYPE_BEFORE_REMOVING (after ResolveNamedArgumentsPass has already executed).
      * Never writes a leading '$' key, which PhpDumper would emit as invalid PHP `$arg: true`.
+     *
+     * @param class-string $className
      */
-    private function applyHasExternalVotersArgument(Definition $definition, bool $hasExternalVoters): void
+    private function applyHasExternalVotersArgument(Definition $definition, string $className, bool $hasExternalVoters): void
     {
         $arguments = $definition->getArguments();
         $dollarKey = '$' . self::ARG_NAME;
@@ -65,7 +305,7 @@ final class DetectExternalVotersPass implements CompilerPassInterface
             $definition->setArguments($arguments);
         }
 
-        $paramIndex = $this->resolveHasExternalVotersParameterIndex();
+        $paramIndex = $this->resolveHasExternalVotersParameterIndex($className);
         if (
             array_key_exists($paramIndex, $arguments)
             || $this->hasAllPrecedingPositionalArguments($arguments, $paramIndex)
@@ -80,16 +320,19 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         $definition->setArgument(self::ARG_NAME, $hasExternalVoters);
     }
 
-    private function resolveHasExternalVotersParameterIndex(): int
+    /**
+     * @param class-string $className
+     */
+    private function resolveHasExternalVotersParameterIndex(string $className): int
     {
-        $ctor = new ReflectionMethod(DirectoryLister::class, '__construct');
+        $ctor = new ReflectionMethod($className, '__construct');
         foreach ($ctor->getParameters() as $index => $parameter) {
             if ($parameter->getName() === self::ARG_NAME) {
                 return $index;
             }
         }
 
-        return 6;
+        return $className === FileManagerAuthorizer::class ? 1 : 6;
     }
 
     /**
@@ -115,19 +358,27 @@ final class DetectExternalVotersPass implements CompilerPassInterface
             AccessDecisionManagerInterface::class => true,
         ];
 
-        $wiredAuthChecker = $this->resolveWiredAuthCheckerArgument($container->getDefinition(DirectoryLister::class));
-        if ($wiredAuthChecker instanceof Reference) {
-            $targets[(string) $wiredAuthChecker] = true;
-        } elseif ($wiredAuthChecker instanceof Definition) {
-            $visited = [];
-            if (
-                $this->isCustomVoterOrDecorator($container, $wiredAuthChecker, 'Symfony\\Component\\Security\\', '', $visited)
-                || $this->hasCustomDecisionManagerOnAuthChecker($container, $wiredAuthChecker)
-            ) {
+        $wiredAuthCheckers = [];
+        if ($container->hasDefinition(DirectoryLister::class)) {
+            $wiredAuthCheckers[] = $this->resolveWiredAuthCheckerArgument($container->getDefinition(DirectoryLister::class), DirectoryLister::class, 5);
+        }
+        if ($container->hasDefinition(FileManagerAuthorizer::class)) {
+            $wiredAuthCheckers[] = $this->resolveWiredAuthCheckerArgument($container->getDefinition(FileManagerAuthorizer::class), FileManagerAuthorizer::class, 0);
+        }
+        foreach ($wiredAuthCheckers as $wiredAuthChecker) {
+            if ($wiredAuthChecker instanceof Reference) {
+                $targets[(string) $wiredAuthChecker] = true;
+            } elseif ($wiredAuthChecker instanceof Definition) {
+                $visited = [];
+                if (
+                    $this->isCustomVoterOrDecorator($container, $wiredAuthChecker, 'Symfony\\Component\\Security\\', '', $visited)
+                    || $this->hasCustomDecisionManagerOnAuthChecker($container, $wiredAuthChecker)
+                ) {
+                    return true;
+                }
+            } elseif ($wiredAuthChecker !== null) {
                 return true;
             }
-        } elseif ($wiredAuthChecker !== null) {
-            return true;
         }
 
         $this->expandTargetAliases($container, $targets);
@@ -191,10 +442,13 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         }
     }
 
-    private function resolveWiredAuthCheckerArgument(Definition $listerDefinition): mixed
+    /**
+     * @param class-string $className
+     */
+    private function resolveWiredAuthCheckerArgument(Definition $definition, string $className, int $fallbackIndex): mixed
     {
-        $arguments = $listerDefinition->getArguments();
-        $paramIndex = $this->resolveParameterIndex('authChecker', 5);
+        $arguments = $definition->getArguments();
+        $paramIndex = $this->resolveParameterIndex($className, 'authChecker', $fallbackIndex);
         foreach (['$authChecker', 'authChecker', $paramIndex] as $key) {
             if (array_key_exists($key, $arguments)) {
                 return $arguments[$key];
@@ -204,9 +458,12 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         return null;
     }
 
-    private function resolveParameterIndex(string $paramName, int $fallback): int
+    /**
+     * @param class-string $className
+     */
+    private function resolveParameterIndex(string $className, string $paramName, int $fallback): int
     {
-        $ctor = new ReflectionMethod(DirectoryLister::class, '__construct');
+        $ctor = new ReflectionMethod($className, '__construct');
         foreach ($ctor->getParameters() as $index => $parameter) {
             if ($parameter->getName() === $paramName) {
                 return $index;

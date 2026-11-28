@@ -285,6 +285,7 @@ final class TwelfthPassGlobalSecurityAuditTest extends TestCase
         $thumbProfile = $this->createProfile(
             cache: ['enabled' => false, 'ttl' => 300],
             thumbnail: ['enabled' => true, 'driver' => 'gd', 'format' => 'png', 'cache_dir' => $this->tempDir . '/_thumbs'],
+            security: ['voter_enabled' => true],
         );
         $thumbProvider = $this->createConfigProvider($thumbProfile, [$vol]);
         $thumbRegistry = $this->createLocalRegistry($thumbProvider);
@@ -292,8 +293,10 @@ final class TwelfthPassGlobalSecurityAuditTest extends TestCase
         self::assertIsString($pngBytes);
         file_put_contents($this->tempDir . '/pic.png', $pngBytes);
 
+        $allowThumbAuth = $this->createStub(AuthorizationCheckerInterface::class);
+        $allowThumbAuth->method('isGranted')->willReturn(true);
         $thumbMgr = new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver());
-        $thumbCtrl = new ThumbnailController($thumbProvider, $thumbRegistry, $normalizer, $thumbMgr, null, $guard, new MessageTranslator());
+        $thumbCtrl = new ThumbnailController($thumbProvider, $thumbRegistry, $normalizer, $thumbMgr, $allowThumbAuth, $guard, new MessageTranslator());
         $thumbResp = ($thumbCtrl)(Request::create('/thumb?profile=default&volume=local&path=pic.png'));
         $thumbCacheControl = (string) $thumbResp->headers->get('Cache-Control');
         self::assertStringContainsString('private', $thumbCacheControl);
@@ -349,7 +352,7 @@ final class TwelfthPassGlobalSecurityAuditTest extends TestCase
             $trash,
             new NullMetadataStorage(),
             new EventDispatcher(),
-            null,
+            $allowThumbAuth,
             $guard,
             thumbnailManager: $thumbMgr,
         );
@@ -445,7 +448,7 @@ final class TwelfthPassGlobalSecurityAuditTest extends TestCase
         self::assertTrue($guard->isChildSegmentIgnored("system/t\u{200B}rash/x.png", 'x.png', $guardProfile));
         self::assertTrue($guard->isChildSegmentIgnored('café/.DS_Store', '.DS_Store', $guardProfile));
 
-        // IconSetRegistry caches built-in icon sets into cachePool across instances, skipping custom directories
+        // IconSetRegistry caches built-in AND mtime-fingerprinted custom icon sets into cachePool across instances
         $bundleIconsDir = dirname(__DIR__, 3) . '/resources/icons';
         $iconPool = new ArrayAdapter();
         $iconReg1 = new IconSetRegistry($bundleIconsDir, cachePool: $iconPool);
@@ -459,7 +462,14 @@ final class TwelfthPassGlobalSecurityAuditTest extends TestCase
         self::assertStringContainsString('rect', $customPayload['icons']['folder']);
 
         $cachedPoolItems = $iconPool->getValues();
-        self::assertCount(1, $cachedPoolItems);
+        // 2 icon set payloads (windows11 + custom) + 2 shared built-in maps (_ui + _folder_badges)
+        self::assertCount(4, $cachedPoolItems);
+
+        // Editing a custom SVG immediately invalidates the mtime/size-fingerprinted cache key
+        file_put_contents($customIconsDir . '/folder.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>');
+        $iconRegFresh = new IconSetRegistry($bundleIconsDir, cachePool: $iconPool);
+        $updatedCustom = $iconRegFresh->getIconSetPayload($customIconsDir, true);
+        self::assertStringContainsString('circle', $updatedCustom['icons']['folder']);
 
         $iconReg2 = new IconSetRegistry($bundleIconsDir, cachePool: $iconPool);
         $payload2 = $iconReg2->getIconSetPayload('windows11', true);
@@ -495,7 +505,7 @@ final class TwelfthPassGlobalSecurityAuditTest extends TestCase
      */
     private function createProfile(
         array $volumes = ['local'],
-        array $security = [],
+        array $security = ['voter_enabled' => false],
         array $trash = ['enabled' => true, 'directory' => '.trash'],
         array $cache = ['enabled' => false],
         array $ui = [],

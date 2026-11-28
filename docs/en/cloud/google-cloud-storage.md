@@ -88,3 +88,10 @@ php bin/console file-manager:doctor --check-remote
 ---
 
 [← Previous: MinIO / RustFS](minio-rustfs.md) | [07 — Cloud Storage Index](../07-cloud-storage-and-dynamic-config.md) | [Next: SFTP & Custom Flysystem Services →](sftp-and-custom-flysystem.md)
+
+
+---
+
+## Presigned Direct-to-S3 & Multipart Direct Uploads (November 2026)
+
+To upload large files directly from the browser without passing through PHP, enable `direct_upload` on your profile (files >= 20 MB automatically use 3-way parallel S3 Multipart; bucket CORS must allow `PUT` and `ExposeHeaders: ["ETag"]`). For full options and Admin Panel database-backed setup without `.env`, see [02 — Configuration & Profiles](../02-configuration-and-profiles.md).

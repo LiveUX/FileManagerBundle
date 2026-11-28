@@ -235,7 +235,7 @@ final class AssetUsageGuardTest extends TestCase
     {
         $configuredProfiles = [];
         foreach ($profiles as $name => $cfg) {
-            $configuredProfiles[$name] = array_merge(['volumes' => ['local']], $cfg);
+            $configuredProfiles[$name] = array_merge(['volumes' => ['local'], 'security' => ['voter_enabled' => false]], $cfg);
         }
 
         return new YamlConfigProvider(

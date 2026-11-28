@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Bridge\SymfonyAI;
 use LiveUX\FileManagerBundle\AI\AssetEnricherInterface;
 use LiveUX\FileManagerBundle\AI\AssetEnrichmentResult;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use Psr\Container\ContainerInterface;
 use Symfony\AI\Platform\Message\Content\Image;
 use Symfony\AI\Platform\Message\Message;
 use Symfony\AI\Platform\Message\MessageBag;
@@ -21,7 +22,7 @@ use Throwable;
  *
  * Automatically registered by FileManagerBundle only when `symfony/ai-platform` is installed.
  */
-final readonly class SymfonyAiAssetEnricher implements AssetEnricherInterface
+final class SymfonyAiAssetEnricher implements AssetEnricherInterface
 {
     private const array VISION_MIMES = [
         'image/jpeg',
@@ -42,15 +43,19 @@ final readonly class SymfonyAiAssetEnricher implements AssetEnricherInterface
 
     private const int MAX_TEXT_SNIPPET_BYTES = 8192;
 
+    private ?object $resolvedPlatform = null;
+    private bool $platformResolved = false;
+
     public function __construct(
-        private ?object $platform = null,
-        private string $defaultModel = 'gpt-4o-mini',
+        private readonly ?object $platform = null,
+        private readonly string $defaultModel = 'gpt-4o-mini',
+        private readonly ?ContainerInterface $platformLocator = null,
     ) {
     }
 
     public function supports(string $mimeType): bool
     {
-        if ($this->platform === null || !interface_exists(PlatformInterface::class) || !$this->platform instanceof PlatformInterface) {
+        if (!interface_exists(PlatformInterface::class) || !$this->hasPlatformAvailable()) {
             return false;
         }
 
@@ -69,7 +74,8 @@ final readonly class SymfonyAiAssetEnricher implements AssetEnricherInterface
         string $locale = 'en',
         array $context = [],
     ): AssetEnrichmentResult {
-        if ($this->platform === null || !interface_exists(PlatformInterface::class) || !$this->platform instanceof PlatformInterface) {
+        $platform = $this->resolvePlatform();
+        if ($platform === null) {
             throw new FileManagerException('Symfony AI platform is not installed or configured.', 'errors.ai_unavailable');
         }
 
@@ -86,12 +92,44 @@ final readonly class SymfonyAiAssetEnricher implements AssetEnricherInterface
 
         try {
             $messages = $this->buildMessageBag($localFilePath, $normalizedMime, $locale, $maxTags, $filename);
-            $rawText = $this->platform->invoke($model, $messages)->asText();
+            $rawText = $platform->invoke($model, $messages)->asText();
         } catch (Throwable $e) {
             throw new FileManagerException('AI enrichment request failed.', 'errors.ai_failed', [], 0, $e);
         }
 
         return self::parseJsonResponse($rawText, $maxTags, 'symfony/ai', $model);
+    }
+
+    private function hasPlatformAvailable(): bool
+    {
+        if ($this->platform !== null) {
+            return $this->platform instanceof PlatformInterface;
+        }
+        if ($this->platformResolved) {
+            return $this->resolvedPlatform instanceof PlatformInterface;
+        }
+
+        return $this->platformLocator !== null && $this->platformLocator->has('platform');
+    }
+
+    private function resolvePlatform(): ?PlatformInterface
+    {
+        if (!interface_exists(PlatformInterface::class)) {
+            return null;
+        }
+        if ($this->platform !== null) {
+            return $this->platform instanceof PlatformInterface ? $this->platform : null;
+        }
+        if ($this->platformResolved) {
+            return $this->resolvedPlatform instanceof PlatformInterface ? $this->resolvedPlatform : null;
+        }
+        $this->platformResolved = true;
+        if ($this->platformLocator !== null && $this->platformLocator->has('platform')) {
+            $candidate = $this->platformLocator->get('platform');
+            $this->resolvedPlatform = $candidate instanceof PlatformInterface ? $candidate : null;
+        }
+
+        return $this->resolvedPlatform instanceof PlatformInterface ? $this->resolvedPlatform : null;
     }
 
     /**

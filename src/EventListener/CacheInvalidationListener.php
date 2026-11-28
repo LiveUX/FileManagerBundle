@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\EventListener;
 
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
+use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Event\AbstractFileManagerEvent;
 use LiveUX\FileManagerBundle\Event\FileDeletedEvent;
@@ -19,19 +20,180 @@ use LiveUX\FileManagerBundle\Event\TrashRestoredEvent;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\DirectoryLister;
+use LiveUX\FileManagerBundle\Service\DuplicateDetector;
 use LiveUX\FileManagerBundle\Service\StorageQuotaChecker;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
+use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use Psr\Container\ContainerInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 
-final readonly class CacheInvalidationListener implements EventSubscriberInterface
+final class CacheInvalidationListener implements EventSubscriberInterface, ResetInterface
 {
+    private int $batchDepth = 0;
+
+    private ?StorageQuotaChecker $resolvedQuotaChecker = null;
+    private bool $quotaCheckerResolved = false;
+
+    private ?DuplicateDetector $resolvedDuplicateDetector = null;
+    private bool $duplicateDetectorResolved = false;
+
+    /**
+     * @var list<AbstractFileManagerEvent>
+     */
+    private array $queuedEvents = [];
+
+    /**
+     * Buffers directory, scope, and profile invalidations for a single mutation or bulk flush
+     * so all keys are flushed in ONE `DirectoryCacheManager::invalidateBatch()` call.
+     *
+     * @var array<string, true>|null
+     */
+    private ?array $batchInvalidatedDirs = null;
+
+    /**
+     * @var array<string, true>|null
+     */
+    private ?array $batchInvalidatedScopes = null;
+
+    /**
+     * @var array<string, true>|null
+     */
+    private ?array $batchInvalidatedProfiles = null;
+
+    /**
+     * @var array<string, string>
+     */
+    private array $normalizedPhysicalPathCache = [];
+
     public function __construct(
-        private DirectoryCacheManager $cacheManager,
-        private PathNormalizer $pathNormalizer,
-        private ?ConfigProviderInterface $configProvider = null,
-        private ?VolumeRegistry $volumeRegistry = null,
+        private readonly DirectoryCacheManager $cacheManager,
+        private readonly PathNormalizer $pathNormalizer,
+        private readonly ?ConfigProviderInterface $configProvider = null,
+        private readonly ?VolumeRegistry $volumeRegistry = null,
+        private readonly ?StorageQuotaChecker $quotaChecker = null,
+        private readonly ?DuplicateDetector $duplicateDetector = null,
+        private readonly ?ContainerInterface $lazyServices = null,
     ) {
+    }
+
+    private function getQuotaChecker(): ?StorageQuotaChecker
+    {
+        if ($this->quotaChecker !== null) {
+            return $this->quotaChecker;
+        }
+        if ($this->quotaCheckerResolved) {
+            return $this->resolvedQuotaChecker;
+        }
+        $this->quotaCheckerResolved = true;
+        if ($this->lazyServices !== null && $this->lazyServices->has('quotaChecker')) {
+            $service = $this->lazyServices->get('quotaChecker');
+            $this->resolvedQuotaChecker = $service instanceof StorageQuotaChecker ? $service : null;
+        }
+
+        return $this->resolvedQuotaChecker;
+    }
+
+    private function getDuplicateDetector(): ?DuplicateDetector
+    {
+        if ($this->duplicateDetector !== null) {
+            return $this->duplicateDetector;
+        }
+        if ($this->duplicateDetectorResolved) {
+            return $this->resolvedDuplicateDetector;
+        }
+        $this->duplicateDetectorResolved = true;
+        if ($this->lazyServices !== null && $this->lazyServices->has('duplicateDetector')) {
+            $service = $this->lazyServices->get('duplicateDetector');
+            $this->resolvedDuplicateDetector = $service instanceof DuplicateDetector ? $service : null;
+        }
+
+        return $this->resolvedDuplicateDetector;
+    }
+
+    private function isCacheEnabled(ProfileConfig $profile): bool
+    {
+        return ($profile->cache['enabled'] ?? true) === true;
+    }
+
+    private function hasStorageQuotaLimit(ProfileConfig $profile): bool
+    {
+        return $profile->storageQuota !== null
+            && trim($profile->storageQuota) !== ''
+            && ByteSizeParser::parse($profile->storageQuota) > 0;
+    }
+
+    private function isQuotaEnabled(ProfileConfig $profile): bool
+    {
+        return $this->hasStorageQuotaLimit($profile)
+            || ($profile->ui['show_quota'] ?? true) !== false;
+    }
+
+    private function isQuotaDetailEnabled(ProfileConfig $profile): bool
+    {
+        return ($profile->ui['show_quota'] ?? true) !== false
+            && ($profile->ui['show_quota_details'] ?? true) !== false;
+    }
+
+    private function isDuplicateDetectionEnabled(ProfileConfig $profile): bool
+    {
+        return ($profile->duplicateDetection['enabled'] ?? false) === true;
+    }
+
+    public function reset(): void
+    {
+        $this->batchDepth = 0;
+        $this->queuedEvents = [];
+        $this->batchInvalidatedDirs = null;
+        $this->batchInvalidatedScopes = null;
+        $this->batchInvalidatedProfiles = null;
+        $this->normalizedPhysicalPathCache = [];
+    }
+
+    /**
+     * Coalesces cache invalidations across bulk operations (e.g. deleting/moving 50+ items)
+     * so volume tree, quota, hash index, and overlapping root invalidations execute once per
+     * affected volume instead of once per item.
+     *
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T
+     */
+    public function runInBatch(callable $callback): mixed
+    {
+        ++$this->batchDepth;
+        $primary = null;
+        try {
+            return $callback();
+        } catch (Throwable $e) {
+            $primary = $e;
+
+            throw $e;
+        } finally {
+            --$this->batchDepth;
+            if ($this->batchDepth === 0 && $this->queuedEvents !== []) {
+                $events = $this->queuedEvents;
+                $this->queuedEvents = [];
+                $this->flushQueuedEventsPreservingPrimary($events, $primary);
+            }
+        }
+    }
+
+    /**
+     * @param list<AbstractFileManagerEvent> $events
+     */
+    private function flushQueuedEventsPreservingPrimary(array $events, ?Throwable $primary): void
+    {
+        try {
+            $this->flushQueuedEvents($events);
+        } catch (Throwable $flushError) {
+            if ($primary === null) {
+                throw $flushError;
+            }
+        }
     }
 
     public static function getSubscribedEvents(): array
@@ -51,6 +213,170 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
 
     public function onMutate(AbstractFileManagerEvent $event): void
     {
+        if ($this->batchDepth > 0) {
+            $this->queuedEvents[] = $event;
+
+            return;
+        }
+
+        if (!$this->hasAnyCacheEnabledForEvent($event)) {
+            return;
+        }
+
+        $this->withDeferredInvalidationFlush(function () use ($event): void {
+            $this->processMutate($event, true);
+        });
+    }
+
+    public function onMove(ItemMovedEvent $event): void
+    {
+        if ($this->batchDepth > 0) {
+            $this->queuedEvents[] = $event;
+
+            return;
+        }
+
+        if (!$this->hasAnyCacheEnabledForEvent($event)) {
+            return;
+        }
+
+        $this->withDeferredInvalidationFlush(function () use ($event): void {
+            $this->processMove($event, true);
+        });
+    }
+
+    private function withDeferredInvalidationFlush(callable $callback): void
+    {
+        if ($this->batchInvalidatedDirs !== null) {
+            $callback();
+
+            return;
+        }
+
+        $this->batchInvalidatedDirs = [];
+        $this->batchInvalidatedScopes = [];
+        $this->batchInvalidatedProfiles = [];
+        $primary = null;
+        try {
+            $callback();
+        } catch (Throwable $e) {
+            $primary = $e;
+
+            throw $e;
+        } finally {
+            $dirs = array_keys($this->batchInvalidatedDirs ?? []);
+            $scopes = array_keys($this->batchInvalidatedScopes ?? []);
+            $profiles = array_keys($this->batchInvalidatedProfiles ?? []);
+            $this->batchInvalidatedDirs = null;
+            $this->batchInvalidatedScopes = null;
+            $this->batchInvalidatedProfiles = null;
+
+            if ($dirs !== [] || $scopes !== [] || $profiles !== []) {
+                try {
+                    $this->cacheManager->invalidateBatch($dirs, $scopes, $profiles);
+                } catch (Throwable $flushError) {
+                    if ($primary === null) {
+                        throw $flushError;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * @param list<AbstractFileManagerEvent> $events
+     */
+    private function flushQueuedEvents(array $events): void
+    {
+        $activeEvents = [];
+        foreach ($events as $event) {
+            if ($this->hasAnyCacheEnabledForEvent($event)) {
+                $activeEvents[] = $event;
+            }
+        }
+        if ($activeEvents === []) {
+            return;
+        }
+
+        /** @var array<string, list<AbstractFileManagerEvent>> $volumeEventsByRoot */
+        $volumeEventsByRoot = [];
+        /** @var array<string, array{volume: VolumeConfig, basePath: string, targetCanonicals: list<string>, profiles: array<string, ProfileConfig>}> $uniqueTargetVolumes */
+        $uniqueTargetVolumes = [];
+
+        $this->withDeferredInvalidationFlush(function () use ($activeEvents, &$volumeEventsByRoot, &$uniqueTargetVolumes): void {
+            foreach ($activeEvents as $event) {
+                if ($event instanceof ItemMovedEvent) {
+                    $this->processMove($event, false);
+                    $srcRoot = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
+                    $volumeEventsByRoot[$srcRoot][] = $event;
+                    $dstRoot = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '', $event->profile->basePath);
+                    if ($dstRoot !== $srcRoot) {
+                        if (!isset($uniqueTargetVolumes[$dstRoot])) {
+                            $uniqueTargetVolumes[$dstRoot] = [
+                                'volume' => $event->targetVolume,
+                                'basePath' => $event->profile->basePath,
+                                'targetCanonicals' => [],
+                                'profiles' => [],
+                            ];
+                        }
+                        $uniqueTargetVolumes[$dstRoot]['targetCanonicals'][] = $event->targetCanonicalPath;
+                        $uniqueTargetVolumes[$dstRoot]['profiles'][$event->profile->name] = $event->profile;
+                    }
+                    continue;
+                }
+
+                $this->processMutate($event, false);
+                if (!($event instanceof FileUploadedEvent && $event->fromArchiveExtraction)) {
+                    $volRoot = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
+                    $volumeEventsByRoot[$volRoot][] = $event;
+                }
+            }
+
+            foreach ($volumeEventsByRoot as $volEvents) {
+                $this->invalidateVolumeTreeBatch($volEvents);
+            }
+
+            foreach ($uniqueTargetVolumes as $entry) {
+                $flags = $this->resolveRootFeatureFlags($entry['volume'], $entry['basePath'], $entry['profiles']);
+                $allTargetQuotaAdjusted = false;
+                if ($flags['quota'] && ($flags['hasQuotaLimit'] || $this->quotaChecker !== null) && $entry['targetCanonicals'] !== []) {
+                    $quotaChecker = $this->getQuotaChecker();
+                    $allTargetQuotaAdjusted = true;
+                    foreach ($entry['targetCanonicals'] as $targetCanonical) {
+                        if (!($quotaChecker?->consumeAdjustedFlag($targetCanonical) ?? false)) {
+                            $allTargetQuotaAdjusted = false;
+                        }
+                    }
+                }
+                $this->invalidateTargetVolumeMetadata($entry['volume'], $entry['basePath'], null, $allTargetQuotaAdjusted, $entry['profiles'], $flags);
+            }
+        });
+    }
+
+    private function invalidateDirectoryKey(string $canonicalDirPath): void
+    {
+        if ($this->batchInvalidatedDirs !== null) {
+            $this->batchInvalidatedDirs[$canonicalDirPath] = true;
+
+            return;
+        }
+
+        $this->cacheManager->invalidateDirectory($canonicalDirPath);
+    }
+
+    private function invalidateProfileKey(string $profileName): void
+    {
+        if ($this->batchInvalidatedProfiles !== null) {
+            $this->batchInvalidatedProfiles[$profileName] = true;
+
+            return;
+        }
+
+        $this->cacheManager->invalidateProfile($profileName);
+    }
+
+    private function processMutate(AbstractFileManagerEvent $event, bool $includeVolumeTree): void
+    {
         $this->invalidatePathAndParent($event, $event->path, $event->canonicalPath);
         if ($event instanceof FileUploadedEvent && $event->fromArchiveExtraction) {
             // ZipArchiveService dispatches a single FolderCreatedEvent at the end of extraction
@@ -60,7 +386,7 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
         $this->invalidateAncestors($event, $event->path);
 
         if ($event instanceof ItemRenamedEvent && $event->newCanonicalPath !== $event->canonicalPath) {
-            $this->cacheManager->invalidateDirectory($event->newCanonicalPath);
+            $this->invalidateDirectoryKey($event->newCanonicalPath);
             $this->invalidateAncestors($event, $event->newPath);
             if ($event->isFolder) {
                 $this->invalidateScopedVolume($event->volume, $event->profile->basePath);
@@ -79,41 +405,80 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
             $this->invalidateScopedVolume($event->volume, $event->profile->basePath);
         }
 
-        $this->invalidateVolumeTree($event);
+        if ($includeVolumeTree) {
+            $this->invalidateVolumeTree($event);
+        }
     }
 
-    public function onMove(ItemMovedEvent $event): void
+    private function processMove(ItemMovedEvent $event, bool $includeVolumeTree): void
     {
-        $this->onMutate($event);
+        $this->processMutate($event, $includeVolumeTree);
 
         $targetParentPath = PathNormalizer::dirnameUtf8($event->targetPath);
         $targetParentCanonical = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, $targetParentPath, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($targetParentCanonical);
+        $this->invalidateDirectoryKey($targetParentCanonical);
         $this->invalidateAncestorsForVolume($event->targetVolume, $event->profile->basePath, $event->targetPath);
 
         $extractedTargetParent = $this->extractParentCanonical($event->targetCanonicalPath);
         if ($extractedTargetParent !== '' && $extractedTargetParent !== $targetParentCanonical) {
-            $this->cacheManager->invalidateDirectory($extractedTargetParent);
+            $this->invalidateDirectoryKey($extractedTargetParent);
         }
 
-        $this->cacheManager->invalidateDirectory($event->targetCanonicalPath);
+        $this->invalidateDirectoryKey($event->targetCanonicalPath);
         if ($event->isFolder) {
             $this->invalidateScopedVolume($event->volume, $event->profile->basePath);
             if ($event->targetVolume->name !== $event->volume->name) {
                 $this->invalidateScopedVolume($event->targetVolume, $event->profile->basePath);
             }
         }
-        $targetTreeKey = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, DirectoryLister::TREE_CACHE_KEY, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($targetTreeKey);
-        $targetQuotaKey = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, StorageQuotaChecker::QUOTA_CACHE_KEY, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($targetQuotaKey);
-        $targetQuotaDetailKey = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($targetQuotaDetailKey);
-        $targetHashKey = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '__sha256__', $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($targetHashKey);
-        $targetHashesKey = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '__sha256_hashes__', $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($targetHashesKey);
-        $this->invalidateOverlappingLocalRoots($event->targetVolume, $event->profile->basePath);
+        if ($includeVolumeTree && $event->targetVolume->name !== $event->volume->name) {
+            $this->invalidateTargetVolumeMetadata(
+                $event->targetVolume,
+                $event->profile->basePath,
+                $event->targetCanonicalPath,
+                false,
+                [$event->profile->name => $event->profile],
+            );
+        }
+    }
+
+    /**
+     * @param array<string, ProfileConfig>                                                                       $triggerProfiles
+     * @param array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, hasSibling: bool}|null $precomputedFlags
+     */
+    private function invalidateTargetVolumeMetadata(
+        VolumeConfig $targetVolume,
+        string $basePath,
+        ?string $adjustedTargetCanonical = null,
+        bool $quotaAlreadyAdjustedOverride = false,
+        array $triggerProfiles = [],
+        ?array $precomputedFlags = null,
+    ): void {
+        $flags = $precomputedFlags ?? $this->resolveRootFeatureFlags($targetVolume, $basePath, $triggerProfiles);
+        $targetTreeKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, DirectoryLister::TREE_CACHE_KEY, $basePath);
+        $this->invalidateDirectoryKey($targetTreeKey);
+        $targetDeepKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, DirectoryLister::DEEP_INDEX_CACHE_KEY, $basePath);
+        $this->invalidateDirectoryKey($targetDeepKey);
+        if ($flags['quota']) {
+            $quotaChecker = ($flags['hasQuotaLimit'] || $this->quotaChecker !== null) ? $this->getQuotaChecker() : null;
+            $quotaAlreadyAdjusted = $quotaAlreadyAdjustedOverride
+                || ($adjustedTargetCanonical !== null && ($quotaChecker?->consumeAdjustedFlag($adjustedTargetCanonical) ?? false));
+            if (!$quotaAlreadyAdjusted || $flags['hasSibling']) {
+                $targetQuotaKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, StorageQuotaChecker::QUOTA_CACHE_KEY, $basePath);
+                $this->invalidateDirectoryKey($targetQuotaKey);
+            }
+        }
+        if ($flags['quotaDetail']) {
+            $targetQuotaDetailKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY, $basePath);
+            $this->invalidateDirectoryKey($targetQuotaDetailKey);
+        }
+        if ($flags['duplicate']) {
+            $targetHashKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, '__sha256__', $basePath);
+            $this->invalidateDirectoryKey($targetHashKey);
+            $targetHashesKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, '__sha256_hashes__', $basePath);
+            $this->invalidateDirectoryKey($targetHashesKey);
+        }
+        $this->invalidateOverlappingLocalRoots($targetVolume, $basePath, $flags);
     }
 
     private function invalidateScopedVolume(
@@ -122,6 +487,11 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
     ): void {
         $rootCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '', $basePath);
         $scope = $this->cacheManager->resolveVolumeScopeForRoot($rootCanonical);
+        if ($this->batchInvalidatedScopes !== null) {
+            $this->batchInvalidatedScopes[$scope] = true;
+
+            return;
+        }
         $this->cacheManager->invalidateVolumeScope($scope);
     }
 
@@ -129,14 +499,14 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
     {
         $parentPath = PathNormalizer::dirnameUtf8($path);
         $parentCanonical = $this->pathNormalizer->buildCanonicalKey($event->volume, $parentPath, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($parentCanonical);
+        $this->invalidateDirectoryKey($parentCanonical);
 
         $extractedParent = $this->extractParentCanonical($canonicalPath);
         if ($extractedParent !== '' && $extractedParent !== $parentCanonical) {
-            $this->cacheManager->invalidateDirectory($extractedParent);
+            $this->invalidateDirectoryKey($extractedParent);
         }
 
-        $this->cacheManager->invalidateDirectory($canonicalPath);
+        $this->invalidateDirectoryKey($canonicalPath);
     }
 
     private function invalidateAncestors(AbstractFileManagerEvent $event, string $path): void
@@ -151,7 +521,7 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
         while ($cursor !== '' && $depth < 32) {
             $parent = PathNormalizer::dirnameUtf8($cursor);
             $parentCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $parent, $basePath);
-            $this->cacheManager->invalidateDirectory($parentCanonical);
+            $this->invalidateDirectoryKey($parentCanonical);
             if ($parent === $cursor) {
                 break;
             }
@@ -162,22 +532,262 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
 
     private function invalidateVolumeTree(AbstractFileManagerEvent $event): void
     {
-        $treeKey = $this->pathNormalizer->buildCanonicalKey($event->volume, DirectoryLister::TREE_CACHE_KEY, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($treeKey);
-        $quotaKey = $this->pathNormalizer->buildCanonicalKey($event->volume, StorageQuotaChecker::QUOTA_CACHE_KEY, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($quotaKey);
-        $quotaDetailKey = $this->pathNormalizer->buildCanonicalKey($event->volume, StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY, $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($quotaDetailKey);
-        $hashKey = $this->pathNormalizer->buildCanonicalKey($event->volume, '__sha256__', $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($hashKey);
-        $hashesKey = $this->pathNormalizer->buildCanonicalKey($event->volume, '__sha256_hashes__', $event->profile->basePath);
-        $this->cacheManager->invalidateDirectory($hashesKey);
-        $this->invalidateOverlappingLocalRoots($event->volume, $event->profile->basePath);
+        $this->invalidateVolumeTreeBatch([$event]);
     }
 
+    /**
+     * Aggregates per-volume tree, deep-index, quota, and hash-index invalidations across all
+     * events emitted in a batch, ensuring EVERY event's adjusted flags are consumed and quota/hash
+     * caches are skipped ONLY when every event in the batch is zero-byte or already accounted for.
+     *
+     * @param list<AbstractFileManagerEvent> $events
+     */
+    private function invalidateVolumeTreeBatch(array $events): void
+    {
+        if ($events === []) {
+            return;
+        }
+        $first = $events[0];
+        $volume = $first->volume;
+        $basePath = $first->profile->basePath;
+
+        $treeKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $basePath);
+        $this->invalidateDirectoryKey($treeKey);
+        $deepKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::DEEP_INDEX_CACHE_KEY, $basePath);
+        $this->invalidateDirectoryKey($deepKey);
+
+        /** @var array<string, ProfileConfig> $triggerProfiles */
+        $triggerProfiles = [];
+        foreach ($events as $event) {
+            $triggerProfiles[$event->profile->name] = $event->profile;
+        }
+        $flags = $this->resolveRootFeatureFlags($volume, $basePath, $triggerProfiles);
+
+        $allQuotaAccounted = true;
+        $anyIncrementalQuotaAdjusted = false;
+        $needsQuotaDetail = false;
+        $anyNonFolderCreate = false;
+        $allSizeIndexAdjusted = true;
+        $anyIncrementalSizeAdjusted = false;
+        $quotaChecker = ($flags['hasQuotaLimit'] || $this->quotaChecker !== null) ? $this->getQuotaChecker() : null;
+        $duplicateDetector = $flags['duplicate'] ? $this->getDuplicateDetector() : null;
+
+        foreach ($events as $event) {
+            $isPureFolderCreate = $event instanceof FolderCreatedEvent && !$event->fromArchiveExtraction;
+            $isZeroByteMutation = $isPureFolderCreate
+                || $event instanceof ItemRenamedEvent
+                || ($event instanceof ItemMovedEvent && !$event->isCopy && $event->volume->name === $event->targetVolume->name)
+                || ($event instanceof ItemMovedEvent && $event->isCopy && $event->volume->name !== $event->targetVolume->name);
+
+            if ($flags['quota']) {
+                $eventQuotaAccounted = $isZeroByteMutation;
+                if ($event instanceof FileUploadedEvent && !$event->fromArchiveExtraction) {
+                    $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->canonicalPath) ?? false) || $eventQuotaAccounted;
+                } elseif ($event instanceof FileDeletedEvent || $event instanceof FolderDeletedEvent) {
+                    $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->canonicalPath) ?? false) || $eventQuotaAccounted;
+                } elseif ($event instanceof ItemClonedEvent) {
+                    $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->clonedCanonicalPath) ?? false) || $eventQuotaAccounted;
+                } elseif ($event instanceof ItemMovedEvent && $event->isCopy && $event->volume->name === $event->targetVolume->name) {
+                    $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->targetCanonicalPath) ?? false) || $eventQuotaAccounted;
+                }
+                if (!$isZeroByteMutation && $eventQuotaAccounted) {
+                    $anyIncrementalQuotaAdjusted = true;
+                }
+                if (!$eventQuotaAccounted) {
+                    $allQuotaAccounted = false;
+                }
+            }
+
+            if ($flags['quotaDetail'] && (!$isZeroByteMutation || $event instanceof ItemMovedEvent || $event instanceof ItemRenamedEvent)) {
+                $needsQuotaDetail = true;
+            }
+
+            if ($flags['duplicate'] && !$isPureFolderCreate) {
+                $anyNonFolderCreate = true;
+                $eventSizeAdjusted = $event instanceof FileUploadedEvent
+                    && !$event->fromArchiveExtraction
+                    && ($duplicateDetector?->consumeSizeIndexAdjustedFlag($event->canonicalPath) ?? false);
+                if ($eventSizeAdjusted) {
+                    $anyIncrementalSizeAdjusted = true;
+                } else {
+                    $allSizeIndexAdjusted = false;
+                }
+            }
+        }
+
+        // Incremental in-place quota / size-index updates only refresh the triggering profile's cache key.
+        // If another configured profile maps to the same canonical root, bump the shared generation key so
+        // sibling profiles cannot serve stale quota counts or bypass storage_quota limits.
+        if ($flags['hasSibling']) {
+            if ($flags['quota'] && $allQuotaAccounted && $anyIncrementalQuotaAdjusted) {
+                $allQuotaAccounted = false;
+            }
+            if ($flags['duplicate'] && $anyNonFolderCreate && $allSizeIndexAdjusted && $anyIncrementalSizeAdjusted) {
+                $allSizeIndexAdjusted = false;
+            }
+        }
+
+        if ($flags['quota'] && !$allQuotaAccounted) {
+            $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, StorageQuotaChecker::QUOTA_CACHE_KEY, $basePath);
+            $this->invalidateDirectoryKey($quotaKey);
+        }
+        if ($flags['quotaDetail'] && $needsQuotaDetail) {
+            $quotaDetailKey = $this->pathNormalizer->buildCanonicalKey($volume, StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY, $basePath);
+            $this->invalidateDirectoryKey($quotaDetailKey);
+        }
+        if ($flags['duplicate'] && $anyNonFolderCreate) {
+            if (!$allSizeIndexAdjusted) {
+                $hashKey = $this->pathNormalizer->buildCanonicalKey($volume, '__sha256__', $basePath);
+                $this->invalidateDirectoryKey($hashKey);
+            }
+            $hashesKey = $this->pathNormalizer->buildCanonicalKey($volume, '__sha256_hashes__', $basePath);
+            $this->invalidateDirectoryKey($hashesKey);
+        }
+        $this->invalidateOverlappingLocalRoots($volume, $basePath, $flags);
+    }
+
+    /**
+     * Resolves active cache feature flags (`quota`, `hasQuotaLimit`, `quotaDetail`, `duplicate`) and whether any
+     * cache-enabled sibling profile shares the exact same canonical root.
+     *
+     * @param array<string, ProfileConfig> $triggerProfiles
+     *
+     * @return array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, hasSibling: bool}
+     */
+    private function resolveRootFeatureFlags(VolumeConfig $mutatedVolume, string $basePath, array $triggerProfiles): array
+    {
+        $quota = false;
+        $hasQuotaLimit = false;
+        $quotaDetail = false;
+        $duplicate = false;
+        $hasSibling = false;
+
+        foreach ($triggerProfiles as $profile) {
+            if (!$this->isCacheEnabled($profile)) {
+                continue;
+            }
+            $quota = $quota || $this->isQuotaEnabled($profile);
+            $hasQuotaLimit = $hasQuotaLimit || $this->hasStorageQuotaLimit($profile);
+            $quotaDetail = $quotaDetail || $this->isQuotaDetailEnabled($profile);
+            $duplicate = $duplicate || $this->isDuplicateDetectionEnabled($profile);
+        }
+
+        if ($this->configProvider === null) {
+            return [
+                'quota' => $quota,
+                'hasQuotaLimit' => $hasQuotaLimit,
+                'quotaDetail' => $quotaDetail,
+                'duplicate' => $duplicate,
+                'hasSibling' => false,
+            ];
+        }
+
+        $mutatedRootCanonical = $this->pathNormalizer->buildCanonicalKey($mutatedVolume, '', $basePath);
+        foreach ($this->configProvider->getProfileNames() as $profileName) {
+            if (isset($triggerProfiles[$profileName])) {
+                continue;
+            }
+            try {
+                $profile = $this->configProvider->getProfile($profileName);
+            } catch (Throwable) {
+                continue;
+            }
+            if (!$this->isCacheEnabled($profile)) {
+                continue;
+            }
+            foreach ($this->resolveProfileCandidateVolumes($profile) as $candidate) {
+                $candRoot = $this->pathNormalizer->buildCanonicalKey($candidate, '', $profile->basePath);
+                if ($candRoot === $mutatedRootCanonical) {
+                    $hasSibling = true;
+                    $quota = $quota || $this->isQuotaEnabled($profile);
+                    $hasQuotaLimit = $hasQuotaLimit || $this->hasStorageQuotaLimit($profile);
+                    $quotaDetail = $quotaDetail || $this->isQuotaDetailEnabled($profile);
+                    $duplicate = $duplicate || $this->isDuplicateDetectionEnabled($profile);
+                    break;
+                }
+            }
+        }
+
+        return [
+            'quota' => $quota,
+            'hasQuotaLimit' => $hasQuotaLimit,
+            'quotaDetail' => $quotaDetail,
+            'duplicate' => $duplicate,
+            'hasSibling' => $hasSibling,
+        ];
+    }
+
+    private function hasAnyCacheEnabledForEvent(AbstractFileManagerEvent $event): bool
+    {
+        if ($this->isCacheEnabled($event->profile)) {
+            return true;
+        }
+        if ($this->configProvider === null) {
+            return false;
+        }
+
+        $volumes = [$event->volume];
+        if ($event instanceof ItemMovedEvent && $event->targetVolume->name !== $event->volume->name) {
+            $volumes[] = $event->targetVolume;
+        }
+
+        foreach ($this->configProvider->getProfileNames() as $otherName) {
+            if ($otherName === $event->profile->name) {
+                continue;
+            }
+            try {
+                $otherProfile = $this->configProvider->getProfile($otherName);
+            } catch (Throwable) {
+                continue;
+            }
+            if (!$this->isCacheEnabled($otherProfile)) {
+                continue;
+            }
+            foreach ($volumes as $mutatedVolume) {
+                if ($this->profileOverlapsMutatedVolume($otherProfile, $mutatedVolume, $event->profile->basePath)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function profileOverlapsMutatedVolume(
+        ProfileConfig $otherProfile,
+        VolumeConfig $mutatedVolume,
+        string $mutatedBasePath,
+    ): bool {
+        $mutatedRootCanonical = $this->pathNormalizer->buildCanonicalKey($mutatedVolume, '', $mutatedBasePath);
+        foreach ($this->resolveProfileCandidateVolumes($otherProfile) as $candidate) {
+            $candRoot = $this->pathNormalizer->buildCanonicalKey($candidate, '', $otherProfile->basePath);
+            if (
+                $candRoot === $mutatedRootCanonical
+                || $this->canonicalRootsOverlap($mutatedRootCanonical, $candRoot)
+                || $this->localPhysicalPathsOverlap($mutatedVolume, $candidate)
+            ) {
+                return true;
+            }
+        }
+
+        if ($mutatedVolume->isLocalFilesystem() && $mutatedVolume->path !== null) {
+            return $this->matchesLocalDynamicTemplate($otherProfile, $mutatedVolume->path);
+        }
+
+        if (strtolower($mutatedVolume->driver) === 'awss3') {
+            return $this->matchesS3DynamicTemplate($otherProfile, $mutatedVolume);
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, hasSibling: bool}|null $flags
+     */
     private function invalidateOverlappingLocalRoots(
         VolumeConfig $volume,
         string $basePath,
+        ?array $flags = null,
     ): void {
         $rootCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '', $basePath);
         if ($volume->isLocalFilesystem() && str_starts_with($rootCanonical, 'local::') && !str_starts_with($rootCanonical, 'local::@ext_') && $rootCanonical !== 'local::') {
@@ -186,9 +796,12 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
             $segments = explode('/', trim($relPrefix, '/'));
             // Invalidate parent root ('local::') and every intermediate sub-root up to, but excluding, $rootCanonical itself.
             $lastIdx = count($segments) - 1;
+            $invalQuota = $flags === null ? true : $flags['quota'];
+            $invalQuotaDetail = $flags === null ? true : $flags['quotaDetail'];
+            $invalDuplicate = $flags === null ? true : $flags['duplicate'];
             foreach ($segments as $idx => $segment) {
                 $prefix = $cursor === '' ? 'local::' : 'local::' . $cursor . '/';
-                $this->invalidateRootCachesByPrefix($prefix, 'local::' . $cursor);
+                $this->invalidateRootCachesByPrefix($prefix, 'local::' . $cursor, $invalQuota, $invalQuotaDetail, $invalDuplicate);
 
                 if ($idx < $lastIdx && $segment !== '') {
                     $cursor = $cursor === '' ? $segment : $cursor . '/' . $segment;
@@ -201,18 +814,31 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
         }
     }
 
-    private function invalidateRootCachesByPrefix(string $prefix, string $rootKey): void
-    {
-        foreach ([
+    private function invalidateRootCachesByPrefix(
+        string $prefix,
+        string $rootKey,
+        bool $includeQuota = true,
+        bool $includeQuotaDetail = true,
+        bool $includeDuplicate = true,
+    ): void {
+        $suffixes = [
             DirectoryLister::TREE_CACHE_KEY,
-            StorageQuotaChecker::QUOTA_CACHE_KEY,
-            StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY,
-            '__sha256__',
-            '__sha256_hashes__',
-        ] as $suffix) {
-            $this->cacheManager->invalidateDirectory($prefix . $suffix);
+            DirectoryLister::DEEP_INDEX_CACHE_KEY,
+        ];
+        if ($includeQuota) {
+            $suffixes[] = StorageQuotaChecker::QUOTA_CACHE_KEY;
         }
-        $this->cacheManager->invalidateDirectory($rootKey);
+        if ($includeQuotaDetail) {
+            $suffixes[] = StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY;
+        }
+        if ($includeDuplicate) {
+            $suffixes[] = '__sha256__';
+            $suffixes[] = '__sha256_hashes__';
+        }
+        foreach ($suffixes as $suffix) {
+            $this->invalidateDirectoryKey($prefix . $suffix);
+        }
+        $this->invalidateDirectoryKey($rootKey);
     }
 
     private function invalidateOverlappingConfiguredVolumes(
@@ -224,29 +850,50 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
             return;
         }
 
-        $seen = [];
+        /** @var array<string, array{volume: VolumeConfig, basePath: string, quota: bool, quotaDetail: bool, duplicate: bool}> $overlapping */
+        $overlapping = [];
         foreach ($this->configProvider->getProfileNames() as $profileName) {
             try {
                 $profile = $this->configProvider->getProfile($profileName);
             } catch (Throwable) {
                 continue;
             }
+            if (!$this->isCacheEnabled($profile)) {
+                continue;
+            }
             $profileBase = $profile->basePath;
+            $profileQuota = $this->isQuotaEnabled($profile);
+            $profileQuotaDetail = $this->isQuotaDetailEnabled($profile);
+            $profileDuplicate = $this->isDuplicateDetectionEnabled($profile);
             $candidates = $this->resolveProfileCandidateVolumes($profile);
             foreach ($candidates as $candidate) {
                 $candRoot = $this->pathNormalizer->buildCanonicalKey($candidate, '', $profileBase);
-                if ($candRoot === $mutatedRootCanonical || isset($seen[$candRoot])) {
+                if ($candRoot === $mutatedRootCanonical) {
                     continue;
                 }
-                $seen[$candRoot] = true;
-
                 if ($this->canonicalRootsOverlap($mutatedRootCanonical, $candRoot) || $this->localPhysicalPathsOverlap($mutatedVolume, $candidate)) {
-                    $this->invalidateScopedVolume($candidate, $profileBase);
-                    $prefix = str_ends_with($candRoot, '::') ? $candRoot : $candRoot . '/';
-                    $this->invalidateRootCachesByPrefix($prefix, $candRoot);
+                    if (!isset($overlapping[$candRoot])) {
+                        $overlapping[$candRoot] = [
+                            'volume' => $candidate,
+                            'basePath' => $profileBase,
+                            'quota' => $profileQuota,
+                            'quotaDetail' => $profileQuotaDetail,
+                            'duplicate' => $profileDuplicate,
+                        ];
+                    } else {
+                        $overlapping[$candRoot]['quota'] = $overlapping[$candRoot]['quota'] || $profileQuota;
+                        $overlapping[$candRoot]['quotaDetail'] = $overlapping[$candRoot]['quotaDetail'] || $profileQuotaDetail;
+                        $overlapping[$candRoot]['duplicate'] = $overlapping[$candRoot]['duplicate'] || $profileDuplicate;
+                    }
                 }
             }
             $this->invalidateDynamicTenantTemplatesForProfile($profile, $mutatedVolume, $mutatedRootCanonical);
+        }
+
+        foreach ($overlapping as $candRoot => $entry) {
+            $this->invalidateScopedVolume($entry['volume'], $entry['basePath']);
+            $prefix = str_ends_with($candRoot, '::') ? $candRoot : $candRoot . '/';
+            $this->invalidateRootCachesByPrefix($prefix, $candRoot, $entry['quota'], $entry['quotaDetail'], $entry['duplicate']);
         }
         unset($basePath);
     }
@@ -272,11 +919,20 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
 
     private function normalizePhysicalPath(string $path): string
     {
+        if (isset($this->normalizedPhysicalPathCache[$path])) {
+            return $this->normalizedPhysicalPathCache[$path];
+        }
+
         $real = @realpath($path);
         $resolved = is_string($real) ? $real : $path;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
+        $normalized = DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
+        if (count($this->normalizedPhysicalPathCache) >= 256) {
+            $this->normalizedPhysicalPathCache = [];
+        }
+
+        return $this->normalizedPhysicalPathCache[$path] = $normalized;
     }
 
     /**
@@ -285,7 +941,7 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
      * invalidates that profile's cache scope so affected tenant trees/quotas never stay stale.
      */
     private function invalidateDynamicTenantTemplatesForProfile(
-        \LiveUX\FileManagerBundle\Config\ProfileConfig $profile,
+        ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
         string $mutatedRootCanonical,
     ): void {
@@ -306,11 +962,20 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
     }
 
     private function invalidateLocalDynamicTemplatesForProfile(
-        \LiveUX\FileManagerBundle\Config\ProfileConfig $profile,
+        ProfileConfig $profile,
         string $mutatedLocalPath,
     ): void {
+        if ($this->matchesLocalDynamicTemplate($profile, $mutatedLocalPath)) {
+            $this->invalidateProfileKey($profile->name);
+        }
+    }
+
+    private function matchesLocalDynamicTemplate(
+        ProfileConfig $profile,
+        string $mutatedLocalPath,
+    ): bool {
         if ($this->configProvider === null) {
-            return;
+            return false;
         }
 
         $mutatedNorm = $this->normalizePhysicalPath($mutatedLocalPath);
@@ -332,23 +997,33 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
                 $normPrefix !== ''
                 && ($normPrefix === $mutatedNorm || str_starts_with($normPrefix, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normPrefix . '/'))
             ) {
-                $this->cacheManager->invalidateProfile($profile->name);
-                break;
+                return true;
             }
         }
+
+        return false;
     }
 
     private function invalidateS3DynamicTemplatesForProfile(
-        \LiveUX\FileManagerBundle\Config\ProfileConfig $profile,
+        ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
     ): void {
+        if ($this->matchesS3DynamicTemplate($profile, $mutatedVolume)) {
+            $this->invalidateProfileKey($profile->name);
+        }
+    }
+
+    private function matchesS3DynamicTemplate(
+        ProfileConfig $profile,
+        VolumeConfig $mutatedVolume,
+    ): bool {
         if ($this->configProvider === null) {
-            return;
+            return false;
         }
 
         $mutatedBucket = trim((string) ($mutatedVolume->driverOptions['bucket'] ?? ''));
         if ($mutatedBucket === '') {
-            return;
+            return false;
         }
         $mutatedEndpoint = PathNormalizer::normalizeS3Endpoint((string) ($mutatedVolume->driverOptions['endpoint'] ?? ''));
         $mutatedPrefix = trim((string) ($mutatedVolume->driverOptions['prefix'] ?? ''), '/');
@@ -379,10 +1054,11 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
                 || str_starts_with($staticPrefix, $mutatedPrefix . '/')
                 || str_starts_with($mutatedPrefix, $staticPrefix . '/')
             ) {
-                $this->cacheManager->invalidateProfile($profile->name);
-                break;
+                return true;
             }
         }
+
+        return false;
     }
 
     /**
@@ -391,7 +1067,7 @@ final readonly class CacheInvalidationListener implements EventSubscriberInterfa
      *
      * @return list<VolumeConfig>
      */
-    private function resolveProfileCandidateVolumes(\LiveUX\FileManagerBundle\Config\ProfileConfig $profile): array
+    private function resolveProfileCandidateVolumes(ProfileConfig $profile): array
     {
         if ($this->volumeRegistry !== null) {
             try {

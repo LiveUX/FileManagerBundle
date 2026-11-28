@@ -26,6 +26,13 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
+    const holder = editor.configuration?.holder;
+    const holderEl = typeof holder === 'string' && typeof document !== 'undefined'
+        ? document.getElementById(holder)
+        : (holder && typeof holder === 'object' ? holder : null);
+    if (holderEl && holderEl.isConnected === false) {
+        return [];
+    }
 
     const effectiveFiles = options.multiple ? files : files.slice(0, 1);
     const imageBlockType = typeof options.imageBlockType === 'string' && options.imageBlockType !== ''

@@ -22,10 +22,17 @@ final readonly class ImageOptimizer
     private const array OPTIMIZABLE_MIMES = ['image/jpeg', 'image/png', 'image/webp'];
 
     /**
-     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool}
+     * @param array<int|string, mixed>|null $precomputedInfo Optional result of `getimagesize($localTempPath)`
+     *
+     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool, width?: int, height?: int}
      */
-    public function optimizeIfEnabled(string $localTempPath, string $filename, string $mimeType, ProfileConfig $profile): array
-    {
+    public function optimizeIfEnabled(
+        string $localTempPath,
+        string $filename,
+        string $mimeType,
+        ProfileConfig $profile,
+        ?array $precomputedInfo = null,
+    ): array {
         clearstatcache(true, $localTempPath);
         $size = is_file($localTempPath) ? (int) filesize($localTempPath) : 0;
         $fallback = [
@@ -36,8 +43,9 @@ final readonly class ImageOptimizer
             'optimized' => false,
         ];
 
+        $normalizedMime = strtolower(trim($mimeType));
         $cfg = $profile->imageOptimization;
-        if (($cfg['enabled'] ?? false) !== true || !in_array(strtolower($mimeType), self::OPTIMIZABLE_MIMES, true)) {
+        if (($cfg['enabled'] ?? false) !== true || !in_array($normalizedMime, self::OPTIMIZABLE_MIMES, true)) {
             return $fallback;
         }
 
@@ -45,11 +53,11 @@ final readonly class ImageOptimizer
             return $fallback;
         }
 
-        if ($this->isAnimatedWebp($localTempPath, $mimeType) || $this->isAnimatedPng($localTempPath, $mimeType)) {
+        if ($this->isAnimatedWebp($localTempPath, $normalizedMime) || $this->isAnimatedPng($localTempPath, $normalizedMime)) {
             return $fallback;
         }
 
-        $info = @getimagesize($localTempPath);
+        $info = $precomputedInfo ?? @getimagesize($localTempPath);
         if (!is_array($info) || !$this->areSafeDimensions((int) $info[0], (int) $info[1])) {
             return $fallback;
         }
@@ -57,14 +65,14 @@ final readonly class ImageOptimizer
         $options = $this->normalizeOptions($cfg);
 
         if ($this->isImagickAvailable()) {
-            $result = $this->optimizeWithImagick($localTempPath, $filename, $mimeType, $options);
+            $result = $this->optimizeWithImagick($localTempPath, $filename, $normalizedMime, $options, $info);
             if ($result !== null) {
                 return $result;
             }
         }
 
         if ($this->isGdAvailable()) {
-            $result = $this->optimizeWithGd($localTempPath, $filename, $mimeType, $options);
+            $result = $this->optimizeWithGd($localTempPath, $filename, $normalizedMime, $options, $info);
             if ($result !== null) {
                 return $result;
             }
@@ -109,25 +117,49 @@ final readonly class ImageOptimizer
 
     /**
      * @param array{autoOrient: bool, stripExif: bool, maxWidth: int, maxHeight: int, convertToWebp: bool, quality: int} $opt
+     * @param array<int|string, mixed>|null                                                                              $precomputedInfo
      *
      * @return array{path: string, filename: string, mime: string, size: int, optimized: bool}|null
      */
-    private function optimizeWithImagick(string $localTempPath, string $filename, string $mimeType, array $opt): ?array
+    private function optimizeWithImagick(string $localTempPath, string $filename, string $mimeType, array $opt, ?array $precomputedInfo = null): ?array
     {
-        $info = @getimagesize($localTempPath);
+        $info = $precomputedInfo ?? @getimagesize($localTempPath);
         if (!is_array($info)) {
             return null;
         }
-        $coder = $this->resolveImagickCoder((int) $info[2]);
-        if ($coder === null || !$this->areSafeDimensions((int) $info[0], (int) $info[1])) {
+        $srcW = (int) ($info[0] ?? 0);
+        $srcH = (int) ($info[1] ?? 0);
+        $coder = $this->resolveImagickCoder((int) ($info[2] ?? 0));
+        if ($coder === null || !$this->areSafeDimensions($srcW, $srcH)) {
             return null;
         }
 
         $imagick = null;
+        $tmpTarget = null;
         try {
             $imagick = new Imagick();
             $this->applyImagickResourceLimits($imagick);
-            $imagick->readImage($coder . ':' . $localTempPath . '[0]');
+            // Enable libjpeg DCT shrink-on-load when substantially downscaling large camera JPEGs.
+            // Use a square hint of 2x max(maxWidth, maxHeight) so EXIF 90°/270° autoOrient never undershoots.
+            if ($coder === 'jpeg') {
+                $hintBound = max($opt['maxWidth'], $opt['maxHeight']) * 2;
+                if ($srcW > $hintBound || $srcH > $hintBound) {
+                    $imagick->setOption('jpeg:size', $hintBound . 'x' . $hintBound);
+                }
+            }
+            if ($this->hasUnsafeImagickPathChars($localTempPath)) {
+                $rawSource = @file_get_contents($localTempPath);
+                if (!is_string($rawSource) || $rawSource === '') {
+                    return null;
+                }
+                $imagick->readImageBlob($rawSource);
+                unset($rawSource);
+                if ($imagick->getNumberImages() > 1) {
+                    $imagick->setIteratorIndex(0);
+                }
+            } else {
+                $imagick->readImage($coder . ':' . $localTempPath . '[0]');
+            }
 
             $w = $imagick->getImageWidth();
             $h = $imagick->getImageHeight();
@@ -169,14 +201,29 @@ final readonly class ImageOptimizer
             }
 
             $imagick->setImageCompressionQuality($opt['quality']);
-            $blob = $imagick->getImageBlob();
+            $tmpTarget = $localTempPath . '.opt.' . bin2hex(random_bytes(4));
+            $outCoder = match ($targetMime) {
+                'image/webp' => 'webp',
+                'image/png' => 'png',
+                default => 'jpeg',
+            };
+            if ($this->hasUnsafeImagickPathChars($tmpTarget)) {
+                $imagick->setImageFormat($outCoder);
+                $outBlob = $imagick->getImageBlob();
+                $written = $outBlob !== '' && @file_put_contents($tmpTarget, $outBlob, LOCK_EX) === strlen($outBlob);
+                unset($outBlob);
+            } else {
+                $written = $imagick->writeImage($outCoder . ':' . $tmpTarget);
+            }
+            $finalW = $imagick->getImageWidth();
+            $finalH = $imagick->getImageHeight();
             $imagick->clear();
 
-            if ($blob === '') {
-                return null;
-            }
+            clearstatcache(true, $tmpTarget);
+            $finalSize = ($written && is_file($tmpTarget)) ? (int) @filesize($tmpTarget) : 0;
+            if ($finalSize <= 0 || !$this->replaceTargetAtomically($tmpTarget, $localTempPath)) {
+                @unlink($tmpTarget);
 
-            if (!$this->writeBlobAtomically($localTempPath, $blob)) {
                 return null;
             }
 
@@ -184,10 +231,16 @@ final readonly class ImageOptimizer
                 'path' => $localTempPath,
                 'filename' => $targetFilename,
                 'mime' => $targetMime,
-                'size' => strlen($blob),
+                'size' => $finalSize,
                 'optimized' => true,
+                'width' => $finalW,
+                'height' => $finalH,
             ];
         } catch (Throwable) {
+            if (is_string($tmpTarget) && is_file($tmpTarget)) {
+                @unlink($tmpTarget);
+            }
+
             return null;
         } finally {
             if ($imagick instanceof Imagick) {
@@ -234,32 +287,37 @@ final readonly class ImageOptimizer
 
     /**
      * @param array{autoOrient: bool, stripExif: bool, maxWidth: int, maxHeight: int, convertToWebp: bool, quality: int} $opt
+     * @param array<int|string, mixed>|null                                                                              $precomputedInfo
      *
-     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool}|null
+     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool, width: int, height: int}|null
      */
-    private function optimizeWithGd(string $localTempPath, string $filename, string $mimeType, array $opt): ?array
+    private function optimizeWithGd(string $localTempPath, string $filename, string $mimeType, array $opt, ?array $precomputedInfo = null): ?array
     {
-        $info = @getimagesize($localTempPath);
-        if (!is_array($info) || !$this->hasEnoughMemoryForGd((int) $info[0], (int) $info[1])) {
+        $info = $precomputedInfo ?? @getimagesize($localTempPath);
+        if (!is_array($info) || !$this->hasEnoughMemoryForGd((int) ($info[0] ?? 0), (int) ($info[1] ?? 0))) {
             return null;
         }
 
-        $binary = file_get_contents($localTempPath);
-        if (!is_string($binary) || $binary === '') {
-            return null;
-        }
-
-        $src = @imagecreatefromstring($binary);
+        $src = $this->decodeGdFromFile($localTempPath, (int) ($info[2] ?? 0));
         if (!$src instanceof GdImage) {
             return null;
         }
 
         try {
-            if ($opt['autoOrient'] && $mimeType === 'image/jpeg') {
-                $src = $this->autoOrientGd($src, $localTempPath);
-            }
+            $orientation = ($opt['autoOrient'] && $mimeType === 'image/jpeg')
+                ? $this->readExifOrientation($localTempPath)
+                : 1;
+            $swapDims = in_array($orientation, [5, 6, 7, 8], true);
 
-            $src = $this->downscaleGdIfNeeded($src, $opt['maxWidth'], $opt['maxHeight']);
+            // Downscale BEFORE rotating so 24 MP portrait JPEGs rotate a small canvas (~50% lower peak RAM).
+            $src = $this->downscaleGdIfNeeded(
+                $src,
+                $swapDims ? $opt['maxHeight'] : $opt['maxWidth'],
+                $swapDims ? $opt['maxWidth'] : $opt['maxHeight'],
+            );
+            if ($orientation > 1) {
+                $src = $this->applyExifOrientation($src, $orientation);
+            }
 
             return $this->encodeGdToFile($src, $localTempPath, $filename, $mimeType, $opt);
         } finally {
@@ -267,18 +325,38 @@ final readonly class ImageOptimizer
         }
     }
 
-    private function autoOrientGd(GdImage $image, string $localTempPath): GdImage
+    private function decodeGdFromFile(string $localTempPath, int $imageType): ?GdImage
+    {
+        $decoded = match ($imageType) {
+            IMAGETYPE_JPEG => function_exists('imagecreatefromjpeg') ? @imagecreatefromjpeg($localTempPath) : false,
+            IMAGETYPE_PNG => function_exists('imagecreatefrompng') ? @imagecreatefrompng($localTempPath) : false,
+            IMAGETYPE_WEBP => function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($localTempPath) : false,
+            default => false,
+        };
+        if ($decoded instanceof GdImage) {
+            return $decoded;
+        }
+
+        $binary = @file_get_contents($localTempPath);
+        if (!is_string($binary) || $binary === '') {
+            return null;
+        }
+
+        $fallback = @imagecreatefromstring($binary);
+        unset($binary);
+
+        return $fallback instanceof GdImage ? $fallback : null;
+    }
+
+    private function readExifOrientation(string $localTempPath): int
     {
         if (!function_exists('exif_read_data') || !function_exists('imagerotate')) {
-            return $image;
+            return 1;
         }
 
         $exif = @exif_read_data($localTempPath);
-        if (!is_array($exif)) {
-            return $image;
-        }
 
-        return $this->applyExifOrientation($image, (int) ($exif['Orientation'] ?? 1));
+        return is_array($exif) ? (int) ($exif['Orientation'] ?? 1) : 1;
     }
 
     private function applyExifOrientation(GdImage $image, int $orientation): GdImage
@@ -338,7 +416,7 @@ final readonly class ImageOptimizer
     /**
      * @param array{autoOrient: bool, stripExif: bool, maxWidth: int, maxHeight: int, convertToWebp: bool, quality: int} $opt
      *
-     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool}|null
+     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool, width: int, height: int}|null
      */
     private function encodeGdToFile(GdImage $img, string $localTempPath, string $filename, string $mimeType, array $opt): ?array
     {
@@ -350,45 +428,35 @@ final readonly class ImageOptimizer
             $targetFilename = $this->replaceExtension($filename, 'webp');
         }
 
-        $initialLevel = ob_get_level();
-        ob_start();
+        $tmpTarget = $localTempPath . '.opt.' . bin2hex(random_bytes(4));
         $ok = false;
-        $data = false;
 
-        try {
-            if ($targetMime === 'image/webp' && function_exists('imagewebp')) {
-                imagepalettetotruecolor($img);
-                imagealphablending($img, true);
-                imagesavealpha($img, true);
-                $ok = imagewebp($img, null, $opt['quality']);
-            } elseif ($targetMime === 'image/png' && function_exists('imagepng')) {
-                imagesavealpha($img, true);
-                // PNG is lossless; zlib level 7 gives strong size reduction without CPU spikes (0 is uncompressed!).
-                $ok = imagepng($img, null, 7);
-            } elseif (function_exists('imagejpeg')) {
-                if ($targetMime !== 'image/jpeg') {
-                    $targetFilename = $this->replaceExtension($filename, 'jpg');
-                }
-                $targetMime = 'image/jpeg';
-                $flattened = $this->flattenOnWhite($img);
-                $ok = imagejpeg($flattened, null, $opt['quality']);
-                if ($flattened !== $img) {
-                    imagedestroy($flattened);
-                }
+        if ($targetMime === 'image/webp' && function_exists('imagewebp')) {
+            imagepalettetotruecolor($img);
+            imagealphablending($img, true);
+            imagesavealpha($img, true);
+            $ok = @imagewebp($img, $tmpTarget, $opt['quality']);
+        } elseif ($targetMime === 'image/png' && function_exists('imagepng')) {
+            imagesavealpha($img, true);
+            // PNG is lossless; zlib level 7 gives strong size reduction without CPU spikes (0 is uncompressed!).
+            $ok = @imagepng($img, $tmpTarget, 7);
+        } elseif (function_exists('imagejpeg')) {
+            if ($targetMime !== 'image/jpeg') {
+                $targetFilename = $this->replaceExtension($filename, 'jpg');
             }
-
-            $data = ob_get_clean();
-        } finally {
-            while (ob_get_level() > $initialLevel) {
-                ob_end_clean();
+            $targetMime = 'image/jpeg';
+            $flattened = $mimeType === 'image/jpeg' ? $img : $this->flattenOnWhite($img);
+            $ok = @imagejpeg($flattened, $tmpTarget, $opt['quality']);
+            if ($flattened !== $img) {
+                imagedestroy($flattened);
             }
         }
 
-        if (!$ok || !is_string($data) || $data === '') {
-            return null;
-        }
+        clearstatcache(true, $tmpTarget);
+        $finalSize = ($ok && is_file($tmpTarget)) ? (int) @filesize($tmpTarget) : 0;
+        if ($finalSize <= 0 || !$this->replaceTargetAtomically($tmpTarget, $localTempPath)) {
+            @unlink($tmpTarget);
 
-        if (!$this->writeBlobAtomically($localTempPath, $data)) {
             return null;
         }
 
@@ -396,28 +464,28 @@ final readonly class ImageOptimizer
             'path' => $localTempPath,
             'filename' => $targetFilename,
             'mime' => $targetMime,
-            'size' => strlen($data),
+            'size' => $finalSize,
             'optimized' => true,
+            'width' => imagesx($img),
+            'height' => imagesy($img),
         ];
     }
 
-    private function writeBlobAtomically(string $localTempPath, string $blob): bool
+    private function replaceTargetAtomically(string $tmpTarget, string $localTempPath): bool
     {
-        $tmpTarget = $localTempPath . '.opt.' . bin2hex(random_bytes(4));
-        $written = @file_put_contents($tmpTarget, $blob, LOCK_EX);
-        if ($written === false || $written !== strlen($blob)) {
+        if (@rename($tmpTarget, $localTempPath)) {
+            return true;
+        }
+
+        if (@copy($tmpTarget, $localTempPath)) {
             @unlink($tmpTarget);
 
-            return false;
+            return true;
         }
-        if (!@rename($tmpTarget, $localTempPath)) {
-            @unlink($tmpTarget);
 
-            return false;
-        }
-        clearstatcache(true, $localTempPath);
+        @unlink($tmpTarget);
 
-        return true;
+        return false;
     }
 
     private function flattenOnWhite(GdImage $img): GdImage
@@ -493,14 +561,18 @@ final readonly class ImageOptimizer
 
     private function supportsImagickWebp(): bool
     {
+        static $cached = null;
+        if ($cached !== null) {
+            return $cached;
+        }
         if (!$this->isImagickAvailable()) {
-            return false;
+            return $cached = false;
         }
 
         try {
-            return Imagick::queryFormats('WEBP') !== [];
+            return $cached = Imagick::queryFormats('WEBP') !== [];
         } catch (Throwable) {
-            return false;
+            return $cached = false;
         }
     }
 
@@ -584,5 +656,14 @@ final readonly class ImageOptimizer
         } finally {
             fclose($handle);
         }
+    }
+
+    private function hasUnsafeImagickPathChars(string $path): bool
+    {
+        $checkPath = \PHP_OS_FAMILY === 'Windows'
+            ? (string) preg_replace('/^[A-Za-z]:[\\\\\/]/', '', $path)
+            : $path;
+
+        return preg_match('/[:\[\]%@\x00]/', $checkPath) === 1;
     }
 }

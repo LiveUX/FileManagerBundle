@@ -9,15 +9,14 @@ const assetsDir = path.resolve(__dirname, '../../assets');
 
 async function loadStimulusController(relPath) {
     const absPath = path.join(assetsDir, relPath);
-    const apiHref = pathToFileURL(path.join(assetsDir, 'js/file_manager_api.js')).href;
     const source = fs.readFileSync(absPath, 'utf8')
         .replace(
             /import\s*\{\s*Controller\s*\}\s*from\s*['"]@hotwired\/stimulus['"]\s*;/,
             'class Controller { constructor() { this.element = null; } }',
         )
         .replace(
-            /from\s*['"]\.\.\/js\/file_manager_api\.js['"]/g,
-            `from ${JSON.stringify(apiHref)}`,
+            /(from\s+|import\(\s*)(['"])\.\.\/js\/([^'"]+)\2/g,
+            (_m, prefix, _q, subPath) => `${prefix}${JSON.stringify(pathToFileURL(path.join(assetsDir, 'js', subPath)).href)}`,
         );
     const dataUrl = `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`;
     const mod = await import(dataUrl);
@@ -74,6 +73,9 @@ test('1. Stimulus auto-registration & WYSIWYG adapters work even without preload
     const dispatched = [];
     globalThis.window = {
         dispatchEvent: (ev) => {
+            if (ev?.type !== 'liveux:file-manager:open') {
+                return true;
+            }
             dispatched.push(ev.detail);
             ev.preventDefault();
             ev.detail.resolve([{ url: '/uploads/auto.jpg', path: 'auto.jpg', name: 'auto.jpg', isImage: true }]);
@@ -212,14 +214,14 @@ test('3. Private SVG prefers thumbUrl, Canvas Image Editor restricted to jpg/jpe
     b.modalBackdropTarget = createFakeEl('div');
     b.modalTitleTarget = createFakeEl('h6');
     b.modalBodyTarget = createFakeEl('div');
-    b.openFileMetadataModal(svgItem);
+    await b.openFileMetadataModal(svgItem);
     assert.match(b.modalBodyTarget.innerHTML, /\/_liveux-file-manager\/thumb\?/);
 
     // Non-editable formats blocked from Edit Image
     for (const ext of ['svg', 'gif', 'avif', 'bmp', 'ico']) {
         assert.equal(b.isEditableRasterExtension(ext), false);
         b.modalBodyTarget.innerHTML = '';
-        b.openImageEditorModal(`x.${ext}`, `x.${ext}`, `/uploads/x.${ext}`);
+        await b.openImageEditorModal(`x.${ext}`, `x.${ext}`, `/uploads/x.${ext}`);
         assert.equal(b.modalBodyTarget.innerHTML, '', `.${ext} must not open Canvas Image Editor`);
     }
 
@@ -229,13 +231,13 @@ test('3. Private SVG prefers thumbUrl, Canvas Image Editor restricted to jpg/jpe
         createElement: (tag) => ({ ...createFakeEl(tag), toDataURL: () => 'data:image/webp;base64,' }),
     };
     globalThis.Image = class FakeImg { set src(v) { loadedImgSrc = v; } };
-    b.openImageEditorModal(
+    await b.openImageEditorModal(
         'hero.jpg',
         'hero.jpg',
         'https://s3.amazonaws.com/bucket/hero.jpg',
         '/_liveux-file-manager/download?profile=default&volume=s3&path=hero.jpg',
     );
-    assert.equal(loadedImgSrc, '/_liveux-file-manager/download?profile=default&volume=s3&path=hero.jpg&inline=1');
+    assert.equal(loadedImgSrc, '/_liveux-file-manager/download?profile=default&volume=s3&path=hero.jpg&inline=1&proxy=1');
 });
 
 test('4. Multi-instance remember_last_dir isolation, onDialogOpened reset, race cancellation, double-submit guards, slugged folder drop, clipboard prune & multi-drag', async () => {
@@ -284,6 +286,7 @@ test('4. Multi-instance remember_last_dir isolation, onDialogOpened reset, race 
 
     const p1 = bGuard.pasteClipboard();
     const p2 = bGuard.pasteClipboard();
+    await new Promise((r) => setTimeout(r, 15));
     assert.equal(actionCount, 1, 'Second concurrent pasteClipboard must be ignored');
     releaseAction();
     await Promise.all([p1, p2]);
@@ -399,6 +402,7 @@ test('4. Multi-instance remember_last_dir isolation, onDialogOpened reset, race 
     bClip.volumeValue = 'local';
     bClip.syncSelectionUi = () => { };
     bClip.clipboard = { mode: 'copy', volume: 'local', paths: ['docs/a.pdf', 'docs/sub/b.pdf', 'keep.png'] };
+    await bClip.loadClipboardBulkModule();
     bClip.pruneClipboardPaths(['docs'], 'local');
     assert.deepEqual(bClip.clipboard.paths, ['keep.png']);
     bClip.pruneClipboardPaths(['keep.png'], 'local');
@@ -467,9 +471,9 @@ test('4. Multi-instance remember_last_dir isolation, onDialogOpened reset, race 
             scrollIntoView: () => { },
         })),
     };
-    bNav.navigateSelectionByArrow('ArrowDown');
+    await bNav.navigateSelectionByArrow('ArrowDown');
     assert.equal(bNav.lastSelectedPath, 'img4', 'ArrowDown from f3 (centerX=520) lands on visually aligned img4 (centerX=520), not f3+3=img3');
-    bNav.navigateSelectionByArrow('ArrowUp');
+    await bNav.navigateSelectionByArrow('ArrowUp');
     assert.equal(bNav.lastSelectedPath, 'f3', 'ArrowUp from img4 returns to visually aligned f3');
 });
 
@@ -539,7 +543,9 @@ test('5. onDialogOpened resets stale Trash/Search/TypeFilter/Volume, async races
 
         let resolveSearch;
         globalThis.fetch = () => new Promise((r) => { resolveSearch = r; });
+        await bRace.loadNavigationAsyncModule();
         const searchPromise = bRace.fetchRecursiveSearch();
+        await new Promise((r) => setTimeout(r, 10));
         await bRace.navigateTo('dirB', 'local');
         resolveSearch({ ok: true, json: async () => ({ ok: true, items: [{ path: 'stale.png' }] }) });
         await searchPromise;
@@ -609,7 +615,11 @@ test('6. Pass-5 regressions: Picker private SVG previewSrc, Browser foldersFirst
         'https://app.example.com/panel/_liveux-file-manager/thumb?profile=docs&path=vec.SVG',
         'Prefixed/absolute download endpoint SVG must rewrite /download? to /thumb?',
     );
-    assert.equal(p.previewSrc(privPng), privPng, 'Private raster PNG download URL must remain untouched');
+    assert.equal(
+        p.previewSrc(privPng),
+        '/_liveux-file-manager/thumb?profile=default&volume=priv&path=photos%2Fbanner.png&inline=1',
+        'Private raster PNG download URL rewrites /download? to lightweight /thumb? preview',
+    );
     assert.equal(p.previewSrc(pubSvg), pubSvg, 'Public SVG URL must remain untouched');
     assert.equal(p.previewSrc(cdnSvg), cdnSvg, 'CDN SVG URL with query string must remain untouched');
     assert.equal(p.previewSrc(shareSvg), shareSvg, 'Signed share SVG URL must not be rewritten to /thumb');
@@ -710,7 +720,7 @@ test('6. Pass-5 regressions: Picker private SVG previewSrc, Browser foldersFirst
             this.onload?.();
         }
     };
-    bEd.openImageEditorModal('photo.jpg', 'photo.jpg', '/uploads/photo.jpg');
+    await bEd.openImageEditorModal('photo.jpg', 'photo.jpg', '/uploads/photo.jpg');
     assert.match(
         bEd.modalBodyTarget.innerHTML,
         /data-ed-save="overwrite"\s+disabled/,
@@ -816,7 +826,7 @@ test('7. Pass-6 BCP-47 Intl safety: underscore/POSIX locales never throw RangeEr
         // 3. formatDate, formatDateTime, formatNumber, formatBytes, renderInspector & openShareLinkModal
         const formattedDate = b.formatDate(1732000000);
         assert.notEqual(formattedDate, '—');
-        assert.doesNotThrow(() => b.renderInspector(), `renderInspector threw for ${loc}`);
+        await b.renderInspector();
         assert.match(b.inspectorTarget.innerHTML, /item-10\.png/);
 
         let shareGenHandler = null;
@@ -828,7 +838,7 @@ test('7. Pass-6 BCP-47 Intl safety: underscore/POSIX locales never throw RangeEr
             return null;
         };
         b.callActionJson = async () => ({ ok: true, url: '/_liveux-file-manager/share?t=1', expiresAt: 1735000000 });
-        assert.doesNotThrow(() => b.openShareLinkModal(items[0]), `openShareLinkModal threw for ${loc}`);
+        await b.openShareLinkModal(items[0]);
         await shareGenHandler();
         assert.match(shareExpiryEl.textContent, /^Expires:\s+\S+/);
 
@@ -837,7 +847,7 @@ test('7. Pass-6 BCP-47 Intl safety: underscore/POSIX locales never throw RangeEr
         assert.match(b.formatBytes(2048), /\s+Ko$/);
         assert.match(b.formatBytes(2097152), /\s+Mo$/);
         b.modalBodyTarget.querySelector = () => null;
-        b.openCloneModal('doc-1.pdf', 'doc-1.pdf');
+        await b.openCloneModal('doc-1.pdf', 'doc-1.pdf');
         assert.match(b.modalBodyTarget.innerHTML, /value="copie-doc-1\.pdf"/);
     }
 
@@ -955,7 +965,7 @@ test('8. Pass-6 IME composition guards, 1-char CJK recursive search, NFC + Turki
         };
         let savedMetaPayload = null;
         bMeta.callAction = async (_act, payload) => { savedMetaPayload = payload; return false; };
-        bMeta.openFileMetadataModal({ kind: 'file', path: 'poster.png', name: 'poster.png', isImage: false });
+        await bMeta.openFileMetadataModal({ kind: 'file', path: 'poster.png', name: 'poster.png', isImage: false });
         await formSubmitHandler({ preventDefault() { } });
         assert.deepEqual(savedMetaPayload.tags, ['design', '设计', 'デザイン', 'تصميم']);
     } finally {
@@ -1035,6 +1045,7 @@ test('9. Pass-6 RTL detection, Dialog lang/dir sync, RTL sidebar resize drag mat
         removeEventListener: () => { },
     };
     globalThis.window = { addEventListener() { }, removeEventListener() { } };
+    await bDrag.loadDragDropModule();
     bDrag.startSidebarResize({ preventDefault() { }, currentTarget: createFakeEl('div'), clientX: 500 });
     moveListener({ clientX: 440 }); // Dragged 60px to the left in RTL -> +60px wider!
     assert.equal(bDrag.sidebarTarget.style.width, '260px');
@@ -1052,13 +1063,13 @@ test('9. Pass-6 RTL detection, Dialog lang/dir sync, RTL sidebar resize drag mat
     bArrow.lastSelectedPath = 'a.jpg';
     bArrow.syncSelectionUi = () => { };
 
-    bArrow.navigateSelectionByArrow('ArrowLeft');
+    await bArrow.navigateSelectionByArrow('ArrowLeft');
     assert.equal(bArrow.lastSelectedPath, 'b.jpg', 'In RTL grid, ArrowLeft advances to next item (+1)');
-    bArrow.navigateSelectionByArrow('ArrowRight');
+    await bArrow.navigateSelectionByArrow('ArrowRight');
     assert.equal(bArrow.lastSelectedPath, 'a.jpg', 'In RTL grid, ArrowRight moves to previous item (-1)');
 
     bArrow.viewModeValue = 'list';
-    bArrow.navigateSelectionByArrow('ArrowRight');
+    await bArrow.navigateSelectionByArrow('ArrowRight');
     assert.equal(bArrow.lastSelectedPath, 'b.jpg', 'In RTL list view, ArrowRight stays standard (+1)');
 });
 
@@ -1079,12 +1090,17 @@ test('10. Pass-6 Picker private return_type=path thumbUrl preview, SVG CSS comme
         'Private volume relative path must resolve via thumbUrl instead of 404 /contracts/...',
     );
 
-    // Public volume relative SVG uses thumbUrl, while public raster uses previewUrlPrefix directly
+    // Public volume relative paths prefer thumbUrl when configured and fall back to previewUrlPrefix when absent
     pPriv.previewUrlPrefixValue = '/uploads/vault';
     assert.equal(
         pPriv.previewSrc('icons/brand.svg'),
         '/_liveux-file-manager/thumb?profile=vault&volume=private_docs&path=icons%2Fbrand.svg',
     );
+    assert.equal(
+        pPriv.previewSrc('photos/hero.webp'),
+        '/_liveux-file-manager/thumb?profile=vault&volume=private_docs&path=photos%2Fhero.webp',
+    );
+    pPriv.thumbUrlValue = '';
     assert.equal(
         pPriv.previewSrc('photos/hero.webp'),
         '/uploads/vault/photos/hero.webp',
@@ -1199,7 +1215,7 @@ test('10. Pass-6 Picker private return_type=path thumbUrl preview, SVG CSS comme
             this.onload?.();
         }
     };
-    bEdGuard.openImageEditorModal('pic.jpg', 'pic.jpg', '/uploads/pic.jpg');
+    await bEdGuard.openImageEditorModal('pic.jpg', 'pic.jpg', '/uploads/pic.jpg');
 
     const prevFetch = globalThis.fetch;
     try {
@@ -1322,7 +1338,8 @@ test('11. Pass-7 regressions: W3C CSS url(#x?a=/*) desync defense, URL userinfo 
     });
     assert.match(bLoc.quotaTextTarget.textContent, /Mo.*\/.*Mo/, 'Quota bar must use localized formatBytes for numeric byte counts');
 
-    const quotaModalHtml = bLoc.renderQuotaDetailsHtml({
+    const secMod = await import(pathToFileURL(path.join(assetsDir, 'js/secondary_modals_module.js')).href);
+    const quotaModalHtml = secMod.renderQuotaDetailsHtml(bLoc, {
         summary: { enabled: true, percent: 25, usedBytes: 2097152, maxBytes: 10485760, remainingBytes: 8388608 },
         counts: { files: 1, folders: 1, trashBytes: 1024, trashFiles: 1, trashPercent: 1 },
         categories: [{ key: 'doc', bytes: 2097152, count: 1, percent: 25 }],
@@ -1339,7 +1356,7 @@ test('11. Pass-7 regressions: W3C CSS url(#x?a=/*) desync defense, URL userinfo 
     bRtl.syncLocaleAttributes();
     bRtl.hasContentAreaTarget = true;
     bRtl.contentAreaTarget = createFakeEl('div');
-    bRtl.renderTrash([{ id: 't1', name: 'old.png', originalPath: 'img/old.png', isFolder: false, deletedAt: '2026-11-24 12:00', deletedAtTs: 1732000000 }]);
+    await bRtl.renderTrash([{ id: 't1', name: 'old.png', originalPath: 'img/old.png', isFolder: false, deletedAt: '2026-11-24 12:00', deletedAtTs: 1732000000 }]);
     assert.match(bRtl.contentAreaTarget.innerHTML, /→\s*رجوع/, 'RTL Trash Back button must use right-pointing arrow →');
     assert.equal(bRtl.contentAreaTarget.innerHTML.includes('2026-11-24 12:00'), false, 'renderTrash must format numeric deletedAtTs with locale formatDate instead of raw ISO string');
 
@@ -1511,14 +1528,15 @@ test('12. Pass-8 regressions: hasUnsafeSvgCss escape/comment smuggling, sanitize
         bInsp.dirCache = new Map([['local::', [imgItem]]]);
         bInsp.selectedMap = new Map([['hero.webp', imgItem]]);
 
-        bInsp.renderInspector();
+        await bInsp.renderInspector();
+        await new Promise((r) => setTimeout(r, 220));
         const expectedDims = `${bInsp.formatNumber(1920)} × ${bInsp.formatNumber(1080)} px`;
         assert.equal(imageConstructCount, 1, 'First selection probes image dimensions once');
         assert.equal(dimsEl.textContent, expectedDims);
         assert.equal(bInsp.imageDimsCache.get('local::hero.webp::1732000000::4096'), expectedDims);
 
         dimsEl.textContent = '…';
-        bInsp.renderInspector();
+        await bInsp.renderInspector();
         assert.equal(imageConstructCount, 1, 'Repeat selection of same image must read from imageDimsCache without creating new Image()');
         assert.equal(dimsEl.textContent, expectedDims);
         assert.ok(lastCreatedProbe !== null);
@@ -1593,6 +1611,7 @@ test('12. Pass-8 regressions: hasUnsafeSvgCss escape/comment smuggling, sanitize
 
     bLb.localeValue = 'ar_SA';
     bLb.syncLocaleAttributes();
+    await bLb.loadKeyboardModule();
     bLb.onKeydown({ key: 'ArrowLeft', preventDefault() { } });
     assert.equal(nextCalls, 1, 'In RTL Lightbox, ArrowLeft must advance to next slide (lightboxNext)');
     assert.equal(prevCalls, 0);
@@ -1665,7 +1684,8 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
             createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
         };
 
-        d.sanitizeHtmlFragment('<div>test</div>');
+        const dlgRuntime9 = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+        dlgRuntime9.sanitizeHtmlFragment('<div>test</div>');
         for (const n of testNodes.slice(0, 9)) {
             assert.equal(n.getAttribute('style'), null, `Unsafe CSS on #${n.getAttribute('id')} must be stripped`);
         }
@@ -1758,6 +1778,7 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         };
 
         const fakeFileCard = {
+            ...createFakeEl('div'),
             dataset: { path: 'rtl-pic.jpg', name: 'rtl-pic.jpg', url: '/uploads/rtl-pic.jpg', volume: 'media' },
             hasAttribute: () => false,
             getBoundingClientRect: () => {
@@ -1785,6 +1806,7 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         bMarq.contentAreaTarget = fakeContainer;
 
         // 3a. Click on RTL left scrollbar (startClientX = 8 < 0 + 16) is ignored immediately
+        await bMarq.loadDragDropModule();
         bMarq.onContentMouseDown({ button: 0, clientX: 8, clientY: 50, target: { closest: () => null } });
         assert.equal(listeners.has('mousemove'), false, 'RTL left-scrollbar click must NOT start marquee listeners');
 
@@ -1798,7 +1820,7 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         // Drag across negative scrollLeft area in RTL (left = -46..64) selects rtl-pic.jpg with volume
         listeners.get('mousemove')({ clientX: 200, clientY: 130 });
         assert.equal(queryCalls, 1, 'Queries cards once active transitions to true');
-        assert.equal(appendedMarquee?.style?.left, '-66px', 'RTL negative scrollLeft must preserve negative left coordinate without clamping to 0');
+        assert.match(String(appendedMarquee?.style?.transform || ''), /^translate3d\(-66px,/, 'RTL negative scrollLeft must preserve negative left coordinate without clamping to 0');
         assert.equal(bMarq.selectedMap.get('rtl-pic.jpg')?.volume, 'media');
         assert.equal(bMarq.lastSelectedPath, 'rtl-pic.jpg');
         listeners.get('mouseup')();
@@ -1823,8 +1845,18 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         assert.equal(searchViewCalls, 0, 'onSearchInput must not call applyClientView during IME isComposing');
         assert.equal(bSearch.itemMatchesSearch({ kind: 'file', name: 'İletişim.pdf' }, 'iletişim', true), true);
 
-        // Pre-folded treeCache entries match in renderSidebarTree
+        // Lazily-folded treeCache entries stay null on boot and populate on first renderSidebarTree search
         const folded = bSearch.normalizeTreeFolders([{ name: 'İletişim', path: 'kurumsal/iletişim', parent: '' }]);
+        assert.equal(folded[0]._foldedName, null);
+        assert.equal(folded[0]._foldedPath, null);
+        bSearch.volumeValue = 'local';
+        bSearch.treeCache = new Map([['local', folded]]);
+        bSearch.expandedFolders = new Set();
+        bSearch.hasTreeTarget = true;
+        const treeChildBox = createFakeEl('div');
+        bSearch.treeTarget = { ...createFakeEl('div'), querySelector: () => treeChildBox, querySelectorAll: () => [] };
+        bSearch.treeSearchQuery = 'iletişim';
+        bSearch.renderSidebarTree();
         assert.equal(folded[0]._foldedName, 'iletişim');
         assert.equal(folded[0]._foldedPath, 'kurumsal/iletişim');
 
@@ -1843,6 +1875,7 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         bHist.goBack = () => histNav.push('back');
         bHist.goForward = () => histNav.push('forward');
         globalThis.document = { activeElement: bHist.element, body: createFakeEl('body') };
+        await bHist.loadKeyboardModule();
         bHist.onKeydown({ key: 'ArrowLeft', altKey: true, ctrlKey: false, metaKey: false, preventDefault() { } });
         bHist.onKeydown({ key: 'ArrowRight', altKey: true, ctrlKey: false, metaKey: false, preventDefault() { } });
         assert.deepEqual(histNav, ['forward', 'back'], 'RTL Alt+ArrowLeft goes forward and Alt+ArrowRight goes back');
@@ -1857,7 +1890,7 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         bInspCancel._inspectorImageProbe = staleProbe;
         bInspCancel.selectedMap = new Map();
         bInspCancel.dirCache = new Map();
-        bInspCancel.renderInspector();
+        await bInspCancel.renderInspector();
         assert.equal(bInspCancel._inspectorImageProbe, null, 'renderInspector must clear active image probe before early return');
         assert.equal(staleProbe.src, '', 'renderInspector must cancel in-flight Image probe src before early return');
 
@@ -1875,10 +1908,12 @@ test('13. Pass-9 regressions: Dialog CSS comment/escape sanitizer & frameUrl que
         bLbAbort.i18nValue = { 'preview.loading': 'Loading...' };
         let lbSignal = null;
         globalThis.fetch = (_url, opts) => new Promise(() => { lbSignal = opts?.signal; });
-        bLbAbort.renderLightboxCurrent();
+        const lbPending = bLbAbort.renderLightboxCurrent();
+        await new Promise((r) => setTimeout(r, 15));
         assert.equal(lbSignal?.aborted, false);
         bLbAbort.closeLightbox();
         assert.equal(lbSignal?.aborted, true, 'closeLightbox must abort pending lightbox text fetch');
+        void lbPending;
     } finally {
         globalThis.document = prevDoc;
         globalThis.window = prevWin;
@@ -1982,14 +2017,16 @@ test('14. Pass-10 regressions: ZWNJ/ZWJ global scripts, Dialog stale fetch & nam
             createElement: (t) => createFakeEl(t),
             createDocumentFragment: () => ({ appendChild() { }, querySelectorAll: () => [] }),
         };
-        d.sanitizeHtmlFragment('<svg><use svg:href="javascript:alert(1)"></use></svg>');
+        const dlgRuntime10 = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+        dlgRuntime10.sanitizeHtmlFragment('<svg><use svg:href="javascript:alert(1)"></use></svg>');
         assert.deepEqual(removedAttrs, ['svg:href'], 'Namespaced svg:href javascript: URI must be stripped');
 
-        // 3. P10-03: BrowserController.matchesMimePatternList supports image/*, */*, and ;charset parameters
-        assert.equal(b.matchesMimePatternList('image/webp', ['image/*']), true);
-        assert.equal(b.matchesMimePatternList('image/png; charset=utf-8', ['image/png']), true);
-        assert.equal(b.matchesMimePatternList('application/pdf', ['*/*']), true);
-        assert.equal(b.matchesMimePatternList('text/html', ['image/*', 'application/pdf']), false);
+        // 3. P10-03: upload_engine_module matchesMimePatternList supports image/*, */*, and ;charset parameters
+        const uploadEngMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href);
+        assert.equal(uploadEngMod.matchesMimePatternList('image/webp', ['image/*']), true);
+        assert.equal(uploadEngMod.matchesMimePatternList('image/png; charset=utf-8', ['image/png']), true);
+        assert.equal(uploadEngMod.matchesMimePatternList('application/pdf', ['*/*']), true);
+        assert.equal(uploadEngMod.matchesMimePatternList('text/html', ['image/*', 'application/pdf']), false);
 
         // 4. P10-13: DialogController.handleGlobalOpen ignores superseded response before DOM mutation
         const dlgRace = new DialogController();
@@ -2173,9 +2210,10 @@ test('15. Pass-11 regressions: picker previewSrc host scope, encoded-slash URL g
         assert.equal(b.foldSearch('λόγος'), 'λόγοσ');
         assert.equal(b.foldSearch('مرحبًا'), 'مرحبًا');
 
-        // 4. P11-12: SVG CSS guard blocks data: URLs consistently with DialogController
+        // 4. P11-12: SVG CSS guard blocks data: URLs consistently with DialogRuntime
+        const dlgRuntime11 = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
         assert.equal(b.hasUnsafeSvgCss('background: data:text/plain,abc'), true);
-        assert.equal(d.hasUnsafeCssValue('background: data:text/plain,abc'), true);
+        assert.equal(dlgRuntime11.hasUnsafeCssValue('background: data:text/plain,abc'), true);
 
         // 5. P11-12: Disconnected controller clears/ignores refreshFullTree & fetchTrash
         const bTree = new BrowserController();
@@ -2191,12 +2229,15 @@ test('15. Pass-11 regressions: picker previewSrc host scope, encoded-slash URL g
         assert.equal(bTree.treeCache.size, 0, 'Disconnected BrowserController must not populate treeCache');
         assert.equal(bTree.treeAbortController, null, 'refreshFullTree must clear treeAbortController in finally');
 
-        // 6. Editor adapters reject encoded slashes after '/'
+        // 6. Editor adapters delegate URL guards to shared _url_guard.js which rejects encoded slashes after '/'
         const adapterNames = ['ckeditor5_adapter.js', 'tinymce_adapter.js', 'tiptap_adapter.js'];
         const bundleRoot = path.resolve(__dirname, '../..');
+        const guardMod11 = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/_url_guard.js')).href);
+        assert.equal(guardMod11.isSafeUrl('/%2fevil.com/x.png'), false, 'Shared adapter guard must block /%2f URLs');
+        assert.equal(guardMod11.isSafeUrl('/%5cevil.com/x.png'), false, 'Shared adapter guard must block /%5c URLs');
         for (const adapterFile of adapterNames) {
             const src = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations', adapterFile), 'utf8');
-            assert.match(src, /%2\[fF\]\|%5\[cC\]/, `${adapterFile} must block /%2f and /%5c URLs`);
+            assert.match(src, /from '\.\/_url_guard\.js'/, `${adapterFile} must import shared _url_guard.js`);
         }
 
         // 7. Static Twig, CSS, Skill & Doc checks (T11-06, T11-07, accessibility, RTL)
@@ -2228,11 +2269,12 @@ test('16. Pass-12 Global UI, Folder Count, CSS/SVG XSS, Encoded URL, Non-Latin S
     const d = new DialogController();
     const p = new PickerController();
 
-    // 1. P12 CSS image() / cross-fade() blocking in both BrowserController & DialogController
+    // 1. P12 CSS image() / cross-fade() blocking in both BrowserController & DialogRuntime
+    const dlgRuntime12 = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
     assert.equal(b.hasUnsafeSvgCss('background: image("https://evil.test/x.png")'), true);
     assert.equal(b.hasUnsafeSvgCss('background: -webkit-cross-fade(url(https://evil.test/a.png), url(https://evil.test/b.png), 50%)'), true);
-    assert.equal(d.hasUnsafeCssValue('background: image("https://evil.test/x.png")'), true);
-    assert.equal(d.hasUnsafeCssValue('background: cross-fade(url(https://evil.test/a.png), 50%)'), true);
+    assert.equal(dlgRuntime12.hasUnsafeCssValue('background: image("https://evil.test/x.png")'), true);
+    assert.equal(dlgRuntime12.hasUnsafeCssValue('background: cross-fade(url(https://evil.test/a.png), 50%)'), true);
 
     // 2. P12 Double-encoded slash/backslash & leading space bypasses blocked consistently
     for (const bad of ['/%252fevil.com/x.png', '/%255cevil.com/x.png', '/ evil.com/x.png']) {
@@ -2241,10 +2283,13 @@ test('16. Pass-12 Global UI, Folder Count, CSS/SVG XSS, Encoded URL, Non-Latin S
         assert.equal(p.isSafeUrl(bad), false);
     }
 
-    // 3. Editor adapters block %25 double-encoded slashes too
+    // 3. Editor adapters delegate to shared _url_guard.js which blocks %25 double-encoded slashes too
+    const guardMod12 = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/_url_guard.js')).href);
+    assert.equal(guardMod12.isSafeUrl('/%252fevil.com/x.png'), false, 'Shared adapter guard must block /%252f URLs');
+    assert.equal(guardMod12.isSafeUrl('/%255cevil.com/x.png'), false, 'Shared adapter guard must block /%255c URLs');
     for (const adapterFile of ['ckeditor5_adapter.js', 'tinymce_adapter.js', 'tiptap_adapter.js']) {
         const src = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations', adapterFile), 'utf8');
-        assert.match(src, /%25\(/, `${adapterFile} must block double-encoded /%252f and /%255c URLs`);
+        assert.match(src, /from '\.\/_url_guard\.js'/, `${adapterFile} must use shared _url_guard.js`);
     }
 
     // 4. PickerController custom prefix previewSrc() + Hangul invisible filler / trailing dot guard
@@ -2290,6 +2335,7 @@ test('16. Pass-12 Global UI, Folder Count, CSS/SVG XSS, Encoded URL, Non-Latin S
         b.isFileManagerActive = () => true;
         b.selectAllVisible = () => { selectedAllCalled = true; };
         let prevented = false;
+        await b.loadKeyboardModule();
         b.onKeydown({
             ctrlKey: true,
             metaKey: false,
@@ -2322,8 +2368,8 @@ test('16. Pass-12 Global UI, Folder Count, CSS/SVG XSS, Encoded URL, Non-Latin S
     }
 
     // 9. Static Dialog SVG attribute scrubbers & core.css folder tile selection/BiDi rules
-    const dlgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dialog_controller.js'), 'utf8');
-    assert.match(dlgSrc, /name === 'poster'.*srcset.*imagesrcset/);
+    const dlgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/dialog_runtime_module.js'), 'utf8');
+    assert.match(dlgSrc, /'poster'[\s\S]*'srcset'[\s\S]*'imagesrcset'/);
 
     const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
     assert.match(coreCss, /\.liveux-fm-folder-tile\.is-selected\s+\.liveux-fm-folder-count/);
@@ -2388,7 +2434,7 @@ test('17. Pass-13 hardening: cross-origin drag token, ImageEditor onload guard, 
         globalThis.Image = class DeferredImg {
             set src(v) { this._src = v; deferredImg = this; }
         };
-        bImg.openImageEditorModal('photo.jpg', 'photo.jpg', '/uploads/photo.jpg');
+        await bImg.openImageEditorModal('photo.jpg', 'photo.jpg', '/uploads/photo.jpg');
         assert.equal(edCopyBtn.disabled, true, 'Save Copy must stay disabled before img.onload');
         assert.equal(edOverBtn.disabled, true, 'Overwrite must stay disabled before img.onload');
         deferredImg.naturalWidth = 640;
@@ -2442,7 +2488,9 @@ test('17. Pass-13 hardening: cross-origin drag token, ImageEditor onload guard, 
             }
             return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
         };
+        await bUp.loadUploadEngine();
         bUp.pumpUploadQueue();
+        await new Promise((r) => setTimeout(r, 15));
         assert.equal(fetchCalls, 1);
         assert.equal(job.activeWorkers, 1);
         bUp.pauseUploadJob('u1');
@@ -2450,7 +2498,9 @@ test('17. Pass-13 hardening: cross-origin drag token, ImageEditor onload guard, 
         assert.equal(fetchCalls, 1, 'Resuming while old worker still unwinding must wait for old worker finally before spawning next worker');
         resolveFetch1({ ok: true, status: 200, json: async () => ({ ok: true }) });
         await new Promise((r) => setTimeout(r, 20));
-        assert.equal(fetchCalls, 2, 'After old worker unwinds, resumed job proceeds cleanly with single worker');
+        // Round 14: the superseded (stale runToken) worker discards its late response instead of mutating chunkIndex,
+        // so the resumed single worker re-sends chunk 0 then chunk 1 (2 fresh requests after the stale one).
+        assert.equal(fetchCalls, 3, 'After old worker unwinds, resumed job proceeds cleanly with single worker');
         assert.equal(job.activeWorkers, 0);
     } finally {
         globalThis.fetch = prevFetch2;
@@ -2504,9 +2554,11 @@ test('17. Pass-13 hardening: cross-origin drag token, ImageEditor onload guard, 
     assert.doesNotMatch(coreCss13, /data-size-tier="compact"\]\s*\.liveux-fm-folder-tile\s*\{[^}]*padding-inline:\s*8px\s+26px/);
     assert.match(coreCss13, /data-size-tier="compact"\]\s*\.liveux-fm-folder-tile\s*\{[^}]*padding-inline-start:\s*8px/);
 
+    const guardMod13 = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/_url_guard.js')).href);
+    assert.equal(guardMod13.isSafeUrl('/uploads/../secret.png'), false, 'Shared adapter guard must reject dot/traversal URL path segments');
     for (const adapterFile of ['ckeditor5_adapter.js', 'tinymce_adapter.js', 'tiptap_adapter.js']) {
         const src = fs.readFileSync(path.join(pkgRoot, 'assets/js/integrations', adapterFile), 'utf8');
-        assert.match(src, /hasDangerousPathSegments/, `${adapterFile} must reject dot/traversal URL path segments`);
+        assert.match(src, /from '\.\/_url_guard\.js'/, `${adapterFile} must delegate dot/traversal checks to _url_guard.js`);
     }
 
     const prevWin = globalThis.window;
@@ -2616,7 +2668,9 @@ test('18. Pass-14 hardening: lazy folder tree, Pause->Resume runToken abort guar
             }
             return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
         };
+        await bRace.loadUploadEngine();
         bRace.pumpUploadQueue();
+        await new Promise((r) => setTimeout(r, 15));
         bRace.pauseUploadJob('u14');
         // Resume immediately while Worker 1 is still rejecting
         bRace.resumeUploadJob('u14');
@@ -2732,9 +2786,9 @@ test('18. Pass-14 hardening: lazy folder tree, Pause->Resume runToken abort guar
     assert.match(coreCss14, /\.liveux-fm-card-check:focus-visible/);
     assert.match(coreCss14, /\[data-job-status\]/);
 
-    const overlaysTwig = fs.readFileSync(path.join(pkgRoot, 'templates/base/parts/_overlays.html.twig'), 'utf8');
-    assert.match(overlaysTwig, /data-lb-nav="prev"[^>]*>‹<\/button>/);
-    assert.match(overlaysTwig, /data-lb-nav="next"[^>]*>›<\/button>/);
+    const lightboxModSrc = fs.readFileSync(path.join(pkgRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lightboxModSrc, /data-lb-nav="prev"[^>]*>‹<\/button>/);
+    assert.match(lightboxModSrc, /data-lb-nav="next"[^>]*>›<\/button>/);
     assert.match(coreCss14, /\[data-lb-nav\]/);
     const layoutTwig = fs.readFileSync(path.join(pkgRoot, 'templates/base/layout.html.twig'), 'utf8');
     assert.equal(layoutTwig.includes('this.groupedVolumes'), false, 'layout.html.twig must not perform unused this.groupedVolumes call');
@@ -2818,8 +2872,9 @@ test('19. Pass-15 hardening: leading-space HPP & backslash URL guards, CSS newli
 
     // 2. CSS W3C newline-terminating string + element() + Dialog focus restore & namespaced ev:onclick scrub
     const dSec = new DialogController();
-    assert.equal(dSec.hasUnsafeCssValue("background: \"x\n\" url(https://evil.example/a)"), true);
-    assert.equal(dSec.hasUnsafeCssValue('background: -moz-element(#secret)'), true);
+    const dlgRuntime15 = await import(pathToFileURL(path.join(assetsDir, 'js/dialog_runtime_module.js')).href);
+    assert.equal(dlgRuntime15.hasUnsafeCssValue("background: \"x\n\" url(https://evil.example/a)"), true);
+    assert.equal(dlgRuntime15.hasUnsafeCssValue('background: -moz-element(#secret)'), true);
     assert.equal(bSec.hasUnsafeSvgCss("fill: \"x\n\" url(https://evil.example/a)"), true);
     assert.equal(bSec.hasUnsafeSvgCss('filter: element(#x)'), true);
 
@@ -2920,6 +2975,7 @@ test('19. Pass-15 hardening: leading-space HPP & backslash URL guards, CSS newli
     const prevDoc = globalThis.document;
     try {
         globalThis.document = { activeElement: null };
+        await bKey.loadKeyboardModule();
         bKey.isLightboxOpen = () => true;
         bKey.onKeydown({ key: 'à', code: 'Digit0', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault() { } });
         bKey.onKeydown({ key: '٪', code: 'Equal', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault() { } });
@@ -3046,9 +3102,9 @@ test('20. Mobile-first modal & offcanvas UX: mobile_dialog_mode API/Dialog/Picke
         b.isLightboxOpen = () => false;
         b.isModalOpen = () => false;
         b.isSettingsPopoverOpen = () => false;
-        b.hideContextMenu = () => {};
-        b.closeLightbox = () => {};
-        b.closeModal = () => {};
+        b.hideContextMenu = () => { };
+        b.closeLightbox = () => { };
+        b.closeModal = () => { };
         b.onDialogCancel({ preventDefault() { cancelPrevented = true; } });
         assert.equal(cancelPrevented, true, 'onDialogCancel must close open mobile sidebar instead of dismissing outer dialog');
         assert.equal(b.showTreeValue, false);
@@ -3087,7 +3143,7 @@ test('20. Mobile-first modal & offcanvas UX: mobile_dialog_mode API/Dialog/Picke
     assert.match(coreCss, /data-mobile-mode="fullscreen"/);
     assert.match(coreCss, /env\(safe-area-inset-bottom/);
     assert.match(coreCss, /\.liveux-fm-footer-actions\s*\{[\s\S]*grid-template-columns:\s*repeat\(2,/);
-    assert.match(coreCss, /html:has\(dialog\.liveux-fm-dialog\[open\]\)\s*\{\s*overflow:\s*hidden;/);
+    assert.match(coreCss, /html\.liveux-fm-scroll-lock\s*\{\s*overflow:\s*hidden;/);
     assert.match(coreCss, /\.liveux-fm-shell\s+\.liveux-fm-sidebar-fallback\s*\{\s*display:\s*none\s*!important;/);
     assert.match(coreCss, /@media\s*\(hover:\s*none\),\s*\(pointer:\s*coarse\)[\s\S]*\.liveux-fm-folder-tile:hover\s+\.liveux-fm-folder-count[\s\S]*opacity:\s*1;/);
 });
@@ -3259,8 +3315,8 @@ test('21. Pass-16 hardening: mobile CSS specificity, dialog loading/error close 
             body: fakeBody,
             createElement: (tag) => {
                 const el = createFakeEl(tag);
-                el.select = () => {};
-                el.remove = () => {};
+                el.select = () => { };
+                el.remove = () => { };
                 return el;
             },
             execCommand: () => true,
@@ -3276,7 +3332,7 @@ test('21. Pass-16 hardening: mobile CSS specificity, dialog loading/error close 
         b.modalBackdropTarget.classList.add('is-open');
         b.hasModalBodyTarget = true;
         b.modalBodyTarget = createFakeEl('div');
-        b.enqueueFiles = () => {};
+        b.enqueueFiles = () => { };
         b.onFileInputChange({ target: { files: [{ name: 'a.pdf' }], value: 'x' } });
         assert.equal(b.uploadTargetDir, 'invoices');
         b.closeModal();
@@ -3285,9 +3341,10 @@ test('21. Pass-16 hardening: mobile CSS specificity, dialog loading/error close 
         // renderTrash header includes liveux-fm-row-wrap & context quickbar rejects data:image href
         b.hasContentAreaTarget = true;
         b.contentAreaTarget = createFakeEl('div');
-        b.renderTrash([]);
+        await b.renderTrash([]);
         assert.match(b.contentAreaTarget.innerHTML, /liveux-fm-row-between liveux-fm-row-wrap/);
-        const quickHtml = b.buildItemQuickBarHtml({
+        const ctxMod21 = await import(pathToFileURL(path.join(assetsDir, 'js/context_menu_module.js')).href);
+        const quickHtml = ctxMod21.buildItemQuickBarHtml(b, {
             isFolder: false,
             caps: { download: true },
             isPinned: false,
@@ -3348,7 +3405,7 @@ test('22. Pass-17 hardening: percent-encoded BiDi/C1 URL guards across all 6 JS 
         let tipRan = false;
         await tipMod.insertFromFileManager({
             schema: { marks: {} },
-            chain: () => ({ focus() { return this; }, insertContent() { tipRan = true; return this; }, run() {} }),
+            chain: () => ({ focus() { return this; }, insertContent() { tipRan = true; return this; }, run() { } }),
         });
         assert.equal(tipRan, false, 'Tiptap adapter must reject percent-encoded BiDi URL');
     } finally {
@@ -3361,7 +3418,7 @@ test('22. Pass-17 hardening: percent-encoded BiDi/C1 URL guards across all 6 JS 
     bDnd.externalDragDepth = 0;
     let overlayHidden = 0;
     bDnd.hideDropOverlay = () => { overlayHidden += 1; };
-    bDnd.showDropOverlay = () => {};
+    bDnd.showDropOverlay = () => { };
     const fakeFolderNode = createFakeEl('div');
     fakeFolderNode.contains = () => false;
     bDnd.onFolderDragLeave({ currentTarget: fakeFolderNode, relatedTarget: null });
@@ -3369,7 +3426,7 @@ test('22. Pass-17 hardening: percent-encoded BiDi/C1 URL guards across all 6 JS 
 
     bDnd.dragging = { path: 'a.jpg' };
     bDnd.hasContentAreaTarget = false;
-    bDnd.cancelScheduledRender = () => {};
+    bDnd.cancelScheduledRender = () => { };
     bDnd.applyClientView();
     assert.equal(bDnd.dragging, null, 'applyClientView must clear stale internal dragging state');
 
@@ -3422,8 +3479,9 @@ test('22. Pass-17 hardening: percent-encoded BiDi/C1 URL guards across all 6 JS 
     pRe.element = createFakeEl('div');
     pRe.variantValue = 'card';
     pRe.multipleValue = true;
-    pRe.syncView = () => {};
-    pRe.moveGalleryItem({ currentTarget: { dataset: { index: '0', delta: '1' } }, preventDefault() {}, stopPropagation() {} });
+    pRe.syncView = () => { };
+    await pRe.loadGalleryModule();
+    pRe.moveGalleryItem({ currentTarget: { dataset: { index: '0', delta: '1' } }, preventDefault() { }, stopPropagation() { } });
     assert.deepEqual(JSON.parse(pRe.inputTarget.value), ['/uploads/b.jpg', '/uploads/a.jpg', '/uploads/c.jpg']);
     pRe.renderGallery();
     assert.match(pRe.galleryGridTarget.innerHTML, /liveux-fm-picker-reorder-btn/, 'Gallery cards must render touch-accessible reorder buttons');
@@ -3437,8 +3495,8 @@ test('22. Pass-17 hardening: percent-encoded BiDi/C1 URL guards across all 6 JS 
         { volume: 'local', path: 'dead/child' },
     ];
     bHist.historyIndex = 2;
-    bHist.syncNavButtons = () => {};
-    bHist.reconcileFallbackNavigationState('local', 'dead/child', '');
+    bHist.syncNavButtons = () => { };
+    await bHist.reconcileFallbackNavigationState('local', 'dead/child', '');
     assert.equal(bHist.expandedFolders.has('local::dead/child'), false);
     assert.deepEqual(bHist.history[bHist.historyIndex], { volume: 'local', path: '' });
 
@@ -3521,11 +3579,11 @@ test('23. Pass-18 regressions: unstyled dark lightbox & WCAG contrast tokens, re
     bNav.selectedMap = new Map();
     bNav.expandedFolders = new Set();
     bNav.getAvailableVolumeNames = () => new Set(['local', 's3']);
-    bNav.syncTrashButton = () => {};
-    bNav.syncTrashToolbarState = () => {};
-    bNav.renderBreadcrumbs = () => {};
-    bNav.syncNavButtons = () => {};
-    bNav.renderSidebarTree = () => {};
+    bNav.syncTrashButton = () => { };
+    bNav.syncTrashToolbarState = () => { };
+    bNav.renderBreadcrumbs = () => { };
+    bNav.syncNavButtons = () => { };
+    bNav.renderSidebarTree = () => { };
     bNav.buildBreadcrumbs = () => [];
     bNav.fetchDirectory = async () => null; // Aborted / superseded by newer user click
     const navRes = await bNav.navigateTo('archive', 's3', false, { silent: true, allowFallback: true });
@@ -3549,7 +3607,7 @@ test('23. Pass-18 regressions: unstyled dark lightbox & WCAG contrast tokens, re
         bRest.explicitVolumeRequested = false;
         bRest.getAvailableVolumeNames = () => new Set(['local', 's3']);
         bRest.renderSidebarTree = () => { rolledBack = true; };
-        bRest.renderBreadcrumbs = () => {};
+        bRest.renderBreadcrumbs = () => { };
         bRest.navigateTo = async () => {
             // Simulate user clicking another folder mid-restore (increments navToken & aborts restore -> returns null)
             bRest.navToken += 2;
@@ -3591,12 +3649,14 @@ test('23. Pass-18 regressions: unstyled dark lightbox & WCAG contrast tokens, re
         bCtx.contextMenuTarget.querySelector = () => item1;
         bCtx.contextMenuTarget.querySelectorAll = () => [item1, item2];
         bCtx.contextMenuTarget.contains = (el) => el === item1 || el === item2;
-        bCtx.closeSettingsPopover = () => {};
+        bCtx.closeSettingsPopover = () => { };
         bCtx.isRtl = () => false;
         let gridArrowCalled = false;
         bCtx.navigateSelectionByArrow = () => { gridArrowCalled = true; };
 
-        bCtx.positionAndOpenContextMenu(bCtx.contextMenuTarget, 100, 100);
+        const ctxMod23 = await import(pathToFileURL(path.join(assetsDir, 'js/context_menu_module.js')).href);
+        await bCtx.loadKeyboardModule();
+        ctxMod23.positionAndOpenContextMenu(bCtx, bCtx.contextMenuTarget, 100, 100);
         assert.equal(focusedEl, item1, 'Opening context menu must focus first interactive menu item');
         assert.equal(bCtx.isFileManagerActive(), true, 'Open context menu must keep isFileManagerActive() true');
 
@@ -3642,7 +3702,8 @@ test('23. Pass-18 regressions: unstyled dark lightbox & WCAG contrast tokens, re
     pGal.multipleValue = true;
     pGal.movePrevLabelValue = 'Önceki';
     pGal.moveNextLabelValue = 'Sonraki';
-    pGal.bindGalleryReorder = () => {};
+    pGal.bindGalleryReorder = () => { };
+    await pGal.loadGalleryModule();
     pGal.renderGallery();
     assert.match(pGal.galleryGridTarget.innerHTML, /aria-label="Önceki"/, 'Reorder prev button must use localized movePrevLabelValue');
     assert.match(pGal.galleryGridTarget.innerHTML, /aria-label="Sonraki"/, 'Reorder next button must use localized moveNextLabelValue');
@@ -3658,8 +3719,8 @@ test('23. Pass-18 regressions: unstyled dark lightbox & WCAG contrast tokens, re
     bTree.hasTreeTarget = true;
     bTree.treeTarget = createFakeEl('div');
     bTree.treeTarget.querySelectorAll = () => [rebuiltChevron];
-    bTree.renderSidebarTree = () => {};
-    bTree.toggleTreeBranch({ stopPropagation() {}, currentTarget: { dataset: { folderPath: 'docs/2026' } } });
+    bTree.renderSidebarTree = () => { };
+    bTree.toggleTreeBranch({ stopPropagation() { }, currentTarget: { dataset: { folderPath: 'docs/2026' } } });
     assert.equal(chevronFocused, true, 'toggleTreeBranch must restore keyboard focus to rebuilt chevron');
 
     // 5. Static CSS & Twig checks for Pass-18 contrast, layout, ARIA & RTL fixes
@@ -3669,20 +3730,25 @@ test('23. Pass-18 regressions: unstyled dark lightbox & WCAG contrast tokens, re
     const sidebarTwig = fs.readFileSync(path.join(pkgRoot, 'templates/base/parts/_sidebar.html.twig'), 'utf8');
     const overlaysTwig = fs.readFileSync(path.join(pkgRoot, 'templates/base/parts/_overlays.html.twig'), 'utf8');
     const browserJs = fs.readFileSync(path.join(pkgRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    const moveModalJs = fs.readFileSync(path.join(pkgRoot, 'assets/js/move_modal_module.js'), 'utf8');
+    const crudModalsJs = fs.readFileSync(path.join(pkgRoot, 'assets/js/crud_modals_module.js'), 'utf8');
+    const imageEditorJs = fs.readFileSync(path.join(pkgRoot, 'assets/js/image_editor_module.js'), 'utf8');
 
     assert.match(coreCss, /--liveux-fm-elevated-text:\s*#f1f5f9/, 'Unstyled dark mode must define --liveux-fm-elevated-text for Lightbox contrast');
     assert.match(coreCss, /--liveux-fm-danger-solid:\s*#dc2626/, 'Dark mode must define WCAG AA --liveux-fm-danger-solid');
     assert.match(coreCss, /--liveux-fm-success-solid:\s*#15803d/, 'Must define WCAG AA --liveux-fm-success-solid for success badges');
     assert.match(coreCss, /\.liveux-fm-picker-avatar-chip\s*\{[\s\S]*height:\s*auto/);
     assert.doesNotMatch(coreCss, /\.liveux-fm-picker\s+input\.liveux-fm-mono,/);
-    assert.match(coreCss, /\.liveux-fm-ctx-menu\s*\{[\s\S]*max-height:\s*calc\(100dvh - 16px\)/);
+    assert.match(coreCss, /\.liveux-fm-ctx-menu\s*\{[\s\S]*overflow:\s*visible/);
+    assert.match(coreCss, /\.liveux-fm-ctx-menu\s*\{[\s\S]*max-height:\s*75dvh/);
     assert.match(coreCss, /\.liveux-fm-folder-tile\s*>\s*\.liveux-fm-folder-count\s*\{[\s\S]*position:\s*static/);
     assert.match(pickerTwig, /move-prev-label-value=/);
     assert.match(pickerTwig, /move-next-label-value=/);
     assert.match(sidebarTwig, /class="liveux-fm-pinned-box liveux-fm-hidden" role="tree"/);
-    assert.match(overlaysTwig, /this\.isRtl \? 'Alt\+→ \/ ←' : 'Alt\+← \/ →'/);
-    assert.match(browserJs, /role="tree" aria-label="[^"]*" data-tree-lines=.*data-move-tree-box/);
-    assert.match(browserJs, /aria-current="page"/);
-    assert.match(browserJs, /this\.t\('ui\.key_delete'\)/);
-    assert.match(browserJs, /class="liveux-fm-range"[^>]*data-ed-quality/);
+    assert.match(crudModalsJs, /ctrl\.isRtl\(\) \? 'Alt\+→ \/ ←' : 'Alt\+← \/ →'/);
+    assert.match(moveModalJs, /role="tree" aria-label="[^"]*" data-tree-lines=.*data-move-tree-box/);
+    const navAsyncJs = fs.readFileSync(path.join(assetsDir, 'js/navigation_async_module.js'), 'utf8');
+    assert.match(navAsyncJs, /aria-current="page"/);
+    assert.match(crudModalsJs, /ctrl\.t\('ui\.key_delete'\)/);
+    assert.match(imageEditorJs, /class="liveux-fm-range"[^>]*data-ed-quality/);
 });

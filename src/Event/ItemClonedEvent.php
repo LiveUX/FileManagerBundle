@@ -9,6 +9,9 @@ use LiveUX\FileManagerBundle\Config\VolumeConfig;
 
 final class ItemClonedEvent extends AbstractFileManagerEvent
 {
+    /**
+     * @param list<string> $childPaths
+     */
     public function __construct(
         ProfileConfig $profile,
         VolumeConfig $volume,
@@ -17,6 +20,7 @@ final class ItemClonedEvent extends AbstractFileManagerEvent
         public readonly string $clonedPath,
         public readonly string $clonedCanonicalPath,
         public readonly bool $isFolder,
+        public readonly array $childPaths = [],
     ) {
         parent::__construct($profile, $volume, $sourcePath, $sourceCanonicalPath);
     }

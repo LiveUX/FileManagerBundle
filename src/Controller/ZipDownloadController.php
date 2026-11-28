@@ -13,14 +13,17 @@ use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\ZipArchiveService;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
+use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\ResponseHeaderBag;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Throwable;
 
@@ -40,8 +43,11 @@ final readonly class ZipDownloadController
         private PathNormalizer $pathNormalizer = new PathNormalizer(),
         private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
         private ?VolumeRegistry $volumeRegistry = null,
+        private CloudErrorClassifier $cloudErrorClassifier = new CloudErrorClassifier(),
+        private ?TokenStorageInterface $tokenStorage = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
     public function __invoke(Request $request): Response
@@ -130,16 +136,24 @@ final readonly class ZipDownloadController
             return $this->privateJsonResponse(['ok' => false, 'error' => $this->messageTranslator->translateException($e, $locale)], Response::HTTP_UNPROCESSABLE_ENTITY);
         }
 
+        // Release PHP session lock after CSRF & path authorization so multi-file ZIP building/streaming never blocks navigation.
+        SessionLockReleaser::release($request, $this->tokenStorage);
+
         try {
             $zipPath = $this->zipArchiveService->createTempZip($profile, $paths, $volumeName);
         } catch (AccessDeniedException $e) {
             return $this->privateJsonResponse(['ok' => false, 'error' => $this->messageTranslator->translateException($e, $locale)], Response::HTTP_FORBIDDEN);
         } catch (FileManagerException $e) {
             return $this->privateJsonResponse(['ok' => false, 'error' => $this->messageTranslator->translateException($e, $locale)], Response::HTTP_UNPROCESSABLE_ENTITY);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'zip_download', $volumeName);
+            $key = $classified['translationKey'] === 'errors.cloud_storage_error' ? 'errors.zip_failed' : $classified['translationKey'];
+            $fallback = $key === 'errors.zip_failed' ? 'ZIP download failed.' : $classified['fallbackMessage'];
+
             return $this->privateJsonResponse([
                 'ok' => false,
-                'error' => $this->messageTranslator->trans('errors.zip_failed', [], $locale, 'ZIP download failed.'),
+                'error' => $this->messageTranslator->trans($key, [], $locale, $fallback),
+                'code' => $key,
             ], Response::HTTP_UNPROCESSABLE_ENTITY);
         }
 

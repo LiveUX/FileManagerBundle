@@ -240,11 +240,14 @@ final class ThirteenthPassGlobalSecurityAuditTest extends TestCase
             }
         });
 
+        $allowThumb = $this->createStub(AuthorizationCheckerInterface::class);
+        $allowThumb->method('isGranted')->willReturn(true);
         $thumbCtrl = new ThumbnailController(
             $provider,
             $volRegistry,
             new PathNormalizer(),
             new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver()),
+            $allowThumb,
         );
 
         try {
@@ -367,7 +370,7 @@ final class ThirteenthPassGlobalSecurityAuditTest extends TestCase
         };
 
         $listener = new AuditLogListener(true, 'info', $logger);
-        $prof = $this->makeProfile('default', ['local'], security: ['audit_log' => true]);
+        $prof = $this->makeProfile('default', ['local'], security: ['audit_log' => true, 'voter_enabled' => false]);
         $vol = new VolumeConfig('local', 'Local', 'local', 'LocalFileSystem', $this->tempDir);
         $listener->onFileDeleted(new FileDeletedEvent($prof, $vol, '{ip}.jpg', 'local::{ip}.jpg'));
         self::assertCount(1, $records);
@@ -433,8 +436,8 @@ final class ThirteenthPassGlobalSecurityAuditTest extends TestCase
         file_put_contents($this->tempDir . '/restricted/secret.txt', 'secret');
 
         $vol = new VolumeConfig('local', 'Local', 'local', 'LocalFileSystem', $this->tempDir);
-        $profOpen = $this->makeProfile('open', ['local']);
-        $profExcl = $this->makeProfile('excl', ['local'], excludePatterns: ['/^restricted$/i']);
+        $profOpen = $this->makeProfile('open', ['local'], security: ['voter_enabled' => false]);
+        $profExcl = $this->makeProfile('excl', ['local'], excludePatterns: ['/^restricted$/i'], security: ['voter_enabled' => false]);
 
         $lister = new DirectoryLister(
             new VolumeRegistry($this->makeProvider(['open' => $profOpen, 'excl' => $profExcl], $vol), new FlysystemStorageFactory(new DynamicPathResolver())),
@@ -462,15 +465,16 @@ final class ThirteenthPassGlobalSecurityAuditTest extends TestCase
                 && $subj->path === 'restricted'
             ),
         );
+        $profVoter = $this->makeProfile('open', ['local'], security: ['voter_enabled' => true]);
         $voterLister = new DirectoryLister(
-            new VolumeRegistry($this->makeProvider(['open' => $profOpen], $vol), new FlysystemStorageFactory(new DynamicPathResolver())),
+            new VolumeRegistry($this->makeProvider(['open' => $profVoter], $vol), new FlysystemStorageFactory(new DynamicPathResolver())),
             new PathNormalizer(),
             new DirectoryCacheManager(),
             new NullMetadataStorage(),
             authChecker: $ancAuth,
             hasExternalVoters: true,
         );
-        $searchRes = $voterLister->searchRecursive($profOpen, 'local', '', 'secret');
+        $searchRes = $voterLister->searchRecursive($profVoter, 'local', '', 'secret');
         self::assertCount(0, $searchRes->items, 'Denied ancestor directory must block nested matching file.');
 
         // Transient root scan failure MUST NOT be cached for 3600s
@@ -518,7 +522,7 @@ final class ThirteenthPassGlobalSecurityAuditTest extends TestCase
     public function testSvgCommentBypassTrashFallbackMapRemoteZipFileOpsAndIconCwdHijack(): void
     {
         $vol = new VolumeConfig('local', 'Local', 'local', 'LocalFileSystem', $this->tempDir);
-        $prof = $this->makeProfile('default', ['local'], uploadDeny: ['image/svg+xml']);
+        $prof = $this->makeProfile('default', ['local'], uploadDeny: ['image/svg+xml'], security: ['voter_enabled' => false]);
         $provider = $this->makeProvider(['default' => $prof], $vol);
         $dispatcher = new EventDispatcher();
         $normalizer = new PathNormalizer();
@@ -586,7 +590,7 @@ final class ThirteenthPassGlobalSecurityAuditTest extends TestCase
         self::assertSame('from_cache.txt', $resolved->name);
 
         // BrowserComponent skips listFullTree when show_folder_tree is false
-        $noTreeProf = $this->makeProfile('notree', ['local'], ui: ['show_folder_tree' => false]);
+        $noTreeProf = $this->makeProfile('notree', ['local'], security: ['voter_enabled' => false], ui: ['show_folder_tree' => false]);
         $comp = new BrowserComponent(
             $this->makeProvider(['notree' => $noTreeProf], $vol),
             $registry,

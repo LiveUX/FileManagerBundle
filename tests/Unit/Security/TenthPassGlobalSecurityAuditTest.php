@@ -566,8 +566,10 @@ final class TenthPassGlobalSecurityAuditTest extends TestCase
         self::assertInstanceOf(FolderItem::class, $listingRestricted->items[0]);
         self::assertSame(1, $listingRestricted->items[0]->itemCount);
 
-        $listerNoAuth = new DirectoryLister($voterReg, $norm, new DirectoryCacheManager(), new NullMetadataStorage(), new FileSecurityGuard(), null);
-        $listingNoAuth = $listerNoAuth->list($voterProfile, 'local', '');
+        $openProfile = $this->createProfile(['local'], ['voter_enabled' => false]);
+        $openReg = $this->createLocalRegistry($this->createConfigProvider($openProfile));
+        $listerNoAuth = new DirectoryLister($openReg, $norm, new DirectoryCacheManager(), new NullMetadataStorage(), new FileSecurityGuard(), null);
+        $listingNoAuth = $listerNoAuth->list($openProfile, 'local', '');
         self::assertInstanceOf(FolderItem::class, $listingNoAuth->items[0]);
         self::assertSame(2, $listingNoAuth->items[0]->itemCount);
 
@@ -937,7 +939,7 @@ final class TenthPassGlobalSecurityAuditTest extends TestCase
      */
     private function createProfile(
         array $volumes = ['local'],
-        array $security = [],
+        array $security = ['voter_enabled' => false],
         array $permissions = [],
         array $zip = [],
         array $trash = ['enabled' => false],

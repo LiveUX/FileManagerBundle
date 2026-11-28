@@ -75,14 +75,17 @@ final class DirectoryCacheTtlTest extends TestCase
             profiles: [
                 'default' => [
                     'volumes' => ['local_fast', 'vol_no_cache'],
+                    'security' => ['voter_enabled' => false],
                 ],
                 'custom_profile' => [
                     'volumes' => ['local_fast'],
                     'cache' => ['enabled' => true, 'ttl' => 120],
+                    'security' => ['voter_enabled' => false],
                 ],
                 'disabled_profile' => [
                     'volumes' => ['local_fast'],
                     'cache' => ['enabled' => false],
+                    'security' => ['voter_enabled' => false],
                 ],
             ],
         );
@@ -153,7 +156,7 @@ final class DirectoryCacheTtlTest extends TestCase
                     'path' => $this->tempDir . '/local',
                 ],
             ],
-            profiles: ['default' => ['volumes' => ['local_fast']]],
+            profiles: ['default' => ['volumes' => ['local_fast'], 'security' => ['voter_enabled' => false]]],
         );
 
         $pool = new ArrayAdapter();
@@ -207,7 +210,7 @@ final class DirectoryCacheTtlTest extends TestCase
                 ],
             ],
             profiles: [
-                'default' => ['volumes' => ['supabase_s3', 'sftp_vol']],
+                'default' => ['volumes' => ['supabase_s3', 'sftp_vol'], 'security' => ['voter_enabled' => false]],
             ],
         );
 

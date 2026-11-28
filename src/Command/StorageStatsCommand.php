@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
-use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\StorageQuotaChecker;
 use LiveUX\FileManagerBundle\Service\TrashManager;
@@ -69,9 +69,23 @@ final class StorageStatsCommand extends Command
                 if ($this->scanner->volumeUsesDateTokens($profile, $volume->name) && !$asJson) {
                     $io->note(sprintf('Volume "%s" on profile "%s" uses date tokens ({Y}/{m}/{d}): scanning current period only.', $volume->name, $profile->name));
                 }
-                $scan = $this->scanner->scanStorageSummaryWithImages($profile, $volume);
-                $storage = ['files' => $scan['files'], 'folders' => $scan['folders'], 'bytes' => $scan['bytes']];
-                $thumbStats = $this->collectProfileThumbStatsFromImages($profile, $scan['images']);
+                $thumbFiles = 0;
+                $thumbBytes = 0;
+                $storage = $this->scanner->scanStorageSummary(
+                    $profile,
+                    $volume,
+                    function (array $img) use ($profile, &$thumbFiles, &$thumbBytes): void {
+                        foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
+                            if (is_file($cachedPath)) {
+                                ++$thumbFiles;
+                                $thumbBytes += (int) @filesize($cachedPath);
+                                break;
+                            }
+                        }
+                    },
+                    FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS,
+                );
+                $thumbStats = ['files' => $thumbFiles, 'bytes' => $thumbBytes];
                 $trashEntries = $this->trashManager->listTrash($profile, $volume->name);
                 $trashBytes = 0;
                 foreach ($trashEntries as $entry) {
@@ -130,30 +144,5 @@ final class StorageStatsCommand extends Command
         );
 
         return Command::SUCCESS;
-    }
-
-    /**
-     * Counts cached thumbnails belonging specifically to this profile & volume (accurate even on shared cache_dir).
-     *
-     * @param list<array{path: string, canonical: string, extension: string, size: int}> $images
-     *
-     * @return array{files: int, bytes: int}
-     */
-    private function collectProfileThumbStatsFromImages(ProfileConfig $profile, array $images): array
-    {
-        $files = 0;
-        $bytes = 0;
-
-        foreach ($images as $img) {
-            foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
-                if (is_file($cachedPath)) {
-                    ++$files;
-                    $bytes += (int) @filesize($cachedPath);
-                    break;
-                }
-            }
-        }
-
-        return ['files' => $files, 'bytes' => $bytes];
     }
 }

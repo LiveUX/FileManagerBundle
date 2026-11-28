@@ -57,10 +57,6 @@ actions:
     exit_fullscreen: "Vollbild beenden"
     edit_image: "Bild bearbeiten"
     import_url: "Per URL importieren"
-    group_edit: "Bearbeiten"
-    group_share: "Teilen"
-    group_organize: "Organisieren"
-    group_folder_content: "Zum Ordner hinzufügen"
     ai_suggest: "Mit KI vorschlagen"
     ai_generating: "Wird mit KI analysiert…"
     more: "Weitere Aktionen"
@@ -364,6 +360,7 @@ messages:
     clipboard_copied: "%count% Element(e) in die Zwischenablage kopiert."
     clipboard_cut: "%count% Element(e) in die Zwischenablage ausgeschnitten."
     upload_paused: "Pausiert"
+    restoring_last_dir: "Zuletzt besuchter Ordner wird geöffnet..."
     folder_pinned: "Ordner an Schnellzugriff angeheftet."
     folder_unpinned: "Ordner vom Schnellzugriff gelöst."
     deleted_to_trash: "%count% Element(e) in den Papierkorb verschoben."
@@ -391,6 +388,17 @@ errors:
     action_failed: "Aktion fehlgeschlagen."
     zip_failed: "ZIP-Download fehlgeschlagen."
     upload_failed: "Upload fehlgeschlagen."
+    direct_upload_disabled: "Direkter Cloud-Upload ist für dieses Profil deaktiviert."
+    direct_upload_unsupported: "Direkter Cloud-Upload wird für dieses Volume oder diesen Dateityp nicht unterstützt."
+    cloud_auth_failed: 'Authentifizierung beim Cloud-Speicher fehlgeschlagen. Prüfen Sie, ob Zugriffsschlüssel gültig und nicht abgelaufen sind.'
+    cloud_access_denied: 'Zugriff auf den Cloud-Speicher verweigert. Überprüfen Sie Bucket-Berechtigungen und Lese-/Schreibrechte.'
+    cloud_bucket_not_found: 'Der konfigurierte Cloud-Speicher-Bucket oder Container wurde nicht gefunden.'
+    cloud_connection_failed: 'Verbindung zum Cloud-Speicherserver fehlgeschlagen. Prüfen Sie Endpoint-URL, Netzwerk und SSL.'
+    cloud_rate_limited: 'Der Cloud-Speicherdienst ist vorübergehend ausgelastet. Bitte versuchen Sie es gleich erneut.'
+    cloud_quota_exceeded: 'Das Cloud-Speicherkontingent oder die maximale Objektgröße wurde überschritten.'
+    cloud_mime_rejected: 'Der Cloud-Speicher-Bucket hat diesen Dateityp abgelehnt (MIME-Typ nicht erlaubt).'
+    cloud_cors_failed: 'Die Cloud-CORS-Konfiguration hat den direkten Browser-Upload blockiert. Erlauben Sie PUT und ETag.'
+    cloud_storage_error: 'Cloud-Speichervorgang fehlgeschlagen.'
     upload_network: "Netzwerkfehler. Klicken Sie auf „Erneut versuchen“."
     file_too_large: "\"%name%\" (%actual%) überschreitet die maximal zulässige Größe (%max%)."
     file_type_denied: "Der Dateityp \"%type%\" ist für \"%name%\" nicht zulässig."

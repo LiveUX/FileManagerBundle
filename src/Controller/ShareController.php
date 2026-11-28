@@ -9,22 +9,32 @@ use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\ShareLinkService;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
+use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\HeaderUtils;
+use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 use Symfony\Component\HttpKernel\Exception\GoneHttpException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
+use Symfony\Component\Mime\MimeTypes;
 use Throwable;
 
 /**
@@ -44,6 +54,14 @@ final readonly class ShareController
         'application/xml',
     ];
 
+    private const array INCONCLUSIVE_MIME_TYPES = [
+        'application/x-empty',
+        'text/plain',
+        'text/x-asm',
+        'application/octet-stream',
+        'inode/x-empty',
+    ];
+
     public function __construct(
         private ConfigProviderInterface $configProvider,
         private VolumeRegistry $volumeRegistry,
@@ -51,6 +69,8 @@ final readonly class ShareController
         private ShareLinkService $shareLinkService,
         private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
         private MessageTranslator $messageTranslator = new MessageTranslator(),
+        private CloudErrorClassifier $cloudErrorClassifier = new CloudErrorClassifier(),
+        private ?FlysystemStorageFactory $storageFactory = null,
     ) {
     }
 
@@ -70,6 +90,7 @@ final readonly class ShareController
         }
 
         [$profile, $cleanPath, $locale] = $this->validateShareRequest($request);
+        SessionLockReleaser::release($request);
         $volumeName = $q['volume'] ?? null;
         $volStr = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
         $inline = filter_var($q['inline'] ?? false, FILTER_VALIDATE_BOOL);
@@ -82,33 +103,85 @@ final readonly class ShareController
             if ($resolvedVolume->isLocalFilesystem() && ($resolvedVolume->path === null || $resolvedVolume->path === '' || !is_dir($resolvedVolume->path))) {
                 throw new NotFoundHttpException($this->messageTranslator->trans('errors.file_not_found', [], $locale, 'File not found.'));
             }
-            $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $rawVolume->name, $signedDate, $signedUser);
         } catch (AccessDeniedException $e) {
             throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
         } catch (FileManagerException $e) {
             throw new BadRequestHttpException($this->messageTranslator->translateException($e, $locale), $e);
         }
 
+        $filesystem = null;
+        $getFilesystem = function () use ($profile, $rawVolume, $signedDate, $signedUser, $locale, &$filesystem): FilesystemOperator {
+            if ($filesystem !== null) {
+                return $filesystem;
+            }
+            try {
+                return $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $rawVolume->name, $signedDate, $signedUser);
+            } catch (AccessDeniedException $e) {
+                throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
+            } catch (FileManagerException $e) {
+                throw new BadRequestHttpException($this->messageTranslator->translateException($e, $locale), $e);
+            }
+        };
+
         try {
-            if ($cleanPath === '' || !$filesystem->fileExists($cleanPath)) {
+            $localFile = null;
+            $localStat = false;
+            $hasLocalStat = false;
+            $s3Head = null;
+            if ($cleanPath !== '' && $this->volumeRegistry->isManagedLocalVolume($resolvedVolume)) {
+                $directLocal = $this->volumeRegistry->resolveManagedLocalFileDirect($resolvedVolume, $cleanPath);
+                $localStat = $directLocal !== null ? @stat($directLocal) : false;
+                $hasLocalStat = is_array($localStat);
+                $localFile = $hasLocalStat ? $directLocal : null;
+                $exists = $hasLocalStat;
+            } else {
+                $fs = $getFilesystem();
+                $localFile = $cleanPath !== '' ? $this->resolveSafeLocalFilePath($resolvedVolume, $fs, $cleanPath) : null;
+                $localStat = $localFile !== null ? @stat($localFile) : false;
+                $hasLocalStat = is_array($localStat);
+                $s3Head = (!$hasLocalStat && $cleanPath !== '') ? $this->storageFactory?->headS3Object($resolvedVolume, $cleanPath, $fs) : null;
+                $exists = $cleanPath !== '' && ($hasLocalStat || ($s3Head !== null ? $s3Head['exists'] : $fs->fileExists($cleanPath)));
+            }
+            if (!$exists) {
                 throw new NotFoundHttpException($this->messageTranslator->trans('errors.file_not_found', [], $locale, 'File not found.'));
             }
 
             if (array_key_exists('v', $q)) {
                 $expectedVersion = is_string($q['v']) ? $q['v'] : '';
-                $actualVersion = $this->shareLinkService->computeFileVersionFingerprint($filesystem, $cleanPath);
+                if ($hasLocalStat) {
+                    $actualVersion = ShareLinkService::computeFileVersionFingerprintFromMetadata((int) $localStat['size'], (int) $localStat['mtime']);
+                } elseif ($s3Head !== null) {
+                    $actualVersion = ShareLinkService::computeFileVersionFingerprintFromMetadata($s3Head['size'], $s3Head['lastModified']);
+                } else {
+                    $actualVersion = $this->shareLinkService->computeFileVersionFingerprint($getFilesystem(), $cleanPath);
+                }
                 if (!hash_equals($actualVersion, $expectedVersion)) {
                     throw new GoneHttpException($this->messageTranslator->trans('errors.share_link_expired', [], $locale, 'This share link has expired.'));
                 }
             }
 
-            return $this->buildFileStreamResponse($request, $filesystem, $profile, $cleanPath, $inline, $resolvedVolume->isLocalFilesystem());
-        } catch (FilesystemException $e) {
-            throw new ServiceUnavailableHttpException(null, $this->messageTranslator->trans('errors.action_failed', [], $locale, 'Storage unavailable.'), $e);
+            return $this->buildFileStreamResponse(
+                $request,
+                $getFilesystem,
+                $profile,
+                $resolvedVolume,
+                $cleanPath,
+                $inline,
+                $s3Head,
+                $hasLocalStat ? $localFile : null,
+                $hasLocalStat ? (int) $localStat['size'] : null,
+                $hasLocalStat ? (int) $localStat['mtime'] : null,
+            );
+        } catch (HttpExceptionInterface $e) {
+            throw $e;
+        } catch (FilesystemException|RuntimeException $e) {
+            $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'share', $resolvedVolume->name, $resolvedVolume->driver);
+
+            throw new ServiceUnavailableHttpException(null, $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']), $e);
         }
     }
 
-    private function resolveSignedUserContext(Request $request, \LiveUX\FileManagerBundle\Config\VolumeConfig $rawVolume): ?string
+    private function resolveSignedUserContext(Request $request, VolumeConfig $rawVolume): ?string
     {
         if (!ShareLinkService::volumeUsesUserIdToken($rawVolume)) {
             return null;
@@ -123,7 +196,7 @@ final readonly class ShareController
         return $signedUser;
     }
 
-    private function resolveSignedDateContext(Request $request, \LiveUX\FileManagerBundle\Config\VolumeConfig $rawVolume): ?DateTimeImmutable
+    private function resolveSignedDateContext(Request $request, VolumeConfig $rawVolume): ?DateTimeImmutable
     {
         if (!ShareLinkService::volumeUsesDateTokens($rawVolume)) {
             return null;
@@ -183,38 +256,46 @@ final readonly class ShareController
         }
     }
 
+    /**
+     * @param callable(): FilesystemOperator                                           $getFilesystem
+     * @param array{exists: bool, size: int, mimeType: string, lastModified: int}|null $s3Head
+     */
     private function buildFileStreamResponse(
         Request $request,
-        FilesystemOperator $filesystem,
+        callable $getFilesystem,
         ProfileConfig $profile,
+        VolumeConfig $resolvedVolume,
         string $cleanPath,
         bool $inline,
-        bool $isLocal,
-    ): StreamedResponse {
-        try {
-            $mimeType = $filesystem->mimeType($cleanPath);
-        } catch (Throwable) {
-            $mimeType = 'application/octet-stream';
+        ?array $s3Head = null,
+        ?string $resolvedLocalFile = null,
+        ?int $resolvedLocalSize = null,
+        ?int $resolvedLocalMtime = null,
+    ): Response {
+        if ($s3Head !== null && $s3Head['mimeType'] !== '') {
+            $mimeType = $s3Head['mimeType'];
+        } elseif ($resolvedLocalFile !== null) {
+            $mimeType = $this->detectLocalMimeType($resolvedLocalFile);
+        } else {
+            try {
+                $mimeType = $getFilesystem()->mimeType($cleanPath);
+            } catch (Throwable) {
+                $mimeType = 'application/octet-stream';
+            }
         }
-        try {
-            $fileSize = $filesystem->fileSize($cleanPath);
-        } catch (Throwable) {
-            $fileSize = -1;
+        if ($resolvedLocalSize !== null) {
+            $fileSize = $resolvedLocalSize;
+        } elseif ($s3Head !== null) {
+            $fileSize = $s3Head['size'];
+        } else {
+            try {
+                $fileSize = $getFilesystem()->fileSize($cleanPath);
+            } catch (Throwable) {
+                $fileSize = -1;
+            }
         }
 
         $filename = PathNormalizer::basenameUtf8($cleanPath);
-        $response = $this->createRangedStreamResponse($request, $filesystem, $cleanPath, $fileSize, $isLocal);
-        $response->headers->set('X-Content-Type-Options', 'nosniff');
-        $response->headers->set('Referrer-Policy', 'no-referrer');
-        $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
-        $response->headers->set('X-Robots-Tag', 'noindex, nofollow');
-
-        if ($response->getStatusCode() === Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE) {
-            $response->headers->set('Content-Security-Policy', "default-src 'none'");
-
-            return $response;
-        }
-
         $effectiveMime = $mimeType !== '' ? $mimeType : 'application/octet-stream';
         if (preg_match('/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i', trim(explode(';', $effectiveMime, 2)[0])) !== 1) {
             $effectiveMime = 'application/octet-stream';
@@ -237,10 +318,77 @@ final readonly class ShareController
 
         $asciiFallback = preg_replace('/[^\x20-\x7E]/', '_', $filename) ?: 'download';
         $asciiFallback = str_replace(['/', '\\', '"', '%'], '_', $asciiFallback);
-
         $safeContentType = $lowerMime === 'text/plain' ? 'text/plain; charset=UTF-8' : $lowerMime;
+        $contentDisposition = HeaderUtils::makeDisposition($disposition, $filename, $asciiFallback);
+
+        if (!$forceAttachment) {
+            $presignedRedirect = $this->tryBuildPresignedRedirect(
+                $profile,
+                $resolvedVolume,
+                $cleanPath,
+                $fileSize,
+                $disposition,
+                $contentDisposition,
+                $safeContentType,
+            );
+            if ($presignedRedirect !== null) {
+                return $presignedRedirect;
+            }
+        }
+
+        $isLocal = $resolvedVolume->isLocalFilesystem();
+        $canS3Range = !$isLocal
+            && $resolvedVolume->driver === 'AwsS3'
+            && $this->storageFactory !== null
+            && $this->storageFactory->canRunS3CommandPool($resolvedVolume, $getFilesystem());
+        $allowRange = $isLocal || $canS3Range;
+        $hasRangeHeader = $request->headers->has('Range');
+        $localFile = $isLocal
+            ? ($resolvedLocalFile ?? $this->resolveSafeLocalFilePath($resolvedVolume, $getFilesystem(), $cleanPath))
+            : null;
+        $localMtime = $localFile !== null ? ($resolvedLocalMtime ?? ((@filemtime($localFile)) ?: null)) : null;
+        $ignoreLocalRange = $localFile !== null && $hasRangeHeader && !$this->matchesShareIfRange($request, $localMtime);
+        $invalidLocalRange = false;
+        if ($localFile !== null && $hasRangeHeader && !$ignoreLocalRange && $fileSize > 0) {
+            $rangeHeader = $request->headers->get('Range');
+            if (is_string($rangeHeader) && $rangeHeader !== '') {
+                $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
+                if ($parsedRange['status'] === 'invalid') {
+                    $invalidLocalRange = true;
+                }
+            }
+        }
+        if ($invalidLocalRange) {
+            $response = new Response('', Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE, [
+                'Content-Range' => sprintf('bytes */%d', $fileSize),
+                'Accept-Ranges' => 'bytes',
+            ]);
+        } elseif ($localFile !== null && $fileSize === 0 && $hasRangeHeader) {
+            $response = new Response('', Response::HTTP_OK);
+            $response->headers->set('Content-Length', '0');
+        } else {
+            $response = $localFile !== null
+                ? new BinaryFileResponse($localFile, Response::HTTP_OK, [], false, null, false, true)
+                : $this->createRangedStreamResponse($request, $getFilesystem(), $resolvedVolume, $cleanPath, $fileSize, $allowRange, $canS3Range);
+        }
+        $response->headers->set('X-Content-Type-Options', 'nosniff');
+        $response->headers->set('Referrer-Policy', 'no-referrer');
+        $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $response->headers->set('X-Robots-Tag', 'noindex, nofollow');
+
+        if ($response->getStatusCode() === Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE) {
+            $response->headers->set('Content-Security-Policy', "default-src 'none'");
+
+            return $response;
+        }
+
         $response->headers->set('Content-Type', $safeContentType);
-        $response->headers->set('Content-Disposition', HeaderUtils::makeDisposition($disposition, $filename, $asciiFallback));
+        $response->headers->set('Content-Disposition', $contentDisposition);
+        if ($allowRange && $fileSize > 0) {
+            $response->headers->set('Accept-Ranges', 'bytes');
+        } else {
+            $response->headers->set('Accept-Ranges', 'none');
+        }
         $isInlinePdf = $disposition === HeaderUtils::DISPOSITION_INLINE && $lowerMime === 'application/pdf';
         $response->headers->set(
             'Content-Security-Policy',
@@ -249,18 +397,85 @@ final readonly class ShareController
                 : "default-src 'none'; sandbox",
         );
 
+        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreLocalRange) {
+            $response->prepare($request);
+        }
+
         return $response;
+    }
+
+    private function matchesShareIfRange(Request $request, ?int $mtime): bool
+    {
+        $ifRange = $request->headers->get('If-Range');
+        if (!is_string($ifRange) || trim($ifRange) === '') {
+            return true;
+        }
+
+        $trimmed = trim($ifRange);
+        if (str_starts_with($trimmed, 'W/') || str_starts_with($trimmed, '"') || $mtime === null) {
+            return false;
+        }
+
+        $ifRangeTs = strtotime($trimmed);
+
+        return $ifRangeTs !== false && $mtime <= $ifRangeTs;
+    }
+
+    private function resolveSafeLocalFilePath(VolumeConfig $volume, FilesystemOperator $filesystem, string $cleanPath): ?string
+    {
+        return $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $cleanPath);
+    }
+
+    private function tryBuildPresignedRedirect(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $cleanPath,
+        int $fileSize,
+        string $disposition,
+        string $contentDisposition,
+        string $contentType,
+    ): ?RedirectResponse {
+        $cfg = $profile->directDownload;
+        if (($cfg['enabled'] ?? false) !== true || $volume->driver !== 'AwsS3' || $this->storageFactory === null) {
+            return null;
+        }
+
+        if ($disposition === HeaderUtils::DISPOSITION_INLINE && ($cfg['inline_preview'] ?? true) !== true) {
+            return null;
+        }
+
+        $minBytes = max(0, ByteSizeParser::parse((string) ($cfg['min_size'] ?? '0')));
+        if ($minBytes > 0 && ($fileSize < 0 || $fileSize < $minBytes)) {
+            return null;
+        }
+
+        $ttl = is_int($cfg['expires'] ?? null) ? $cfg['expires'] : 300;
+        try {
+            $url = $this->storageFactory->createPresignedGetUrl($volume, $cleanPath, $ttl, $contentDisposition, $contentType);
+        } catch (Throwable) {
+            return null;
+        }
+
+        $redirect = new RedirectResponse($url, Response::HTTP_FOUND);
+        $redirect->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $redirect->headers->set('Referrer-Policy', 'no-referrer');
+        $redirect->headers->set('X-Content-Type-Options', 'nosniff');
+        $redirect->headers->set('X-Robots-Tag', 'noindex, nofollow');
+
+        return $redirect;
     }
 
     private function createRangedStreamResponse(
         Request $request,
         FilesystemOperator $filesystem,
+        VolumeConfig $volume,
         string $cleanPath,
         int $fileSize,
-        bool $isLocal,
+        bool $allowRange,
+        bool $canS3Range = false,
     ): StreamedResponse {
         $rangeHeader = $request->headers->get('Range');
-        if ($isLocal && $fileSize > 0 && is_string($rangeHeader) && $rangeHeader !== '') {
+        if ($allowRange && $fileSize > 0 && is_string($rangeHeader) && $rangeHeader !== '') {
             $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
             if ($parsedRange['status'] === 'invalid') {
                 $invalid = new StreamedResponse(static function (): void {});
@@ -274,7 +489,23 @@ final readonly class ShareController
                 $start = $parsedRange['start'];
                 $end = $parsedRange['end'];
                 $length = ($end - $start) + 1;
-                $partial = new StreamedResponse(static function () use ($filesystem, $cleanPath, $start, $length): void {
+                $storageFactory = $canS3Range ? $this->storageFactory : null;
+                $partial = new StreamedResponse(static function () use ($filesystem, $volume, $cleanPath, $start, $end, $length, $storageFactory): void {
+                    if ($storageFactory !== null) {
+                        $rangeStream = $storageFactory->openS3ObjectRangeStream($volume, $cleanPath, $start, $end, $filesystem);
+                        if (is_resource($rangeStream)) {
+                            try {
+                                fpassthru($rangeStream);
+                            } finally {
+                                if (is_resource($rangeStream)) {
+                                    fclose($rangeStream);
+                                }
+                            }
+
+                            return;
+                        }
+                    }
+
                     $stream = $filesystem->readStream($cleanPath);
                     if (!is_resource($stream)) {
                         return;
@@ -282,7 +513,9 @@ final readonly class ShareController
                     try {
                         \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::echoStreamRange($stream, $start, $length);
                     } finally {
-                        fclose($stream);
+                        if (is_resource($stream)) {
+                            fclose($stream);
+                        }
                     }
                 }, Response::HTTP_PARTIAL_CONTENT);
                 $partial->headers->set('Accept-Ranges', 'bytes');
@@ -301,13 +534,15 @@ final readonly class ShareController
             try {
                 fpassthru($stream);
             } finally {
-                fclose($stream);
+                if (is_resource($stream)) {
+                    fclose($stream);
+                }
             }
         });
         if ($fileSize >= 0) {
             $response->headers->set('Content-Length', (string) $fileSize);
         }
-        if ($isLocal && $fileSize > 0) {
+        if ($allowRange && $fileSize > 0) {
             $response->headers->set('Accept-Ranges', 'bytes');
         }
 
@@ -325,5 +560,26 @@ final readonly class ShareController
             || str_starts_with($lowerMime, 'audio/')
             || $lowerMime === 'application/pdf'
             || $lowerMime === 'text/plain';
+    }
+
+    private function detectLocalMimeType(string $resolvedLocalFile): string
+    {
+        $mimeTypes = MimeTypes::getDefault();
+        $guessed = $mimeTypes->guessMimeType($resolvedLocalFile);
+        if (is_string($guessed) && $guessed !== '' && !in_array($guessed, self::INCONCLUSIVE_MIME_TYPES, true)) {
+            return $guessed;
+        }
+
+        $ext = PathNormalizer::extensionUtf8($resolvedLocalFile);
+        if ($ext === '') {
+            return is_string($guessed) && $guessed !== '' ? $guessed : 'application/octet-stream';
+        }
+
+        $byExt = $mimeTypes->getMimeTypes($ext);
+        if (isset($byExt[0]) && $byExt[0] !== '') {
+            return $byExt[0];
+        }
+
+        return 'application/octet-stream';
     }
 }

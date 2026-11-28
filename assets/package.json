@@ -1,11 +1,17 @@
 {
     "name": "@liveux/file-manager-bundle",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "private": true,
     "type": "module",
     "exports": {
         "./package.json": "./package.json",
         "./styles/core.css": "./dist/styles/core.css",
+        "./styles/browser.css": "./dist/styles/browser.css",
+        "./styles/browser-overlays.css": "./dist/styles/browser-overlays.css",
+        "./styles/dialog.css": "./dist/styles/dialog.css",
+        "./styles/picker.css": "./dist/styles/picker.css",
+        "./styles/picker-gallery.css": "./dist/styles/picker-gallery.css",
+        "./styles/themes/*": "./dist/styles/themes/*",
         "./controllers/*": "./dist/controllers/*",
         "./js/*": "./dist/js/*",
         "./images/*": "./dist/images/*",
@@ -20,21 +26,27 @@
         "controllers": {
             "dialog": {
                 "main": "dist/controllers/dialog_controller.js",
-                "fetch": "eager",
+                "fetch": "lazy",
                 "enabled": true,
                 "autoimport": {
-                    "@liveux/file-manager-bundle/styles/core.css": true
+                    "@liveux/file-manager-bundle/styles/dialog.css": true
                 }
             },
             "browser": {
                 "main": "dist/controllers/browser_controller.js",
                 "fetch": "lazy",
-                "enabled": true
+                "enabled": true,
+                "autoimport": {
+                    "@liveux/file-manager-bundle/styles/browser.css": true
+                }
             },
             "picker": {
                 "main": "dist/controllers/picker_controller.js",
                 "fetch": "lazy",
-                "enabled": true
+                "enabled": true,
+                "autoimport": {
+                    "@liveux/file-manager-bundle/styles/picker.css": true
+                }
             }
         }
     },

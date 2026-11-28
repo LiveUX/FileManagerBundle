@@ -23,6 +23,7 @@ use LiveUX\FileManagerBundle\Config\YamlConfigProvider;
 use LiveUX\FileManagerBundle\Controller\ApiController;
 use LiveUX\FileManagerBundle\Controller\DownloadController;
 use LiveUX\FileManagerBundle\Controller\ImageEditorController;
+use LiveUX\FileManagerBundle\Controller\PresignedUploadController;
 use LiveUX\FileManagerBundle\Controller\ShareController;
 use LiveUX\FileManagerBundle\Controller\ThumbnailController;
 use LiveUX\FileManagerBundle\Controller\UploadController;
@@ -31,6 +32,7 @@ use LiveUX\FileManagerBundle\DataCollector\FileManagerDataCollector;
 use LiveUX\FileManagerBundle\EventListener\AuditLogListener;
 use LiveUX\FileManagerBundle\EventListener\AutoInjectDialogHostSubscriber;
 use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
+use LiveUX\FileManagerBundle\EventListener\DeferredEnrichmentTerminateListener;
 use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\EventListener\ThumbnailCleanupListener;
 use LiveUX\FileManagerBundle\Form\FileManagerPickerType;
@@ -46,6 +48,7 @@ use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Security\SvgSanitizer;
 use LiveUX\FileManagerBundle\Service\AssetEnrichmentService;
 use LiveUX\FileManagerBundle\Service\AssetUsageGuardService;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\DirectoryLister;
 use LiveUX\FileManagerBundle\Service\DuplicateDetector;
@@ -53,6 +56,7 @@ use LiveUX\FileManagerBundle\Service\FilenameNormalizer;
 use LiveUX\FileManagerBundle\Service\FileOperationsService;
 use LiveUX\FileManagerBundle\Service\ImageOptimizer;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
+use LiveUX\FileManagerBundle\Service\PresignedUploadService;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\RemoteUrlImporter;
 use LiveUX\FileManagerBundle\Service\ShareLinkService;
@@ -68,6 +72,7 @@ use LiveUX\FileManagerBundle\Thumbnail\Driver\ImagickThumbnailDriver;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use LiveUX\FileManagerBundle\Twig\Components\BrowserComponent;
 use LiveUX\FileManagerBundle\Twig\Extension\FileManagerTwigExtension;
+use LiveUX\FileManagerBundle\Twig\Extension\FileManagerTwigRuntime;
 
 return static function (ContainerConfigurator $container): void {
     $services = $container->services()
@@ -77,15 +82,21 @@ return static function (ContainerConfigurator $container): void {
 
     // Config & Storage
     $services->set(DynamicPathResolver::class);
-    $services->set(PathNormalizer::class);
-    $services->set(FileSecurityGuard::class);
+    $services->set(PathNormalizer::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(FileSecurityGuard::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(SvgSanitizer::class);
     $services->set(CsrfRequestValidator::class)
         ->args([
             '$failClosedWhenUnavailable' => true,
-        ]);
-    $services->set(FileManagerAuthorizer::class);
-    $services->set(MessageTranslator::class);
+        ])
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(FileManagerAuthorizer::class)
+        ->arg('$hasExternalVoters', true)
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(MessageTranslator::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(FilenameNormalizer::class);
 
     $services->set(YamlConfigProvider::class)
@@ -94,7 +105,8 @@ return static function (ContainerConfigurator $container): void {
             '$volumes' => param('liveux_file_manager.volumes'),
             '$profiles' => param('liveux_file_manager.profiles'),
         ])
-        ->tag('liveux_file_manager.config_provider', ['priority' => 0]);
+        ->tag('liveux_file_manager.config_provider', ['priority' => 0])
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     $services->set(ChainConfigProvider::class)
         ->args([
@@ -106,7 +118,8 @@ return static function (ContainerConfigurator $container): void {
     $services->set(FlysystemStorageFactory::class);
 
     $services->alias(StorageFactoryInterface::class, FlysystemStorageFactory::class);
-    $services->set(VolumeRegistry::class);
+    $services->set(VolumeRegistry::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     // Metadata Storage & Icon Sets
     $services->set(IconSetRegistry::class)
@@ -132,16 +145,22 @@ return static function (ContainerConfigurator $container): void {
 
     $services->set(DirectoryLister::class)
         ->arg('$hasExternalVoters', true);
-    $services->set(FileOperationsService::class);
+    $services->set(FileOperationsService::class)
+        ->arg('$thumbnailManager', null);
     $services->set(ImageOptimizer::class);
     $services->set(StorageQuotaChecker::class);
     $services->set(DuplicateDetector::class);
     $services->set(ProfileFileScanner::class);
     $services->set(UploadManager::class);
+    $services->set(PresignedUploadService::class)
+        ->arg('$signingSecret', param('kernel.secret'))
+        ->arg('$replayCache', service('cache.app')->nullOnInvalid())
+        ->arg('$logger', service('logger')->nullOnInvalid());
     $services->set(RemoteUrlImporter::class);
     $services->set(TrashManager::class)
         ->args([
             '$localMetaFallbackFile' => param('liveux_file_manager.metadata_file'),
+            '$quotaChecker' => null,
         ]);
     $services->set(ZipArchiveService::class);
     $services->set(ShareLinkService::class)
@@ -159,19 +178,121 @@ return static function (ContainerConfigurator $container): void {
             '$checkers' => tagged_iterator('liveux_file_manager.usage_checker'),
         ]);
 
+    // Cloud Error Classification & Diagnostics
+    $services->set(CloudErrorClassifier::class)
+        ->args([
+            '$logger' => service('logger')->nullOnInvalid(),
+            '$debug' => param('kernel.debug'),
+        ]);
+
     // HTTP Controllers
-    $services->set(ApiController::class)->tag('controller.service_arguments');
+    $services->set(ApiController::class)
+        ->args([
+            '$directoryLister' => null,
+            '$operations' => null,
+            '$remoteUrlImporter' => null,
+            '$trashManager' => null,
+            '$thumbnailManager' => null,
+            '$urlGenerator' => null,
+            '$twig' => null,
+            '$security' => null,
+            '$iconSetRegistry' => null,
+            '$quotaChecker' => null,
+            '$zipArchiveService' => null,
+            '$shareLinkService' => null,
+            '$aiEnrichmentService' => null,
+            '$usageGuardService' => null,
+            '$uploadManager' => null,
+            '$profileFileScanner' => null,
+            '$cloudErrorClassifier' => null,
+            '$cacheInvalidationListener' => null,
+            '$storageFactory' => null,
+            '$metadataSyncListener' => null,
+            '$lazyServices' => service_locator([
+                'directoryLister' => service(DirectoryLister::class),
+                'urlGenerator' => service('router'),
+                'security' => service('security.helper')->nullOnInvalid(),
+                'cloudErrorClassifier' => service(CloudErrorClassifier::class),
+                'storageFactory' => service(FlysystemStorageFactory::class)->nullOnInvalid(),
+                'operations' => service(FileOperationsService::class),
+                'remoteUrlImporter' => service(RemoteUrlImporter::class),
+                'trashManager' => service(TrashManager::class),
+                'thumbnailManager' => service(ThumbnailManager::class),
+                'twig' => service('twig'),
+                'iconSetRegistry' => service(IconSetRegistry::class)->nullOnInvalid(),
+                'quotaChecker' => service(StorageQuotaChecker::class)->nullOnInvalid(),
+                'zipArchiveService' => service(ZipArchiveService::class)->nullOnInvalid(),
+                'shareLinkService' => service(ShareLinkService::class)->nullOnInvalid(),
+                'aiEnrichmentService' => service(AssetEnrichmentService::class)->nullOnInvalid(),
+                'usageGuardService' => service(AssetUsageGuardService::class)->nullOnInvalid(),
+                'uploadManager' => service(UploadManager::class)->nullOnInvalid(),
+                'profileFileScanner' => service(ProfileFileScanner::class)->nullOnInvalid(),
+                'cacheInvalidationListener' => service(CacheInvalidationListener::class)->nullOnInvalid(),
+                'metadataSyncListener' => service(MetadataSyncListener::class)->nullOnInvalid(),
+            ]),
+            '$cachePool' => service('cache.app')->nullOnInvalid(),
+        ])
+        ->tag('controller.service_arguments')
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(UploadController::class)->tag('controller.service_arguments');
+    $services->set(PresignedUploadController::class)->tag('controller.service_arguments');
     $services->set(ImageEditorController::class)->tag('controller.service_arguments');
     $services->set(DownloadController::class)->tag('controller.service_arguments');
     $services->set(ShareController::class)->tag('controller.service_arguments');
     $services->set(ZipDownloadController::class)->tag('controller.service_arguments');
-    $services->set(ThumbnailController::class)->tag('controller.service_arguments');
+    $services->set(ThumbnailController::class)
+        ->args([
+            '$security' => null,
+        ])
+        ->tag('controller.service_arguments');
 
     // Twig Components, Extension & Form Types
-    $services->set(BrowserComponent::class);
-    $services->set(FileManagerTwigExtension::class)->tag('twig.extension');
-    $services->set(FileManagerPickerType::class)->tag('form.type');
+    $services->set(BrowserComponent::class)
+        ->args([
+            '$trashManager' => null,
+            '$thumbnailManager' => null,
+            '$zipArchiveService' => null,
+            '$quotaChecker' => null,
+            '$shareLinkService' => null,
+            '$aiEnrichmentService' => null,
+            '$usageGuardService' => null,
+            '$cloudErrorClassifier' => null,
+            '$lazyServices' => service_locator([
+                'thumbnailManager' => service(ThumbnailManager::class)->nullOnInvalid(),
+                'quotaChecker' => service(StorageQuotaChecker::class)->nullOnInvalid(),
+                'shareLinkService' => service(ShareLinkService::class)->nullOnInvalid(),
+                'aiEnrichmentService' => service(AssetEnrichmentService::class)->nullOnInvalid(),
+                'usageGuardService' => service(AssetUsageGuardService::class)->nullOnInvalid(),
+                'cloudErrorClassifier' => service(CloudErrorClassifier::class)->nullOnInvalid(),
+            ]),
+        ]);
+    $services->set(FileManagerTwigRuntime::class)
+        ->args([
+            '$iconSetRegistry' => null,
+            '$messageTranslator' => null,
+            '$configProvider' => null,
+            '$volumeRegistry' => null,
+            '$lazyServices' => service_locator([
+                'iconSetRegistry' => service(IconSetRegistry::class)->nullOnInvalid(),
+                'messageTranslator' => service(MessageTranslator::class)->nullOnInvalid(),
+                'configProvider' => service(ConfigProviderInterface::class)->nullOnInvalid(),
+                'volumeRegistry' => service(VolumeRegistry::class)->nullOnInvalid(),
+            ]),
+        ])
+        ->tag('twig.runtime')
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(FileManagerTwigExtension::class)
+        ->args([
+            '$urlGenerator' => null,
+            '$iconSetRegistry' => null,
+            '$messageTranslator' => null,
+            '$configProvider' => null,
+            '$volumeRegistry' => null,
+        ])
+        ->tag('twig.extension');
+    $services->set(FileManagerPickerType::class)
+        ->tag('form.type')
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     // Thumbnails
     $services->set(GdThumbnailDriver::class);
@@ -183,11 +304,22 @@ return static function (ContainerConfigurator $container): void {
     $services->set(FileManagerVoter::class)->tag('security.voter');
     $services->set(AutoInjectDialogHostSubscriber::class)
         ->args([
+            '$twig' => null,
             '$enabled' => param('liveux_file_manager.auto_inject_dialog_host'),
             '$defaultProfile' => param('liveux_file_manager.dialog_host_profile'),
             '$defaultZIndex' => param('liveux_file_manager.default_z_index'),
+            '$configProvider' => null,
+            '$authChecker' => null,
+            '$lazyServices' => service_locator([
+                'twig' => service('twig')->nullOnInvalid(),
+                'configProvider' => service(ConfigProviderInterface::class)->nullOnInvalid(),
+                'authChecker' => service('security.authorization_checker')->nullOnInvalid(),
+                'authorizer' => service(FileManagerAuthorizer::class)->nullOnInvalid(),
+                'messageTranslator' => service(MessageTranslator::class)->nullOnInvalid(),
+            ]),
         ])
-        ->tag('kernel.event_subscriber');
+        ->tag('kernel.event_subscriber')
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(AuditLogListener::class)
         ->args([
             '$enabled' => param('liveux_file_manager.audit_log_enabled'),
@@ -195,9 +327,39 @@ return static function (ContainerConfigurator $container): void {
             '$logger' => service('logger')->nullOnInvalid(),
         ])
         ->tag('kernel.event_subscriber');
-    $services->set(CacheInvalidationListener::class)->tag('kernel.event_subscriber');
-    $services->set(MetadataSyncListener::class)->tag('kernel.event_subscriber');
-    $services->set(ThumbnailCleanupListener::class)->tag('kernel.event_subscriber');
+    $services->set(CacheInvalidationListener::class)
+        ->args([
+            '$quotaChecker' => null,
+            '$duplicateDetector' => null,
+            '$lazyServices' => service_locator([
+                'quotaChecker' => service(StorageQuotaChecker::class)->nullOnInvalid(),
+                'duplicateDetector' => service(DuplicateDetector::class)->nullOnInvalid(),
+            ]),
+        ])
+        ->tag('kernel.event_subscriber')
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(MetadataSyncListener::class)
+        ->args([
+            '$metadataStorage' => null,
+            '$enrichmentService' => null,
+            '$volumeRegistry' => null,
+            '$requestStack' => service('request_stack')->nullOnInvalid(),
+            '$lazyServices' => service_locator([
+                'metadataStorage' => service(FolderMetadataStorageInterface::class),
+                'enrichmentService' => service(AssetEnrichmentService::class)->nullOnInvalid(),
+                'volumeRegistry' => service(VolumeRegistry::class)->nullOnInvalid(),
+            ]),
+        ])
+        ->tag('kernel.event_subscriber')
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(DeferredEnrichmentTerminateListener::class)
+        ->args([
+            '$metadataSyncListener' => service(MetadataSyncListener::class),
+        ])
+        ->tag('kernel.event_subscriber');
+    $services->set(ThumbnailCleanupListener::class)
+        ->tag('kernel.event_subscriber')
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     // CLI Commands & Profiler DataCollector (autoconfigure registers #[AsCommand] automatically)
     $services->set(DoctorCommand::class);
@@ -215,6 +377,11 @@ return static function (ContainerConfigurator $container): void {
             '$projectDir' => param('kernel.project_dir'),
         ]);
     $services->set(FileManagerDataCollector::class)
+        ->args([
+            '$thumbnailManager' => null,
+            '$zipArchiveService' => null,
+            '$iconSetRegistry' => null,
+        ])
         ->tag('data_collector', [
             'id' => 'liveux_file_manager',
             'template' => '@LiveUXFileManager/data_collector/file_manager.html.twig',

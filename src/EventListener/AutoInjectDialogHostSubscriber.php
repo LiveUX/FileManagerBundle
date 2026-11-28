@@ -7,6 +7,8 @@ namespace LiveUX\FileManagerBundle\EventListener;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
+use LiveUX\FileManagerBundle\Service\MessageTranslator;
+use Psr\Container\ContainerInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -15,6 +17,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\HttpKernel\Event\ResponseEvent;
 use Symfony\Component\HttpKernel\KernelEvents;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 use Twig\Environment;
 
@@ -23,21 +26,50 @@ use Twig\Environment;
  * on full HTML responses (similar to Symfony's WebDebugToolbarListener), so
  * Modal, OffCanvas, FormType pickers and TinyMCE work with zero base.html.twig edits.
  */
-final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberInterface
+final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, ResetInterface
 {
     private const string HOST_MARKER = 'liveux--file-manager-bundle--dialog';
 
-    private FileManagerAuthorizer $authorizer;
+    private ?Environment $resolvedTwig = null;
+    private bool $twigResolved = false;
+
+    private ?ConfigProviderInterface $resolvedConfigProvider = null;
+    private bool $configProviderResolved = false;
+
+    private ?FileManagerAuthorizer $resolvedAuthorizer = null;
+
+    private ?MessageTranslator $resolvedMessageTranslator = null;
+    private bool $messageTranslatorResolved = false;
+
+    private ?bool $hasVoterProtectedProfileCache = null;
+
+    /** @var array<string, string> */
+    private array $renderedHostCache = [];
+
+    private ?string $lastMaskedHtmlHash = null;
+    private ?string $lastMaskedHtmlRaw = null;
+    private ?string $lastMaskedHtmlAttrs = null;
 
     public function __construct(
-        private ?Environment $twig = null,
-        private bool $enabled = true,
-        private string $defaultProfile = 'default',
-        private int $defaultZIndex = 1050,
-        private ?ConfigProviderInterface $configProvider = null,
-        ?AuthorizationCheckerInterface $authChecker = null,
+        private readonly ?Environment $twig = null,
+        private readonly bool $enabled = true,
+        private readonly string $defaultProfile = 'default',
+        private readonly int $defaultZIndex = 1050,
+        private readonly ?ConfigProviderInterface $configProvider = null,
+        private readonly ?AuthorizationCheckerInterface $authChecker = null,
+        private readonly ?ContainerInterface $lazyServices = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+    }
+
+    public function reset(): void
+    {
+        $this->resolvedAuthorizer?->reset();
+        $this->hasVoterProtectedProfileCache = null;
+        // Retain bounded $renderedHostCache across FrankenPHP/RoadRunner worker requests because entries are
+        // keyed by baseUrl|profile|locale|zIndex|passive and contain no user-specific data.
+        $this->lastMaskedHtmlHash = null;
+        $this->lastMaskedHtmlRaw = null;
+        $this->lastMaskedHtmlAttrs = null;
     }
 
     public static function getSubscribedEvents(): array
@@ -59,66 +91,72 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
             return;
         }
 
-        if (str_contains($content, self::HOST_MARKER)) {
+        if (str_contains($content, self::HOST_MARKER) || stripos($content, '</body') === false) {
             return;
         }
 
-        $bodyPos = $this->findLastTopLevelBodyCloseOffset($content);
-        if ($bodyPos === null) {
-            return;
-        }
+        try {
+            $resolvedProfile = $this->resolveProfileName();
+            $hasPicker = $resolvedProfile !== null && $this->hasActivePickerMarkup($content);
+            $authorizedProfile = $resolvedProfile !== null
+                ? ($hasPicker ? $resolvedProfile : $this->resolveAuthorizedProfileName($resolvedProfile, ''))
+                : null;
+            if ($authorizedProfile === null) {
+                return;
+            }
 
-        $resolvedProfile = $this->resolveProfileName();
-        $authorizedProfile = $resolvedProfile !== null
-            ? $this->resolveAuthorizedProfileName($resolvedProfile, $content)
-            : null;
-        if ($authorizedProfile === null) {
-            return;
-        }
+            $bodyPos = $this->findLastTopLevelBodyCloseOffset($content);
+            if ($bodyPos === null) {
+                return;
+            }
 
-        $snippet = $this->renderDialogHost($event->getRequest(), $authorizedProfile);
-        if ($snippet === null) {
-            return;
-        }
+            // On pages with active FileManagerPickerType widgets, picker_controller.js already registers
+            // window.LiveUXFileManager; render a passive placeholder so dialog_controller.js + dialog.css
+            // (~26.5 KB) stay at 0 KB until the user clicks Browse.
+            $snippet = $this->renderDialogHost($event->getRequest(), $authorizedProfile, $hasPicker);
+            if ($snippet === null) {
+                return;
+            }
 
-        $updated = substr($content, 0, $bodyPos) . "\n" . $snippet . "\n" . substr($content, $bodyPos);
-        $response->setContent($updated);
-        $response->headers->remove('Content-Length');
-        if ($response->headers->has('ETag')) {
-            $response->setEtag(md5($updated), true);
+            $updated = substr($content, 0, $bodyPos) . "\n" . $snippet . "\n" . substr($content, $bodyPos);
+            $response->setContent($updated);
+            $response->headers->remove('Content-Length');
+            if ($response->headers->has('ETag')) {
+                $response->setEtag(md5($updated), true);
+            }
+        } finally {
+            $this->lastMaskedHtmlHash = null;
+            $this->lastMaskedHtmlRaw = null;
+            $this->lastMaskedHtmlAttrs = null;
         }
     }
 
     private function resolveAuthorizedProfileName(string $profileName, string $htmlContent = ''): ?string
     {
-        if ($this->configProvider === null) {
+        if ($htmlContent !== '' && $this->hasActivePickerMarkup($htmlContent)) {
             return $profileName;
         }
 
+        $configProvider = $this->getConfigProvider();
+        if ($configProvider === null) {
+            return $profileName;
+        }
+
+        $authorizer = $this->getAuthorizer();
         try {
-            $primaryProfile = $this->configProvider->getProfile($profileName);
-            $primaryVolumes = $primaryProfile->volumes !== [] ? $primaryProfile->volumes : [$primaryProfile->name];
-            foreach ($primaryVolumes as $volumeName) {
-                if ($this->authorizer->isGranted($primaryProfile, FileManagerPermissions::VIEW, '', $volumeName)) {
-                    return $profileName;
-                }
+            $primaryProfile = $configProvider->getProfile($profileName);
+            if ($this->isProfileAuthorizedForView($authorizer, $primaryProfile)) {
+                return $profileName;
             }
 
-            foreach ($this->configProvider->getProfileNames() as $otherName) {
+            foreach ($configProvider->getProfileNames() as $otherName) {
                 if ($otherName === $profileName) {
                     continue;
                 }
-                $otherProfile = $this->configProvider->getProfile($otherName);
-                $otherVolumes = $otherProfile->volumes !== [] ? $otherProfile->volumes : [$otherProfile->name];
-                foreach ($otherVolumes as $volumeName) {
-                    if ($this->authorizer->isGranted($otherProfile, FileManagerPermissions::VIEW, '', $volumeName)) {
-                        return $otherName;
-                    }
+                $otherProfile = $configProvider->getProfile($otherName);
+                if ($this->isProfileAuthorizedForView($authorizer, $otherProfile)) {
+                    return $otherName;
                 }
-            }
-
-            if ($htmlContent !== '' && $this->hasActivePickerMarkup($htmlContent)) {
-                return $profileName;
             }
 
             return null;
@@ -127,16 +165,238 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
         }
     }
 
+    private function isProfileAuthorizedForView(FileManagerAuthorizer $authorizer, \LiveUX\FileManagerBundle\Config\ProfileConfig $profile): bool
+    {
+        $volumes = $profile->volumes !== [] ? $profile->volumes : [$profile->name];
+        // When voter_enabled is false, VIEW depends solely on the profile's static permission rule
+        // (same result across every attached volume), avoiding N redundant Security checks per page.
+        if (($profile->security['voter_enabled'] ?? true) !== true) {
+            return $authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $volumes[0]);
+        }
+
+        foreach ($volumes as $volumeName) {
+            if ($authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $volumeName)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function hasActivePickerMarkup(string $htmlContent): bool
     {
-        $masked = $this->maskIgnoredHtmlRegions($htmlContent);
+        $marker = 'liveux--file-manager-bundle--picker';
+        $pos = stripos($htmlContent, $marker);
+        if ($pos === false) {
+            return false;
+        }
 
-        return preg_match('/data-controller\s*=\s*["\'][^"\']*\bliveux--file-manager-bundle--picker\b/i', $masked) === 1;
+        // Fast-path: verify the first occurrence sits inside a real data-controller attribute of an
+        // active HTML tag outside comments / CDATA / raw-text / <template> / quoted attribute values.
+        $prefix = substr($htmlContent, 0, $pos);
+        if ($this->isPrefixSafeFromIgnoredContainers($prefix)) {
+            $tagStart = strrpos($prefix, '<');
+            if ($tagStart !== false && $this->isOffsetOutsideUnclosedTag($prefix, $pos, $tagStart)) {
+                $len = strlen($htmlContent);
+                $tagName = $this->readOpeningTagName($htmlContent, $tagStart + 1, $len);
+                if ($tagName !== null) {
+                    $windowEnd = $this->findOpeningTagClose($htmlContent, $tagStart + 1 + strlen($tagName), min($len, $tagStart + 8192));
+                    if ($windowEnd !== null && $windowEnd > $pos) {
+                        $tagSlice = substr($htmlContent, $tagStart, $windowEnd - $tagStart + 1);
+                        if ($this->tagHasActivePickerController($tagSlice)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        $masked = $this->maskIgnoredHtmlRegions($htmlContent, false);
+        $maskedLen = strlen($masked);
+        $markerLen = strlen($marker);
+        $cursor = 0;
+        while (($hit = stripos($masked, $marker, $cursor)) !== false) {
+            // Walk real top-level opening tags forward from $cursor so a `<span data-controller="...picker">`
+            // inside a quoted HTML attribute (e.g. data-bs-content='...') is skipped rather than reverse-matched.
+            $foundTagEnd = null;
+            while ($cursor < $hit) {
+                $lt = strpos($masked, '<', $cursor);
+                if ($lt === false || $lt >= $hit) {
+                    break;
+                }
+                $tagName = $this->readOpeningTagName($masked, $lt + 1, $maskedLen);
+                if ($tagName === null) {
+                    $cursor = $lt + 1;
+                    continue;
+                }
+                $tagEnd = $this->findOpeningTagClose($masked, $lt + 1 + strlen($tagName), $maskedLen);
+                if ($tagEnd === null) {
+                    return false;
+                }
+                if ($tagEnd >= $hit) {
+                    if ($this->tagHasActivePickerController(substr($masked, $lt, $tagEnd - $lt + 1))) {
+                        return true;
+                    }
+                    $foundTagEnd = $tagEnd;
+                    break;
+                }
+                $cursor = $tagEnd + 1;
+            }
+            $cursor = $foundTagEnd !== null ? $foundTagEnd + 1 : $hit + $markerLen;
+        }
+
+        return false;
+    }
+
+    /**
+     * Parses actual HTML attributes inside `<tag ...>` so a `data-controller="...picker"` substring
+     * embedded inside an unrelated quoted attribute (e.g. `title="..."` or `data-demo='...'`) never
+     * triggers a false-positive passive DialogHost or authorization bypass.
+     */
+    private function tagHasActivePickerController(string $tagSlice): bool
+    {
+        $len = strlen($tagSlice);
+        if ($len < 3 || $tagSlice[0] !== '<') {
+            return false;
+        }
+        $tagName = $this->readOpeningTagName($tagSlice, 1, $len);
+        if ($tagName === null) {
+            return false;
+        }
+
+        $i = 1 + strlen($tagName);
+        while ($i < $len) {
+            $i += strspn($tagSlice, " \t\n\r\f/", $i);
+            if ($i >= $len || $tagSlice[$i] === '>') {
+                break;
+            }
+            $nameLen = strcspn($tagSlice, " \t\n\r\f=>/\"'", $i);
+            if ($nameLen === 0) {
+                ++$i;
+                continue;
+            }
+            $attrName = strtolower(substr($tagSlice, $i, $nameLen));
+            $i += $nameLen;
+            $i += strspn($tagSlice, " \t\n\r\f", $i);
+            if ($i >= $len || $tagSlice[$i] !== '=') {
+                continue;
+            }
+            ++$i;
+            $i += strspn($tagSlice, " \t\n\r\f", $i);
+            if ($i >= $len) {
+                break;
+            }
+
+            $ch = $tagSlice[$i];
+            if ($ch === '"' || $ch === "'") {
+                $valStart = $i + 1;
+                $close = strpos($tagSlice, $ch, $valStart);
+                if ($close === false) {
+                    return false;
+                }
+                $attrValue = substr($tagSlice, $valStart, $close - $valStart);
+                $i = $close + 1;
+            } else {
+                $valLen = strcspn($tagSlice, " \t\n\r\f>", $i);
+                $attrValue = substr($tagSlice, $i, $valLen);
+                $i += $valLen;
+            }
+
+            if (
+                $attrName === 'data-controller'
+                && preg_match('/(?:^|[\t\n\f\r ])liveux--file-manager-bundle--picker(?:$|[\t\n\f\r ])/i', $attrValue) === 1
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function isPrefixSafeFromIgnoredContainers(string $prefix): bool
+    {
+        $lastComment = strrpos($prefix, '<!--');
+        if ($lastComment !== false && strpos($prefix, '-->', $lastComment + 4) === false) {
+            return false;
+        }
+
+        $lastCdata = strripos($prefix, '<![CDATA[');
+        if ($lastCdata !== false && strpos($prefix, ']]>', $lastCdata + 9) === false) {
+            return false;
+        }
+
+        foreach (self::RAW_TEXT_AND_RCDATA_TAGS as $tag => $_) {
+            $lastOpen = strripos($prefix, '<' . $tag);
+            if ($lastOpen !== false && !$this->hasClosedRawTextTagAfter($prefix, $tag, $lastOpen + 1)) {
+                return false;
+            }
+        }
+
+        if (stripos($prefix, '<template') !== false) {
+            return false;
+        }
+
+        // Reject only `<` inside quoted HTML attribute values (possessive zero-backtracking scan).
+        // Allowing `>` inside quotes preserves the C-level fast-path on Symfony UX / Stimulus pages
+        // containing `data-action="click->controller#action"`, while `isOffsetOutsideUnclosedTag()`
+        // uses quote-aware `findOpeningTagClose()` to verify tag boundaries accurately.
+        return preg_match('/<[a-zA-Z](?:[^<>"\']++|"[^"<]*"|\'[^\'<]*\')*+(?:"[^"<]*<|\'[^\'<]*<)/', $prefix) !== 1;
+    }
+
+    private function hasClosedRawTextTagAfter(string $prefix, string $tag, int $afterPos): bool
+    {
+        $needle = '</' . $tag;
+        $needleLen = strlen($needle);
+        $len = strlen($prefix);
+        $pos = $afterPos;
+
+        while ($pos < $len) {
+            $hit = stripos($prefix, $needle, $pos);
+            if ($hit === false) {
+                return false;
+            }
+            $after = $hit + $needleLen;
+            $after += strspn($prefix, " \t\n\r\f", $after);
+            if ($after < $len && $prefix[$after] === '>') {
+                return true;
+            }
+            $pos = $hit + 2;
+        }
+
+        return false;
+    }
+
+    private function isOffsetOutsideUnclosedTag(string $prefix, int $prefixLen, int $offset): bool
+    {
+        if ($offset <= 0) {
+            return true;
+        }
+        $searchFrom = $offset - $prefixLen - 1;
+        $prevLt = strrpos($prefix, '<', $searchFrom);
+        if ($prevLt === false) {
+            return true;
+        }
+        if ($prevLt + 1 < $offset && $prefix[$prevLt + 1] === '/') {
+            $closeGt = strpos($prefix, '>', $prevLt + 2);
+
+            return $closeGt !== false && $closeGt < $offset;
+        }
+
+        $tagName = $this->readOpeningTagName($prefix, $prevLt + 1, $offset);
+        if ($tagName !== null) {
+            $tagEnd = $this->findOpeningTagClose($prefix, $prevLt + 1 + strlen($tagName), $offset);
+
+            return $tagEnd !== null && $tagEnd < $offset;
+        }
+
+        $prevGt = strrpos($prefix, '>', $searchFrom);
+
+        return $prevGt !== false && $prevGt > $prevLt;
     }
 
     private function shouldInject(ResponseEvent $event): bool
     {
-        if (!$this->enabled || $this->twig === null || !$event->isMainRequest()) {
+        if (!$this->enabled || !$this->hasTwigConfigured() || !$event->isMainRequest()) {
             return false;
         }
 
@@ -150,21 +410,33 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
             return false;
         }
 
+        $route = $request->attributes->get('_route');
+        if (is_string($route) && (str_starts_with($route, '_profiler') || str_starts_with($route, '_wdt'))) {
+            return false;
+        }
+
         $response = $event->getResponse();
+        $status = $response->getStatusCode();
         if (
             $response instanceof BinaryFileResponse
             || $response instanceof StreamedResponse
+            || $response->isEmpty()
             || $response->isRedirection()
+            || $status < 200
+            || ($status >= 300 && $status !== Response::HTTP_UNPROCESSABLE_ENTITY)
             || $response->headers->has('Content-Disposition')
             || $response->headers->has('Content-Encoding')
             || $response->headers->has('X-LiveUX-FM-Dialog')
-            || ($this->isSharedCacheableResponse($response) && $this->hasAnyVoterProtectedProfile())
         ) {
             return false;
         }
 
         $contentType = (string) $response->headers->get('Content-Type', '');
         if ($contentType === '' || !str_contains(strtolower($contentType), 'text/html')) {
+            return false;
+        }
+
+        if ($this->isSharedCacheableResponse($response) && $this->hasAnyVoterProtectedProfile()) {
             return false;
         }
 
@@ -195,31 +467,40 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
 
     private function hasAnyVoterProtectedProfile(): bool
     {
-        if ($this->configProvider === null) {
-            return false;
+        if ($this->hasVoterProtectedProfileCache !== null) {
+            return $this->hasVoterProtectedProfileCache;
         }
 
-        foreach ($this->configProvider->getProfileNames() as $name) {
+        $configProvider = $this->getConfigProvider();
+        if ($configProvider === null) {
+            return $this->hasVoterProtectedProfileCache = false;
+        }
+
+        foreach ($configProvider->getProfileNames() as $name) {
             try {
-                $profile = $this->configProvider->getProfile($name);
+                $profile = $configProvider->getProfile($name);
                 if ($profile->isVoterEnabled() || ($profile->permissions['view'] ?? true) !== true) {
-                    return true;
+                    return $this->hasVoterProtectedProfileCache = true;
                 }
             } catch (Throwable) {
             }
         }
 
-        return false;
+        return $this->hasVoterProtectedProfileCache = false;
     }
 
     /**
-     * Masks HTML comments, CDATA, raw-text elements (`<script>`, `<style>`, `<textarea>`),
-     * and arbitrarily nested `<template>` blocks with equal-length spaces in O(N) time without
-     * PCRE backtracking limits, respecting quoted attribute values so `<meta content="<script>">`
-     * never corrupts injection offset detection.
+     * Locates the last top-level `</body>` offset using a strict C-level fast-path (~380× faster on
+     * standard HTML documents), falling back to the full O(N) HTML-region masker whenever any
+     * trailing content, unclosed raw-text/template/comment/quote, or ambiguous `<body` occurs.
      */
     private function findLastTopLevelBodyCloseOffset(string $html): ?int
     {
+        $fastOffset = $this->tryFastTopLevelBodyCloseOffset($html);
+        if ($fastOffset !== null) {
+            return $fastOffset;
+        }
+
         $masked = $this->maskIgnoredHtmlRegions($html, true);
         if (preg_match('/<body(?=[\t\n\f\r \/>])/i', $masked) !== 1) {
             return null;
@@ -232,6 +513,119 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
         $last = $matches[0][count($matches[0]) - 1];
 
         return (int) $last[1];
+    }
+
+    private function tryFastTopLevelBodyCloseOffset(string $html): ?int
+    {
+        $lastClose = strripos($html, '</body');
+        if ($lastClose === false || $lastClose < 6) {
+            return null;
+        }
+
+        $tail = substr($html, $lastClose);
+        if (strlen($tail) > 128 || preg_match('/^<\/body[\t\n\f\r ]*>[\t\n\f\r ]*(?:<\/html[\t\n\f\r ]*>[\t\n\f\r ]*)?$/i', $tail) !== 1) {
+            return null;
+        }
+
+        $prefix = substr($html, 0, $lastClose);
+        if (!$this->isPrefixSafeForFastBodyClose($prefix)) {
+            return null;
+        }
+
+        if (preg_match('/<body(?=[\t\n\f\r \/>])/i', $prefix, $bodyMatch, PREG_OFFSET_CAPTURE) !== 1) {
+            return null;
+        }
+
+        $bodyTagClose = $this->findOpeningTagClose($prefix, $bodyMatch[0][1] + 5, $lastClose);
+        if ($bodyTagClose === null) {
+            return null;
+        }
+
+        $headMasked = $this->maskIgnoredHtmlRegions(substr($prefix, 0, $bodyTagClose + 1), true);
+        if (preg_match('/<body(?=[\t\n\f\r \/>])/i', $headMasked) !== 1) {
+            return null;
+        }
+
+        return $lastClose;
+    }
+
+    private function isPrefixSafeForFastBodyClose(string $prefix): bool
+    {
+        $prefixLen = strlen($prefix);
+        if ($prefixLen === 0 || strrpos($prefix, '<') === false || !$this->isOffsetOutsideUnclosedTag($prefix, $prefixLen, $prefixLen)) {
+            return false;
+        }
+
+        if (!$this->isPrefixSafeFromIgnoredContainers($prefix)) {
+            return false;
+        }
+
+        return $this->hasNoUnclosedTagQuoteAtEnd($prefix, $prefixLen, '"')
+            && $this->hasNoUnclosedTagQuoteAtEnd($prefix, $prefixLen, "'");
+    }
+
+    /**
+     * Proves the final quote of type `$quote` in `$prefix` is not the opener of an unclosed
+     * tag attribute swallowing `</body></html>` at EOF.
+     */
+    private function hasNoUnclosedTagQuoteAtEnd(string $prefix, int $prefixLen, string $quote): bool
+    {
+        $lastQuote = strrpos($prefix, $quote);
+        if ($lastQuote === false || $lastQuote === 0) {
+            return true;
+        }
+
+        $tagStart = strrpos($prefix, '<', $lastQuote - $prefixLen - 1);
+        if ($tagStart === false) {
+            return true;
+        }
+
+        if (!$this->isOffsetOutsideUnclosedTag($prefix, $prefixLen, $tagStart)) {
+            return false;
+        }
+
+        if ($tagStart + 1 < $prefixLen && $prefix[$tagStart + 1] === '/') {
+            $closeGt = strpos($prefix, '>', $tagStart + 2);
+            if ($closeGt !== false && $closeGt < $lastQuote) {
+                return true;
+            }
+        } elseif ($tagStart + 1 < $prefixLen) {
+            $tagName = $this->readOpeningTagName($prefix, $tagStart + 1, $prefixLen);
+            if ($tagName !== null) {
+                $tagEnd = $this->findOpeningTagClose($prefix, $tagStart + 1 + strlen($tagName), $prefixLen);
+                // Because isPrefixSafeFromIgnoredContainers() already verified no quoted attribute contains
+                // `<` or `>`, a closed opening tag proves `$lastQuote` is either closed inside that tag
+                // (`$tagEnd > $lastQuote`) or plain text content after it (`$tagEnd < $lastQuote`, e.g. `It's`).
+                if ($tagEnd !== null) {
+                    return true;
+                }
+            }
+        }
+
+        // Inline JS/CSS strings or comparisons like `if (a < b) fn("x")` inside a closed <script> or <style>
+        // block before </body> are raw text, not unclosed HTML tag attributes.
+        foreach (['script', 'style'] as $rawTag) {
+            $openPos = strripos($prefix, '<' . $rawTag, $lastQuote - $prefixLen - 1);
+            if ($openPos === false || !$this->isOffsetOutsideUnclosedTag($prefix, $prefixLen, $openPos)) {
+                continue;
+            }
+            $openTagName = $this->readOpeningTagName($prefix, $openPos + 1, $lastQuote);
+            if ($openTagName === null || strtolower($openTagName) !== $rawTag) {
+                continue;
+            }
+            $openTagClose = $this->findOpeningTagClose($prefix, $openPos + 1 + strlen($openTagName), $lastQuote);
+            if ($openTagClose === null || $openTagClose >= $lastQuote) {
+                continue;
+            }
+            if (
+                $this->hasClosedRawTextTagAfter($prefix, $rawTag, $lastQuote + 1)
+                && !$this->hasClosedRawTextTagAfter(substr($prefix, 0, $lastQuote), $rawTag, $openTagClose + 1)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private const array RAW_TEXT_AND_RCDATA_TAGS = [
@@ -248,46 +642,70 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
     private function maskIgnoredHtmlRegions(string $html, bool $maskAttributeValues = false): string
     {
         $len = strlen($html);
-        $out = '';
+        $hash = $len . ':' . hash('xxh128', $html);
+        if ($this->lastMaskedHtmlHash === $hash) {
+            if (!$maskAttributeValues && $this->lastMaskedHtmlRaw !== null) {
+                return $this->lastMaskedHtmlRaw;
+            }
+            if ($maskAttributeValues && $this->lastMaskedHtmlAttrs !== null) {
+                return $this->lastMaskedHtmlAttrs;
+            }
+            if ($maskAttributeValues && $this->lastMaskedHtmlRaw !== null) {
+                $html = $this->lastMaskedHtmlRaw;
+            }
+        } else {
+            $this->lastMaskedHtmlHash = $hash;
+            $this->lastMaskedHtmlRaw = null;
+            $this->lastMaskedHtmlAttrs = null;
+        }
+        $chunks = [];
+        $copyFrom = 0;
         $cursor = 0;
+        $nextBodyHit = $maskAttributeValues ? stripos($html, 'body', 0) : false;
 
         while ($cursor < $len) {
             $lt = strpos($html, '<', $cursor);
             if ($lt === false) {
-                $out .= substr($html, $cursor);
                 break;
-            }
-
-            if ($lt > $cursor) {
-                $out .= substr($html, $cursor, $lt - $cursor);
             }
 
             if (substr_compare($html, '<!--', $lt, 4) === 0) {
                 $end = strpos($html, '-->', $lt + 4);
                 $next = $end === false ? $len : $end + 3;
-                $out .= str_repeat(' ', $next - $lt);
+                if ($lt > $copyFrom) {
+                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                }
+                $chunks[] = str_repeat(' ', $next - $lt);
                 $cursor = $next;
+                $copyFrom = $next;
                 continue;
             }
 
             if (substr_compare($html, '<![CDATA[', $lt, 9, true) === 0) {
                 $end = strpos($html, ']]>', $lt + 9);
                 $next = $end === false ? $len : $end + 3;
-                $out .= str_repeat(' ', $next - $lt);
+                if ($lt > $copyFrom) {
+                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                }
+                $chunks[] = str_repeat(' ', $next - $lt);
                 $cursor = $next;
+                $copyFrom = $next;
                 continue;
             }
 
             $tagName = $this->readOpeningTagName($html, $lt + 1, $len);
             if ($tagName === null) {
-                $out .= '<';
                 $cursor = $lt + 1;
                 continue;
             }
 
             $tagEnd = $this->findOpeningTagClose($html, $lt + 1 + strlen($tagName), $len);
             if ($tagEnd === null) {
-                $out .= substr($html, $lt);
+                if ($lt > $copyFrom) {
+                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                }
+                $chunks[] = str_repeat(' ', $len - $lt);
+                $copyFrom = $len;
                 break;
             }
 
@@ -295,50 +713,100 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
             $isSelfClosing = $tagEnd > $lt + 1 && $html[$tagEnd - 1] === '/';
             if (!$isSelfClosing && isset(self::RAW_TEXT_AND_RCDATA_TAGS[$lowerTag])) {
                 $blockEnd = $this->findRawTextElementEnd($html, $tagEnd + 1, $len, $lowerTag);
-                $out .= str_repeat(' ', $blockEnd - $lt);
+                if ($lt > $copyFrom) {
+                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                }
+                $chunks[] = str_repeat(' ', $blockEnd - $lt);
                 $cursor = $blockEnd;
+                $copyFrom = $blockEnd;
                 continue;
             }
 
             if (!$isSelfClosing && $lowerTag === 'template') {
                 $blockEnd = $this->findNestedTemplateEnd($html, $tagEnd + 1, $len);
-                $out .= str_repeat(' ', $blockEnd - $lt);
+                if ($lt > $copyFrom) {
+                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                }
+                $chunks[] = str_repeat(' ', $blockEnd - $lt);
                 $cursor = $blockEnd;
+                $copyFrom = $blockEnd;
                 continue;
             }
 
-            $rawTag = substr($html, $lt, $tagEnd - $lt + 1);
-            $out .= $maskAttributeValues ? $this->maskQuotedAttributeValuesInTag($rawTag) : $rawTag;
+            if ($maskAttributeValues && $nextBodyHit !== false) {
+                if ($nextBodyHit < $lt) {
+                    $nextBodyHit = stripos($html, 'body', $lt);
+                }
+                if ($nextBodyHit !== false && $nextBodyHit < $tagEnd) {
+                    $rawTag = substr($html, $lt, $tagEnd - $lt + 1);
+                    $maskedTag = $this->maskQuotedAttributeValuesInTag($rawTag);
+                    if ($maskedTag !== $rawTag) {
+                        if ($lt > $copyFrom) {
+                            $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                        }
+                        $chunks[] = $maskedTag;
+                        $copyFrom = $tagEnd + 1;
+                    }
+                }
+            }
+
             $cursor = $tagEnd + 1;
         }
 
-        return $out;
+        if ($chunks === []) {
+            $result = $html;
+        } else {
+            if ($copyFrom < $len) {
+                $chunks[] = substr($html, $copyFrom);
+            }
+            $result = implode('', $chunks);
+        }
+
+        if ($maskAttributeValues) {
+            $this->lastMaskedHtmlAttrs = $result;
+        } else {
+            $this->lastMaskedHtmlRaw = $result;
+        }
+
+        return $result;
     }
 
     private function maskQuotedAttributeValuesInTag(string $rawTag): string
     {
-        if (!str_contains($rawTag, '"') && !str_contains($rawTag, "'")) {
+        $len = strlen($rawTag);
+        $i = strcspn($rawTag, '"\'', 0);
+        if ($i >= $len) {
             return $rawTag;
         }
 
-        $len = strlen($rawTag);
-        $quote = '';
-        for ($i = 0; $i < $len; ++$i) {
-            $ch = $rawTag[$i];
-            if ($quote !== '') {
-                if ($ch === $quote) {
-                    $quote = '';
-                } else {
-                    $rawTag[$i] = ' ';
-                }
-                continue;
+        $chunks = [];
+        $copyFrom = 0;
+        while ($i < $len) {
+            $quote = $rawTag[$i];
+            $close = strpos($rawTag, $quote, $i + 1);
+            $valStart = $i + 1;
+            $valEnd = $close === false ? $len : $close;
+            if ($valEnd > $valStart) {
+                $chunks[] = substr($rawTag, $copyFrom, $valStart - $copyFrom);
+                $chunks[] = str_repeat(' ', $valEnd - $valStart);
+                $copyFrom = $valEnd;
             }
-            if ($ch === '"' || $ch === "'") {
-                $quote = $ch;
+            if ($close === false) {
+                break;
             }
+            $i = $close + 1;
+            $i += strcspn($rawTag, '"\'', $i);
         }
 
-        return $rawTag;
+        if ($chunks === []) {
+            return $rawTag;
+        }
+
+        if ($copyFrom < $len) {
+            $chunks[] = substr($rawTag, $copyFrom);
+        }
+
+        return implode('', $chunks);
     }
 
     private function readOpeningTagName(string $html, int $start, int $len): ?string
@@ -347,12 +815,10 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
             return null;
         }
 
-        $i = $start + 1;
-        while ($i < $len && (ctype_alnum($html[$i]) || $html[$i] === '-' || $html[$i] === ':')) {
-            ++$i;
-        }
+        $span = strspn($html, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-:', $start + 1);
+        $i = $start + 1 + $span;
 
-        if ($i < $len && !in_array($html[$i], [' ', "\t", "\n", "\r", "\f", '/', '>'], true)) {
+        if ($i < $len && strspn($html, " \t\n\r\f/>", $i, 1) !== 1) {
             return null;
         }
 
@@ -361,20 +827,24 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
 
     private function findOpeningTagClose(string $html, int $start, int $len): ?int
     {
-        $quote = '';
-        for ($i = $start; $i < $len; ++$i) {
-            $ch = $html[$i];
-            if ($quote !== '') {
-                if ($ch === $quote) {
-                    $quote = '';
-                }
-                continue;
+        $i = $start;
+        while ($i < $len) {
+            $i += strcspn($html, '"\'>', $i);
+            if ($i >= $len) {
+                return null;
             }
-            if ($ch === '"' || $ch === "'") {
-                $quote = $ch;
-            } elseif ($ch === '>') {
+
+            $ch = $html[$i];
+            if ($ch === '>') {
                 return $i;
             }
+
+            $closeQuote = strpos($html, $ch, $i + 1);
+            if ($closeQuote === false) {
+                return null;
+            }
+
+            $i = $closeQuote + 1;
         }
 
         return null;
@@ -421,6 +891,12 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
                 continue;
             }
 
+            if (substr_compare($html, '<![CDATA[', $lt, 9, true) === 0) {
+                $end = strpos($html, ']]>', $lt + 9);
+                $pos = $end === false ? $len : $end + 3;
+                continue;
+            }
+
             if (substr_compare($html, '</template', $lt, 10, true) === 0) {
                 $after = $lt + 10;
                 while ($after < $len && in_array($html[$after], [' ', "\t", "\n", "\r", "\f"], true)) {
@@ -446,7 +922,7 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
                     $pos = $tagEnd + 1;
                     continue;
                 }
-                if (!$isSelfClosing && ($lowerTag === 'script' || $lowerTag === 'style' || $lowerTag === 'textarea')) {
+                if (!$isSelfClosing && isset(self::RAW_TEXT_AND_RCDATA_TAGS[$lowerTag])) {
                     $pos = $this->findRawTextElementEnd($html, $tagEnd + 1, $len, $lowerTag);
                     continue;
                 }
@@ -462,30 +938,33 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
 
     private function resolveProfileName(): ?string
     {
-        if ($this->configProvider === null) {
+        $configProvider = $this->getConfigProvider();
+        if ($configProvider === null) {
             return $this->defaultProfile;
         }
 
-        if ($this->configProvider->hasProfile($this->defaultProfile)) {
+        if ($configProvider->hasProfile($this->defaultProfile)) {
             return $this->defaultProfile;
         }
 
-        $names = $this->configProvider->getProfileNames();
+        $names = $configProvider->getProfileNames();
 
         return $names[0] ?? null;
     }
 
-    private function renderDialogHost(Request $request, string $profileName): ?string
+    private function renderDialogHost(Request $request, string $profileName, bool $passive = false): ?string
     {
-        if ($this->twig === null) {
+        $twig = $this->getTwig();
+        if ($twig === null) {
             return null;
         }
 
         $locale = $request->getLocale();
         $zIndex = $this->defaultZIndex;
-        if ($this->configProvider !== null && $this->configProvider->hasProfile($profileName)) {
+        $configProvider = $this->getConfigProvider();
+        if ($configProvider !== null && $configProvider->hasProfile($profileName)) {
             try {
-                $profile = $this->configProvider->getProfile($profileName);
+                $profile = $configProvider->getProfile($profileName);
                 if (is_string($profile->locale) && trim($profile->locale) !== '') {
                     $locale = trim($profile->locale);
                 }
@@ -497,14 +976,117 @@ final readonly class AutoInjectDialogHostSubscriber implements EventSubscriberIn
             }
         }
 
+        $cacheKey = $request->getBaseUrl() . '|' . $profileName . '|' . $locale . '|' . $zIndex . '|' . ($passive ? '1' : '0');
+        if (isset($this->renderedHostCache[$cacheKey])) {
+            return $this->renderedHostCache[$cacheKey];
+        }
+
+        $context = [
+            'profile' => $profileName,
+            'locale' => $locale,
+            'passive' => $passive,
+        ];
+        if ($zIndex !== 1050) {
+            $context['zIndex'] = $zIndex;
+        }
+        $translator = $this->getMessageTranslator();
+        if ($translator !== null) {
+            $labels = $translator->transMany([
+                'errors.load_fm',
+                'actions.close',
+                'preview.loading',
+                'title',
+            ], $locale);
+            $context['errorMessage'] = $labels['errors.load_fm'] ?? 'Failed to load File Manager.';
+            $context['closeLabel'] = $labels['actions.close'] ?? 'Close';
+            $context['loadingLabel'] = $labels['preview.loading'] ?? 'Loading preview…';
+            $context['dialogTitle'] = $labels['title'] ?? 'File Manager';
+        }
+
         try {
-            return $this->twig->render('@LiveUXFileManager/components/DialogHost.html.twig', [
-                'profile' => $profileName,
-                'locale' => $locale,
-                'zIndex' => $zIndex,
-            ]);
+            $rendered = $twig->render('@LiveUXFileManager/components/DialogHost.html.twig', $context);
+            if (count($this->renderedHostCache) >= 32) {
+                $this->renderedHostCache = [];
+            }
+
+            return $this->renderedHostCache[$cacheKey] = $rendered;
         } catch (Throwable) {
             return null;
         }
+    }
+
+    private function hasTwigConfigured(): bool
+    {
+        return $this->twig !== null || ($this->lazyServices !== null && $this->lazyServices->has('twig'));
+    }
+
+    private function getTwig(): ?Environment
+    {
+        if ($this->twig !== null) {
+            return $this->twig;
+        }
+        if ($this->twigResolved) {
+            return $this->resolvedTwig;
+        }
+        $this->twigResolved = true;
+        if ($this->lazyServices !== null && $this->lazyServices->has('twig')) {
+            $svc = $this->lazyServices->get('twig');
+            $this->resolvedTwig = $svc instanceof Environment ? $svc : null;
+        }
+
+        return $this->resolvedTwig;
+    }
+
+    private function getConfigProvider(): ?ConfigProviderInterface
+    {
+        if ($this->configProvider !== null) {
+            return $this->configProvider;
+        }
+        if ($this->configProviderResolved) {
+            return $this->resolvedConfigProvider;
+        }
+        $this->configProviderResolved = true;
+        if ($this->lazyServices !== null && $this->lazyServices->has('configProvider')) {
+            $svc = $this->lazyServices->get('configProvider');
+            $this->resolvedConfigProvider = $svc instanceof ConfigProviderInterface ? $svc : null;
+        }
+
+        return $this->resolvedConfigProvider;
+    }
+
+    private function getAuthorizer(): FileManagerAuthorizer
+    {
+        if ($this->resolvedAuthorizer !== null) {
+            return $this->resolvedAuthorizer;
+        }
+
+        if ($this->authChecker === null && $this->lazyServices !== null && $this->lazyServices->has('authorizer')) {
+            $svc = $this->lazyServices->get('authorizer');
+            if ($svc instanceof FileManagerAuthorizer) {
+                return $this->resolvedAuthorizer = $svc;
+            }
+        }
+
+        $checker = $this->authChecker;
+        if ($checker === null && $this->lazyServices !== null && $this->lazyServices->has('authChecker')) {
+            $svc = $this->lazyServices->get('authChecker');
+            $checker = $svc instanceof AuthorizationCheckerInterface ? $svc : null;
+        }
+
+        return $this->resolvedAuthorizer = new FileManagerAuthorizer($checker);
+    }
+
+    private function getMessageTranslator(): ?MessageTranslator
+    {
+        if ($this->messageTranslatorResolved) {
+            return $this->resolvedMessageTranslator;
+        }
+        $this->messageTranslatorResolved = true;
+        if ($this->lazyServices !== null && $this->lazyServices->has('messageTranslator')) {
+            $svc = $this->lazyServices->get('messageTranslator');
+            $this->resolvedMessageTranslator = $svc instanceof MessageTranslator ? $svc : null;
+        }
+
+        return $this->resolvedMessageTranslator;
     }
 }

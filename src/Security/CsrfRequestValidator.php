@@ -9,16 +9,24 @@ use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Security\Csrf\CsrfToken;
 use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
+use Symfony\Contracts\Service\ResetInterface;
 
-final readonly class CsrfRequestValidator
+final class CsrfRequestValidator implements ResetInterface
 {
     public const string TOKEN_ID = 'liveux_file_manager';
     public const string HEADER_NAME = 'X-LiveUX-FM-CSRF';
 
+    private ?string $cachedTokenValue = null;
+
     public function __construct(
-        private ?CsrfTokenManagerInterface $csrfTokenManager = null,
-        private bool $failClosedWhenUnavailable = false,
+        private readonly ?CsrfTokenManagerInterface $csrfTokenManager = null,
+        private readonly bool $failClosedWhenUnavailable = false,
     ) {
+    }
+
+    public function reset(): void
+    {
+        $this->cachedTokenValue = null;
     }
 
     public function getTokenValue(): string
@@ -27,7 +35,11 @@ final readonly class CsrfRequestValidator
             return '';
         }
 
-        return $this->csrfTokenManager->getToken(self::TOKEN_ID)->getValue();
+        if ($this->cachedTokenValue !== null) {
+            return $this->cachedTokenValue;
+        }
+
+        return $this->cachedTokenValue = $this->csrfTokenManager->getToken(self::TOKEN_ID)->getValue();
     }
 
     public function assertValid(Request $request, ?ProfileConfig $profile = null): void

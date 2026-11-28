@@ -150,6 +150,7 @@ final class DirectoryListerFolderCountTest extends TestCase
             [
                 'default' => [
                     'volumes' => ['local'],
+                    'security' => ['voter_enabled' => false],
                     'ui' => [
                         'show_folder_item_count' => true,
                         'folder_count_mode' => 'recursive_files',
@@ -194,7 +195,8 @@ final class DirectoryListerFolderCountTest extends TestCase
     {
         $configuredProfiles = [];
         foreach ($profiles as $name => $cfg) {
-            $configuredProfiles[$name] = array_merge(['volumes' => ['local']], $cfg);
+            $configuredProfiles[$name] = array_merge(['volumes' => ['local'],
+                'security' => ['voter_enabled' => false], ], $cfg);
         }
 
         $provider = new YamlConfigProvider(

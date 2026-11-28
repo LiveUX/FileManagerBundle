@@ -73,6 +73,7 @@ final class StorageQuotaBreakdownTest extends TestCase
             [
                 'limited' => [
                     'volumes' => ['local'],
+                    'security' => ['voter_enabled' => false],
                     'storage_quota' => '16K',
                 ],
             ],

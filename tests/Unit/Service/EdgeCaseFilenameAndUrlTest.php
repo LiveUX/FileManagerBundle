@@ -44,7 +44,8 @@ final class EdgeCaseFilenameAndUrlTest extends TestCase
         $provider = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'tr', 'base_path' => $this->tempDir, 'url_prefix' => '/uploads'],
             ['local' => ['label' => 'Local', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $this->tempDir, 'url_prefix' => '/uploads', 'private' => false, 'options' => []]],
-            ['default' => ['volumes' => ['local']]],
+            ['default' => ['volumes' => ['local'],
+                'security' => ['voter_enabled' => false], ]],
         );
 
         $lister = new DirectoryLister(
@@ -75,7 +76,8 @@ final class EdgeCaseFilenameAndUrlTest extends TestCase
         $providerNoSlug = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'tr', 'base_path' => $this->tempDir, 'url_prefix' => '/uploads'],
             ['local' => ['label' => 'Local', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $this->tempDir, 'url_prefix' => '/uploads', 'private' => false, 'options' => []]],
-            ['default' => ['volumes' => ['local'], 'naming' => ['slugger' => false]]],
+            ['default' => ['volumes' => ['local'],
+                'security' => ['voter_enabled' => false], 'naming' => ['slugger' => false]]],
         );
         $profileNoSlug = $providerNoSlug->getProfile('default');
 
@@ -89,7 +91,8 @@ final class EdgeCaseFilenameAndUrlTest extends TestCase
         $providerTr = new YamlConfigProvider(
             ['theme' => 'bootstrap5', 'locale' => 'tr', 'base_path' => $this->tempDir, 'url_prefix' => '/uploads'],
             ['local' => ['label' => 'Local', 'type' => 'local', 'driver' => 'LocalFileSystem', 'path' => $this->tempDir, 'url_prefix' => '/uploads', 'private' => false, 'options' => []]],
-            ['default' => ['volumes' => ['local'], 'naming' => ['slugger' => true, 'slugger_locale' => null]]],
+            ['default' => ['volumes' => ['local'],
+                'security' => ['voter_enabled' => false], 'naming' => ['slugger' => true, 'slugger_locale' => null]]],
         );
         $profileTr = $providerTr->getProfile('default');
 

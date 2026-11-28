@@ -5,6 +5,7 @@ declare(strict_types=1);
 use LiveUX\FileManagerBundle\Controller\ApiController;
 use LiveUX\FileManagerBundle\Controller\DownloadController;
 use LiveUX\FileManagerBundle\Controller\ImageEditorController;
+use LiveUX\FileManagerBundle\Controller\PresignedUploadController;
 use LiveUX\FileManagerBundle\Controller\ShareController;
 use LiveUX\FileManagerBundle\Controller\ThumbnailController;
 use LiveUX\FileManagerBundle\Controller\UploadController;
@@ -41,8 +42,28 @@ return static function (RoutingConfigurator $routes): void {
         ->defaults(['_format' => 'json'])
         ->methods(['POST']);
 
+    $routes->add('liveux_file_manager_api_i18n', '/_liveux-file-manager/api/i18n')
+        ->controller([ApiController::class, 'i18n'])
+        ->defaults(['_format' => 'json'])
+        ->methods(['GET']);
+
     $routes->add('liveux_file_manager_upload', '/_liveux-file-manager/upload')
         ->controller(UploadController::class)
+        ->defaults(['_format' => 'json'])
+        ->methods(['POST']);
+
+    $routes->add('liveux_file_manager_upload_presign', '/_liveux-file-manager/upload/presign')
+        ->controller([PresignedUploadController::class, 'initiate'])
+        ->defaults(['_format' => 'json'])
+        ->methods(['POST']);
+
+    $routes->add('liveux_file_manager_upload_presign_complete', '/_liveux-file-manager/upload/presign/complete')
+        ->controller([PresignedUploadController::class, 'complete'])
+        ->defaults(['_format' => 'json'])
+        ->methods(['POST']);
+
+    $routes->add('liveux_file_manager_upload_presign_abort', '/_liveux-file-manager/upload/presign/abort')
+        ->controller([PresignedUploadController::class, 'abort'])
         ->defaults(['_format' => 'json'])
         ->methods(['POST']);
 

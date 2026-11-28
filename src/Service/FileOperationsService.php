@@ -9,6 +9,7 @@ use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
+use League\Flysystem\StorageAttributes;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Event\FileDeletedEvent;
@@ -22,11 +23,13 @@ use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Exception\UploadValidationException;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
+use LiveUX\FileManagerBundle\Model\TrashEntry;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Security\SvgSanitizer;
+use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use Symfony\Component\Mime\MimeTypes;
@@ -53,8 +56,10 @@ final readonly class FileOperationsService
         private ?StorageQuotaChecker $quotaChecker = null,
         private SvgSanitizer $svgSanitizer = new SvgSanitizer(),
         ?ThumbnailManager $thumbnailManager = null,
+        private ?FlysystemStorageFactory $storageFactory = null,
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
         unset($thumbnailManager);
     }
 
@@ -77,7 +82,7 @@ final readonly class FileOperationsService
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
 
         if ($cleanParent !== '') {
-            $this->assertParentFolderCreatable($filesystem, $profile, $cleanParent, $volume->name, $volume->isLocalFilesystem());
+            $this->assertParentFolderCreatable($filesystem, $profile, $cleanParent, $volume);
         }
 
         if ($filesystem->fileExists($newPath)) {
@@ -114,11 +119,12 @@ final readonly class FileOperationsService
         }
 
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        $isFolder = $filesystem->directoryExists($cleanPath);
+        $probe = $this->probeFileOrDirectory($volume, $filesystem, $cleanPath);
 
-        if (!$isFolder && !$filesystem->fileExists($cleanPath)) {
+        if (!$probe['exists']) {
             throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
         }
+        $isFolder = $probe['isFolder'];
 
         $parentDir = PathNormalizer::dirnameUtf8($cleanPath);
         $safeName = $isFolder
@@ -132,43 +138,70 @@ final readonly class FileOperationsService
         }
 
         $isCaseOnlyRename = $this->isSameLocalInodeRename($volume, $filesystem, $cleanPath, $newPath);
-        if (!$isCaseOnlyRename && ($filesystem->fileExists($newPath) || $filesystem->directoryExists($newPath))) {
+        if (!$isCaseOnlyRename && $this->probeFileOrDirectory($volume, $filesystem, $newPath)['exists']) {
             throw new FileManagerException(sprintf('Target "%s" already exists.', $safeName), 'errors.target_exists', ['%name%' => $safeName]);
         }
 
         $this->usageGuard?->assertAllowed($profile, $volume, $cleanPath, $isFolder, 'rename');
 
+        $childPaths = [];
         if ($isFolder && $volume->isLocalFilesystem()) {
-            $this->validateDirectoryContentsForMove($filesystem, $cleanPath, $profile, FileManagerPermissions::RENAME, $volume->name, $newPath);
+            $scan = $this->validateDirectoryContentsForMove($filesystem, $cleanPath, $profile, FileManagerPermissions::RENAME, $volume->name, $newPath);
+            $childPaths = $scan['childPaths'];
         }
 
         $sanitizedSvgPayload = !$isFolder
             ? $this->validateExtensionChangeSecurity($filesystem, $profile, $cleanPath, $newPath)
             : null;
 
-        if ($isFolder && !$volume->isLocalFilesystem()) {
-            // copyDirectory(..., strictMove: true) performs the full recursive pre-validation before any write,
-            // avoiding a redundant second S3/R2 recursive listContents() scan.
-            try {
-                $this->copyDirectory($filesystem, $filesystem, $cleanPath, $newPath, $profile, false, FileManagerPermissions::RENAME, $volume->name, true);
-                $filesystem->deleteDirectory($cleanPath);
-            } finally {
-                $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+        $executeRename = function () use (
+            $volume,
+            $filesystem,
+            $profile,
+            $cleanPath,
+            $newPath,
+            $safeName,
+            $isFolder,
+            $isCaseOnlyRename,
+            $sanitizedSvgPayload,
+            &$childPaths,
+        ): void {
+            if (!$isCaseOnlyRename && $this->probeFileOrDirectory($volume, $filesystem, $newPath)['exists']) {
+                throw new FileManagerException(sprintf('Target "%s" already exists.', $safeName), 'errors.target_exists', ['%name%' => $safeName]);
             }
-        } elseif ($sanitizedSvgPayload !== null) {
-            $filesystem->write($newPath, $sanitizedSvgPayload);
-            if (!$isCaseOnlyRename) {
-                $filesystem->delete($cleanPath);
+
+            if ($isFolder && !$volume->isLocalFilesystem()) {
+                // copyDirectory(..., strictMove: true) performs the full recursive pre-validation before any write,
+                // avoiding a redundant second S3/R2 recursive listContents() scan.
+                try {
+                    $childPaths = $this->copyDirectory($filesystem, $filesystem, $cleanPath, $newPath, $profile, false, FileManagerPermissions::RENAME, $volume->name, true, null, $volume);
+                    $filesystem->deleteDirectory($cleanPath);
+                } catch (Throwable $e) {
+                    $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+
+                    throw $e;
+                }
+            } elseif ($sanitizedSvgPayload !== null) {
+                $filesystem->write($newPath, $sanitizedSvgPayload);
+                if (!$isCaseOnlyRename) {
+                    $filesystem->delete($cleanPath);
+                }
+            } elseif ($isCaseOnlyRename && $volume->isLocalFilesystem()) {
+                $this->performCaseOnlyLocalRename($filesystem, $cleanPath, $newPath);
+            } else {
+                $filesystem->move($cleanPath, $newPath);
             }
-        } elseif ($isCaseOnlyRename && $volume->isLocalFilesystem()) {
-            $this->performCaseOnlyLocalRename($filesystem, $cleanPath, $newPath);
+        };
+
+        if ($this->quotaChecker !== null) {
+            $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeRename, true, $parentDir);
         } else {
-            $filesystem->move($cleanPath, $newPath);
+            $executeRename();
         }
 
         $oldCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
         $newCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $newPath, $profile->basePath);
-        $this->eventDispatcher->dispatch(new ItemRenamedEvent($profile, $volume, $cleanPath, $oldCanonical, $newPath, $newCanonical, $isFolder));
+        $this->eventDispatcher->dispatch(new ItemRenamedEvent($profile, $volume, $cleanPath, $oldCanonical, $newPath, $newCanonical, $isFolder, $childPaths));
 
         return $newPath;
     }
@@ -186,11 +219,13 @@ final readonly class FileOperationsService
         }
 
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        $isFolder = $filesystem->directoryExists($cleanPath);
+        $probe = $this->probeFileOrDirectory($volume, $filesystem, $cleanPath);
 
-        if (!$isFolder && !$filesystem->fileExists($cleanPath)) {
+        if (!$probe['exists']) {
             throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
         }
+        $isFolder = $probe['isFolder'];
+        $probedSize = $probe['size'];
 
         $parentDir = PathNormalizer::dirnameUtf8($cleanPath);
         $safeName = $isFolder
@@ -199,42 +234,82 @@ final readonly class FileOperationsService
 
         $clonedPath = $this->pathNormalizer->join($parentDir, $safeName);
         $this->fileSecurityGuard->assertAccessiblePath($clonedPath, $profile);
-        if ($filesystem->fileExists($clonedPath) || $filesystem->directoryExists($clonedPath)) {
+        if ($this->probeFileOrDirectory($volume, $filesystem, $clonedPath)['exists']) {
             throw new FileManagerException(sprintf('Target "%s" already exists.', $safeName), 'errors.target_exists', ['%name%' => $safeName]);
         }
 
-        $executeClone = function () use ($profile, $filesystem, $cleanPath, $clonedPath, $safeName, $isFolder, $volume): void {
-            if ($filesystem->fileExists($clonedPath) || $filesystem->directoryExists($clonedPath)) {
+        $clonedCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $clonedPath, $profile->basePath);
+        $childPaths = [];
+        $executeClone = function () use ($profile, $filesystem, $cleanPath, $clonedPath, $clonedCanonical, $safeName, $isFolder, $probedSize, $volume, &$childPaths): void {
+            if ($this->probeFileOrDirectory($volume, $filesystem, $clonedPath)['exists']) {
                 throw new FileManagerException(sprintf('Target "%s" already exists.', $safeName), 'errors.target_exists', ['%name%' => $safeName]);
             }
-            $this->assertTransferQuota($profile, $filesystem, $cleanPath, $isFolder, $volume->name);
+
+            $folderPlan = null;
+            if ($isFolder) {
+                $folderPlan = $this->validateDirectoryContentsForMove($filesystem, $cleanPath, $profile, FileManagerPermissions::CLONE, $volume->name, $clonedPath, false);
+                if ($this->requiresQuotaCheck($profile)) {
+                    $this->quotaChecker?->assertHasQuota($profile, $volume->name, $folderPlan['totalBytes']);
+                }
+            } else {
+                $fileSizeForQuota = $probedSize ?? $this->measureTransferBytes($filesystem, $cleanPath, false);
+                if ($this->requiresQuotaCheck($profile)) {
+                    $this->quotaChecker?->assertHasQuota($profile, $volume->name, $fileSizeForQuota);
+                }
+            }
 
             $sanitizedSvgPayload = !$isFolder
                 ? $this->validateExtensionChangeSecurity($filesystem, $profile, $cleanPath, $clonedPath)
                 : null;
+            $clonedFileBytes = null;
+            if (!$isFolder) {
+                if ($sanitizedSvgPayload !== null) {
+                    $clonedFileBytes = strlen($sanitizedSvgPayload);
+                } elseif ($probedSize !== null) {
+                    $clonedFileBytes = $probedSize;
+                } else {
+                    try {
+                        $clonedFileBytes = $filesystem->fileSize($cleanPath);
+                    } catch (Throwable) {
+                        $clonedFileBytes = null;
+                    }
+                }
+            }
 
             try {
-                if ($isFolder) {
-                    $this->copyDirectory($filesystem, $filesystem, $cleanPath, $clonedPath, $profile, $volume->isLocalFilesystem(), FileManagerPermissions::CLONE, $volume->name);
+                if ($isFolder && $folderPlan !== null) {
+                    $childPaths = $this->copyDirectory($filesystem, $filesystem, $cleanPath, $clonedPath, $profile, $volume->isLocalFilesystem(), FileManagerPermissions::CLONE, $volume->name, false, null, $volume, $folderPlan['planned']);
+                    $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
                 } elseif ($sanitizedSvgPayload !== null) {
                     $filesystem->write($clonedPath, $sanitizedSvgPayload);
+                    if ($clonedFileBytes !== null) {
+                        $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, $clonedFileBytes, $clonedCanonical);
+                    } else {
+                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+                    }
                 } else {
                     $filesystem->copy($cleanPath, $clonedPath);
+                    if ($clonedFileBytes !== null) {
+                        $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, $clonedFileBytes, $clonedCanonical);
+                    } else {
+                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+                    }
                 }
-            } finally {
+            } catch (Throwable $e) {
                 $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+
+                throw $e;
             }
         };
 
         if ($this->quotaChecker !== null) {
-            $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeClone, true);
+            $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeClone, true, $parentDir);
         } else {
             $executeClone();
         }
 
         $sourceCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
-        $clonedCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $clonedPath, $profile->basePath);
-        $this->eventDispatcher->dispatch(new ItemClonedEvent($profile, $volume, $cleanPath, $sourceCanonical, $clonedPath, $clonedCanonical, $isFolder));
+        $this->eventDispatcher->dispatch(new ItemClonedEvent($profile, $volume, $cleanPath, $sourceCanonical, $clonedPath, $clonedCanonical, $isFolder, $childPaths));
 
         return $clonedPath;
     }
@@ -276,6 +351,9 @@ final readonly class FileOperationsService
         $cleanSource = $candidate['cleanSource'];
         $targetPath = $candidate['targetPath'];
         $isFolder = $candidate['isFolder'];
+        $probedSize = $candidate['size'];
+        $dstCanonical = $this->pathNormalizer->buildCanonicalKey($targetVolume, $targetPath, $profile->basePath);
+        $childPaths = [];
 
         $needsWriteLock = $this->quotaChecker !== null;
         $executeTransfer = function () use (
@@ -284,22 +362,54 @@ final readonly class FileOperationsService
             $targetFs,
             $cleanSource,
             $targetPath,
+            $dstCanonical,
             $isFolder,
+            $probedSize,
             $isCopy,
             $sameVolume,
             $sourceVolume,
             $targetVolume,
             $permission,
+            &$childPaths,
         ): void {
-            if ($targetFs->fileExists($targetPath) || $targetFs->directoryExists($targetPath)) {
+            if ($this->probeFileOrDirectory($targetVolume, $targetFs, $targetPath)['exists']) {
                 throw new FileManagerException(sprintf('Target "%s" already exists in destination.', PathNormalizer::basenameUtf8($targetPath)), 'errors.target_exists', ['%name%' => PathNormalizer::basenameUtf8($targetPath)]);
             }
+
+            $preScannedPlanned = null;
+            $copiedFileBytes = $probedSize;
             if ($isCopy || !$sameVolume) {
-                $this->assertTransferQuota($profile, $sourceFs, $cleanSource, $isFolder, $targetVolume->name);
+                if ($isFolder) {
+                    $scan = $this->validateDirectoryContentsForMove(
+                        $sourceFs,
+                        $cleanSource,
+                        $profile,
+                        $permission,
+                        $sourceVolume->name,
+                        $targetPath,
+                        !$isCopy,
+                        $targetVolume->name,
+                    );
+                    $preScannedPlanned = $scan['planned'];
+                    if ($this->requiresQuotaCheck($profile)) {
+                        $this->quotaChecker?->assertHasQuota($profile, $targetVolume->name, $scan['totalBytes']);
+                    }
+                } else {
+                    if ($copiedFileBytes === null) {
+                        try {
+                            $copiedFileBytes = $sourceFs->fileSize($cleanSource);
+                        } catch (Throwable) {
+                            $copiedFileBytes = null;
+                        }
+                    }
+                    if ($this->requiresQuotaCheck($profile)) {
+                        $this->quotaChecker?->assertHasQuota($profile, $targetVolume->name, $copiedFileBytes ?? 0);
+                    }
+                }
             }
 
             try {
-                $this->transferItem(
+                $childPaths = $this->transferItem(
                     $sourceFs,
                     $targetFs,
                     $cleanSource,
@@ -313,25 +423,352 @@ final readonly class FileOperationsService
                     $permission,
                     $sourceVolume->name,
                     $targetVolume->name,
+                    $sourceVolume,
+                    $preScannedPlanned,
                 );
-            } finally {
-                if ($isCopy || !$sameVolume) {
+            } catch (Throwable $e) {
+                if ($isCopy || !$sameVolume || ($isFolder && !$sourceVolume->isLocalFilesystem())) {
+                    $this->quotaChecker?->invalidateQuotaCache($profile, $targetVolume->name);
+                }
+
+                throw $e;
+            }
+
+            if ($isCopy || !$sameVolume) {
+                if (!$isFolder && $copiedFileBytes !== null) {
+                    $this->quotaChecker?->adjustCachedUsedBytes($profile, $targetVolume->name, $copiedFileBytes, $dstCanonical);
+                } else {
                     $this->quotaChecker?->invalidateQuotaCache($profile, $targetVolume->name);
                 }
             }
         };
 
         if ($needsWriteLock) {
-            $this->quotaChecker->withQuotaLock($profile, $targetVolume->name, $executeTransfer, true);
+            $this->quotaChecker->withQuotaLock($profile, $targetVolume->name, $executeTransfer, true, $context['cleanTargetDir']);
         } else {
             $executeTransfer();
         }
 
         $srcCanonical = $this->pathNormalizer->buildCanonicalKey($sourceVolume, $cleanSource, $profile->basePath);
-        $dstCanonical = $this->pathNormalizer->buildCanonicalKey($targetVolume, $targetPath, $profile->basePath);
-        $this->eventDispatcher->dispatch(new ItemMovedEvent($profile, $sourceVolume, $cleanSource, $srcCanonical, $targetVolume, $targetPath, $dstCanonical, $isFolder, $isCopy));
+        $this->eventDispatcher->dispatch(new ItemMovedEvent($profile, $sourceVolume, $cleanSource, $srcCanonical, $targetVolume, $targetPath, $dstCanonical, $isFolder, $isCopy, $childPaths));
 
         return $targetPath;
+    }
+
+    /**
+     * Pre-validates and transfers a batch of paths in a single validation pass (eliminating 2-3x redundant
+     * existence checks per item) and accelerates same-bucket S3 file moves/copies with parallel `CopyObject`
+     * + batch `DeleteObjects`.
+     *
+     * @param list<string> $sourcePaths
+     */
+    public function moveOrCopyBatch(
+        ProfileConfig $profile,
+        array $sourcePaths,
+        string $targetDirectory,
+        bool $isCopy = false,
+        ?string $sourceVolumeName = null,
+        ?string $targetVolumeName = null,
+        ?AssetUsageGuardService $usageGuard = null,
+    ): void {
+        if ($sourcePaths === []) {
+            return;
+        }
+
+        if (count($sourcePaths) === 1 && $usageGuard === null) {
+            $this->moveOrCopy($profile, $sourcePaths[0], $targetDirectory, $isCopy, $sourceVolumeName, $targetVolumeName);
+
+            return;
+        }
+
+        $context = $this->resolveTransferContext($profile, $targetDirectory, $isCopy, $sourceVolumeName, $targetVolumeName);
+        $this->assertTargetTransferPermissions(
+            $profile,
+            $context['targetVolume'],
+            $context['cleanTargetDir'],
+            $context['permission'],
+            $isCopy || !$context['sameVolume'],
+        );
+        $this->assertLocalTargetDirectoryExists($context['targetVolume'], $context['targetFs'], $context['cleanTargetDir']);
+
+        $needsQuotaCheck = ($isCopy || !$context['sameVolume']) && $this->requiresQuotaCheck($profile);
+        $totalTransferBytes = 0;
+        $seenTargets = [];
+        $caseInsensitiveTarget = $context['targetVolume']->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin');
+        $existingTargetSnapshot = (count($sourcePaths) >= 2 && !$context['targetVolume']->isLocalFilesystem())
+            ? $this->snapshotDirectoryChildren($context['targetFs'], $context['cleanTargetDir'])
+            : null;
+        $prefetchedSourceHeads = $this->prefetchBatchS3Heads($context['sourceVolume'], $context['sourceFs'], $sourcePaths);
+        $validatedItems = [];
+
+        foreach ($sourcePaths as $sourcePath) {
+            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard, $existingTargetSnapshot, $prefetchedSourceHeads);
+            if ($candidate['noOp']) {
+                continue;
+            }
+
+            $targetKey = $caseInsensitiveTarget ? mb_strtolower($candidate['targetPath'], 'UTF-8') : $candidate['targetPath'];
+            if (isset($seenTargets[$targetKey])) {
+                $basename = PathNormalizer::basenameUtf8($candidate['targetPath']);
+
+                throw new FileManagerException(sprintf('Target "%s" already exists in destination.', $basename), 'errors.target_exists', ['%name%' => $basename]);
+            }
+            $seenTargets[$targetKey] = true;
+
+            $folderBytes = null;
+            $planned = null;
+            $childPaths = [];
+            if ($candidate['isFolder']) {
+                $scan = $this->validateDirectoryContentsForMove(
+                    $context['sourceFs'],
+                    $candidate['cleanSource'],
+                    $profile,
+                    $context['permission'],
+                    $context['sourceVolume']->name,
+                    $candidate['targetPath'],
+                    !$isCopy,
+                    $context['targetVolume']->name,
+                );
+                $folderBytes = $scan['totalBytes'];
+                $planned = $scan['planned'];
+                $childPaths = $scan['childPaths'];
+            }
+
+            if ($needsQuotaCheck) {
+                $totalTransferBytes += $folderBytes ?? $candidate['size'] ?? $this->measureTransferBytes(
+                    $context['sourceFs'],
+                    $candidate['cleanSource'],
+                    false,
+                );
+            }
+
+            $candidate['planned'] = $planned;
+            $candidate['childPaths'] = $childPaths;
+            $validatedItems[] = $candidate;
+        }
+
+        if ($validatedItems === []) {
+            return;
+        }
+
+        $sourceVolume = $context['sourceVolume'];
+        $targetVolume = $context['targetVolume'];
+        $sourceFs = $context['sourceFs'];
+        $targetFs = $context['targetFs'];
+        $sameVolume = $context['sameVolume'];
+        $permission = $context['permission'];
+
+        /** @var list<array{cleanSource: string, targetPath: string, isFolder: bool, childPaths: list<string>}> $completedItems */
+        $completedItems = [];
+        $executeBatch = function () use (
+            $profile,
+            $sourceVolume,
+            $targetVolume,
+            $sourceFs,
+            $targetFs,
+            $sameVolume,
+            $permission,
+            $isCopy,
+            $needsQuotaCheck,
+            $totalTransferBytes,
+            $validatedItems,
+            &$completedItems,
+        ): void {
+            if ($needsQuotaCheck) {
+                $this->quotaChecker?->assertHasQuota($profile, $targetVolume->name, $totalTransferBytes);
+            }
+
+            try {
+                $this->executeValidatedBatchTransfers(
+                    $profile,
+                    $sourceVolume,
+                    $targetVolume,
+                    $sourceFs,
+                    $targetFs,
+                    $sameVolume,
+                    $permission,
+                    $isCopy,
+                    $validatedItems,
+                    $completedItems,
+                );
+            } finally {
+                if ($isCopy || !$sameVolume) {
+                    $this->quotaChecker?->invalidateQuotaCache($profile, $targetVolume->name);
+                }
+                if (!$isCopy && !$sameVolume) {
+                    $this->quotaChecker?->invalidateQuotaCache($profile, $sourceVolume->name);
+                }
+            }
+        };
+
+        try {
+            if ($this->quotaChecker !== null) {
+                $this->quotaChecker->withQuotaLock($profile, $targetVolume->name, $executeBatch, true, $context['cleanTargetDir']);
+            } else {
+                $executeBatch();
+            }
+        } finally {
+            foreach ($completedItems as $item) {
+                $srcCanonical = $this->pathNormalizer->buildCanonicalKey($sourceVolume, $item['cleanSource'], $profile->basePath);
+                $dstCanonical = $this->pathNormalizer->buildCanonicalKey($targetVolume, $item['targetPath'], $profile->basePath);
+                $this->eventDispatcher->dispatch(new ItemMovedEvent(
+                    $profile,
+                    $sourceVolume,
+                    $item['cleanSource'],
+                    $srcCanonical,
+                    $targetVolume,
+                    $item['targetPath'],
+                    $dstCanonical,
+                    $item['isFolder'],
+                    $isCopy,
+                    $item['childPaths'],
+                ));
+            }
+        }
+    }
+
+    /**
+     * @param list<array{
+     *     cleanSource: string,
+     *     targetPath: string,
+     *     isFolder: bool,
+     *     noOp: bool,
+     *     size: ?int,
+     *     planned: list<array{attr: StorageAttributes, src: string, dest: string}>|null,
+     *     childPaths: list<string>
+     * }> $validatedItems
+     * @param list<array{cleanSource: string, targetPath: string, isFolder: bool, childPaths: list<string>}> $completedItems
+     */
+    private function executeValidatedBatchTransfers(
+        ProfileConfig $profile,
+        VolumeConfig $sourceVolume,
+        VolumeConfig $targetVolume,
+        FilesystemOperator $sourceFs,
+        FilesystemOperator $targetFs,
+        bool $sameVolume,
+        string $permission,
+        bool $isCopy,
+        array $validatedItems,
+        array &$completedItems,
+    ): void {
+        $cleanTargetDir = $validatedItems !== [] ? PathNormalizer::dirnameUtf8($validatedItems[0]['targetPath']) : '';
+        $lockedTargetSnapshot = (!$targetVolume->isLocalFilesystem() && count($validatedItems) >= 2)
+            ? $this->snapshotDirectoryChildren($targetFs, $cleanTargetDir)
+            : null;
+        $lockedTargetHeads = [];
+        if ($lockedTargetSnapshot === null && !$targetVolume->isLocalFilesystem() && count($validatedItems) >= 2) {
+            $allTargetPaths = array_column($validatedItems, 'targetPath');
+            $lockedTargetHeads = $this->prefetchBatchS3Heads($targetVolume, $targetFs, $allTargetPaths);
+        }
+
+        // Re-verify ALL target paths under the lock (closing the TOCTOU window for batchCopyS3Objects too).
+        foreach ($validatedItems as $item) {
+            $targetPath = $item['targetPath'];
+            if ($lockedTargetSnapshot !== null) {
+                $targetTaken = isset($lockedTargetSnapshot[$targetPath]);
+            } else {
+                $targetTaken = $this->probeFileOrDirectory($targetVolume, $targetFs, $targetPath, $lockedTargetHeads[$targetPath] ?? null)['exists'];
+            }
+            if ($targetTaken) {
+                throw new FileManagerException(sprintf('Target "%s" already exists in destination.', PathNormalizer::basenameUtf8($targetPath)), 'errors.target_exists', ['%name%' => PathNormalizer::basenameUtf8($targetPath)]);
+            }
+        }
+
+        $batchCopied = [];
+        $filePairs = [];
+        if (
+            $sameVolume
+            && !$sourceVolume->isLocalFilesystem()
+            && $this->storageFactory !== null
+            && $this->storageFactory->canRunS3CommandPool($sourceVolume, $sourceFs)
+        ) {
+            foreach ($validatedItems as $item) {
+                if (!$item['isFolder']) {
+                    $filePairs[] = ['src' => $item['cleanSource'], 'dest' => $item['targetPath'], 'size' => $item['size']];
+                }
+            }
+            if (count($filePairs) >= 2) {
+                $batchCopied = $this->storageFactory->batchCopyS3Objects($sourceVolume, $filePairs, $sourceFs, 6);
+            }
+        }
+
+        $sourcesToBatchDelete = [];
+        $batchItemsBySource = [];
+        foreach ($validatedItems as $item) {
+            $cleanSource = $item['cleanSource'];
+            $targetPath = $item['targetPath'];
+            $isFolder = $item['isFolder'];
+
+            if (!$isFolder && isset($batchCopied[$cleanSource])) {
+                if ($isCopy) {
+                    $completedItems[] = [
+                        'cleanSource' => $cleanSource,
+                        'targetPath' => $targetPath,
+                        'isFolder' => false,
+                        'childPaths' => $item['childPaths'],
+                    ];
+                } else {
+                    $sourcesToBatchDelete[] = $cleanSource;
+                    $batchItemsBySource[$cleanSource] = $item;
+                }
+                continue;
+            }
+
+            $this->transferItem(
+                $sourceFs,
+                $targetFs,
+                $cleanSource,
+                $targetPath,
+                $isFolder,
+                $isCopy,
+                $sameVolume,
+                $sourceVolume->isLocalFilesystem(),
+                $targetVolume->isLocalFilesystem(),
+                $profile,
+                $permission,
+                $sourceVolume->name,
+                $targetVolume->name,
+                $sourceVolume,
+                $item['planned'],
+            );
+            $completedItems[] = [
+                'cleanSource' => $cleanSource,
+                'targetPath' => $targetPath,
+                'isFolder' => $isFolder,
+                'childPaths' => $item['childPaths'],
+            ];
+        }
+
+        if ($sourcesToBatchDelete !== [] && $this->storageFactory !== null) {
+            $deletedMap = count($sourcesToBatchDelete) >= 2
+                ? $this->storageFactory->batchDeleteS3Objects($sourceVolume, $sourcesToBatchDelete, $sourceFs)
+                : [];
+            // Record confirmed batch-deleted sources FIRST so a sequential fallback error never drops events.
+            foreach ($sourcesToBatchDelete as $src) {
+                if (isset($deletedMap[$src])) {
+                    $it = $batchItemsBySource[$src];
+                    $completedItems[] = [
+                        'cleanSource' => $src,
+                        'targetPath' => $it['targetPath'],
+                        'isFolder' => false,
+                        'childPaths' => $it['childPaths'],
+                    ];
+                }
+            }
+            foreach ($sourcesToBatchDelete as $src) {
+                if (isset($deletedMap[$src])) {
+                    continue;
+                }
+                $sourceFs->delete($src);
+                $it = $batchItemsBySource[$src];
+                $completedItems[] = [
+                    'cleanSource' => $src,
+                    'targetPath' => $it['targetPath'],
+                    'isFolder' => false,
+                    'childPaths' => $it['childPaths'],
+                ];
+            }
+        }
     }
 
     public function delete(
@@ -349,9 +786,18 @@ final readonly class FileOperationsService
         $isFolder = $validated['isFolder'];
 
         $useTrash = !$forcePermanent && $this->trashManager->isEnabled($profile);
+        $deletedBytes = $validated['totalBytes'];
+        if (!$useTrash && $deletedBytes === null && !$isFolder) {
+            try {
+                $deletedBytes = $filesystem->fileSize($cleanPath);
+            } catch (Throwable) {
+                $deletedBytes = null;
+            }
+        }
+
         $trashCanonical = null;
         if ($useTrash) {
-            $trashEntry = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes']);
+            $trashEntry = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes'], $isFolder, $validated['rawEntries']);
             $trashCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '__trash_meta__/' . $trashEntry->id, $profile->basePath);
         } elseif ($isFolder) {
             $filesystem->deleteDirectory($cleanPath);
@@ -360,6 +806,14 @@ final readonly class FileOperationsService
         }
 
         $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
+        // Soft-delete into same-volume .trash is a 0-byte volume delta (FIFO evictions dispatch TrashPurgedEvent
+        // separately); permanent delete subtracts exact known bytes in O(1).
+        if ($useTrash) {
+            $this->quotaChecker?->markQuotaAdjusted($canonical);
+        } elseif ($deletedBytes !== null) {
+            $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, -$deletedBytes, $canonical);
+        }
+
         $event = $isFolder
             ? new FolderDeletedEvent($profile, $volume, $cleanPath, $canonical, $useTrash, $trashCanonical, $validated['canonicals'], $validated['paths'])
             : new FileDeletedEvent($profile, $volume, $cleanPath, $canonical, $useTrash, $trashCanonical);
@@ -367,6 +821,258 @@ final readonly class FileOperationsService
         $this->eventDispatcher->dispatch($event);
 
         return $useTrash;
+    }
+
+    /**
+     * Pre-validates and deletes a batch of paths in a single validation pass (eliminating duplicate
+     * existence checks per item) and uses AWS S3 `DeleteObjects` batching for permanent multi-file cloud deletes.
+     *
+     * @param list<string> $paths
+     */
+    public function deleteBatch(
+        ProfileConfig $profile,
+        array $paths,
+        ?string $volumeName = null,
+        bool $forcePermanent = false,
+        ?string $deletedBy = null,
+        ?AssetUsageGuardService $usageGuard = null,
+    ): bool {
+        if ($paths === []) {
+            return false;
+        }
+
+        $paths = $this->deduplicateAndPruneBatchPaths($paths);
+        if ($paths === []) {
+            return false;
+        }
+
+        if (count($paths) === 1 && $usageGuard === null) {
+            return $this->delete($profile, $paths[0], $volumeName, $forcePermanent, $deletedBy);
+        }
+
+        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $useTrash = !$forcePermanent && $this->trashManager->isEnabled($profile);
+        $checkPurgeOnChildren = $forcePermanent && $this->trashManager->isEnabled($profile);
+
+        $prefetchedHeads = $this->prefetchBatchS3Heads($volume, $filesystem, $paths);
+
+        $validatedItems = [];
+        $totalTrashBytes = 0;
+        $maxSingleItemBytes = 0;
+        foreach ($paths as $path) {
+            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads);
+            if ($useTrash) {
+                $itemBytes = $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false);
+                $validated['totalBytes'] = $itemBytes;
+                $totalTrashBytes += $itemBytes;
+                if ($itemBytes > $maxSingleItemBytes) {
+                    $maxSingleItemBytes = $itemBytes;
+                }
+            }
+            $validatedItems[] = $validated;
+        }
+
+        if ($useTrash) {
+            /** @var array<string, TrashEntry> $completedEntries */
+            $completedEntries = [];
+            /** @var array<string, array{cleanPath: string, isFolder: bool, canonicals: list<string>, paths: list<string>, totalBytes: ?int, rawEntries: list<array{attr: StorageAttributes, path: string}>|null}> $validatedByPath */
+            $validatedByPath = [];
+            foreach ($validatedItems as $validated) {
+                $validatedByPath[$validated['cleanPath']] = $validated;
+            }
+            /** @var array<string, true> $dispatchedPaths */
+            $dispatchedPaths = [];
+            $dispatchCompleted = function () use ($profile, $volume, &$completedEntries, $validatedByPath, &$dispatchedPaths): void {
+                foreach ($completedEntries as $cleanPath => $trashEntry) {
+                    if (isset($dispatchedPaths[$cleanPath]) || !isset($validatedByPath[$cleanPath])) {
+                        continue;
+                    }
+                    $validated = $validatedByPath[$cleanPath];
+                    $dispatchedPaths[$cleanPath] = true;
+                    $trashCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '__trash_meta__/' . $trashEntry->id, $profile->basePath);
+                    $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
+                    $this->quotaChecker?->markQuotaAdjusted($canonical);
+                    $event = $validated['isFolder']
+                        ? new FolderDeletedEvent($profile, $volume, $cleanPath, $canonical, true, $trashCanonical, $validated['canonicals'], $validated['paths'])
+                        : new FileDeletedEvent($profile, $volume, $cleanPath, $canonical, true, $trashCanonical);
+                    $this->eventDispatcher->dispatch($event);
+                }
+            };
+
+            // Acquire the per-volume trash lock ONCE for the entire batch (keeping bulkBatchTrashCache intact),
+            // and dispatch Symfony events AFTER releasing the OS lock so listeners cannot deadlock.
+            try {
+                return $this->trashManager->withLockedBulkTrashBatch($profile, $volume, function () use ($profile, $volume, $validatedItems, $totalTrashBytes, $maxSingleItemBytes, $deletedBy, &$completedEntries): bool {
+                    $this->trashManager->assertBatchCanMoveToTrash($profile, $volume->name, $totalTrashBytes, $maxSingleItemBytes);
+                    if (count($validatedItems) >= 2) {
+                        $batchPayload = [];
+                        foreach ($validatedItems as $validated) {
+                            $batchPayload[] = [
+                                'cleanPath' => $validated['cleanPath'],
+                                'isFolder' => $validated['isFolder'],
+                                'totalBytes' => (int) ($validated['totalBytes'] ?? 0),
+                                'preScannedEntries' => $validated['rawEntries'],
+                            ];
+                        }
+                        $this->trashManager->moveBatchToTrash($profile, $batchPayload, $volume->name, $deletedBy, $completedEntries);
+                    }
+                    foreach ($validatedItems as $validated) {
+                        $cleanPath = $validated['cleanPath'];
+                        if (!isset($completedEntries[$cleanPath])) {
+                            $completedEntries[$cleanPath] = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes'], $validated['isFolder'], $validated['rawEntries']);
+                        }
+                    }
+
+                    return true;
+                });
+            } finally {
+                $dispatchCompleted();
+            }
+        }
+
+        $this->executePermanentBatchDelete($profile, $volume, $filesystem, $validatedItems);
+
+        return false;
+    }
+
+    /**
+     * @param list<array{cleanPath: string, isFolder: bool, canonicals: list<string>, paths: list<string>, totalBytes: ?int, rawEntries?: list<array{attr: StorageAttributes, path: string}>|null}> $validatedItems
+     */
+    private function executePermanentBatchDelete(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        array $validatedItems,
+    ): void {
+        $singleFilePaths = [];
+        foreach ($validatedItems as $validated) {
+            if (!$validated['isFolder']) {
+                $singleFilePaths[] = $validated['cleanPath'];
+            }
+        }
+
+        $batchDeleted = [];
+        $usedCloudBatchDelete = false;
+        if (
+            count($singleFilePaths) >= 2
+            && $this->storageFactory !== null
+            && $this->storageFactory->canRunS3CommandPool($volume, $filesystem)
+        ) {
+            $batchDeleted = $this->storageFactory->batchDeleteS3Objects($volume, $singleFilePaths, $filesystem);
+            $usedCloudBatchDelete = $batchDeleted !== [];
+        }
+
+        $totalBatchDeletedBytes = 0;
+        $allBatchBytesKnown = true;
+        $batchCanonicals = [];
+        $pendingEvents = [];
+
+        $recordDeleted = function (array $validated, ?int $deletedBytes) use (
+            $profile,
+            $volume,
+            &$totalBatchDeletedBytes,
+            &$allBatchBytesKnown,
+            &$batchCanonicals,
+            &$pendingEvents,
+        ): void {
+            $cleanPath = $validated['cleanPath'];
+            $isFolder = $validated['isFolder'];
+            $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
+            if ($deletedBytes === null) {
+                $allBatchBytesKnown = false;
+            } else {
+                $totalBatchDeletedBytes += $deletedBytes;
+                $batchCanonicals[] = $canonical;
+            }
+
+            $pendingEvents[] = $isFolder
+                ? new FolderDeletedEvent($profile, $volume, $cleanPath, $canonical, false, null, $validated['canonicals'], $validated['paths'])
+                : new FileDeletedEvent($profile, $volume, $cleanPath, $canonical, false, null);
+        };
+
+        // Record EVERY object already deleted by batchDeleteS3Objects() BEFORE sequential fallbacks so
+        // an exception during a folder/fallback delete never skips events or leaves quota/dir caches stale.
+        foreach ($validatedItems as $validated) {
+            if (!$validated['isFolder'] && isset($batchDeleted[$validated['cleanPath']])) {
+                $recordDeleted($validated, $validated['totalBytes']);
+            }
+        }
+
+        try {
+            foreach ($validatedItems as $validated) {
+                $cleanPath = $validated['cleanPath'];
+                $isFolder = $validated['isFolder'];
+                if (!$isFolder && isset($batchDeleted[$cleanPath])) {
+                    continue;
+                }
+                $deletedBytes = $validated['totalBytes'];
+                if (!$isFolder && $deletedBytes === null && !$usedCloudBatchDelete) {
+                    try {
+                        $deletedBytes = $filesystem->fileSize($cleanPath);
+                    } catch (Throwable) {
+                        $deletedBytes = null;
+                    }
+                }
+
+                if ($isFolder) {
+                    $filesystem->deleteDirectory($cleanPath);
+                } else {
+                    $filesystem->delete($cleanPath);
+                }
+
+                $recordDeleted($validated, $deletedBytes);
+            }
+        } finally {
+            if ($allBatchBytesKnown && $batchCanonicals !== []) {
+                $adjusted = $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, -$totalBatchDeletedBytes, $batchCanonicals[0]) ?? false;
+                if ($adjusted) {
+                    for ($i = 1, $count = count($batchCanonicals); $i < $count; ++$i) {
+                        $this->quotaChecker?->markQuotaAdjusted($batchCanonicals[$i]);
+                    }
+                }
+            }
+
+            foreach ($pendingEvents as $event) {
+                $this->eventDispatcher->dispatch($event);
+            }
+        }
+    }
+
+    /**
+     * Normalizes, deduplicates, and prunes descendant paths covered by an ancestor directory in the same batch.
+     *
+     * @param list<string> $paths
+     *
+     * @return list<string>
+     */
+    private function deduplicateAndPruneBatchPaths(array $paths): array
+    {
+        $unique = [];
+        foreach ($paths as $rawPath) {
+            $clean = $this->pathNormalizer->normalize($rawPath);
+            $unique[$clean] = $clean;
+        }
+        $list = array_values($unique);
+        if (count($list) <= 1) {
+            return $list;
+        }
+        usort($list, static fn (string $a, string $b): int => strlen($a) <=> strlen($b));
+        $pruned = [];
+        foreach ($list as $candidate) {
+            $covered = false;
+            foreach ($pruned as $ancestor) {
+                if ($ancestor !== '' && str_starts_with($candidate, $ancestor . '/')) {
+                    $covered = true;
+                    break;
+                }
+            }
+            if (!$covered) {
+                $pruned[] = $candidate;
+            }
+        }
+
+        return $pruned;
     }
 
     public function updateFolderMetadata(
@@ -586,7 +1292,9 @@ final readonly class FileOperationsService
                 try {
                     $header = fread($stream, 65536);
                 } finally {
-                    fclose($stream);
+                    if (is_resource($stream)) {
+                        fclose($stream);
+                    }
                 }
                 if (is_string($header) && $header !== '' && class_exists(finfo::class)) {
                     $finfo = new finfo(\FILEINFO_MIME_TYPE);
@@ -646,10 +1354,10 @@ final readonly class FileOperationsService
     }
 
     /**
-     * Validates descendant delete permissions and hidden-file rules while accumulating raster thumbnail keys
-     * and exact cumulative byte size in a single recursive traversal (zero duplicate S3 listContents scans).
+     * Validates descendant delete permissions and hidden-file rules while accumulating raster thumbnail keys,
+     * exact cumulative byte size, and raw cloud entries in a single recursive traversal (zero duplicate S3 listContents scans).
      *
-     * @return array{canonicals: list<string>, paths: list<string>, totalBytes: int}
+     * @return array{canonicals: list<string>, paths: list<string>, totalBytes: int, rawEntries: list<array{attr: StorageAttributes, path: string}>|null}
      */
     private function validateDirectoryContentsForDelete(
         FilesystemOperator $filesystem,
@@ -662,6 +1370,9 @@ final readonly class FileOperationsService
         $canonicals = [];
         $paths = [];
         $totalBytes = 0;
+        $collectRaw = !$volume->isLocalFilesystem();
+        $rawEntries = $collectRaw ? [] : null;
+        $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
 
         foreach ($filesystem->listContents($folderPath, true) as $attr) {
             ++$count;
@@ -680,11 +1391,15 @@ final readonly class FileOperationsService
                 $this->assertGranted($profile, FileManagerPermissions::TRASH_PURGE, $cleanItem, $volume->name);
             }
 
+            if ($collectRaw) {
+                $rawEntries[] = ['attr' => $attr, 'path' => $cleanItem];
+            }
+
             if ($attr instanceof FileAttributes) {
                 $totalBytes += (int) ($attr->fileSize() ?? 0);
                 $ext = PathNormalizer::extensionUtf8($cleanItem);
-                if (in_array($ext, FileSecurityGuard::SAFE_RASTER_EXTENSIONS, true)) {
-                    $canonicals[] = $this->pathNormalizer->buildCanonicalKey($volume, $cleanItem, $profile->basePath);
+                if (in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true)) {
+                    $canonicals[] = PathNormalizer::joinCanonicalRoot($rootPrefix, $cleanItem);
                     $paths[] = $cleanItem;
                 }
             }
@@ -694,6 +1409,7 @@ final readonly class FileOperationsService
             'canonicals' => $canonicals,
             'paths' => $paths,
             'totalBytes' => $totalBytes,
+            'rawEntries' => $rawEntries,
         ];
     }
 
@@ -724,6 +1440,11 @@ final readonly class FileOperationsService
         $this->authorizer->assertPathAndAncestorsGranted($profile, $attribute, $path, $volumeName, $targetPath);
     }
 
+    /**
+     * @param list<array{attr: StorageAttributes, src: string, dest: string}>|null $preScannedPlanned
+     *
+     * @return list<string> target child paths when transferring a folder
+     */
     private function transferItem(
         FilesystemOperator $sourceFs,
         FilesystemOperator $targetFs,
@@ -738,24 +1459,34 @@ final readonly class FileOperationsService
         string $permission = FileManagerPermissions::COPY,
         string $sourceVolumeName = '',
         ?string $targetVolumeName = null,
-    ): void {
+        ?VolumeConfig $sourceVolume = null,
+        ?array $preScannedPlanned = null,
+    ): array {
         if ($sameVolume && !$isCopy && (!$isFolder || $canNativeMoveFolder)) {
+            $childPaths = [];
             if ($isFolder) {
-                $this->validateDirectoryContentsForMove($sourceFs, $sourcePath, $profile, $permission, $sourceVolumeName, $targetPath);
+                if ($preScannedPlanned !== null) {
+                    foreach ($preScannedPlanned as $entry) {
+                        $childPaths[] = $entry['dest'];
+                    }
+                } else {
+                    $childPaths = $this->validateDirectoryContentsForMove($sourceFs, $sourcePath, $profile, $permission, $sourceVolumeName, $targetPath)['childPaths'];
+                }
             }
             $sourceFs->move($sourcePath, $targetPath);
 
-            return;
+            return $childPaths;
         }
 
         if ($sameVolume && !$isFolder) {
             $sourceFs->copy($sourcePath, $targetPath);
 
-            return;
+            return [];
         }
 
+        $childPaths = [];
         if ($isFolder) {
-            $this->copyDirectory($sourceFs, $targetFs, $sourcePath, $targetPath, $profile, $targetIsLocal, $permission, $sourceVolumeName, !$isCopy, $targetVolumeName);
+            $childPaths = $this->copyDirectory($sourceFs, $targetFs, $sourcePath, $targetPath, $profile, $targetIsLocal, $permission, $sourceVolumeName, !$isCopy, $targetVolumeName, $sourceVolume, $preScannedPlanned);
         } else {
             $this->copyStream($sourceFs, $targetFs, $sourcePath, $targetPath);
         }
@@ -767,8 +1498,17 @@ final readonly class FileOperationsService
                 $sourceFs->delete($sourcePath);
             }
         }
+
+        return $childPaths;
     }
 
+    /**
+     * @return array{
+     *     totalBytes: int,
+     *     childPaths: list<string>,
+     *     planned: list<array{attr: StorageAttributes, src: string, dest: string}>
+     * }
+     */
     private function validateDirectoryContentsForMove(
         FilesystemOperator $sourceFs,
         string $sourceDir,
@@ -777,9 +1517,14 @@ final readonly class FileOperationsService
         string $sourceVolumeName,
         string $targetDir = '',
         bool $strictMove = true,
-    ): int {
+        ?string $targetVolumeName = null,
+    ): array {
         $count = 0;
         $totalBytes = 0;
+        $childPaths = [];
+        $planned = [];
+        $isCrossVolume = $targetVolumeName !== null && $targetVolumeName !== '' && $targetVolumeName !== $sourceVolumeName;
+
         foreach ($sourceFs->listContents($sourceDir, true) as $attr) {
             ++$count;
             if ($count > self::MAX_RECURSIVE_COPY_ITEMS) {
@@ -797,10 +1542,14 @@ final readonly class FileOperationsService
                 $relative = ltrim(substr($cleanItem, strlen($sourceDir)), '/');
                 $destTarget = $this->pathNormalizer->join($targetDir, $relative);
             }
-            if ($sourceVolumeName !== '' && (
+            $sourceDenied = $sourceVolumeName !== '' && (
                 !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $cleanItem, $sourceVolumeName)
                 || !$this->authorizer->isPathAndAncestorsGranted($profile, $permission, $cleanItem, $sourceVolumeName, $destTarget)
-            )) {
+            );
+            $targetDenied = $isCrossVolume
+                && $destTarget !== null
+                && !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $destTarget, $targetVolumeName);
+            if ($sourceDenied || $targetDenied) {
                 if ($strictMove) {
                     throw new AccessDeniedException('Access denied.', 'errors.access_denied');
                 }
@@ -814,12 +1563,23 @@ final readonly class FileOperationsService
             }
             if ($destTarget !== null) {
                 $this->fileSecurityGuard->assertAccessiblePath($destTarget, $profile);
+                $childPaths[] = $destTarget;
+                $planned[] = ['attr' => $attr, 'src' => $cleanItem, 'dest' => $destTarget];
             }
         }
 
-        return $totalBytes;
+        return [
+            'totalBytes' => $totalBytes,
+            'childPaths' => $childPaths,
+            'planned' => $planned,
+        ];
     }
 
+    /**
+     * @param list<array{attr: StorageAttributes, src: string, dest: string}>|null $preScannedPlanned
+     *
+     * @return list<string>
+     */
     private function copyDirectory(
         FilesystemOperator $sourceFs,
         FilesystemOperator $targetFs,
@@ -831,53 +1591,67 @@ final readonly class FileOperationsService
         string $sourceVolumeName = '',
         bool $strictMove = false,
         ?string $targetVolumeName = null,
-    ): void {
-        // Pre-validate item count, safe filenames, and per-child Voter permissions BEFORE writing any target files.
-        $planned = [];
-        $count = 0;
-        $isCrossVolume = $targetVolumeName !== null && $targetVolumeName !== '' && $targetVolumeName !== $sourceVolumeName;
-        foreach ($sourceFs->listContents($sourceDir, true) as $attr) {
-            ++$count;
-            if ($count > self::MAX_RECURSIVE_COPY_ITEMS) {
-                throw new FileManagerException(sprintf('Folder exceeds maximum copy item limit (%d).', self::MAX_RECURSIVE_COPY_ITEMS), 'errors.copy_limit_exceeded', ['%max%' => self::MAX_RECURSIVE_COPY_ITEMS]);
-            }
-            $cleanItem = $this->pathNormalizer->normalize($attr->path());
-            if ($this->fileSecurityGuard->isPathIgnored($cleanItem, $profile)) {
-                if ($strictMove) {
-                    throw new AccessDeniedException('Folder contains protected or hidden items that cannot be moved.', 'errors.access_denied');
-                }
-                continue;
-            }
-            $relative = ltrim(substr($cleanItem, strlen($sourceDir)), '/');
-            $dest = $this->pathNormalizer->join($targetDir, $relative);
-            $sourceDenied = $sourceVolumeName !== '' && (
-                !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $cleanItem, $sourceVolumeName)
-                || !$this->authorizer->isPathAndAncestorsGranted($profile, $permission, $cleanItem, $sourceVolumeName, $dest)
-            );
-            $targetDenied = $isCrossVolume
-                && !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $dest, $targetVolumeName);
-            if ($sourceDenied || $targetDenied) {
-                if ($strictMove) {
-                    throw new AccessDeniedException('Access denied.', 'errors.access_denied');
-                }
-                continue;
-            }
-            if ($attr instanceof FileAttributes) {
-                $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanItem));
-            } else {
-                $this->fileSecurityGuard->assertSafeFolderName(PathNormalizer::basenameUtf8($cleanItem));
-            }
-            $this->fileSecurityGuard->assertAccessiblePath($dest, $profile);
-            $planned[] = ['attr' => $attr, 'src' => $cleanItem, 'dest' => $dest];
+        ?VolumeConfig $sourceVolume = null,
+        ?array $preScannedPlanned = null,
+    ): array {
+        if ($preScannedPlanned !== null) {
+            $planned = $preScannedPlanned;
+        } else {
+            $planned = $this->validateDirectoryContentsForMove(
+                $sourceFs,
+                $sourceDir,
+                $profile,
+                $permission,
+                $sourceVolumeName,
+                $targetDir,
+                $strictMove,
+                $targetVolumeName,
+            )['planned'];
         }
 
-        $this->createDirectoryBestEffort($targetFs, $targetDir, $targetIsLocal);
         $sameOperator = $sourceFs === $targetFs;
+        $batchCopied = [];
+        $nonEmptyDestDirs = [];
+        if ($sameOperator && !$targetIsLocal && $sourceVolume !== null && $this->storageFactory !== null) {
+            $pairs = [];
+            foreach ($planned as $entry) {
+                if ($entry['attr'] instanceof FileAttributes) {
+                    $pairs[] = [
+                        'src' => $entry['src'],
+                        'dest' => $entry['dest'],
+                        'size' => $entry['attr']->fileSize(),
+                    ];
+                    $cursor = PathNormalizer::dirnameUtf8($entry['dest']);
+                    while ($cursor !== '' && !isset($nonEmptyDestDirs[$cursor])) {
+                        $nonEmptyDestDirs[$cursor] = true;
+                        $next = PathNormalizer::dirnameUtf8($cursor);
+                        if ($next === $cursor) {
+                            break;
+                        }
+                        $cursor = $next;
+                    }
+                }
+            }
+            if (count($pairs) >= 2 && $this->storageFactory->canRunS3CommandPool($sourceVolume, $sourceFs)) {
+                $batchCopied = $this->storageFactory->batchCopyS3Objects($sourceVolume, $pairs, $sourceFs, 6);
+            }
+        }
+
+        if ($targetIsLocal || !isset($nonEmptyDestDirs[$targetDir])) {
+            $this->createDirectoryBestEffort($targetFs, $targetDir, $targetIsLocal);
+        }
+        $childPaths = [];
         foreach ($planned as $entry) {
             $attr = $entry['attr'];
+            $childPaths[] = $entry['dest'];
             if ($attr instanceof DirectoryAttributes) {
-                $this->createDirectoryBestEffort($targetFs, $entry['dest'], $targetIsLocal);
+                if ($targetIsLocal || !isset($nonEmptyDestDirs[$entry['dest']])) {
+                    $this->createDirectoryBestEffort($targetFs, $entry['dest'], $targetIsLocal);
+                }
             } elseif ($attr instanceof FileAttributes) {
+                if (isset($batchCopied[$entry['src']])) {
+                    continue;
+                }
                 if ($sameOperator) {
                     $sourceFs->copy($entry['src'], $entry['dest']);
                 } else {
@@ -885,6 +1659,8 @@ final readonly class FileOperationsService
                 }
             }
         }
+
+        return $childPaths;
     }
 
     /**
@@ -895,27 +1671,42 @@ final readonly class FileOperationsService
         FilesystemOperator $filesystem,
         ProfileConfig $profile,
         string $cleanParent,
-        string $volumeName,
-        bool $isLocal,
+        VolumeConfig $volume,
     ): void {
         $segments = explode('/', $cleanParent);
+        $prefixes = [];
         $prefix = '';
-        $nearestExisting = '';
         foreach ($segments as $seg) {
             $prefix = $prefix === '' ? $seg : $prefix . '/' . $seg;
-            if ($filesystem->fileExists($prefix)) {
-                throw new FileManagerException(sprintf('Parent path "%s" is a file.', $prefix), 'errors.invalid_target_directory');
+            $prefixes[] = $prefix;
+        }
+
+        $prefetchedHeads = (!$volume->isLocalFilesystem() && count($prefixes) >= 2)
+            ? $this->prefetchBatchS3Heads($volume, $filesystem, $prefixes)
+            : [];
+
+        // createFolder() already ran assertPathAndAncestorsGranted(VIEW & CREATE_FOLDER, $cleanParent)
+        // for every non-empty ancestor; once root ('') also grants VIEW + CREATE_FOLDER, every possible
+        // $nearestExisting is already authorized (even with custom voters), avoiding sequential S3 directoryExists calls.
+        $skipDirProbes = $this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)
+            && $this->authorizer->isGranted($profile, FileManagerPermissions::CREATE_FOLDER, '', $volume->name);
+
+        $nearestExisting = '';
+        foreach ($prefixes as $ancPrefix) {
+            $head = $prefetchedHeads[$ancPrefix] ?? null;
+            $isFile = $head !== null ? $head['exists'] : $filesystem->fileExists($ancPrefix);
+            if ($isFile) {
+                throw new FileManagerException(sprintf('Parent path "%s" is a file.', $ancPrefix), 'errors.invalid_target_directory');
             }
-            if ($filesystem->directoryExists($prefix)) {
-                $nearestExisting = $prefix;
+            if (!$skipDirProbes && $filesystem->directoryExists($ancPrefix)) {
+                $nearestExisting = $ancPrefix;
             }
         }
 
-        if ($nearestExisting !== $cleanParent) {
-            $this->assertGranted($profile, FileManagerPermissions::VIEW, $nearestExisting, $volumeName);
-            $this->assertGranted($profile, FileManagerPermissions::CREATE_FOLDER, $nearestExisting, $volumeName);
+        if (!$skipDirProbes && $nearestExisting !== $cleanParent) {
+            $this->assertGranted($profile, FileManagerPermissions::VIEW, $nearestExisting, $volume->name);
+            $this->assertGranted($profile, FileManagerPermissions::CREATE_FOLDER, $nearestExisting, $volume->name);
         }
-        unset($isLocal);
     }
 
     private function createDirectoryBestEffort(FilesystemOperator $fs, string $path, bool $isLocal): void
@@ -987,11 +1778,12 @@ final readonly class FileOperationsService
                     $context['sourceVolume']->name,
                     $candidate['targetPath'],
                     !$isCopy,
-                );
+                    $context['targetVolume']->name,
+                )['totalBytes'];
             }
 
             if ($needsQuotaCheck) {
-                $totalTransferBytes += $folderBytes ?? $this->measureTransferBytes(
+                $totalTransferBytes += $folderBytes ?? $candidate['size'] ?? $this->measureTransferBytes(
                     $context['sourceFs'],
                     $candidate['cleanSource'],
                     false,
@@ -1006,8 +1798,12 @@ final readonly class FileOperationsService
 
     /**
      * Pre-validates all items of a bulk delete batch before deleting or trashing any item.
+     * Returns a map of normalized path => isFolder so downstream callers (e.g. Usage Guard)
+     * do not have to re-probe every item on remote storage.
      *
      * @param list<string> $paths
+     *
+     * @return array<string, bool>
      */
     public function preValidateDeleteItems(
         ProfileConfig $profile,
@@ -1016,16 +1812,19 @@ final readonly class FileOperationsService
         bool $forcePermanent = false,
         ?AssetUsageGuardService $usageGuard = null,
         bool $checkTrashQuota = true,
-    ): void {
+    ): array {
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $useTrash = $checkTrashQuota && !$forcePermanent && $this->trashManager->isEnabled($profile);
         $checkPurgeOnChildren = $forcePermanent && $this->trashManager->isEnabled($profile);
         $totalTrashBytes = 0;
         $maxSingleItemBytes = 0;
+        $isFolderMap = [];
 
+        $prefetchedHeads = $this->prefetchBatchS3Heads($volume, $filesystem, $paths);
         foreach ($paths as $path) {
-            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard);
+            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads);
+            $isFolderMap[$validated['cleanPath']] = $validated['isFolder'];
             if ($useTrash) {
                 $itemBytes = $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false);
                 $totalTrashBytes += $itemBytes;
@@ -1038,6 +1837,8 @@ final readonly class FileOperationsService
         if ($useTrash) {
             $this->trashManager->assertBatchCanMoveToTrash($profile, $volume->name, $totalTrashBytes, $maxSingleItemBytes);
         }
+
+        return $isFolderMap;
     }
 
     /**
@@ -1099,6 +1900,72 @@ final readonly class FileOperationsService
     }
 
     /**
+     * Snapshots direct children of a remote target directory in 1 `listContents` call so
+     * bulk move/copy validation avoids 2×N sequential S3 existence probes.
+     *
+     * @return array<string, true>|null
+     */
+    private function snapshotDirectoryChildren(FilesystemOperator $fs, string $dir): ?array
+    {
+        try {
+            $existing = [];
+            $count = 0;
+            foreach ($fs->listContents($dir, false) as $attr) {
+                if (++$count > 10000) {
+                    return null;
+                }
+                try {
+                    $norm = $this->pathNormalizer->normalize($attr->path());
+                    if ($norm !== '') {
+                        $existing[$norm] = true;
+                    }
+                } catch (Throwable) {
+                }
+            }
+
+            return $existing;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Prefetches S3 HeadObject metadata concurrently for multi-item delete/move/copy/usage-check batches
+     * so per-item validation avoids N sequential remote HEAD round-trips.
+     *
+     * @param list<string> $paths
+     *
+     * @return array<string, array{exists: bool, size: int, lastModified: int}>
+     */
+    private function prefetchBatchS3Heads(VolumeConfig $volume, FilesystemOperator $filesystem, array $paths): array
+    {
+        if (
+            $volume->isLocalFilesystem()
+            || count($paths) < 2
+            || $this->storageFactory === null
+            || !$this->storageFactory->canRunS3CommandPool($volume, $filesystem)
+        ) {
+            return [];
+        }
+
+        $normPaths = [];
+        foreach ($paths as $rawPath) {
+            try {
+                $c = $this->pathNormalizer->normalize($rawPath);
+                if ($c !== '') {
+                    $normPaths[] = $c;
+                }
+            } catch (Throwable) {
+                // Let downstream candidate validation throw canonical path error.
+            }
+        }
+
+        return count($normPaths) >= 2
+            ? $this->storageFactory->batchHeadS3Objects($volume, $normPaths, $filesystem, 6)
+            : [];
+    }
+
+    /**
      * @param array{
      *     cleanTargetDir: string,
      *     sourceVolume: VolumeConfig,
@@ -1108,8 +1975,10 @@ final readonly class FileOperationsService
      *     permission: string,
      *     sameVolume: bool
      * } $context
+     * @param array<string, true>|null                                         $existingTargetSnapshot
+     * @param array<string, array{exists: bool, size: int, lastModified: int}> $prefetchedSourceHeads
      *
-     * @return array{cleanSource: string, targetPath: string, isFolder: bool, noOp: bool}
+     * @return array{cleanSource: string, targetPath: string, isFolder: bool, noOp: bool, size: ?int}
      */
     private function validateTransferCandidate(
         ProfileConfig $profile,
@@ -1117,6 +1986,8 @@ final readonly class FileOperationsService
         string $sourcePath,
         bool $isCopy,
         ?AssetUsageGuardService $usageGuard = null,
+        ?array $existingTargetSnapshot = null,
+        array $prefetchedSourceHeads = [],
     ): array {
         $cleanSource = $this->pathNormalizer->normalize($sourcePath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanSource, $profile);
@@ -1128,6 +1999,7 @@ final readonly class FileOperationsService
         }
 
         $sourceVolume = $context['sourceVolume'];
+        $targetVolume = $context['targetVolume'];
         $sourceFs = $context['sourceFs'];
         $targetFs = $context['targetFs'];
         $cleanTargetDir = $context['cleanTargetDir'];
@@ -1137,10 +2009,12 @@ final readonly class FileOperationsService
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanSource, $sourceVolume->name);
         $this->assertGranted($profile, $permission, $cleanSource, $sourceVolume->name, $cleanTargetDir);
 
-        $isFolder = $sourceFs->directoryExists($cleanSource);
-        if (!$isFolder && !$sourceFs->fileExists($cleanSource)) {
+        $prefetched = $prefetchedSourceHeads[$cleanSource] ?? null;
+        $probe = $this->probeFileOrDirectory($sourceVolume, $sourceFs, $cleanSource, $prefetched);
+        if (!$probe['exists']) {
             throw new FileManagerException(sprintf('Source item "%s" does not exist.', $cleanSource), 'errors.source_not_found', ['%path%' => $cleanSource]);
         }
+        $isFolder = $probe['isFolder'];
 
         $sourceBasename = PathNormalizer::basenameUtf8($cleanSource);
         if ($isFolder) {
@@ -1163,14 +2037,18 @@ final readonly class FileOperationsService
                 'targetPath' => $targetPath,
                 'isFolder' => $isFolder,
                 'noOp' => true,
+                'size' => $probe['size'],
             ];
         }
 
         if ($isFolder) {
-            $this->assertNotMovingFolderIntoSelf($sourceVolume, $context['targetVolume'], $cleanSource, $targetPath, $sameVolume);
+            $this->assertNotMovingFolderIntoSelf($sourceVolume, $targetVolume, $cleanSource, $targetPath, $sameVolume);
         }
 
-        if ($targetFs->fileExists($targetPath) || $targetFs->directoryExists($targetPath)) {
+        $targetExists = $existingTargetSnapshot !== null
+            ? isset($existingTargetSnapshot[$targetPath])
+            : $this->probeFileOrDirectory($targetVolume, $targetFs, $targetPath)['exists'];
+        if ($targetExists) {
             throw new FileManagerException(sprintf('Target "%s" already exists in destination.', PathNormalizer::basenameUtf8($targetPath)), 'errors.target_exists', ['%name%' => PathNormalizer::basenameUtf8($targetPath)]);
         }
 
@@ -1183,11 +2061,14 @@ final readonly class FileOperationsService
             'targetPath' => $targetPath,
             'isFolder' => $isFolder,
             'noOp' => false,
+            'size' => $probe['size'],
         ];
     }
 
     /**
-     * @return array{cleanPath: string, isFolder: bool, canonicals: list<string>, paths: list<string>, totalBytes: ?int}
+     * @param array<string, array{exists: bool, size: int, lastModified: int}> $prefetchedHeads
+     *
+     * @return array{cleanPath: string, isFolder: bool, canonicals: list<string>, paths: list<string>, totalBytes: ?int, rawEntries: list<array{attr: StorageAttributes, path: string}>|null}
      */
     private function validateDeleteCandidate(
         ProfileConfig $profile,
@@ -1196,6 +2077,7 @@ final readonly class FileOperationsService
         string $path,
         bool $checkPurgeOnChildren,
         ?AssetUsageGuardService $usageGuard = null,
+        array $prefetchedHeads = [],
     ): array {
         $cleanPath = $this->pathNormalizer->normalize($path);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
@@ -1211,13 +2093,14 @@ final readonly class FileOperationsService
             throw new FileManagerException('Cannot delete root directory.', 'errors.cannot_delete_root');
         }
 
-        $isFolder = $filesystem->directoryExists($cleanPath);
-        if (!$isFolder && !$filesystem->fileExists($cleanPath)) {
+        $probe = $this->probeFileOrDirectory($volume, $filesystem, $cleanPath, $prefetchedHeads[$cleanPath] ?? null);
+        if (!$probe['exists']) {
             throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
         }
+        $isFolder = $probe['isFolder'];
 
         ($usageGuard ?? $this->usageGuard)?->assertDeletable($profile, $volume, $cleanPath, $isFolder);
-        $summary = ['canonicals' => [], 'paths' => [], 'totalBytes' => null];
+        $summary = ['canonicals' => [], 'paths' => [], 'totalBytes' => $probe['size'], 'rawEntries' => null];
         if ($isFolder) {
             $summary = $this->validateDirectoryContentsForDelete($filesystem, $cleanPath, $profile, $volume, $checkPurgeOnChildren);
         }
@@ -1228,27 +2111,52 @@ final readonly class FileOperationsService
             'canonicals' => $summary['canonicals'],
             'paths' => $summary['paths'],
             'totalBytes' => $summary['totalBytes'],
+            'rawEntries' => $summary['rawEntries'],
         ];
+    }
+
+    /**
+     * Probes existence, kind (file vs folder), and optional byte size with minimal cloud I/O:
+     * on AwsS3 volumes, a single `HeadObject` (or pre-fetched batch head) confirms files + size without a wasted `directoryExists()` `ListObjectsV2`.
+     *
+     * @param array{exists: bool, size: int, lastModified: int}|null $prefetchedHead
+     *
+     * @return array{exists: bool, isFolder: bool, size: ?int}
+     */
+    private function probeFileOrDirectory(VolumeConfig $volume, FilesystemOperator $fs, string $cleanPath, ?array $prefetchedHead = null): array
+    {
+        if (!$volume->isLocalFilesystem() && $volume->driver === 'AwsS3' && $this->storageFactory !== null) {
+            $head = $prefetchedHead;
+            if ($head === null) {
+                try {
+                    $head = $this->storageFactory->headS3Object($volume, $cleanPath, $fs);
+                } catch (Throwable) {
+                    $head = null;
+                }
+            }
+            if ($head !== null) {
+                if ($head['exists']) {
+                    return ['exists' => true, 'isFolder' => false, 'size' => $head['size']];
+                }
+
+                return $fs->directoryExists($cleanPath)
+                    ? ['exists' => true, 'isFolder' => true, 'size' => null]
+                    : ['exists' => false, 'isFolder' => false, 'size' => null];
+            }
+        }
+
+        if ($fs->directoryExists($cleanPath)) {
+            return ['exists' => true, 'isFolder' => true, 'size' => null];
+        }
+
+        return $fs->fileExists($cleanPath)
+            ? ['exists' => true, 'isFolder' => false, 'size' => null]
+            : ['exists' => false, 'isFolder' => false, 'size' => null];
     }
 
     private function requiresQuotaCheck(ProfileConfig $profile): bool
     {
         return $this->quotaChecker !== null && $profile->storageQuota !== null && trim($profile->storageQuota) !== '';
-    }
-
-    private function assertTransferQuota(
-        ProfileConfig $profile,
-        FilesystemOperator $sourceFs,
-        string $cleanSource,
-        bool $isFolder,
-        string $targetVolumeName,
-    ): void {
-        if (!$this->requiresQuotaCheck($profile)) {
-            return;
-        }
-
-        $bytes = $this->measureTransferBytes($sourceFs, $cleanSource, $isFolder);
-        $this->quotaChecker?->assertHasQuota($profile, $targetVolumeName, $bytes);
     }
 
     private function measureTransferBytes(

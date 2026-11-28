@@ -39,8 +39,9 @@ final readonly class RemoteUrlImporter
         private PathNormalizer $pathNormalizer = new PathNormalizer(),
         ?AuthorizationCheckerInterface $authChecker = null,
         private FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
+        ?FileManagerAuthorizer $authorizer = null,
     ) {
-        $this->authorizer = new FileManagerAuthorizer($authChecker);
+        $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
     /**
@@ -58,17 +59,21 @@ final readonly class RemoteUrlImporter
 
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertAccessiblePath($cleanDir, $profile);
-        $resolvedVolName = $this->volumeRegistry !== null
-            ? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName)->name
-            : $volumeName;
+        $resolvedVolume = $this->volumeRegistry !== null
+            ? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName)
+            : null;
+        $resolvedVolName = $resolvedVolume !== null ? $resolvedVolume->name : $volumeName;
         $this->assertImportAuthorized($profile, $cleanDir, $resolvedVolName);
         $this->uploadManager->assertCanImportInto($profile, $cleanDir, $resolvedVolName);
 
         $cleanUrl = trim($url);
         $resolved = $this->validateAndResolveUrl($cleanUrl);
 
-        $maxBytes = $this->parseByteSize($profile->uploadMaxSize);
-        $tempFile = tempnam(sys_get_temp_dir(), 'liveux_fm_url_');
+        $effectiveLimit = ($resolvedVolume !== null && $resolvedVolume->uploadMaxSize !== null && trim($resolvedVolume->uploadMaxSize) !== '')
+            ? trim($resolvedVolume->uploadMaxSize)
+            : $profile->uploadMaxSize;
+        $maxBytes = $this->parseByteSize($effectiveLimit);
+        $tempFile = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_url_');
         if ($tempFile === false) {
             throw new UploadValidationException('Unable to allocate temporary file.', 'errors.temp_file_failed');
         }

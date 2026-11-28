@@ -292,6 +292,7 @@ final class FifthPassAuditTest extends TestCase
                     'overwrite_policy' => 'rename',
                     'zip' => ['enabled' => true, 'allow_extract' => true],
                     'image_optimization' => ['enabled' => true, 'convert_to_webp' => true],
+                    'security' => ['voter_enabled' => false],
                 ],
             ],
         );
@@ -626,6 +627,7 @@ final class FifthPassAuditTest extends TestCase
                     'volumes' => ['main'],
                     'share' => ['enabled' => true, 'allow_inline_preview' => true],
                     'duplicate_detection' => ['enabled' => true, 'policy' => 'reuse'],
+                    'security' => ['voter_enabled' => false],
                 ],
             ],
         );
@@ -667,7 +669,7 @@ final class FifthPassAuditTest extends TestCase
      *
      * @return array{0: ProfileConfig, 1: VolumeRegistry, 2: FileOperationsService, 3: ConfigProviderInterface}
      */
-    private function buildSimpleOps(array $naming = [], array $security = []): array
+    private function buildSimpleOps(array $naming = [], array $security = ['voter_enabled' => false]): array
     {
         $configProvider = new YamlConfigProvider(
             defaults: [],

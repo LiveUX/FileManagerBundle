@@ -304,6 +304,7 @@ final class MultilingualUnicodeTest extends TestCase
             [
                 'default' => [
                     'volumes' => ['local'],
+                    'security' => ['voter_enabled' => false],
                     'naming' => ['slugger' => $slugger],
                     'share' => ['enabled' => true],
                     'zip' => ['enabled' => true, 'allow_extract' => $allowZipExtract],

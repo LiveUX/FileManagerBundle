@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Form;
 
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
+use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\RemoteUrlImporter;
@@ -23,6 +24,7 @@ use Symfony\Component\Form\FormInterface;
 use Symfony\Component\Form\FormView;
 use Symfony\Component\OptionsResolver\OptionsResolver;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Symfony\Contracts\Translation\TranslatorInterface;
 use Throwable;
 
@@ -35,9 +37,29 @@ use Throwable;
  * - variant: 'compact' | 'card' | 'dropzone' | 'avatar' | 'input'
  * - template: optional custom Twig template path for 100% custom field markup
  */
-final class FileManagerPickerType extends AbstractType
+final class FileManagerPickerType extends AbstractType implements ResetInterface
 {
     public const array VARIANTS = ['compact', 'card', 'dropzone', 'avatar', 'input'];
+
+    private ?string $cachedThumbUrl = null;
+
+    /** @var array<string, string> */
+    private array $previewUrlPrefixCache = [];
+
+    /** @var array<string, list<string>> */
+    private array $profileUrlPrefixesCache = [];
+
+    /** @var array<string, array<string, string>> */
+    private array $translatedLabelsCache = [];
+
+    /** @var array<string, bool> */
+    private array $emitThumbUrlCache = [];
+
+    /** @var array<string, ?\LiveUX\FileManagerBundle\Config\ProfileConfig> */
+    private array $profileConfigCache = [];
+
+    private static ?PathNormalizer $sharedPathNormalizer = null;
+    private static ?FileSecurityGuard $sharedSecurityGuard = null;
 
     public function __construct(
         private readonly ?ConfigProviderInterface $configProvider = null,
@@ -46,6 +68,28 @@ final class FileManagerPickerType extends AbstractType
         private readonly ?UrlGeneratorInterface $urlGenerator = null,
         private readonly ?TranslatorInterface $translator = null,
     ) {
+    }
+
+    public function reset(): void
+    {
+        $this->cachedThumbUrl = null;
+        $this->previewUrlPrefixCache = [];
+        $this->profileUrlPrefixesCache = [];
+        $this->translatedLabelsCache = [];
+        $this->emitThumbUrlCache = [];
+        $this->profileConfigCache = [];
+        self::$sharedPathNormalizer?->reset();
+        self::$sharedSecurityGuard?->reset();
+    }
+
+    private static function sharedPathNormalizer(): PathNormalizer
+    {
+        return self::$sharedPathNormalizer ??= new PathNormalizer();
+    }
+
+    private static function sharedSecurityGuard(): FileSecurityGuard
+    {
+        return self::$sharedSecurityGuard ??= new FileSecurityGuard();
     }
 
     public function buildForm(FormBuilderInterface $builder, array $options): void
@@ -79,27 +123,17 @@ final class FileManagerPickerType extends AbstractType
 
         // Server-side value validation: a tampered POST must never persist `javascript:` / `data:` / `//host` / `..` / `%2e%2e` references.
         $translator = $this->messageTranslator;
-        $validationLocale = $this->resolveLocale(
-            is_string($options['profile']) ? $options['profile'] : 'default',
-            is_string($options['locale']) ? $options['locale'] : null,
-        );
         $returnType = is_string($options['return_type']) ? $options['return_type'] : 'url';
         $profileName = is_string($options['profile']) ? $options['profile'] : 'default';
-        $profileConfig = null;
-        if ($this->configProvider !== null) {
-            try {
-                $profileConfig = $this->configProvider->getProfile($profileName);
-            } catch (Throwable) {
-                $profileConfig = null;
-            }
-        }
+        $explicitLocale = is_string($options['locale']) ? $options['locale'] : null;
         $maxFiles = $isMultiple && is_int($options['max_files']) && $options['max_files'] > 0 ? $options['max_files'] : null;
 
         if ($maxFiles !== null) {
-            $locale = $validationLocale;
-            $builder->addEventListener(FormEvents::POST_SUBMIT, static function (FormEvent $event) use ($maxFiles, $translator, $locale): void {
+            $builder->addEventListener(FormEvents::POST_SUBMIT, function (FormEvent $event) use ($maxFiles, $translator, $profileName, $explicitLocale): void {
                 $data = $event->getForm()->getData();
                 if (is_array($data) && count($data) > $maxFiles) {
+                    $profileConfig = $this->tryGetProfileConfig($profileName);
+                    $locale = $this->resolveLocale($profileName, $explicitLocale, $profileConfig);
                     $message = $translator !== null
                         ? $translator->trans('errors.picker_max_files', ['%limit%' => $maxFiles], $locale, sprintf('You may select at most %d file(s).', $maxFiles))
                         : sprintf('You may select at most %d file(s).', $maxFiles);
@@ -112,22 +146,25 @@ final class FileManagerPickerType extends AbstractType
             });
         }
 
-        $volumeUrlPrefixes = $this->collectProfileUrlPrefixes($profileConfig);
-        $builder->addEventListener(FormEvents::POST_SUBMIT, static function (FormEvent $event) use ($translator, $validationLocale, $returnType, $profileConfig, $maxFiles, $volumeUrlPrefixes): void {
+        $builder->addEventListener(FormEvents::POST_SUBMIT, function (FormEvent $event) use ($translator, $profileName, $explicitLocale, $returnType, $maxFiles): void {
             $data = $event->getForm()->getData();
             if ($maxFiles !== null && is_array($data) && count($data) > $maxFiles) {
                 return;
             }
+            $profileConfig = $this->tryGetProfileConfig($profileName);
+            $volumeUrlPrefixes = null;
             $seen = [];
             foreach (is_array($data) ? $data : [$data] as $value) {
                 if (!is_string($value) || $value === '' || isset($seen[$value])) {
                     continue;
                 }
                 $seen[$value] = true;
+                $volumeUrlPrefixes ??= $this->collectProfileUrlPrefixes($profileConfig);
                 if (self::isSafePickerValueForProfile($value, $returnType, $profileConfig, $volumeUrlPrefixes)) {
                     continue;
                 }
 
+                $validationLocale = $this->resolveLocale($profileName, $explicitLocale, $profileConfig);
                 $message = $translator !== null
                     ? $translator->trans('errors.picker_invalid_value', [], $validationLocale, 'The selected file reference is not valid.')
                     : 'The selected file reference is not valid.';
@@ -144,7 +181,7 @@ final class FileManagerPickerType extends AbstractType
                     if (is_array($value)) {
                         $filtered = array_values(array_filter($value, static fn (mixed $v): bool => is_string($v) && $v !== ''));
 
-                        return json_encode($filtered, JSON_UNESCAPED_SLASHES) ?: '[]';
+                        return json_encode($filtered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]';
                     }
 
                     if (is_string($value) && $value !== '') {
@@ -193,7 +230,9 @@ final class FileManagerPickerType extends AbstractType
 
     public function buildView(FormView $view, FormInterface $form, array $options): void
     {
-        $resolvedTheme = $this->resolveTheme($options['theme'], (string) $options['profile']);
+        $profileName = (string) $options['profile'];
+        $profileConfig = $this->tryGetProfileConfig($profileName);
+        $resolvedTheme = $this->resolveTheme($options['theme'], $profileName, $profileConfig);
 
         $view->vars['profile'] = $options['profile'];
         $view->vars['volume'] = $options['volume'];
@@ -203,7 +242,8 @@ final class FileManagerPickerType extends AbstractType
         $view->vars['position'] = $options['position'];
         $view->vars['mobile_mode'] = $this->resolveMobileDialogMode(
             is_string($options['mobile_mode']) ? $options['mobile_mode'] : null,
-            (string) $options['profile'],
+            $profileName,
+            $profileConfig,
         );
         $view->vars['return_type'] = $options['return_type'];
         $view->vars['preview'] = $options['preview'];
@@ -212,22 +252,68 @@ final class FileManagerPickerType extends AbstractType
         $view->vars['theme'] = $resolvedTheme;
         $view->vars['color_scheme'] = $this->resolveColorScheme(
             is_string($options['color_scheme']) ? $options['color_scheme'] : null,
-            (string) $options['profile'],
+            $profileName,
+            $profileConfig,
         );
         $view->vars['variant'] = $options['variant'];
         $view->vars['template'] = $options['template'];
         $resolvedLocale = $this->resolveLocale(
-            (string) $options['profile'],
+            $profileName,
             is_string($options['locale']) ? $options['locale'] : null,
+            $profileConfig,
         );
         $view->vars['locale'] = $resolvedLocale;
         $view->vars['bcp47_locale'] = MessageTranslator::toBcp47($resolvedLocale);
         $view->vars['is_rtl'] = MessageTranslator::isRtlLocale($resolvedLocale);
-        $view->vars['thumb_url'] = $this->resolveThumbEndpointUrl();
-        $view->vars['preview_url_prefix'] = $this->resolvePreviewUrlPrefix(
-            (string) $options['profile'],
-            is_string($options['volume']) ? $options['volume'] : null,
-        );
+        $previewEnabled = $options['preview'] === true;
+        $hasCustomTemplate = $options['template'] !== null && $options['template'] !== '';
+        $needsPreviewEndpoints = $previewEnabled && ($hasCustomTemplate || $options['variant'] !== 'input');
+        $volumeName = is_string($options['volume']) ? $options['volume'] : null;
+        $previewUrlPrefix = $needsPreviewEndpoints
+            ? $this->resolvePreviewUrlPrefix($profileName, $volumeName, $profileConfig)
+            : '';
+        $view->vars['preview_url_prefix'] = $previewUrlPrefix;
+        $view->vars['thumb_url'] = $needsPreviewEndpoints && $this->shouldEmitThumbEndpointUrl($profileName, $volumeName, $previewUrlPrefix, (string) $options['return_type'], $profileConfig)
+            ? $this->resolveThumbEndpointUrl()
+            : '';
+
+        if ($this->messageTranslator !== null) {
+            $isMultiple = $options['multiple'] === true;
+            $needsFileLabel = $hasCustomTemplate || (string) $options['variant'] !== 'input';
+            $needsBtnLabel = $options['button_label'] === null || $options['button_label'] === '';
+            $needsPlaceholder = $options['placeholder'] === null || $options['placeholder'] === '';
+            $localeKey = $resolvedLocale ?? '';
+            if (!isset($this->translatedLabelsCache[$localeKey])) {
+                $this->translatedLabelsCache[$localeKey] = $this->messageTranslator->transMany([
+                    'picker.select',
+                    'picker.placeholder',
+                    'picker.clear',
+                    'picker.remove',
+                    'pagination.prev',
+                    'pagination.next',
+                    'ui.file_label',
+                ], $resolvedLocale);
+            }
+            $translated = $this->translatedLabelsCache[$localeKey];
+
+            $view->vars['resolved_button_label'] = !$needsBtnLabel
+                ? (string) $options['button_label']
+                : ($translated['picker.select'] ?? 'Select');
+            $view->vars['resolved_placeholder'] = !$needsPlaceholder
+                ? (string) $options['placeholder']
+                : ($translated['picker.placeholder'] ?? 'No file selected…');
+            $view->vars['resolved_clear_label'] = !$isMultiple ? ($translated['picker.clear'] ?? 'Clear') : '';
+            $view->vars['resolved_remove_label'] = $isMultiple ? ($translated['picker.remove'] ?? 'Remove') : '';
+            $view->vars['resolved_file_label'] = $needsFileLabel
+                ? ($translated['ui.file_label'] ?? 'FILE')
+                : 'FILE';
+            $view->vars['resolved_move_prev_label'] = $isMultiple ? ($translated['pagination.prev'] ?? 'Previous') : 'Previous';
+            $view->vars['resolved_move_next_label'] = $isMultiple ? ($translated['pagination.next'] ?? 'Next') : 'Next';
+            $maxFiles = is_int($options['max_files']) && $options['max_files'] > 0 ? $options['max_files'] : null;
+            $view->vars['resolved_max_label'] = ($isMultiple && $maxFiles !== null)
+                ? $this->messageTranslator->trans('picker.max', ['%max%' => $maxFiles], $resolvedLocale, sprintf('Max %d', $maxFiles))
+                : '';
+        }
     }
 
     public function configureOptions(OptionsResolver $resolver): void
@@ -257,6 +343,7 @@ final class FileManagerPickerType extends AbstractType
         $resolver->setAllowedTypes('locale', ['null', 'string']);
         $resolver->setAllowedTypes('multiple', 'bool');
         $resolver->setAllowedTypes('max_files', ['null', 'int']);
+        $resolver->setNormalizer('max_files', static fn (mixed $options, mixed $value): ?int => is_int($value) && $value > 0 ? $value : null);
         $resolver->setAllowedValues('mode', ['modal', 'offcanvas']);
         $resolver->setAllowedValues('position', ['start', 'end', 'top', 'bottom']);
         $resolver->setAllowedValues('mobile_mode', [null, 'auto', 'fullscreen', 'sheet']);
@@ -290,6 +377,10 @@ final class FileManagerPickerType extends AbstractType
     {
         if ($profile === null) {
             return [];
+        }
+
+        if (isset($this->profileUrlPrefixesCache[$profile->name])) {
+            return $this->profileUrlPrefixesCache[$profile->name];
         }
 
         $prefixes = [];
@@ -327,7 +418,7 @@ final class FileManagerPickerType extends AbstractType
             }
         }
 
-        return $prefixes;
+        return $this->profileUrlPrefixesCache[$profile->name] = $prefixes;
     }
 
     /**
@@ -347,8 +438,8 @@ final class FileManagerPickerType extends AbstractType
             return true;
         }
 
-        $normalizer = new PathNormalizer();
-        $guard = new \LiveUX\FileManagerBundle\Security\FileSecurityGuard();
+        $normalizer = self::sharedPathNormalizer();
+        $guard = self::sharedSecurityGuard();
 
         if ($returnType === 'path') {
             try {
@@ -371,7 +462,7 @@ final class FileManagerPickerType extends AbstractType
         string $value,
         \LiveUX\FileManagerBundle\Config\ProfileConfig $profile,
         PathNormalizer $normalizer,
-        \LiveUX\FileManagerBundle\Security\FileSecurityGuard $guard,
+        FileSecurityGuard $guard,
         array $volumeUrlPrefixes = [],
     ): bool {
         $withoutFragment = explode('#', $value, 2)[0];
@@ -471,7 +562,7 @@ final class FileManagerPickerType extends AbstractType
     private static function assertNoNestedTrashInUrlPath(
         string $cleanUrlPath,
         \LiveUX\FileManagerBundle\Config\ProfileConfig $profile,
-        \LiveUX\FileManagerBundle\Security\FileSecurityGuard $guard,
+        FileSecurityGuard $guard,
         bool $matchedConfiguredPrefix = false,
     ): void {
         $rawTrash = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
@@ -498,24 +589,37 @@ final class FileManagerPickerType extends AbstractType
         }
     }
 
-    private static function isSafePickerValue(string $value, string $returnType = 'url'): bool
-    {
-        if (UnicodeHelper::hasForbiddenControls($value) || mb_strlen($value, 'UTF-8') > 2048) {
+    private static function isSafePickerValue(
+        string $value,
+        string $returnType = 'url',
+    ): bool {
+        $normalizer = self::sharedPathNormalizer();
+        $guard = self::sharedSecurityGuard();
+        $isPureAscii = UnicodeHelper::isPrintableAscii($value);
+        if ($isPureAscii) {
+            if (strlen($value) > 2048) {
+                return false;
+            }
+        } elseif (UnicodeHelper::hasForbiddenControls($value) || mb_strlen($value, 'UTF-8') > 2048) {
             return false;
         }
 
-        $decodedOnce = rawurldecode($value);
-        $decodedTwice = rawurldecode($decodedOnce);
-        if (
-            (mb_check_encoding($decodedOnce, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedOnce))
-            || (mb_check_encoding($decodedTwice, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedTwice))
-            || preg_match('/[\x00-\x1F\x7F]/', $decodedOnce) === 1
-            || preg_match('/[\x00-\x1F\x7F]/', $decodedTwice) === 1
-        ) {
-            return false;
+        if (str_contains($value, '%')) {
+            $decodedOnce = rawurldecode($value);
+            $decodedTwice = str_contains($decodedOnce, '%') ? rawurldecode($decodedOnce) : $decodedOnce;
+            if (
+                (mb_check_encoding($decodedOnce, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedOnce))
+                || (mb_check_encoding($decodedTwice, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedTwice))
+                || preg_match('/[\x00-\x1F\x7F]/', $decodedOnce) === 1
+                || preg_match('/[\x00-\x1F\x7F]/', $decodedTwice) === 1
+            ) {
+                return false;
+            }
         }
 
-        $normalized = preg_replace('/[\x00-\x20\x7F]+/u', '', $value);
+        $normalized = ($isPureAscii && !str_contains($value, ' '))
+            ? $value
+            : preg_replace('/[\x00-\x20\x7F]+/u', '', $value);
         if ($normalized === null || $normalized === '') {
             return false;
         }
@@ -537,11 +641,10 @@ final class FileManagerPickerType extends AbstractType
             }
 
             try {
-                $cleanPath = (new PathNormalizer())->normalize($value);
+                $cleanPath = $normalizer->normalize($value);
                 if ($cleanPath === '') {
                     return false;
                 }
-                $guard = new \LiveUX\FileManagerBundle\Security\FileSecurityGuard();
                 foreach (explode('/', $cleanPath) as $seg) {
                     $foldedLower = mb_strtolower(
                         UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton(UnicodeHelper::toNfkc($seg))),
@@ -591,15 +694,15 @@ final class FileManagerPickerType extends AbstractType
         if ($rawUrlPath !== '' && !self::areUrlPathSegmentsSafe($rawUrlPath)) {
             return false;
         }
-        if (preg_match('/^\/(?![\/\\\\\s]|%2[fF]|%5[cC]|%25(?:2[fF]|5[cC]))/', $rawBase) === 1 && !self::areUrlPathSegmentsSafe($rawBase)) {
+        if ($rawBase !== $rawUrlPath && preg_match('/^\/(?![\/\\\\\s]|%2[fF]|%5[cC]|%25(?:2[fF]|5[cC]))/', $rawBase) === 1 && !self::areUrlPathSegmentsSafe($rawBase)) {
             return false;
         }
 
-        $guard = new \LiveUX\FileManagerBundle\Security\FileSecurityGuard();
-        $decodedOncePath = rawurldecode($rawUrlPath);
-        $decodedTwicePath = rawurldecode($decodedOncePath);
+        $decodedOncePath = str_contains($rawUrlPath, '%') ? rawurldecode($rawUrlPath) : $rawUrlPath;
+        $decodedTwicePath = str_contains($decodedOncePath, '%') ? rawurldecode($decodedOncePath) : $decodedOncePath;
+        $pathCandidates = $decodedTwicePath === $decodedOncePath ? [$decodedOncePath] : [$decodedOncePath, $decodedTwicePath];
 
-        foreach ([$decodedOncePath, $decodedTwicePath] as $candidatePath) {
+        foreach ($pathCandidates as $candidatePath) {
             // Allow encoded %23 ('#') in filenames, but reject encoded query delimiter '?' (%3F).
             if (str_contains($candidatePath, '?')) {
                 return false;
@@ -619,7 +722,7 @@ final class FileManagerPickerType extends AbstractType
             ) {
                 return false;
             }
-            if (!self::isSafeUrlPathCandidate($candidatePath, $guard)) {
+            if (!self::isSafeUrlPathCandidate($candidatePath, $guard, $candidatePath === $rawUrlPath && $rawUrlPath !== '')) {
                 return false;
             }
         }
@@ -633,16 +736,17 @@ final class FileManagerPickerType extends AbstractType
 
     private static function isSafeUrlPathCandidate(
         string $urlPath,
-        \LiveUX\FileManagerBundle\Security\FileSecurityGuard $guard,
+        FileSecurityGuard $guard,
+        bool $segmentsAlreadyChecked = false,
     ): bool {
-        if (!self::areUrlPathSegmentsSafe($urlPath)) {
+        if (!$segmentsAlreadyChecked && !self::areUrlPathSegmentsSafe($urlPath)) {
             return false;
         }
 
         $baseLeaf = PathNormalizer::basenameUtf8($urlPath);
         $foldedLeaf = UnicodeHelper::foldDotEquivalents($baseLeaf);
         $leafExt = PathNormalizer::extensionUtf8($foldedLeaf);
-        if ($leafExt !== '' && in_array($leafExt, \LiveUX\FileManagerBundle\Security\FileSecurityGuard::BLOCKED_EXTENSIONS, true)) {
+        if ($leafExt !== '' && in_array($leafExt, FileSecurityGuard::BLOCKED_EXTENSIONS, true)) {
             return false;
         }
 
@@ -659,7 +763,7 @@ final class FileManagerPickerType extends AbstractType
 
     private static function isSafeUrlQueryCandidate(
         string $rawQuery,
-        \LiveUX\FileManagerBundle\Security\FileSecurityGuard $guard,
+        FileSecurityGuard $guard,
     ): bool {
         $pathValues = self::extractQueryPathParams($rawQuery);
         if ($pathValues === null || count($pathValues) > 1) {
@@ -673,7 +777,14 @@ final class FileManagerPickerType extends AbstractType
                 continue;
             }
 
-            foreach ([$rawQPath, $qPath, rawurldecode($qPath), rawurldecode(rawurldecode($qPath))] as $candidateQPath) {
+            $qDec2 = str_contains($qPath, '%') ? rawurldecode($qPath) : $qPath;
+            $qDec3 = str_contains($qDec2, '%') ? rawurldecode($qDec2) : $qDec2;
+            $seenQ = [];
+            foreach ([$rawQPath, $qPath, $qDec2, $qDec3] as $candidateQPath) {
+                if (isset($seenQ[$candidateQPath])) {
+                    continue;
+                }
+                $seenQ[$candidateQPath] = true;
                 if (!self::areUrlPathSegmentsSafe($candidateQPath)) {
                     return false;
                 }
@@ -700,6 +811,15 @@ final class FileManagerPickerType extends AbstractType
             return [];
         }
 
+        $hasMangleChars = str_contains($rawQuery, '%')
+            || str_contains($rawQuery, '+')
+            || str_contains($rawQuery, '[')
+            || str_contains($rawQuery, ' ')
+            || str_contains($rawQuery, '.');
+        if (!$hasMangleChars && stripos($rawQuery, 'path') === false) {
+            return [];
+        }
+
         $values = [];
         foreach (explode('&', $rawQuery) as $pair) {
             if ($pair === '') {
@@ -707,6 +827,12 @@ final class FileManagerPickerType extends AbstractType
             }
             $kv = explode('=', $pair, 2);
             $rawKey = $kv[0];
+            if (!$hasMangleChars) {
+                if (strtolower($rawKey) === 'path') {
+                    $values[] = $kv[1] ?? '';
+                }
+                continue;
+            }
             $decodedOnce = rawurldecode(str_replace('+', ' ', $rawKey));
             $decodedTwice = rawurldecode($decodedOnce);
             foreach ([$rawKey, $decodedOnce, $decodedTwice] as $candKey) {
@@ -722,13 +848,15 @@ final class FileManagerPickerType extends AbstractType
             }
         }
 
-        parse_str($rawQuery, $parsed);
-        if (array_key_exists('path', $parsed)) {
-            if (!is_string($parsed['path'])) {
-                return null;
-            }
-            if ($values === []) {
-                $values[] = $parsed['path'];
+        if ($hasMangleChars) {
+            parse_str($rawQuery, $parsed);
+            if (array_key_exists('path', $parsed)) {
+                if (!is_string($parsed['path'])) {
+                    return null;
+                }
+                if ($values === []) {
+                    $values[] = $parsed['path'];
+                }
             }
         }
 
@@ -742,6 +870,17 @@ final class FileManagerPickerType extends AbstractType
             if ($trimmedSeg === '') {
                 continue;
             }
+            if (UnicodeHelper::isPrintableAscii($trimmedSeg)) {
+                $foldedSeg = strtolower(str_replace(' ', '', $trimmedSeg));
+                if (
+                    $foldedSeg === ''
+                    || $foldedSeg[0] === '.'
+                    || in_array($foldedSeg, FileSecurityGuard::BLOCKED_FILENAMES, true)
+                ) {
+                    return false;
+                }
+                continue;
+            }
             if ($trimmedSeg === '.' || $trimmedSeg === '..' || preg_match('/[\x{FF0F}\x{2215}\x{2044}\x{FF3C}]/u', $trimmedSeg) === 1) {
                 return false;
             }
@@ -752,7 +891,7 @@ final class FileManagerPickerType extends AbstractType
                 || $foldedSeg === '..'
                 || $foldedSeg === '.trash'
                 || str_starts_with($foldedSeg, '.')
-                || in_array($foldedSeg, \LiveUX\FileManagerBundle\Security\FileSecurityGuard::BLOCKED_FILENAMES, true)
+                || in_array($foldedSeg, FileSecurityGuard::BLOCKED_FILENAMES, true)
             ) {
                 return false;
             }
@@ -778,77 +917,76 @@ final class FileManagerPickerType extends AbstractType
         return RemoteUrlImporter::isSafeRemoteHostLiteral($host);
     }
 
-    private function resolveTheme(mixed $explicitTheme, string $profileName): string
+    private function tryGetProfileConfig(string $profileName): ?\LiveUX\FileManagerBundle\Config\ProfileConfig
+    {
+        if ($this->configProvider === null) {
+            return null;
+        }
+        if (array_key_exists($profileName, $this->profileConfigCache)) {
+            return $this->profileConfigCache[$profileName];
+        }
+
+        try {
+            return $this->profileConfigCache[$profileName] = $this->configProvider->getProfile($profileName);
+        } catch (Throwable) {
+            return $this->profileConfigCache[$profileName] = null;
+        }
+    }
+
+    private function resolveTheme(mixed $explicitTheme, string $profileName, ?\LiveUX\FileManagerBundle\Config\ProfileConfig $profile = null): string
     {
         if (is_string($explicitTheme) && FileManagerThemes::isSafeThemeToken($explicitTheme)) {
             return trim($explicitTheme);
         }
 
-        if ($this->configProvider !== null) {
-            try {
-                $profileTheme = $this->configProvider->getProfile($profileName)->theme;
-                if (FileManagerThemes::isSafeThemeToken($profileTheme)) {
-                    return trim($profileTheme);
-                }
-            } catch (Throwable) {
-            }
+        $profile ??= $this->tryGetProfileConfig($profileName);
+        if ($profile !== null && FileManagerThemes::isSafeThemeToken($profile->theme)) {
+            return trim($profile->theme);
         }
 
         return 'bootstrap5';
     }
 
-    private function resolveColorScheme(?string $explicitScheme, string $profileName): string
+    private function resolveColorScheme(?string $explicitScheme, string $profileName, ?\LiveUX\FileManagerBundle\Config\ProfileConfig $profile = null): string
     {
         if (is_string($explicitScheme) && in_array($explicitScheme, ['auto', 'light', 'dark'], true)) {
             return $explicitScheme;
         }
 
-        if ($this->configProvider !== null) {
-            try {
-                $scheme = $this->configProvider->getProfile($profileName)->ui['color_scheme'] ?? null;
-                if (is_string($scheme) && in_array($scheme, ['auto', 'light', 'dark'], true)) {
-                    return $scheme;
-                }
-            } catch (Throwable) {
-            }
+        $profile ??= $this->tryGetProfileConfig($profileName);
+        $scheme = $profile?->ui['color_scheme'] ?? null;
+        if (is_string($scheme) && in_array($scheme, ['auto', 'light', 'dark'], true)) {
+            return $scheme;
         }
 
         return 'auto';
     }
 
-    private function resolveMobileDialogMode(?string $explicitMode, string $profileName): string
+    private function resolveMobileDialogMode(?string $explicitMode, string $profileName, ?\LiveUX\FileManagerBundle\Config\ProfileConfig $profile = null): string
     {
         if (is_string($explicitMode) && in_array($explicitMode, ['auto', 'fullscreen', 'sheet'], true)) {
             return $explicitMode;
         }
 
-        if ($this->configProvider !== null) {
-            try {
-                $mode = $this->configProvider->getProfile($profileName)->ui['mobile_dialog_mode'] ?? 'auto';
-                if (is_string($mode) && in_array($mode, ['auto', 'fullscreen', 'sheet'], true)) {
-                    return $mode;
-                }
-            } catch (Throwable) {
-            }
+        $profile ??= $this->tryGetProfileConfig($profileName);
+        $mode = $profile?->ui['mobile_dialog_mode'] ?? 'auto';
+        if (is_string($mode) && in_array($mode, ['auto', 'fullscreen', 'sheet'], true)) {
+            return $mode;
         }
 
         return 'auto';
     }
 
-    private function resolveLocale(string $profileName, ?string $explicitLocale = null): ?string
+    private function resolveLocale(string $profileName, ?string $explicitLocale = null, ?\LiveUX\FileManagerBundle\Config\ProfileConfig $profile = null): ?string
     {
         if ($explicitLocale !== null && MessageTranslator::isValidLocaleString($explicitLocale)) {
             return trim($explicitLocale);
         }
 
-        if ($this->configProvider !== null) {
-            try {
-                $locale = $this->configProvider->getProfile($profileName)->locale;
-                if (is_string($locale) && MessageTranslator::isValidLocaleString($locale)) {
-                    return trim($locale);
-                }
-            } catch (Throwable) {
-            }
+        $profile ??= $this->tryGetProfileConfig($profileName);
+        $locale = $profile?->locale;
+        if (is_string($locale) && MessageTranslator::isValidLocaleString($locale)) {
+            return trim($locale);
         }
 
         $translatorLocale = $this->translator?->getLocale();
@@ -859,27 +997,76 @@ final class FileManagerPickerType extends AbstractType
         return null;
     }
 
-    private function resolveThumbEndpointUrl(): string
-    {
-        if ($this->urlGenerator === null) {
-            return '';
+    private function shouldEmitThumbEndpointUrl(
+        string $profileName,
+        ?string $volumeName,
+        string $previewUrlPrefix,
+        string $returnType,
+        ?\LiveUX\FileManagerBundle\Config\ProfileConfig $profile = null,
+    ): bool {
+        if ($previewUrlPrefix === '' || $this->configProvider === null) {
+            return true;
+        }
+
+        $cacheKey = $profileName . '|' . ($volumeName ?? '') . '|' . $returnType;
+        if (isset($this->emitThumbUrlCache[$cacheKey])) {
+            return $this->emitThumbUrlCache[$cacheKey];
         }
 
         try {
-            return $this->urlGenerator->generate('liveux_file_manager_thumb');
+            $profile ??= $this->configProvider->getProfile($profileName);
+            if (($profile->thumbnail['enabled'] ?? true) === true) {
+                return $this->emitThumbUrlCache[$cacheKey] = true;
+            }
+            // Keep thumb_url when return_type is 'path' (relative .svg previews still sanitize via /thumb)
+            // or when a multi-volume profile with unspecified volume also attaches a private volume.
+            if ($returnType === 'path') {
+                return $this->emitThumbUrlCache[$cacheKey] = true;
+            }
+            if (($volumeName === null || $volumeName === '') && count($profile->volumes) > 1) {
+                foreach ($profile->volumes as $volName) {
+                    if ($this->configProvider->hasVolume($volName) && $this->configProvider->getVolume($volName)->private) {
+                        return $this->emitThumbUrlCache[$cacheKey] = true;
+                    }
+                }
+            }
+
+            return $this->emitThumbUrlCache[$cacheKey] = false;
         } catch (Throwable) {
-            return '';
+            return $this->emitThumbUrlCache[$cacheKey] = true;
         }
     }
 
-    private function resolvePreviewUrlPrefix(string $profileName, ?string $volumeName): string
+    private function resolveThumbEndpointUrl(): string
+    {
+        if ($this->cachedThumbUrl !== null) {
+            return $this->cachedThumbUrl;
+        }
+
+        if ($this->urlGenerator === null) {
+            return $this->cachedThumbUrl = '';
+        }
+
+        try {
+            return $this->cachedThumbUrl = $this->urlGenerator->generate('liveux_file_manager_thumb');
+        } catch (Throwable) {
+            return $this->cachedThumbUrl = '';
+        }
+    }
+
+    private function resolvePreviewUrlPrefix(string $profileName, ?string $volumeName, ?\LiveUX\FileManagerBundle\Config\ProfileConfig $profile = null): string
     {
         if ($this->configProvider === null) {
             return '';
         }
 
+        $cacheKey = $profileName . '|' . ($volumeName ?? '');
+        if (isset($this->previewUrlPrefixCache[$cacheKey])) {
+            return $this->previewUrlPrefixCache[$cacheKey];
+        }
+
         try {
-            $profile = $this->configProvider->getProfile($profileName);
+            $profile ??= $this->configProvider->getProfile($profileName);
             $prefix = null;
             if ($this->volumeRegistry !== null) {
                 $vol = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName !== null && $volumeName !== '' ? $volumeName : null);
@@ -895,14 +1082,37 @@ final class FileManagerPickerType extends AbstractType
             }
 
             if (!is_string($prefix) || trim($prefix) === '' || str_contains($prefix, '{')) {
-                return '';
+                return $this->previewUrlPrefixCache[$cacheKey] = '';
             }
 
             $clean = rtrim(trim($prefix), '/');
+            if (!self::isSafePickerValue($clean, 'url')) {
+                return $this->previewUrlPrefixCache[$cacheKey] = '';
+            }
 
-            return self::isSafePickerValue($clean) ? $clean : '';
+            // When volume is omitted on a multi-volume profile, suppress preview_url_prefix if another
+            // attached public volume uses a nested longer prefix (e.g. '/uploads' vs '/uploads/avatars')
+            // so picker_controller.js does not misroute Volume 2 URLs to Volume 1's /thumb endpoint.
+            if (($volumeName === null || $volumeName === '') && count($profile->volumes) > 1) {
+                $nestedNeedle = $clean . '/';
+                foreach ($profile->volumes as $otherVolName) {
+                    if (!$this->configProvider->hasVolume($otherVolName)) {
+                        continue;
+                    }
+                    $otherVol = $this->configProvider->getVolume($otherVolName);
+                    if ($otherVol->private || !is_string($otherVol->urlPrefix) || trim($otherVol->urlPrefix) === '') {
+                        continue;
+                    }
+                    $otherClean = rtrim(trim($otherVol->urlPrefix), '/');
+                    if ($otherClean !== $clean && str_starts_with($otherClean, $nestedNeedle)) {
+                        return $this->previewUrlPrefixCache[$cacheKey] = '';
+                    }
+                }
+            }
+
+            return $this->previewUrlPrefixCache[$cacheKey] = $clean;
         } catch (Throwable) {
-            return '';
+            return $this->previewUrlPrefixCache[$cacheKey] = '';
         }
     }
 }

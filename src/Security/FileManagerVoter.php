@@ -19,6 +19,16 @@ final class FileManagerVoter extends Voter
     ) {
     }
 
+    public function supportsAttribute(string $attribute): bool
+    {
+        return FileManagerPermissions::supports($attribute);
+    }
+
+    public function supportsType(string $subjectType): bool
+    {
+        return is_a($subjectType, FileManagerSubject::class, true);
+    }
+
     protected function supports(string $attribute, mixed $subject): bool
     {
         return $subject instanceof FileManagerSubject && FileManagerPermissions::supports($attribute);

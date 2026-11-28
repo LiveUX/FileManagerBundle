@@ -9,6 +9,7 @@ use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Translation\TranslatorBagInterface;
 use Symfony\Component\Yaml\Yaml;
+use Symfony\Contracts\Service\ResetInterface;
 use Symfony\Contracts\Translation\TranslatorInterface;
 
 /**
@@ -16,7 +17,7 @@ use Symfony\Contracts\Translation\TranslatorInterface;
  * with a guaranteed fallback chain that always resolves to English ("en") before ever
  * exposing a raw translation key.
  */
-final class MessageTranslator
+final class MessageTranslator implements ResetInterface
 {
     public const string DOMAIN = 'LiveUXFileManagerBundle';
     public const string FALLBACK_LOCALE = 'en';
@@ -47,6 +48,34 @@ final class MessageTranslator
     private array $allowedLocaleMapCache = [];
 
     /**
+     * @var array<string, list<string>>
+     */
+    private array $localeCandidatesCache = [];
+
+    /**
+     * @var array<string, string>
+     */
+    private array $resolvedTargetLocaleCache = [];
+
+    /**
+     * @var array<string, string>
+     */
+    private array $catalogueKeyCache = [];
+
+    /**
+     * Lazy per-locale-chain catalogue state: catalogues are only compiled/loaded from Symfony's
+     * Translator when a requested key is missing from earlier candidates (eliminating 2×–5× eager
+     * full-app catalogue compilations on non-English & regional locales like zh_CN / tr_TR).
+     *
+     * @var array<string, array{
+     *     locales: list<string>,
+     *     loaded: list<array{locale: string, plain: array<string, string>, intl: array<string, string>}>,
+     *     nextIndex: int
+     * }>
+     */
+    private array $catalogueTablesCache = [];
+
+    /**
      * @param list<string>|null $allowedCatalogLocales
      */
     public function __construct(
@@ -54,6 +83,15 @@ final class MessageTranslator
         private readonly ?string $fallbackCatalogPath = null,
         private readonly ?array $allowedCatalogLocales = null,
     ) {
+    }
+
+    public function reset(): void
+    {
+        $this->allowedLocaleMapCache = [];
+        $this->localeCandidatesCache = [];
+        $this->resolvedTargetLocaleCache = [];
+        $this->catalogueKeyCache = [];
+        $this->catalogueTablesCache = [];
     }
 
     /**
@@ -74,6 +112,22 @@ final class MessageTranslator
         foreach ($candidates as $candidate) {
             if (is_string($candidate) && self::isValidLocaleString($candidate)) {
                 return trim($candidate);
+            }
+        }
+
+        return self::FALLBACK_LOCALE;
+    }
+
+    public function resolveEffectiveCatalogLocale(?string $locale): string
+    {
+        $targetLocale = $this->resolveTargetLocale($locale);
+        if ($this->allowedCatalogLocales === null || $this->translator === null) {
+            return $targetLocale;
+        }
+
+        foreach ($this->getLocaleCandidates($targetLocale) as $candidate) {
+            if ($this->isAllowedCatalogLocale($candidate, $this->translator)) {
+                return $candidate;
             }
         }
 
@@ -169,6 +223,156 @@ final class MessageTranslator
         return $this->interpolate($key, $params);
     }
 
+    /**
+     * Batch-resolves many parameterless translation keys using a single catalogue lookup per
+     * candidate locale, eliminating hundreds of per-key locale/catalogue resolution calls on SSR.
+     *
+     * @param list<string> $keys
+     *
+     * @return array<string, string>
+     */
+    public function transMany(array $keys, ?string $locale = null): array
+    {
+        if ($keys === []) {
+            return [];
+        }
+
+        if (!$this->translator instanceof TranslatorBagInterface) {
+            $bundled = $this->translator === null ? $this->loadBundledEnglishCatalog() : null;
+            $map = [];
+            foreach ($keys as $key) {
+                $map[$key] = $bundled !== null
+                    ? ($bundled[$key] ?? $key)
+                    : $this->trans($key, [], $locale);
+            }
+
+            return $map;
+        }
+
+        $targetLocale = $this->resolveTargetLocale($locale);
+        $cacheKey = $this->buildCatalogueCacheKey($this->translator, $targetLocale);
+        $bundled = null;
+        $map = [];
+
+        foreach ($keys as $key) {
+            $resolved = $this->resolveKeyFromLazyCatalogues($this->translator, $targetLocale, $key, [], $cacheKey);
+
+            if ($resolved === null) {
+                $bundled ??= $this->loadBundledEnglishCatalog();
+                $resolved = $bundled[$key] ?? $key;
+            }
+
+            $map[$key] = $resolved;
+        }
+
+        return $map;
+    }
+
+    /**
+     * Resolves a translation key by loading Symfony translation catalogues LAZILY one candidate
+     * at a time on demand. When the primary locale (e.g. `zh_CN` or `tr`) already contains all
+     * bundle keys, fallback candidates (`zh-CN`, `zh_cn`, `zh`, `en`) are never compiled or loaded.
+     *
+     * @param array<string, int|string> $params
+     */
+    private function resolveKeyFromLazyCatalogues(
+        TranslatorBagInterface&TranslatorInterface $translator,
+        string $targetLocale,
+        string $key,
+        array $params,
+        ?string $precomputedCacheKey = null,
+    ): ?string {
+        $cacheKey = $precomputedCacheKey ?? $this->buildCatalogueCacheKey($translator, $targetLocale);
+        if (!isset($this->catalogueTablesCache[$cacheKey])) {
+            if (count($this->catalogueTablesCache) >= 32) {
+                $this->catalogueTablesCache = [];
+            }
+
+            $locales = [];
+            foreach ($this->getLocaleCandidates($targetLocale) as $candidate) {
+                if ($this->isAllowedCatalogLocale($candidate, $translator)) {
+                    $locales[] = $candidate;
+                }
+            }
+            if ($targetLocale !== self::FALLBACK_LOCALE && !in_array(self::FALLBACK_LOCALE, $locales, true)) {
+                $locales[] = self::FALLBACK_LOCALE;
+            }
+
+            $this->catalogueTablesCache[$cacheKey] = [
+                'locales' => $locales,
+                'loaded' => [],
+                'nextIndex' => 0,
+            ];
+        }
+
+        $state = &$this->catalogueTablesCache[$cacheKey];
+
+        foreach ($state['loaded'] as $table) {
+            // Check `+intl-icu` BEFORE `$plain` because Symfony's `MessageCatalogue::all($domain)` merges
+            // `+intl-icu` keys into `$plain`; returning `$plain[$key]` directly would leak raw ICU syntax.
+            if (isset($table['intl'][$key])) {
+                return $translator->trans($key, $params, self::DOMAIN, $table['locale']);
+            }
+            if (isset($table['plain'][$key])) {
+                return $params === []
+                    ? $table['plain'][$key]
+                    : $translator->trans($key, $params, self::DOMAIN, $table['locale']);
+            }
+        }
+
+        $intlDomain = self::DOMAIN . '+intl-icu';
+        $totalLocales = count($state['locales']);
+        while ($state['nextIndex'] < $totalLocales) {
+            $loc = $state['locales'][$state['nextIndex']];
+            ++$state['nextIndex'];
+
+            $catalogue = $translator->getCatalogue($loc);
+            /** @var array<string, string> $plain */
+            $plain = $catalogue->all(self::DOMAIN);
+            /** @var array<string, string> $intl */
+            $intl = $catalogue->all($intlDomain);
+            if ($plain === [] && $intl === []) {
+                continue;
+            }
+
+            $table = ['locale' => $loc, 'plain' => $plain, 'intl' => $intl];
+            $state['loaded'][] = $table;
+
+            if (isset($intl[$key])) {
+                return $translator->trans($key, $params, self::DOMAIN, $loc);
+            }
+            if (isset($plain[$key])) {
+                return $params === []
+                    ? $plain[$key]
+                    : $translator->trans($key, $params, self::DOMAIN, $loc);
+            }
+        }
+
+        return null;
+    }
+
+    private function buildCatalogueCacheKey(TranslatorInterface $translator, string $targetLocale): string
+    {
+        $translatorLocale = $this->allowedCatalogLocales === null ? '' : $translator->getLocale();
+        $memoKey = $targetLocale . '|' . $translatorLocale;
+        if (isset($this->catalogueKeyCache[$memoKey])) {
+            return $this->catalogueKeyCache[$memoKey];
+        }
+        if (count($this->catalogueKeyCache) >= 32) {
+            $this->catalogueKeyCache = [];
+        }
+
+        $canonicalLocale = self::toBcp47($targetLocale);
+        if ($this->allowedCatalogLocales === null) {
+            return $this->catalogueKeyCache[$memoKey] = $canonicalLocale;
+        }
+
+        $fallbacks = method_exists($translator, 'getFallbackLocales') ? $translator->getFallbackLocales() : [];
+        $fallbackKey = is_array($fallbacks) ? implode(',', array_filter($fallbacks, 'is_string')) : '';
+
+        return $this->catalogueKeyCache[$memoKey] = $canonicalLocale . '|' . $translatorLocale . '|' . $fallbackKey;
+    }
+
     public function translateException(FileManagerException $exception, ?string $locale = null): string
     {
         $key = $exception->getTranslationKey();
@@ -181,13 +385,31 @@ final class MessageTranslator
 
     private function resolveTargetLocale(?string $locale): string
     {
-        if ($locale !== null && self::isValidLocaleString($locale)) {
-            return trim($locale);
+        if ($locale !== null) {
+            if (isset($this->resolvedTargetLocaleCache[$locale])) {
+                return $this->resolvedTargetLocaleCache[$locale];
+            }
+            if (self::isValidLocaleString($locale)) {
+                if (count($this->resolvedTargetLocaleCache) >= 32) {
+                    $this->resolvedTargetLocaleCache = [];
+                }
+
+                return $this->resolvedTargetLocaleCache[$locale] = trim($locale);
+            }
         }
 
         $translatorLocale = $this->translator?->getLocale();
-        if (is_string($translatorLocale) && self::isValidLocaleString($translatorLocale)) {
-            return trim($translatorLocale);
+        if (is_string($translatorLocale) && $translatorLocale !== '') {
+            if (isset($this->resolvedTargetLocaleCache[$translatorLocale])) {
+                return $this->resolvedTargetLocaleCache[$translatorLocale];
+            }
+            if (self::isValidLocaleString($translatorLocale)) {
+                if (count($this->resolvedTargetLocaleCache) >= 32) {
+                    $this->resolvedTargetLocaleCache = [];
+                }
+
+                return $this->resolvedTargetLocaleCache[$translatorLocale] = trim($translatorLocale);
+            }
         }
 
         return self::FALLBACK_LOCALE;
@@ -218,26 +440,15 @@ final class MessageTranslator
         array $params,
         string $targetLocale,
     ): ?string {
-        foreach ($this->getLocaleCandidates($targetLocale) as $candidate) {
-            if (!$this->isAllowedCatalogLocale($candidate, $translator)) {
-                continue;
-            }
-            if ($translator->getCatalogue($candidate)->defines($key, self::DOMAIN)) {
-                return $translator->trans($key, $params, self::DOMAIN, $candidate);
-            }
-        }
-
-        if ($targetLocale !== self::FALLBACK_LOCALE
-            && $translator->getCatalogue(self::FALLBACK_LOCALE)->defines($key, self::DOMAIN)
-        ) {
-            return $translator->trans($key, $params, self::DOMAIN, self::FALLBACK_LOCALE);
-        }
-
-        return null;
+        return $this->resolveKeyFromLazyCatalogues($translator, $targetLocale, $key, $params);
     }
 
     private function isAllowedCatalogLocale(string $candidate, TranslatorInterface $translator): bool
     {
+        if ($candidate === '' || strpbrk($candidate, '.#@') !== false) {
+            return false;
+        }
+
         if ($this->allowedCatalogLocales === null) {
             return true;
         }
@@ -257,8 +468,7 @@ final class MessageTranslator
             );
         }
 
-        $baseCandidate = (preg_split('/[.#@]/', trim($candidate), 2) ?: [''])[0];
-        $normalizedCandidate = strtolower(str_replace('-', '_', $baseCandidate));
+        $normalizedCandidate = strtolower(str_replace('-', '_', trim($candidate)));
 
         return isset($this->allowedLocaleMapCache[$cacheKey][$normalizedCandidate]);
     }
@@ -336,6 +546,14 @@ final class MessageTranslator
     private function getLocaleCandidates(string $locale): array
     {
         $trimmed = trim($locale);
+        if (isset($this->localeCandidatesCache[$trimmed])) {
+            return $this->localeCandidatesCache[$trimmed];
+        }
+
+        if (count($this->localeCandidatesCache) >= 64) {
+            $this->localeCandidatesCache = [];
+        }
+
         $candidates = [];
         $push = static function (string $item) use (&$candidates): void {
             if ($item !== '' && !in_array($item, $candidates, true)) {
@@ -343,14 +561,16 @@ final class MessageTranslator
             }
         };
 
-        $bcp47 = self::toBcp47($trimmed);
+        $clean = (preg_split('/[.#@]/', $trimmed, 2) ?: [''])[0];
+        $bcp47 = self::toBcp47($clean);
         $posix = str_replace('-', '_', $bcp47);
 
-        $push($trimmed);
+        // Probe canonical POSIX (`zh_CN`), BCP-47 (`zh-CN`), and lowercase POSIX (`zh_cn`) forms only.
+        // Stripping `.encoding` / `@modifier` and non-canonical casing prevents unauthenticated
+        // translation catalogue file creation and OPcache flooding.
         $push($posix);
         $push($bcp47);
-        $push(str_replace('-', '_', $trimmed));
-        $push(strtolower(str_replace('-', '_', $trimmed)));
+        $push(strtolower($posix));
 
         $parts = explode('_', $posix);
         if (count($parts) >= 3) {
@@ -367,7 +587,7 @@ final class MessageTranslator
             $push($parts[0]);
         }
 
-        return $candidates;
+        return $this->localeCandidatesCache[$trimmed] = $candidates;
     }
 
     private function lookupBundledEnglish(string $key): ?string

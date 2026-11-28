@@ -8,14 +8,17 @@ use Doctrine\DBAL\Connection;
 use LiveUX\FileManagerBundle\AI\AssetEnricherInterface;
 use LiveUX\FileManagerBundle\Bridge\Doctrine\DoctrineDbalMetadataStorage;
 use LiveUX\FileManagerBundle\Bridge\SymfonyAI\SymfonyAiAssetEnricher;
+use LiveUX\FileManagerBundle\Controller\ApiController;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\DetectExternalVotersPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\FlysystemServiceLocatorPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Configuration;
+use LiveUX\FileManagerBundle\EventListener\AutoInjectDialogHostSubscriber;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
 use LiveUX\FileManagerBundle\Metadata\NullMetadataStorage;
 use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
+use LiveUX\FileManagerBundle\Service\PresignedUploadService;
 use LiveUX\FileManagerBundle\Usage\AssetUsageCheckerInterface;
 use Symfony\Component\AssetMapper\AssetMapperInterface;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
@@ -24,12 +27,13 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
+use function Symfony\Component\DependencyInjection\Loader\Configurator\service_locator;
 
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.1.2';
+    public const string VERSION = '0.2.0';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -77,6 +81,9 @@ final class FileManagerBundle extends AbstractBundle
         $container->parameters()->set('liveux_file_manager.audit_log_level', (string) ($auditLog['level'] ?? 'info'));
 
         $container->import('../config/services.php');
+        if (($config['defaults']['auto_inject_dialog_host'] ?? true) !== true && $builder->hasDefinition(AutoInjectDialogHostSubscriber::class)) {
+            $builder->getDefinition(AutoInjectDialogHostSubscriber::class)->clearTag('kernel.event_subscriber');
+        }
         $builder->registerForAutoconfiguration(AssetUsageCheckerInterface::class)
             ->addTag('liveux_file_manager.usage_checker');
 
@@ -93,6 +100,12 @@ final class FileManagerBundle extends AbstractBundle
             $container->services()
                 ->get(IconSetRegistry::class)
                 ->arg('$cachePool', service($cachePool)->nullOnInvalid());
+            $container->services()
+                ->get(ApiController::class)
+                ->arg('$cachePool', service($cachePool)->nullOnInvalid());
+            $container->services()
+                ->get(PresignedUploadService::class)
+                ->arg('$replayCache', service($cachePool)->nullOnInvalid());
         }
 
         $container->services()
@@ -126,6 +139,13 @@ final class FileManagerBundle extends AbstractBundle
             : 'liveux_fm_metadata';
         $autoCreateTable = ($metadata['auto_create_table'] ?? true) === true;
 
+        $fallbackLocatorServices = [
+            'fallback' => service('doctrine.dbal.' . $connectionName . '_connection')->nullOnInvalid(),
+        ];
+        if ($explicitConnection === null) {
+            $fallbackLocatorServices['default'] = service(Connection::class)->nullOnInvalid();
+        }
+
         $container->services()
             ->set(DoctrineDbalMetadataStorage::class)
                 ->args([
@@ -133,9 +153,10 @@ final class FileManagerBundle extends AbstractBundle
                     '$connectionName' => $connectionName,
                     '$tableName' => $tableName,
                     '$autoCreateTable' => $autoCreateTable,
-                    '$fallbackConnection' => service('doctrine.dbal.' . $connectionName . '_connection')->nullOnInvalid(),
-                    '$defaultConnection' => $explicitConnection === null ? service(Connection::class)->nullOnInvalid() : null,
+                    '$fallbackConnection' => null,
+                    '$defaultConnection' => null,
                     '$resolveViaEntityManager' => $explicitConnection === null,
+                    '$fallbackLocator' => service_locator($fallbackLocatorServices),
                 ])
                 ->tag('kernel.reset', ['method' => 'reset'])
             ->alias(FolderMetadataStorageInterface::class, DoctrineDbalMetadataStorage::class);
@@ -162,8 +183,11 @@ final class FileManagerBundle extends AbstractBundle
         $container->services()
             ->set(SymfonyAiAssetEnricher::class)
                 ->args([
-                    '$platform' => service($platformServiceId)->nullOnInvalid(),
+                    '$platform' => null,
                     '$defaultModel' => $defaultModel,
+                    '$platformLocator' => service_locator([
+                        'platform' => service($platformServiceId)->ignoreOnInvalid(),
+                    ]),
                 ])
             ->alias(AssetEnricherInterface::class, SymfonyAiAssetEnricher::class);
     }
@@ -186,19 +210,48 @@ final class FileManagerBundle extends AbstractBundle
             }
         }
 
-        $distPath = $this->getPath() . '/assets/dist';
-        $assetsPath = is_dir($distPath) ? $distPath : ($this->getPath() . '/assets');
-        if (!is_dir($assetsPath)) {
+        $paths = $this->resolveAssetMapperPaths($this->getPath());
+        if ($paths === []) {
             return;
         }
 
         $builder->prependExtensionConfig('framework', [
             'asset_mapper' => [
-                'paths' => [
-                    $assetsPath => '@liveux/file-manager-bundle',
-                ],
+                'paths' => $paths,
             ],
         ]);
+    }
+
+    /**
+     * Resolves AssetMapper path mappings, preferring prebuilt `assets/dist` and falling back
+     * exclusively to explicit runtime subdirectories (`controllers`, `js`, `styles`, `images`)
+     * so development files (`node_modules`, `build.mjs`, `package*.json`) are never exposed.
+     *
+     * @return array<string, string>
+     */
+    private function resolveAssetMapperPaths(string $bundleRootPath): array
+    {
+        $distPath = $bundleRootPath . '/assets/dist';
+        if (is_dir($distPath)) {
+            return [
+                $distPath => '@liveux/file-manager-bundle',
+            ];
+        }
+
+        $assetsPath = $bundleRootPath . '/assets';
+        if (!is_dir($assetsPath)) {
+            return [];
+        }
+
+        $paths = [];
+        foreach (['controllers', 'js', 'styles', 'images'] as $subDir) {
+            $candidate = $assetsPath . '/' . $subDir;
+            if (is_dir($candidate)) {
+                $paths[$candidate] = '@liveux/file-manager-bundle/' . $subDir;
+            }
+        }
+
+        return $paths;
     }
 
     private function prependTwig(ContainerBuilder $builder): void

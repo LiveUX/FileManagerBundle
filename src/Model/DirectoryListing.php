@@ -17,6 +17,7 @@ final readonly class DirectoryListing
         public int $totalPages,
         public bool $fromCache,
         public float $durationMs,
+        public bool $serverPaginated = false,
     ) {
     }
 }

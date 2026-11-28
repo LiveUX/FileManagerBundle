@@ -7,8 +7,10 @@ namespace LiveUX\FileManagerBundle\Command;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Exception\InvalidPathException;
+use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
@@ -174,14 +176,10 @@ final class ThumbnailClearCommand extends Command
                 ));
                 continue;
             }
-            foreach ($this->scanner->iterateRasterImages($profile, $volume, $subPath) as $img) {
-                if (!$this->thumbnailManager->hasCachedThumbnail($profile, $img['canonical'])) {
-                    continue;
+            foreach ($this->scanner->iterateRasterImages($profile, $volume, $subPath, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS) as $img) {
+                if ($this->thumbnailManager->deleteCachedThumbnailIfPresent($profile, $img['canonical'], $dryRun)) {
+                    ++$deleted;
                 }
-                if (!$dryRun) {
-                    $this->thumbnailManager->deleteCachedThumbnail($profile, $img['canonical']);
-                }
-                ++$deleted;
             }
         }
 
@@ -215,9 +213,11 @@ final class ThumbnailClearCommand extends Command
             }
         }
 
-        // Protect cache directories shared by profiles with dynamic {user_id}/{Y}/{m}/{d} volumes
+        // Two-pass grouping: first mark ALL cache directories shared by profiles with dynamic tokens
+        // so static profiles sharing an unsafe dir never trigger unnecessary volume/S3 scans.
         $unsafeDirs = [];
-        $validPaths = [];
+        /** @var list<array{profile: ProfileConfig, cacheDir: string, matchedTargets: list<string>}> $safeProfiles */
+        $safeProfiles = [];
         foreach ($this->configProvider->getProfileNames() as $name) {
             $profile = $this->configProvider->getProfile($name);
             $cacheDir = (string) ($profile->thumbnail['cache_dir'] ?? '');
@@ -237,25 +237,76 @@ final class ThumbnailClearCommand extends Command
                 continue;
             }
 
-            $configuredFormat = strtolower((string) ($profile->thumbnail['format'] ?? 'webp'));
-            foreach ($this->scanner->resolveTargetVolumes($profile, null) as $volume) {
-                foreach ($this->scanner->iterateRasterImages($profile, $volume) as $img) {
-                    $cachedPath = $this->thumbnailManager->getCachedPath($profile, $img['canonical']);
-                    $candidates = [$cachedPath];
-                    // Protect both .webp and .jpeg variants when Web SAPI and CLI PHP differ in WebP/Imagick availability.
-                    if ($configuredFormat === 'webp' && $cachedPath !== '') {
-                        if (str_ends_with($cachedPath, '.jpeg')) {
-                            $candidates[] = substr($cachedPath, 0, -5) . '.webp';
-                        } elseif (str_ends_with($cachedPath, '.webp')) {
-                            $candidates[] = substr($cachedPath, 0, -5) . '.jpeg';
-                        }
-                    }
-                    foreach ($candidates as $candidatePath) {
-                        $real = realpath($candidatePath);
-                        $key = str_replace('\\', '/', $real !== false ? $real : $candidatePath);
-                        $validPaths[$key] = true;
-                    }
+            $safeProfiles[] = [
+                'profile' => $profile,
+                'cacheDir' => $cacheDir,
+                'matchedTargets' => $matchedTargets,
+            ];
+        }
+
+        /** @var array<string, array{representative: ProfileConfig, volume: VolumeConfig, profiles: array<string, ProfileConfig>}> $scanGroups */
+        $scanGroups = [];
+        /** @var array<string, array{rawPrefix: string, realPrefix: string}> $resolvedCachePrefixes */
+        $resolvedCachePrefixes = [];
+
+        foreach ($safeProfiles as $entry) {
+            $hasSafeTarget = false;
+            foreach ($entry['matchedTargets'] as $targetKey) {
+                if (!isset($unsafeDirs[$targetKey])) {
+                    $hasSafeTarget = true;
+                    break;
                 }
+            }
+            if (!$hasSafeTarget) {
+                continue;
+            }
+
+            $profile = $entry['profile'];
+            $cacheDir = $entry['cacheDir'];
+            $rawNorm = rtrim(str_replace('\\', '/', $cacheDir), '/');
+            $realDir = realpath($cacheDir);
+            $realNorm = rtrim(str_replace('\\', '/', is_string($realDir) ? $realDir : $cacheDir), '/');
+            $resolvedCachePrefixes[$profile->name] = ['rawPrefix' => $rawNorm, 'realPrefix' => $realNorm];
+
+            foreach ($this->scanner->resolveTargetVolumes($profile, null) as $volume) {
+                $volScanKey = $this->buildOrphanVolumeScanKey($profile, $volume);
+                if (!isset($scanGroups[$volScanKey])) {
+                    $scanGroups[$volScanKey] = [
+                        'representative' => $profile,
+                        'volume' => $volume,
+                        'profiles' => [],
+                    ];
+                }
+                $scanGroups[$volScanKey]['profiles'][$profile->name] = $profile;
+            }
+        }
+
+        // Collect existing cached thumbnail files once per target dir (O(cached_thumbs) RAM, single walk).
+        $existingCacheFiles = [];
+        /** @var array<string, array<string, true>> $existingByDir */
+        $existingByDir = [];
+        foreach ($targetDirs as $dirKey => $cacheDir) {
+            if (isset($unsafeDirs[$dirKey])) {
+                continue;
+            }
+            $dirFiles = $this->thumbnailManager->collectManagedCacheFiles($cacheDir);
+            $existingByDir[$dirKey] = $dirFiles;
+            foreach ($dirFiles as $cachedKey => $flag) {
+                $existingCacheFiles[$cachedKey] = $flag;
+            }
+        }
+
+        $validPaths = [];
+        if ($existingCacheFiles !== []) {
+            foreach ($scanGroups as $group) {
+                $this->collectValidOrphanPathsForGroup(
+                    $group['representative'],
+                    $group['volume'],
+                    array_values($group['profiles']),
+                    $resolvedCachePrefixes,
+                    $existingCacheFiles,
+                    $validPaths,
+                );
             }
         }
 
@@ -269,10 +320,73 @@ final class ThumbnailClearCommand extends Command
                 ));
                 continue;
             }
-            $deleted += $this->thumbnailManager->purgeOrphans($cacheDir, $validPaths, $dryRun);
+            $deleted += $this->thumbnailManager->purgeOrphansFromIndex($cacheDir, $existingByDir[$dirKey] ?? [], $validPaths, $dryRun);
         }
 
         return $deleted;
+    }
+
+    private function buildOrphanVolumeScanKey(ProfileConfig $profile, VolumeConfig $volume): string
+    {
+        $endpoint = is_string($volume->driverOptions['endpoint'] ?? null)
+            ? strtolower(rtrim(trim($volume->driverOptions['endpoint']), '/'))
+            : '';
+        $service = is_string($volume->driverOptions['service'] ?? null)
+            ? trim($volume->driverOptions['service'])
+            : '';
+        $trashDir = is_string($profile->trash['directory'] ?? null)
+            ? trim($profile->trash['directory'])
+            : '.trash';
+
+        return $volume->driver
+            . '|' . $volume->name
+            . '|' . ($volume->path ?? '')
+            . '|' . (string) ($volume->driverOptions['bucket'] ?? '')
+            . '|' . (string) ($volume->driverOptions['prefix'] ?? '')
+            . '|' . $endpoint
+            . '|' . $service
+            . '|' . $profile->basePath
+            . '|' . ($profile->ignoreDotFiles ? '1' : '0')
+            . '|' . $trashDir
+            . '|' . implode(',', $profile->excludePatterns);
+    }
+
+    /**
+     * Streams a volume once and marks matching existing cache files as valid without storing all
+     * source canonicals in RAM or issuing per-image `is_file()`/`realpath()` syscalls.
+     *
+     * @param list<ProfileConfig>                                         $profiles
+     * @param array<string, array{rawPrefix: string, realPrefix: string}> $resolvedCachePrefixes
+     * @param array<string, true>                                         $existingCacheFiles
+     * @param array<string, true>                                         $validPaths
+     */
+    private function collectValidOrphanPathsForGroup(
+        ProfileConfig $representative,
+        VolumeConfig $volume,
+        array $profiles,
+        array $resolvedCachePrefixes,
+        array $existingCacheFiles,
+        array &$validPaths,
+    ): void {
+        foreach ($this->scanner->iterateRasterImages($representative, $volume, '', FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS) as $img) {
+            $canonical = $img['canonical'];
+            foreach ($profiles as $profile) {
+                $prefixInfo = $resolvedCachePrefixes[$profile->name] ?? null;
+                foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $canonical) as $candidatePath) {
+                    $normalized = str_replace('\\', '/', $candidatePath);
+                    if (
+                        $prefixInfo !== null
+                        && $prefixInfo['rawPrefix'] !== $prefixInfo['realPrefix']
+                        && str_starts_with($normalized, $prefixInfo['rawPrefix'] . '/')
+                    ) {
+                        $normalized = $prefixInfo['realPrefix'] . substr($normalized, strlen($prefixInfo['rawPrefix']));
+                    }
+                    if (isset($existingCacheFiles[$normalized])) {
+                        $validPaths[$normalized] = true;
+                    }
+                }
+            }
+        }
     }
 
     private function profileUsesDynamicVolumeTokens(ProfileConfig $profile): bool

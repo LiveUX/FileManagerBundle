@@ -5,17 +5,22 @@
   fm_main, fm_inspector, fm_footer, fm_overlays) individually without duplicating the full markup.
 #}
 {% trans_default_domain 'LiveUXFileManagerBundle' %}
-{% set loc = fmLocale|default('en') %}
-{% set caps = this.capabilities %}
-{% set listing = this.listing %}
+{% set profileConfig = profileConfig ?? this.profileConfig %}
+{% set loc = fmLocale ?? this.resolvedLocale %}
+{% set caps = caps ?? this.capabilities %}
+{% set listing = listing ?? this.listing %}
+{% set itemSizePx = itemSizePx ?? this.resolvedItemSizePx %}
+{% set cardAspect = cardAspect ?? this.resolvedCardAspectRatio %}
+{% set orderedVolumes = orderedVolumes ?? this.orderedVolumes %}
+{% set iconSetName = iconSetName ?? this.resolvedIconSet %}
+{% set fmT = fmT ?? this.chromeLabels %}
+{% set kbd = profileConfig.ui.keyboard_shortcuts ?? true %}
 {% set ctrl = 'liveux--file-manager-bundle--browser' %}
 
 {% block fm_shell %}
-<div class="liveux-fm-shell"
-     data-size-tier="{{ this.resolvedItemSizePx <= 132 ? 'compact' : 'normal' }}"
-     data-folder-style="{{ this.resolvedFolderStyle }}"
+<div class="liveux-fm-shell"{% if itemSizePx <= 132 %}
+     data-size-tier="compact"{% endif %}
      data-sidebar-open="{{ caps.showFolderTree ? 'true' : 'false' }}"
-     style="--liveux-fm-card-min: {{ this.resolvedItemSizePx }}px; --liveux-fm-card-aspect: {{ this.resolvedCardAspectRatio }};"
      data-{{ ctrl }}-target="shell">
 
     {# 1. Top Command Bar #}
@@ -31,7 +36,7 @@
     {# 3. Dynamic Status Toast & Upload Queue #}
     {% block fm_banners %}
         <div class="liveux-fm-banner liveux-fm-hidden" role="status" aria-live="polite" data-{{ ctrl }}-target="statusBanner"></div>
-        <div class="liveux-fm-upload-queue liveux-fm-hidden" data-{{ ctrl }}-target="uploadQueue"></div>
+        {% if caps.upload %}<div class="liveux-fm-upload-queue liveux-fm-hidden" data-{{ ctrl }}-target="uploadQueue"></div>{% endif %}
     {% endblock %}
 
     {# 4. Middle Split Body (Sidebar + Main Workspace + Right Inspector) #}
