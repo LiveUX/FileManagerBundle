@@ -14,14 +14,14 @@ Tüm dosya yöneticisi olayları ortak **`AbstractFileManagerEvent`** taban sın
 
 | Event Sınıfı (`LiveUX\FileManagerBundle\Event\*`) | Ne Zaman Tetiklenir? | Özellikler |
 | :--- | :--- | :--- |
-| `FileUploadedEvent` | Yeni dosya yüklendiğinde, URL import'ta, görsel düzenleyici kaydettiğinde veya ZIP arşivinden çıkarıldığında | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$size`, `$mimeType`, `$fromArchiveExtraction` |
+| `FileUploadedEvent` | Yeni dosya yüklendiğinde, URL import'ta, görsel düzenleyici kaydettiğinde veya ZIP arşivinden çıkarıldığında | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$size`, `$mimeType`, `$fromArchiveExtraction`, `$localTempPath` |
 | `FileDeletedEvent` | Dosya silindiğinde (çöp kutusuna taşındığında veya kalıcı silindiğinde) | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$movedToTrash`, `$trashCanonicalPath` |
 | `FolderCreatedEvent` | Yeni klasör oluşturulduğunda (veya ZIP çıkarılırken klasör oluştuğunda) | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$fromArchiveExtraction` |
 | `FolderDeletedEvent` | Klasör silindiğinde | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$movedToTrash`, `$trashCanonicalPath`, `$deletedChildCanonicalPaths`, `$deletedChildPaths` |
-| `ItemRenamedEvent` | Dosya veya klasör yeniden adlandırıldığında | `$profile`, `$volume`, `$oldPath`, `$oldCanonicalPath`, `$newPath`, `$newCanonicalPath`, `$isFolder` |
-| `ItemMovedEvent` | Taşıma veya kopyalama yapıldığında (volume'lar arası dahil) | `$profile`, `$sourceVolume`, `$sourcePath`, `$sourceCanonicalPath`, `$targetVolume`, `$targetPath`, `$targetCanonicalPath`, `$isFolder`, `$isCopy` |
-| `ItemClonedEvent` | Öğe klonlandığında | `$profile`, `$volume`, `$sourcePath`, `$sourceCanonicalPath`, `$clonedPath`, `$clonedCanonicalPath`, `$isFolder` |
-| `TrashRestoredEvent` | Çöp kutusundan geri yükleme yapıldığında | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$originalCanonicalPath`, `$isFolder` |
+| `ItemRenamedEvent` | Dosya veya klasör yeniden adlandırıldığında | `$profile`, `$volume`, `$oldPath`, `$oldCanonicalPath`, `$newPath`, `$newCanonicalPath`, `$isFolder`, `$childPaths` |
+| `ItemMovedEvent` | Taşıma veya kopyalama yapıldığında (volume'lar arası dahil) | `$profile`, `$sourceVolume`, `$sourcePath`, `$sourceCanonicalPath`, `$targetVolume`, `$targetPath`, `$targetCanonicalPath`, `$isFolder`, `$isCopy`, `$childPaths` |
+| `ItemClonedEvent` | Öğe klonlandığında | `$profile`, `$volume`, `$sourcePath`, `$sourceCanonicalPath`, `$clonedPath`, `$clonedCanonicalPath`, `$isFolder`, `$childPaths` |
+| `TrashRestoredEvent` | Çöp kutusundan geri yükleme yapıldığında | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$originalCanonicalPath`, `$isFolder`, `$childPaths` |
 | `TrashPurgedEvent` | Çöp kutusundan kalıcı silme yapıldığında | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$purgedCount`, `$originalCanonicalPath`, `$trashCanonicalPath` |
 
 ### Örnek Event Listener (`#[AsEventListener]`)
@@ -68,7 +68,7 @@ final readonly class MediaAuditListener
 | :--- | :--- | :--- |
 | `file-manager:doctor` | `--check-remote` | PHP sürümü, `upload_max_filesize`, `post_max_size`, cURL CA Bundle, GD/Imagick, EXIF, WebP, `ext-zip` ve tüm profil/volume bağlantılarını denetler. `--check-remote` ile S3/R2/Supabase/MinIO canlı bağlantı testi (`ListObjectsV2`) yapar. |
 | `file-manager:cache:clear [profil]` | `--volume`, `--path` | Tüm profillerin veya belirtilen profil/volume/klasörün dizin & kota önbelleğini temizler (`--volume`/`--path` için `profil` argümanı gerekir; ana uygulamanın `cache.app` verilerine asla dokunmaz). |
-| `file-manager:thumbs:warmup [profil]` | Takma adlar: `thumbs:generate`, `thumbs:rebuild`<br>`--volume`, `--path`, `-f`/`--force`, `--limit`, `--dry-run` | Görsellerin küçük resimlerini (thumbnail) kullanıcı beklemeden önceden üretir. |
+| `file-manager:thumbs:warmup [profil]` | Takma adlar: `file-manager:thumbs:generate`, `file-manager:thumbs:rebuild`<br>`--volume`, `--path`, `-f`/`--force`, `--limit`, `--dry-run` | Görsellerin küçük resimlerini (thumbnail) kullanıcı beklemeden önceden üretir. |
 | `file-manager:thumbs:clear [profil]` | `--volume`, `--path`, `--orphans`, `--dry-run` | Üretilmiş thumbnail önbelleğini temizler. `--orphans` yalnızca kaynağı silinmiş yetim thumbnail'ları siler (`--volume`/`--path` ile birlikte kullanılamaz ve `{user_id}`/`{Y}/{m}/{d}` paylaşımlı dizinleri otomatik korur). |
 | `file-manager:images:optimize [profil]` | `--volume`, `--path`, `-f`/`--force`, `--allow-webp-rename`, `--limit`, `--dry-run` | Mevcut görselleri geriye dönük optimize eder (güvenlik/bellek sınırı: tek görsel maks. `25 MB`). |
 | `file-manager:duplicates [profil]` | `--volume`, `--min-size`, `--json` | SHA-256 içerik özetiyle yinelenen dosyaları ve kazanılabilecek disk alanını raporlar. |
@@ -95,7 +95,7 @@ final readonly class MediaAuditListener
 - **Canonical Key Senkronizasyonu:** Aynı fiziksel klasöre bakan iki profil varsa birinde dosya yüklendiğinde diğer profilin önbelleği de otomatik temizlenir.
 - **Kendini İyileştiren `remember_last_dir`:** Son çalışılan klasör dışarıdan (FTP/S3 panel) silindiyse hata vermek yerine otomatik olarak en yakın mevcut üst klasöre veya köke geçiş yapar.
 - **HTTP 304 & Bağlam Duyarlı Thumbnail Cache (`ThumbnailController`):**
-  - **Özel / Güvenlikli Bağlam** (`private: true` volume, `{user_id}` dinamik volume, Voter aktif profil, `Authorization` başlığı veya oturum çerezi varsa): paylaşımlı CDN sızıntısını önlemek için `Cache-Control: private, no-cache, must-revalidate` + `Vary: Cookie, Authorization`.
+  - **Özel / Güvenlikli Bağlam** (`private: true` volume, `{user_id}` dinamik volume, Voter aktif profil, `Authorization` başlığı veya oturum çerezi varsa): paylaşımlı CDN sızıntısını önlemek için varsayılan olarak (`thumbnail.private_max_age: 0`) `Cache-Control: private, no-cache, must-revalidate` + `Vary: Cookie, Authorization` gönderir. `thumbnail.private_max_age` (`1`–`86400` saniye) ayarlandığında ise yalnızca tarayıcı önbelleği için `Cache-Control: private, max-age=<N>` başlığını üretir (paylaşımlı CDN'lerde asla önbelleklenmez).
   - **Herkese Açık (Public) Bağlam:**
     - `?v=<sürüm>` önbellek kırıcı parametre varsa → `Cache-Control: public, max-age=2592000, s-maxage=2592000, immutable` (30 gün).
     - `?v=` yoksa → `Cache-Control: public, max-age=3600, must-revalidate` (1 saat + `ETag` / `304 Not Modified`).
@@ -105,15 +105,15 @@ final readonly class MediaAuditListener
 
 ---
 
-## 4. Global Çoklu Dil (`493` Anahtar), BCP-47 / POSIX / RTL ve Yeni Dil Ekleme
+## 4. Global Çoklu Dil (`497` Anahtar), BCP-47 / POSIX / RTL ve Yeni Dil Ekleme
 
-Paket kutudan **İngilizce (`en` — garantili fallback)**, **Türkçe (`tr`)** ve **Fransızca (`fr`)** dillerinde birebir eşit **493 çeviri anahtarıyla** gelir.
+Paket kutudan **12 yerleşik UI dili** — **İngilizce (`en` — garantili fallback), Türkçe (`tr`), Fransızca (`fr`), Almanca (`de`), İspanyolca (`es`), Arapça (`ar`), İtalyanca (`it`), Portekizce (`pt`), Felemenkçe (`nl`), Lehçe (`pl`), Japonca (`ja`) ve Basitleştirilmiş Çince (`zh_CN`)** — ile birebir eşit **497 çeviri anahtarıyla** gelir.
 
 - **BCP-47 ve POSIX `.UTF-8` Desteği:** `MessageTranslator`, `tr_TR.UTF-8`, `de_DE@euro`, `zh-Hans-CN` gibi tüm global dil kodlarını otomatik çözer (`zh_Hans_CN` → `zh_Hans` → `zh_CN` → `zh` → `en`). HTML `lang` özniteliği için `toBcp47()` otomatik geçerli BCP-47 üretir.
 - **Otomatik Sağdan Sola (RTL) Algılama:** Arapça (`ar`), Farsça (`fa`), İbranice (`he`), Urduca (`ur`), Peştuca (`ps`), Kürtçe Sorani (`ckb`) dahil **15 RTL dil ve yazı sistemi (`Arab`, `Hebr`, `Syrc`, `Thaa` vb.)** otomatik algılanır ve bileşen `dir="rtl"` düzenine geçer.
 - **Derleme Zamanı Katalog İzin Listesi:** `FileManagerBundle` yalnızca gerçekten mevcut çeviri kataloglarını kabul ederek sahte locale parametreleriyle OPcache/cache şişirme (DoS) saldırılarını önler.
-- **Kendi Dilinizi (ör. Almanca `de`) veya Kısmi Özelleştirmenizi Ekleme:**  
-  Projenizde `translations/LiveUXFileManagerBundle.de.yaml` dosyasını oluşturmanız yeterlidir. Yazmadığınız anahtarlar otomatik olarak İngilizce (`en`) gösterilir — kullanıcı asla ham anahtar (`ui.upload`) görmez. Tam şablon için paketteki `translations/LiveUXFileManagerBundle.en.yaml` dosyasını kopyalayabilirsiniz.
+- **Kendi Dilinizi (ör. İsveççe `sv`) veya Kısmi Özelleştirmenizi Ekleme:**  
+  Projenizde `translations/LiveUXFileManagerBundle.sv.yaml` dosyasını oluşturmanız yeterlidir (veya `LiveUXFileManagerBundle.tr.yaml` gibi mevcut bir dildeki belirli anahtarları ezebilirsiniz). Yazmadığınız anahtarlar otomatik olarak İngilizce (`en`) gösterilir — kullanıcı asla ham anahtar (`ui.upload`) görmez. Tam şablon için paketteki `translations/LiveUXFileManagerBundle.en.yaml` dosyasını kopyalayabilirsiniz.
 
 ---
 

@@ -80,26 +80,7 @@ final readonly class AssetEnrichmentService
         ?string $localTempPath = null,
         ?VolumeConfig $resolvedVolume = null,
     ): AssetEnrichmentResult {
-        if (!$this->isAvailableForProfile($profile) || $this->enricher === null) {
-            throw new FileManagerException('AI enrichment is disabled or no AI enricher is configured.', 'errors.ai_unavailable');
-        }
-
-        $cleanPath = $this->pathNormalizer->normalize($path);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
-
-        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        if (!$skipVoter) {
-            $this->assertEnrichGranted($profile, $cleanPath, $volume->name);
-        }
-
-        if ($cleanPath === '') {
-            throw new FileManagerException('File not found.', 'errors.file_not_found');
-        }
-
-        if ($volume->private && ($profile->ai['block_private_volumes'] ?? true) === true) {
-            throw new AccessDeniedException('AI enrichment is blocked for private storage volumes by profile security policy.', 'errors.ai_private_blocked');
-        }
+        [$cleanPath, $volume] = $this->resolveAndValidateEnrichmentTarget($profile, $path, $volumeName, $skipVoter, $resolvedVolume);
 
         $filesystem = $resolvedVolume !== null
             ? $this->volumeRegistry->getStorageFactory()->create($resolvedVolume)
@@ -149,8 +130,7 @@ final readonly class AssetEnrichmentService
             throw new AccessDeniedException('Metadata editing is disabled for this profile.', 'errors.access_denied');
         }
 
-        $cleanPath = $this->pathNormalizer->normalize($path);
-        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        [$cleanPath, $volume] = $this->resolveAndValidateEnrichmentTarget($profile, $path, $volumeName, $skipVoter, $resolvedVolume);
         if (!$skipVoter) {
             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::EDIT_METADATA, $cleanPath, $volume->name);
         }
@@ -191,6 +171,40 @@ final readonly class AssetEnrichmentService
         }
 
         return $suggestion;
+    }
+
+    /**
+     * @return array{string, VolumeConfig}
+     */
+    private function resolveAndValidateEnrichmentTarget(
+        ProfileConfig $profile,
+        string $path,
+        ?string $volumeName,
+        bool $skipVoter,
+        ?VolumeConfig $resolvedVolume,
+    ): array {
+        if (!$this->isAvailableForProfile($profile) || $this->enricher === null) {
+            throw new FileManagerException('AI enrichment is disabled or no AI enricher is configured.', 'errors.ai_unavailable');
+        }
+
+        $cleanPath = $this->pathNormalizer->normalize($path);
+        if ($cleanPath === '') {
+            throw new FileManagerException('File not found.', 'errors.file_not_found');
+        }
+
+        $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
+        $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
+
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        if (!$skipVoter) {
+            $this->assertEnrichGranted($profile, $cleanPath, $volume->name);
+        }
+
+        if ($volume->private && ($profile->ai['block_private_volumes'] ?? true) === true) {
+            throw new AccessDeniedException('AI enrichment is blocked for private storage volumes by profile security policy.', 'errors.ai_private_blocked');
+        }
+
+        return [$cleanPath, $volume];
     }
 
     private function runEnricherOnFile(

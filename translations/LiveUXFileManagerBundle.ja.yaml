@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "ストレージバックエンドは現在利用できません。"
     extension_mime_mismatch: "拡張子「.%ext%」が検出されたコンテンツタイプ「%mime%」と一致しません。"
     folder_drop_truncated: "フォルダーのドロップ上限（%max% ファイル）に達したため、超過分のファイルはスキップされました。"
+    invalid_path: "無効なファイルまたはフォルダーパスです。"
+    invalid_target_directory: "無効な保存先ディレクトリです：親パスにファイルが既に存在します。"

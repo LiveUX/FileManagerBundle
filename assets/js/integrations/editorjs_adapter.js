@@ -22,15 +22,20 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
         return [];
     }
 
+    const holder = editor.configuration?.holder;
+    const hadStringHolder = typeof holder === 'string' && holder !== ''
+        && typeof document !== 'undefined' && typeof document.getElementById === 'function'
+        && Boolean(document.getElementById(holder));
+
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
-    const holder = editor.configuration?.holder;
-    const holderEl = typeof holder === 'string' && typeof document !== 'undefined'
-        ? document.getElementById(holder)
-        : (holder && typeof holder === 'object' ? holder : null);
-    if (holderEl && holderEl.isConnected === false) {
+    const currentHolder = editor.configuration?.holder ?? holder;
+    const holderEl = typeof currentHolder === 'string' && typeof document !== 'undefined' && typeof document.getElementById === 'function'
+        ? document.getElementById(currentHolder)
+        : (currentHolder && typeof currentHolder === 'object' ? currentHolder : null);
+    if ((hadStringHolder && !holderEl) || (holderEl && holderEl.isConnected === false)) {
         return [];
     }
 

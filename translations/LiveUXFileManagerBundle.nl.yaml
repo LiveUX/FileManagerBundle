@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "Opslagbackend is momenteel niet beschikbaar."
     extension_mime_mismatch: "Bestandsextensie \".%ext%\" komt niet overeen met het gedetecteerde inhoudstype \"%mime%\"."
     folder_drop_truncated: "Maximaal %max% bestanden per map-drop bereikt; extra bestanden zijn overgeslagen."
+    invalid_path: "Ongeldig bestands- of mappad."
+    invalid_target_directory: "Ongeldige doelmap: er bestaat al een bestand op het bovenliggende pad."

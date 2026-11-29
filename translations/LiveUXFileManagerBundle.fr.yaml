@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "Le stockage est actuellement indisponible."
     extension_mime_mismatch: 'L''extension de fichier « .%ext% » ne correspond pas au type de contenu détecté « %mime% ».'
     folder_drop_truncated: "Limite de %max% fichiers par dépôt de dossier atteinte ; les fichiers supplémentaires ont été ignorés."
+    invalid_path: "Chemin de fichier ou de dossier invalide."
+    invalid_target_directory: "Dossier cible invalide : un fichier existe déjà au chemin parent."

@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "Usługa przechowywania plików jest obecnie niedostępna."
     extension_mime_mismatch: "Rozszerzenie pliku \".%ext%\" nie zgadza się z wykrytym typem zawartości \"%mime%\"."
     folder_drop_truncated: "Osiągnięto maksymalny limit %max% plików na upuszczony folder; nadmiarowe pliki zostały pominięte."
+    invalid_path: "Nieprawidłowa ścieżka pliku lub folderu."
+    invalid_target_directory: "Nieprawidłowy katalog docelowy: w ścieżce nadrzędnej istnieje już plik."

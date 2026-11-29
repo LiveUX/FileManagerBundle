@@ -385,12 +385,15 @@ export default class extends Controller {
     }
 
     notifyInputUpdated() {
+        if (!this.hasInputTarget) {
+            return;
+        }
         this.inputTarget.dispatchEvent(new Event('input', { bubbles: true }));
         this.inputTarget.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
     async open() {
-        if (this.isDisabled()) {
+        if (!this.hasInputTarget || this.isDisabled()) {
             return;
         }
         if (this.multipleValue && this.maxFilesValue > 0 && this.readGalleryValues().length >= this.maxFilesValue) {
@@ -467,7 +470,7 @@ export default class extends Controller {
     }
 
     removeGalleryItem(event) {
-        if (this.isDisabled()) {
+        if (!this.hasInputTarget || this.isDisabled()) {
             return;
         }
         const idx = parseInt(event.currentTarget.dataset.index, 10);
@@ -857,6 +860,9 @@ export default class extends Controller {
     bindGalleryReorder(enableDrag = true) { return this._callGallery('bindGalleryReorder', enableDrag); }
 
     readGalleryValues() {
+        if (!this.hasInputTarget) {
+            return [];
+        }
         const raw = this.inputTarget.value || '[]';
         if (this._galleryRaw === raw && Array.isArray(this._galleryParsed)) {
             return this._galleryParsed.slice();
@@ -875,6 +881,9 @@ export default class extends Controller {
     }
 
     writeGalleryValues(values) {
+        if (!this.hasInputTarget) {
+            return;
+        }
         const clean = Array.isArray(values) ? values.filter((v) => typeof v === 'string' && v !== '') : [];
         this.inputTarget.value = JSON.stringify(clean);
         this._galleryRaw = this.inputTarget.value || '[]';

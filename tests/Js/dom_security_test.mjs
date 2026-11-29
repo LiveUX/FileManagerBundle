@@ -5413,7 +5413,7 @@ test('Performance Round 15: P0 race/SWR/a11y/FOUC fixes, single-RTT trash exit, 
     const browserTwigR15 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/Browser.html.twig'), 'utf8');
     const dialogHostTwigR15 = fs.readFileSync(path.resolve(assetsDir, '../templates/components/DialogHost.html.twig'), 'utf8');
     const mainPartTwigR15 = fs.readFileSync(path.resolve(assetsDir, '../templates/base/parts/_main.html.twig'), 'utf8');
-    assert.match(browserTwigR15, /apiPrefix/, 'Browser.html.twig must derive canonical sibling API URLs via apiPrefix');
+    assert.match(browserTwigR15, /apiOverrides/, 'Browser.html.twig must derive canonical sibling API URLs via listUrl + apiOverrides');
     assert.match(dialogHostTwigR15, /app\.request is not null/, 'DialogHost.html.twig must guard app.request is not null when resolving request locale');
     assert.doesNotMatch(mainPartTwigR15, /footerStatus">\{\{\s*t\['footer\.hint'\]\s*\}\}/, '_main.html.twig must not pre-fill footer.hint inside inline footerStatus');
 });
@@ -6633,6 +6633,295 @@ test('Deep Audit Hardening 3: fetchDirectory import-failure cleanup, picker writ
         assert.equal(cssMod.stripCssCommentsPreservingStrings, undefined, 'css_sanitizer_module.stripCssCommentsPreservingStrings must not be exported');
     } finally {
         globalThis.fetch = prevFetch;
+    }
+});
+
+test('Deep Audit Hardening 4: modalBodyTarget guards, lightbox controls/isDisconnected guards, canvas ctx null guard & dead code removal', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const [uploadMod, secMod, moveMod, crudMod, previewMod] = await Promise.all([
+        import(pathToFileURL(path.join(assetsDir, 'js/upload_modal_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/secondary_modals_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/move_modal_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/crud_modals_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/preview_lightbox_module.js')).href),
+    ]);
+
+    const prevFetch = globalThis.fetch;
+    try {
+        // 1. Missing hasModalBodyTarget guards after openModal() in upload, secondary, move & crud modals
+        const makeModalLessCtrl = () => {
+            const ctrl = new BrowserController();
+            ctrl.isDisconnected = false;
+            ctrl.volumeValue = 'local';
+            ctrl.volumeLabelValue = 'Local';
+            ctrl.pathValue = '';
+            ctrl.trashMode = false;
+            ctrl.uploadJobs = [];
+            ctrl.uploadMaxSizeValue = 10485760;
+            ctrl.uploadMaxSizeLabelValue = '10 MB';
+            ctrl.capabilitiesValue = {
+                upload: true,
+                importUrl: true,
+                move: true,
+                copy: true,
+                delete: true,
+                confirmDelete: true,
+                usageGuard: false,
+                folderColor: true,
+                metadata: true,
+                shareLink: true,
+                showQuota: true,
+            };
+            ctrl.i18nValue = {};
+            ctrl.hasModalBodyTarget = false;
+            Object.defineProperty(ctrl, 'modalBodyTarget', {
+                get() {
+                    throw new Error('modalBodyTarget must not be accessed when hasModalBodyTarget is false');
+                },
+            });
+            ctrl.openModal = () => {};
+            ctrl.closeSettingsPopover = () => {};
+            ctrl.ensureOverlayCssLoaded = async () => {};
+            ctrl.getCapabilities = () => ctrl.capabilitiesValue;
+            ctrl.treeCache = new Map([['local', []]]);
+            ctrl.dirCache = new Map([['local::', []]]);
+            ctrl.currentItems = () => [];
+            return ctrl;
+        };
+
+        await assert.doesNotReject(async () => {
+            uploadMod.openUploadModal(makeModalLessCtrl(), '');
+            await secMod.openQuotaDetailsModal(makeModalLessCtrl());
+            secMod.openFolderColorModal(makeModalLessCtrl(), { kind: 'dir', path: 'docs', name: 'docs' });
+            secMod.openFileMetadataModal(makeModalLessCtrl(), { kind: 'file', path: 'a.jpg', name: 'a.jpg', isImage: true, url: '/uploads/a.jpg' });
+            secMod.openShareLinkModal(makeModalLessCtrl(), { kind: 'file', path: 'a.jpg', name: 'a.jpg' });
+            await moveMod.openMoveModal(makeModalLessCtrl(), ['a.jpg'], 'move');
+            await crudMod.openDeleteModal(makeModalLessCtrl(), ['a.jpg'], 'a.jpg');
+        }, 'Modal openers must bail out cleanly when hasModalBodyTarget is false');
+
+        // 2. hasLightboxControlsTarget guard in openPreview & openLightbox
+        const lbCtrl = new BrowserController();
+        lbCtrl.isDisconnected = false;
+        lbCtrl.hasLightboxTarget = true;
+        lbCtrl.lightboxTarget = createFakeElement('div');
+        lbCtrl.hasLightboxStageTarget = true;
+        lbCtrl.lightboxStageTarget = createFakeElement('div');
+        lbCtrl.hasLightboxControlsTarget = false;
+        Object.defineProperty(lbCtrl, 'lightboxControlsTarget', {
+            get() {
+                throw new Error('lightboxControlsTarget must not be accessed when hasLightboxControlsTarget is false');
+            },
+        });
+        lbCtrl.hasLightboxCaptionTarget = false;
+        lbCtrl.hasLightboxCounterTarget = false;
+        lbCtrl.hasLightboxPrevBtnTarget = false;
+        lbCtrl.hasLightboxNextBtnTarget = false;
+        lbCtrl.hasInspectorTarget = false;
+        lbCtrl.lightboxItems = [];
+        lbCtrl.lightboxIndex = 0;
+        const sampleItem = { kind: 'file', path: 'photo.jpg', name: 'photo.jpg', isImage: true, url: '/uploads/photo.jpg' };
+        lbCtrl.currentDisplayedItems = [sampleItem];
+        lbCtrl.getActiveItemList = () => [sampleItem];
+        lbCtrl.ensureOverlayCssLoaded = async () => {};
+        assert.doesNotThrow(() => {
+            previewMod.openPreview(lbCtrl, sampleItem);
+            previewMod.openLightbox(lbCtrl, '/uploads/photo.jpg', 'photo.jpg');
+        }, 'openPreview and openLightbox must guard lightboxControlsTarget with hasLightboxControlsTarget');
+
+        // 3. isDisconnected guards in renderLightboxCurrent (text preview resolve & reject paths)
+        const textLbCtrl = new BrowserController();
+        textLbCtrl.isDisconnected = false;
+        textLbCtrl.volumeValue = 'local';
+        textLbCtrl.profileValue = 'default';
+        textLbCtrl.previewTextUrlValue = '/_liveux-file-manager/api/preview-text';
+        textLbCtrl.hasLightboxTarget = true;
+        textLbCtrl.lightboxTarget = createFakeElement('div');
+        textLbCtrl.lightboxTarget.hidden = false;
+        textLbCtrl.hasLightboxStageTarget = true;
+        textLbCtrl.lightboxStageTarget = createFakeElement('div');
+        textLbCtrl.hasLightboxCaptionTarget = false;
+        textLbCtrl.hasLightboxCounterTarget = false;
+        textLbCtrl.hasLightboxPrevBtnTarget = false;
+        textLbCtrl.hasLightboxNextBtnTarget = false;
+        textLbCtrl.hasLightboxControlsTarget = false;
+        textLbCtrl.lightboxItems = [{ kind: 'file', path: 'notes.txt', name: 'notes.txt', extension: 'txt', category: 'text' }];
+        textLbCtrl.lightboxIndex = 0;
+        textLbCtrl.isLightboxOpen = () => true;
+
+        // 3a. Disconnected during successful fetch
+        globalThis.fetch = async () => {
+            textLbCtrl.isDisconnected = true;
+            return { ok: true, json: async () => ({ ok: true, content: 'should not render' }) };
+        };
+        await previewMod.renderLightboxCurrent(textLbCtrl);
+        assert.doesNotMatch(textLbCtrl.lightboxStageTarget.innerHTML, /should not render/, 'renderLightboxCurrent must not write preview after disconnect');
+
+        // 3b. Disconnected during rejected fetch
+        textLbCtrl.isDisconnected = false;
+        textLbCtrl.i18nValue = { 'errors.network': 'NET_ERR_SENTINEL', 'preview.loading': 'Loading...' };
+        globalThis.fetch = async () => {
+            textLbCtrl.isDisconnected = true;
+            throw new Error('network down');
+        };
+        await previewMod.renderLightboxCurrent(textLbCtrl);
+        assert.doesNotMatch(textLbCtrl.lightboxStageTarget.innerHTML, /NET_ERR_SENTINEL/, 'renderLightboxCurrent catch must not write error HTML after disconnect');
+
+        // 4. Canvas 2D context null guard in image_editor_module.js::renderCropOverlay
+        const imgEdSrc = fs.readFileSync(path.join(assetsDir, 'js/image_editor_module.js'), 'utf8');
+        assert.match(
+            imgEdSrc,
+            /const renderCropOverlay\s*=\s*\(\)\s*=>\s*\{[\s\S]*?const ctx = canvas\.getContext\('2d'\);\s*if \(!ctx\)\s*\{\s*return;\s*\}/,
+            'renderCropOverlay must guard null 2D canvas context before clearRect/drawImage',
+        );
+
+        // 5. Dead code removed from Browser.html.twig and core.css
+        const browserTwigSrc = fs.readFileSync(path.resolve(__dirname, '../../templates/components/Browser.html.twig'), 'utf8');
+        assert.doesNotMatch(browserTwigSrc, /\{%\s*set\s+apiPrefix\s*=/, 'Unused apiPrefix variable must be removed from Browser.html.twig');
+
+        const coreCssSrc = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
+        assert.doesNotMatch(coreCssSrc, /@liveux-slice:(dark-)?theme-variants-(start|end)/, 'Unused theme-variants slice markers must be removed from core.css');
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+});
+
+test('Deep Audit Hardening 5: picker hasInputTarget guards, stale fetch abort, disconnect focus refs, editorjs string-holder removal, dialog focus guard & 0.2.2 version sync', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const editorJsMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/editorjs_adapter.js')).href);
+
+    const prevFetch = globalThis.fetch;
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    try {
+        // 1. PickerController guards missing inputTarget across readGalleryValues, writeGalleryValues, notifyInputUpdated, open, removeGalleryItem
+        const p = new PickerController();
+        p.hasInputTarget = false;
+        p.multipleValue = true;
+        Object.defineProperty(p, 'inputTarget', {
+            get() {
+                throw new Error('inputTarget must not be accessed when hasInputTarget is false');
+            },
+        });
+        assert.deepEqual(p.readGalleryValues(), [], 'readGalleryValues must return [] when hasInputTarget is false');
+        assert.doesNotThrow(() => {
+            p.writeGalleryValues(['/uploads/a.jpg']);
+            p.notifyInputUpdated();
+            p.removeGalleryItem({ currentTarget: { dataset: { index: '0' } } });
+        }, 'writeGalleryValues, notifyInputUpdated, and removeGalleryItem must guard hasInputTarget');
+        await assert.doesNotReject(async () => {
+            await p.open();
+        }, 'open() must guard hasInputTarget');
+
+        // 2a. BrowserController.fetchDirectory aborts controller on stale/superseded branch
+        const b = new BrowserController();
+        b.listUrlValue = '/_liveux-file-manager/api/list';
+        b.profileValue = 'default';
+        b.localeValue = 'en';
+        b.volumeValue = 'local';
+        b.pathValue = '';
+        b.pageValue = 1;
+        b.perPageValue = 24;
+        b.sortByValue = 'name';
+        b.sortDirValue = 'asc';
+        b.typeFilterValue = 'all';
+        b.dirCache = new Map();
+        b.dirMeta = new Map();
+        b.dirEtags = new Map();
+        b.dirRequestToken = 0;
+        b.isDisconnected = false;
+        b.trashMode = false;
+        b._navigationAsyncModule = null;
+        b.setLoading = () => {};
+        let capturedSignal = null;
+        globalThis.fetch = (_url, opts) => {
+            capturedSignal = opts?.signal || null;
+            return new Promise(() => {});
+        };
+        b.loadNavigationAsyncModule = async () => {
+            b.dirRequestToken += 1;
+            return {
+                completeFetchDirectory: () => {
+                    throw new Error('completeFetchDirectory must not run for superseded request');
+                },
+            };
+        };
+        const staleRes = await b.fetchDirectory('local', 'stale-folder', true);
+        assert.equal(staleRes, null, 'Superseded fetchDirectory must return null');
+        assert.equal(capturedSignal?.aborted, true, 'Superseded fetchDirectory must abort in-flight AbortController');
+        assert.equal(b.abortController, null, 'Superseded fetchDirectory must clear abortController');
+
+        // 2b. BrowserController.disconnect clears lightbox/context-menu/settings return focus refs and has no dead _bcp47Cache
+        const bDisc = new BrowserController();
+        bDisc._lastFocusedBeforeLightbox = createFakeElement('button');
+        bDisc._ctxMenuReturnFocus = createFakeElement('button');
+        bDisc._settingsReturnFocus = createFakeElement('button');
+        bDisc.detachPagerListeners = () => {};
+        bDisc.detachDelegatedSurfaceListeners = () => {};
+        bDisc.hideDropOverlay = () => {};
+        bDisc.disconnect();
+        assert.equal(bDisc._lastFocusedBeforeLightbox, null, 'disconnect() must null _lastFocusedBeforeLightbox');
+        assert.equal(bDisc._ctxMenuReturnFocus, null, 'disconnect() must null _ctxMenuReturnFocus');
+        assert.equal(bDisc._settingsReturnFocus, null, 'disconnect() must null _settingsReturnFocus');
+        const browserSrc = fs.readFileSync(path.join(assetsDir, 'controllers/browser_controller.js'), 'utf8');
+        assert.doesNotMatch(browserSrc, /\b_bcp47Cache\b/, 'Dead _bcp47Cache reference must be removed from browser_controller.js');
+
+        // 3. Editor.js adapter aborts insertion when string-ID holder disappears while modal is open
+        let holderMounted = true;
+        globalThis.document = {
+            getElementById: (id) => (id === 'editorjs-holder' && holderMounted ? { isConnected: true } : null),
+        };
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => {
+                    holderMounted = false;
+                    return [{ url: '/uploads/photo.jpg', name: 'photo.jpg', isImage: true }];
+                },
+            },
+        };
+        let editorInsertCount = 0;
+        const fakeEditor = {
+            configuration: { holder: 'editorjs-holder' },
+            blocks: { insert: () => { editorInsertCount += 1; } },
+        };
+        const editorResult = await editorJsMod.openFileManagerForEditorJs(fakeEditor, { profile: 'default' });
+        assert.deepEqual(editorResult, [], 'Editor.js adapter must abort when string-ID holder is removed during picker await');
+        assert.equal(editorInsertCount, 0, 'Editor.js adapter must not insert blocks after string-ID holder removal');
+
+        // 4. DialogController.focusDialogInitial guards hasDialogTarget !== false before reading dialogTarget
+        const d = new DialogController();
+        d.isDisconnected = false;
+        d._runtimeModule = null;
+        d.hasDialogTarget = false;
+        Object.defineProperty(d, 'dialogTarget', {
+            get() {
+                throw new Error('dialogTarget must not be accessed when hasDialogTarget is false');
+            },
+        });
+        let focusModCalled = false;
+        d.loadRuntimeModule = async () => ({
+            focusDialogInitial: () => { focusModCalled = true; },
+        });
+        d.focusDialogInitial();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(focusModCalled, false, 'focusDialogInitial must not invoke runtime helper when hasDialogTarget is false');
+
+        // 5. Version sync (0.2.2) across package.json, package-lock.json, and crud_modals_module.js
+        const pkgRaw = fs.readFileSync(path.join(assetsDir, 'package.json'), 'utf8');
+        assert.equal(pkgRaw.endsWith('\n'), true, 'assets/package.json must end with a trailing newline');
+        assert.equal(JSON.parse(pkgRaw).version, '0.2.2', 'assets/package.json version must be 0.2.2');
+
+        const lockJson = JSON.parse(fs.readFileSync(path.join(assetsDir, 'package-lock.json'), 'utf8'));
+        assert.equal(lockJson.version, '0.2.2', 'assets/package-lock.json root version must be 0.2.2');
+        assert.equal(lockJson.packages[''].version, '0.2.2', 'assets/package-lock.json root package version must be 0.2.2');
+
+        const crudSrc = fs.readFileSync(path.join(assetsDir, 'js/crud_modals_module.js'), 'utf8');
+        assert.match(crudSrc, /ctrl\.bundleVersionValue\s*\|\|\s*'0\.2\.2'/, 'crud_modals_module.js fallback version must be 0.2.2');
+    } finally {
+        globalThis.fetch = prevFetch;
+        globalThis.window = prevWindow;
+        globalThis.document = prevDocument;
     }
 });
 

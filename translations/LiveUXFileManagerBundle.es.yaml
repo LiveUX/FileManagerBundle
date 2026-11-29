@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "El servicio de almacenamiento no está disponible en este momento."
     extension_mime_mismatch: "La extensión de archivo \".%ext%\" no coincide con el tipo de contenido detectado \"%mime%\"."
     folder_drop_truncated: "Se alcanzó el máximo de %max% archivos al soltar una carpeta; se omitieron los archivos adicionales."
+    invalid_path: "Ruta de archivo o carpeta no válida."
+    invalid_target_directory: "Directorio de destino no válido: ya existe un archivo en la ruta principal."

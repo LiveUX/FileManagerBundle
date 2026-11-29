@@ -909,13 +909,13 @@ export default class extends Controller {
             this._lightboxNextPreloadImg = null;
         }
         this._prefetchControllers?.forEach?.((c) => { try { c.abort(); } catch (_) {} });
-        for (const k of '_prefetchControllers _prefetchInFlight _prefetchMeta _safeUrlCache _serverPageCache _serverPageEtags _recursiveSearchCache _formatBytesCache _cardDomByPath _activeItemsByPath _prevSelectedPaths _prevCutPaths treeByParentCache dirCache dirMeta dirEtags treeCache treeEtags expandedFolders selectedMap imageDimsCache _intlCache _bcp47Cache _formatDateCache _pendingSessionTrees'.split(' ')) {
+        for (const k of '_prefetchControllers _prefetchInFlight _prefetchMeta _safeUrlCache _serverPageCache _serverPageEtags _recursiveSearchCache _formatBytesCache _cardDomByPath _activeItemsByPath _prevSelectedPaths _prevCutPaths treeByParentCache dirCache dirMeta dirEtags treeCache treeEtags expandedFolders selectedMap imageDimsCache _intlCache _formatDateCache _pendingSessionTrees'.split(' ')) {
             this[k]?.clear?.();
         }
         if (this.svgSanitizeCache && this.svgSanitizeCache !== sharedSvgSanitizeCache) {
             this.svgSanitizeCache.clear();
         }
-        for (const k of '_activeItemsSourceRef _viewFilterCache _lastPagerSig _lastFocusedBeforeModal _lastFocusedBeforeCtxMenu _activeTreeRow _activePinnedRow _lastTrashEntries _jsonValueCache _jsonValueOverrides _compactFileProto _postUploadScopes recursiveItems _availableVolumeNames _folderSvgCache _folderSvgCacheIconSet _fileTypeSvgCache _fileTypeSvgCacheIconSet _pendingSessionTrees _derivedApiUrls imageDimsCache'.split(' ')) {
+        for (const k of '_activeItemsSourceRef _viewFilterCache _lastPagerSig _lastFocusedBeforeModal _lastFocusedBeforeCtxMenu _lastFocusedBeforeLightbox _ctxMenuReturnFocus _settingsReturnFocus _activeTreeRow _activePinnedRow _lastTrashEntries _jsonValueCache _jsonValueOverrides _compactFileProto _postUploadScopes recursiveItems _availableVolumeNames _folderSvgCache _folderSvgCacheIconSet _fileTypeSvgCache _fileTypeSvgCacheIconSet _pendingSessionTrees _derivedApiUrls imageDimsCache'.split(' ')) {
             this[k] = null;
         }
         this._postUploadCreatedDirs = false;
@@ -2990,6 +2990,7 @@ export default class extends Controller {
             }
         }
         if (this.isDisconnected || this.trashMode || requestToken !== this.dirRequestToken) {
+            try { controller.abort(); } catch (_) {}
             if (this.abortController === controller) {
                 this.abortController = null;
                 this.setLoading(false);

@@ -24,7 +24,6 @@
 {% set csrfToken = this.csrfToken %}
 {% set resolvedZ = this.resolvedZIndex %}
 {% set apiUrls = this.getApiUrlsForTemplate(showTree or caps.move|default(false) or caps.copy|default(false), caps.trashEnabled|default(false), caps.upload|default(false), hasPresign, caps.editImage|default(false), caps.downloadZip|default(false)) %}
-{% set apiPrefix = apiUrls.apiPrefix %}
 {% set apiOverrides = apiUrls.overrides %}
 <div{{ attributes.defaults({
     class: 'liveux-fm-root',

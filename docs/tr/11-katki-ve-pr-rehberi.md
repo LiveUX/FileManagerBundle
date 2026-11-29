@@ -15,7 +15,7 @@ Symfony, Laravel veya React gibi büyük projelerde dışarıdan gelen bir geli�
 3. **Pull Request (PR) Açma:** *"Ben şu hatayı düzelttim / şu özelliği ekledim, ana projeye alır mısınız?"* diye bir istek (*Pull Request*) açarsın. GitHub bu sırada sana otomatik olarak **Symfony tarzı PR tablosu ve kontrol listesi** (`.github/PULL_REQUEST_TEMPLATE.md`) sunar.
 4. **Otomatik Robot Kontrolü (GitHub Actions CI) + İnceleme:**
    - PR açıldığı anda GitHub'ın bulut sunucuları (`.github/workflows/ci.yml`) otomatik olarak uyanır.
-   - Kodu **PHP 8.3 & 8.4**, **Symfony 7.2, 7.4 & 8.0**, **Node 20 & 22** üzerinde test eder; kod stilini (**PHP-CS-Fixer**), tip güvenliğini (**PHPStan Level 8**), çeviri eksiklerini (**TranslationParityTest**), YAML döküman şemasını (**FullConfigReferenceDocTest**), Agent Skills paketini (**SkillsPackageIntegrityTest**) ve XSS/CSP/frontend güvenliğini (**DomAndCspSecurityTest + `dom_security_test.mjs` + `frontend_audit_test.mjs`**) denetler.
+   - Kodu **PHP 8.3 & 8.4**, **Symfony 6.4 LTS, 7.4 & 8.0**, **Node 20 & 22** üzerinde test eder; kod stilini (**PHP-CS-Fixer**), tip güvenliğini (**PHPStan Level 8**), çeviri eksiklerini (**TranslationParityTest**), YAML döküman şemasını (**FullConfigReferenceDocTest**), Agent Skills paketini (**SkillsPackageIntegrityTest**) ve XSS/CSP/frontend güvenliğini (**DomAndCspSecurityTest + `dom_security_test.mjs` + `frontend_audit_test.mjs`**) denetler.
    - **Tek bir kontrol bile kırmızı yanarsa GitHub "Merge" (Birleştir) butonunu kilitler!**
 
 ---
@@ -30,7 +30,7 @@ Symfony, Laravel veya React gibi büyük projelerde dışarıdan gelen bir geli�
 | [`phpunit.xml.dist`](../../phpunit.xml.dist) | PHP birim ve güvenlik testlerini (**57 test dosyası, 360 test, 3.500+ doğrulama**) başka bir projeye ihtiyaç duymadan tek başına çalıştırır. |
 | [`phpstan.dist.neon`](../../phpstan.dist.neon) | Kodu çalıştırmadan önce gizli tip hatalarını, yanlış parametreleri ve tanımsız metotları yakalayan **PHPStan Level 8** statik analiz yapılandırması. |
 | [`.php-cs-fixer.dist.php`](../../.php-cs-fixer.dist.php) | Tüm PHP dosyalarının PSR-12 + Symfony stilinde (`declare(strict_types=1)`, `===`, alfabetik `use` sırası) olmasını denetler. |
-| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Her PR açıldığında veya güncellendiğinde GitHub üzerinde otomatik çalışan **6 paralel CI görevi**. |
+| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Her PR açıldığında veya güncellendiğinde GitHub üzerinde otomatik çalışan **7 paralel CI görevi**. |
 | [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md) | PR açan kişinin önüne otomatik çıkan Symfony tarzı özet tablosu (`Bug fix?`, `BC breaks?`, `Tests pass?`) ve kontrol listesi. |
 | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE/) | Hata bildirimi (`bug_report.yml`) ve özellik isteği (`feature_request.yml`) için düzenli form şablonları. |
 | [`CONTRIBUTING.md`](../../CONTRIBUTING.md) | GitHub'ın her yeni PR ve Issue ekranında otomatik link verdiği uluslararası katkı kuralları. |
@@ -38,7 +38,7 @@ Symfony, Laravel veya React gibi büyük projelerde dışarıdan gelen bir geli�
 
 ### Otomatik Olarak Yakalanan 7 Kritik Kural
 Bir geliştirici PR gönderdiğinde aşağıdaki hatalar insan gözünden kaçsa bile **testlerimiz otomatik olarak yakalar ve PR'ı reddeder**:
-1. **Çeviri Eksikliği (`TranslationParityTest`):** Yeni bir metin sadece İngilizce'ye eklenip Türkçe veya Fransızca'ya (`493/493/493` anahtar) eklenmezse test **FAIL** verir.
+1. **Çeviri Eksikliği (`TranslationParityTest`):** Yeni bir metin sadece İngilizce'ye eklenip **12 yerleşik UI dilinden** (`en`, `tr`, `fr`, `de`, `es`, `ar`, `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN` — her birinde **497** anahtar) herhangi birine eklenmezse test **FAIL** verir.
 2. **`strict_types` Unutulması (`TranslationParityTest`):** `src/` altında `declare(strict_types=1);` eksik tek bir PHP dosyası varsa test **FAIL** verir.
 3. **XSS / CSP / Frontend Güvenlik İhlali (`DomAndCspSecurityTest` + `dom_security_test.mjs` + `frontend_audit_test.mjs`):** Twig içine `onclick="..."` veya `|raw` yazılırsa ya da JS tarafında `javascript:` URL / DOM güvenliği bozulursa test **FAIL** verir.
 4. **Dökümantasyon YAML Şema Uyumu (`FullConfigReferenceDocTest`):** `docs/tr/02-yapilandirma-ve-profiller.md` içindeki tüm `liveux_file_manager:` YAML blokları gerçek `Configuration.php` şemasına karşı test edilir.
@@ -57,13 +57,13 @@ Bir geliştirici PR gönderdiğinde aşağıdaki hatalar insan gözünden kaçsa
 
 ### Nasıl Çalışır?
 1. **Okunabilir Kaynak Kodlar:** Tüm geliştirme ve güvenlik testleri her zaman yorumlu, okunabilir dosyalarda yapılır:
-   - `assets/controllers/{browser,dialog,picker}_controller.js`
-   - `assets/js/file_manager_api.js` ve `assets/js/integrations/{tinymce,ckeditor5,tiptap}_adapter.js`
-   - `assets/styles/core.css` ve `assets/images/liveux-logo.webp`
-2. **Sıkıştırılmış Üretim Çıktısı (`assets/dist/`):** [`assets/build.mjs`](../../assets/build.mjs) betiği **`esbuild`** kullanarak her JS dosyasını bağımsız temiz ESM modülü olarak (`@hotwired/stimulus` harici tutularak, göreceli importlar korunarak) ve `core.css`'i `assets/dist/` klasörüne küçültür.
+   - `assets/controllers/{browser,dialog,picker}_controller.js` (3'ü de Stimulus ile tembel yüklenir)
+   - `assets/js/file_manager_api.js`, modüler tembel özellik parçaları (`assets/js/*_module.js`) ve **9 editör adaptörü** (`assets/js/integrations/{tinymce,ckeditor5,tiptap,quill,trix,summernote,editorjs,grapesjs,lexical}_adapter.js` + `_url_guard.js`)
+   - Ayrıştırılmış CSS dosyaları (`assets/styles/{core,dialog,browser,browser-overlays,picker,picker-gallery}.css`, `assets/styles/themes/*`) ve `assets/images/liveux-logo.webp`
+2. **Sıkıştırılmış Üretim Çıktısı (`assets/dist/`):** [`assets/build.mjs`](../../assets/build.mjs) betiği **`esbuild`** kullanarak her JS controller'ını, tembel ES modüllerini (`assets/dist/js/*_module.js`) ve 9 editör adaptörünü bağımsız temiz ESM modülü olarak (`@hotwired/stimulus` harici tutularak, göreceli importlar korunarak), ayrıştırılmış CSS giriş noktalarını (`dialog.css`, `browser.css`, `picker.css`, `browser-overlays.css`, `picker-gallery.css`, `themes/*`) ise `assets/dist/` klasörüne küçültür.
 3. **Otomatik Yönlendirme (Sıfır Kırılma):**
    - [`FileManagerBundle.php`](../../src/FileManagerBundle.php) içindeki `prependAssetMapper()`, `assets/dist` mevcutsa `@liveux/file-manager-bundle` takma adını otomatik `assets/dist/` dizinine bağlar.
-   - [`assets/package.json`](../../assets/package.json) içindeki `"exports"` ve `"symfony.controllers.*.main"` tanımları Webpack Encore'un da doğrudan `dist/` dosyalarını kullanmasını sağlar.
+   - [`assets/package.json`](../../assets/package.json) içindeki `"exports"` ve `"symfony.controllers.*.main"` tanımları hem AssetMapper hem Webpack Encore'un doğrudan tembel `dist/` controller'larını ve ayrıştırılmış CSS `autoimport` giriş noktalarını tüketmesini sağlar (dosya yöneticisi olmayan sayfalarda 0 KB).
    - `assets/dist/` Git'e commit edildiği için son kullanıcının bilgisayarında **Node.js / npm gerekmez**. `.gitattributes` ise yalnızca geliştirme araçlarını (`assets/node_modules`, `assets/build.mjs`, `assets/package-lock.json`) Packagist paketinden hariç tutar; `assets/package.json` ve `assets/dist/` pakete dahil edilir!
 
 ### Gerçek Boyut Kazancı
@@ -72,7 +72,7 @@ Bir geliştirici PR gönderdiğinde aşağıdaki hatalar insan gözünden kaçsa
 | `controllers/browser_controller.js` | 518.3 KB | **259.5 KB** | 60.9 KB | **49.2 KB** |
 | `controllers/picker_controller.js` | 45.0 KB | **24.3 KB** | 7.0 KB | **6.2 KB** |
 | `controllers/dialog_controller.js` | 27.5 KB | **13.9 KB** | 4.7 KB | **4.1 KB** |
-| `js/file_manager_api.js` + 3 editör adaptörü | 24.5 KB | **11.0 KB** | 5.1 KB | **4.6 KB** |
+| `js/file_manager_api.js` + tembel `*_module.js` + 9 editör adaptörü | modüler ESM | **gerektiğinde yüklenir** | — | — |
 | `styles/core.css` | 131.8 KB | **101.5 KB** | 15.3 KB | **12.9 KB** |
 | **TOPLAM (`-45.1%` minify)** | **747.2 KB** | **410.2 KB** | **92.9 KB** | **76.9 KB** |
 
@@ -131,7 +131,7 @@ git checkout -b fix/klasor-sayaci-cache
   - PHP servisleri için `tests/Unit/...` altına test ekle.
   - Arayüz/JS değişikliği yaptıysan `tests/Js/dom_security_test.mjs` veya `tests/Js/frontend_audit_test.mjs` içine test ekle.
   - **JS veya CSS değiştirdiysen mutlaka `composer assets:build` çalıştır!** (Aksi halde CI `build:check` aşamasında uyarır.)
-  - Yeni arayüz metni eklediysen `translations/LiveUXFileManagerBundle.{en,tr,fr}.yaml` dosyalarının **üçüne birden** ekle.
+  - Yeni arayüz metni eklediysen `translations/LiveUXFileManagerBundle.{en,tr,fr,de,es,ar,it,pt,nl,pl,ja,zh_CN}.yaml` dosyalarının **12'sine birden** ekle.
 
 ### Adım 4: Tek Komutla Tüm Kalite Kapılarını Çalıştır!
 PR açmadan önce kendi bilgisayarında CI robotunun yapacağı tüm kontrolleri önceden çalıştır:
@@ -191,10 +191,11 @@ Yukarıdaki dosyalar repoya eklendiğinde CI robotları otomatik çalışır; am
      - [x] *Dismiss stale pull request approvals when new commits are pushed*
    - [x] **Require status checks to pass** *(EN ÖNEMLİ AYAR!)*
      - [x] *Require branches to be up to date before merging*
-     - **Add checks** alanından ilk CI çalışmasından sonra şu **6 kontrolün tamamını** zorunlu olarak ekle:
-       - `PHP 8.3 (Symfony 7.2.*, lowest)`
+     - **Add checks** alanından ilk CI çalışmasından sonra şu **7 kontrolün tamamını** zorunlu olarak ekle:
+       - `PHP 8.3 (Symfony 6.4.*, lowest)`
+       - `PHP 8.3 (Symfony 7.4.*, lowest)`
        - `PHP 8.3 (Symfony 7.4.*, highest)`
-       - `PHP 8.4 (Symfony 8.0.*, highest)`
+       - `PHP 8.4 (Symfony ^8.0, highest)`
        - `JavaScript Syntax & DOM Security (Node 20)`
        - `JavaScript Syntax & DOM Security (Node 22)`
        - `Static Analysis (PHPStan) & Coding Standards (CS-Fixer)`
@@ -208,7 +209,7 @@ Bundle'ı `LiveUX/file-manager-bundle` olarak GitHub + Packagist üzerinde yayı
 
 1. GitHub `LiveUX` organizasyonunda `file-manager-bundle` adında yeni, boş bir **Public** repo aç.
 2. `bundles/liveux-file-manager-bundle/` klasörünün içeriğini o repoya ilk commit olarak gönder (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
-3. GitHub Actions sekmesinden ilk CI koşusunun 6 yeşil tiki de aldığını doğrula.
+3. GitHub Actions sekmesinden ilk CI koşusunun 7 yeşil tiki de aldığını doğrula.
 4. Yukarıdaki **4. Bölüm (Ruleset)** ayarlarını aç.
 5. `v0.1.0` sürüm etiketi (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) oluştur ve [Packagist.org](https://packagist.org) üzerine `https://github.com/LiveUX/file-manager-bundle` adresini kaydet.
 6. Artık herkes tek komutla kurabilir: `composer require liveux/file-manager-bundle`!

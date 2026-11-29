@@ -263,6 +263,9 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                 canvas.height = pvH;
                             }
                             const ctx = canvas.getContext('2d');
+                            if (!ctx) {
+                                return;
+                            }
                             ctx.clearRect(0, 0, pvW, pvH);
                             if (previewBaseCanvas.width && previewBaseCanvas.height) {
                                 ctx.drawImage(previewBaseCanvas, 0, 0, pvW, pvH);

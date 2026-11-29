@@ -55,6 +55,9 @@ export async function openQuotaDetailsModal(ctrl) {
             <button type="button" class="liveux-fm-btn liveux-fm-btn-primary" style="padding: 5px 14px;" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.close'))}</button>
         </div>
     `);
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     const loadingNode = ctrl.modalBodyTarget.querySelector('.liveux-fm-usage-loading');
 
@@ -311,6 +314,9 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
             <button type="button" class="liveux-fm-btn liveux-fm-btn-primary" style="padding: 5px 14px;" data-color-save>${ctrl.escapeHtml(ctrl.t('actions.save'))}</button>
         </div>
     `);
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
 
     const previewSvg = ctrl.modalBodyTarget.querySelector('[data-color-preview-svg]');
     const previewHex = ctrl.modalBodyTarget.querySelector('[data-color-preview-hex]');
@@ -590,6 +596,9 @@ export function openFileMetadataModal(ctrl, item) {
             </div>
         </form>
     `);
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
 
     const stage = ctrl.modalBodyTarget.querySelector('[data-focal-stage]');
     const dot = ctrl.modalBodyTarget.querySelector('[data-focal-dot]');
@@ -764,6 +773,9 @@ export function openShareLinkModal(ctrl, item) {
             <button type="button" class="liveux-fm-btn liveux-fm-btn-primary" style="padding: 5px 14px;" data-share-generate>${ctrl.escapeHtml(ctrl.t('modals.share_generate'))}</button>
         </div>
     `);
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
 
     const ttlSelect = ctrl.modalBodyTarget.querySelector('[data-share-ttl]');
     const inlineCb = ctrl.modalBodyTarget.querySelector('[data-share-inline]');

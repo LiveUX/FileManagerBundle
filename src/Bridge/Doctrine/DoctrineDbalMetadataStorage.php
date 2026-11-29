@@ -1188,24 +1188,85 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             if (!$isPostgres) {
                 $table->addIndex(['canonical_key'], $indexName, [], ['lengths' => [191]]);
             }
-            try {
-                $schemaManager->createTable($table);
-                if ($isPostgres) {
-                    try {
+            $useSavepoint = $isPostgres
+                && $conn->isTransactionActive()
+                && $conn->getDatabasePlatform()->supportsSavepoints();
+            $created = $this->executeWithOptionalSavepoint(
+                $conn,
+                'liveux_fm_ensure_table',
+                $useSavepoint,
+                static function () use ($schemaManager, $table): void {
+                    $schemaManager->createTable($table);
+                },
+            );
+            if ($created && $isPostgres) {
+                $this->executeWithOptionalSavepoint(
+                    $conn,
+                    'liveux_fm_ensure_idx',
+                    $useSavepoint,
+                    function () use ($conn, $indexName): void {
                         $conn->executeStatement(sprintf(
                             'CREATE INDEX IF NOT EXISTS %s ON %s (LEFT(canonical_key, 191) text_pattern_ops)',
                             $conn->quoteIdentifier($indexName),
                             $conn->quoteIdentifier($this->tableName),
                         ));
-                    } catch (Throwable) {
-                    }
-                }
-            } catch (TableExistsException) {
-                // Created concurrently by another worker/container.
+                    },
+                    ignoreAllErrors: true,
+                );
             }
         }
 
         $this->tableVerified = true;
+    }
+
+    /**
+     * Wraps PostgreSQL DDL statements in a DBAL savepoint when an outer transaction is active
+     * so concurrent TableExistsException or index errors never abort the transaction (SQLSTATE 25P02).
+     *
+     * @param callable(): void $operation
+     */
+    private function executeWithOptionalSavepoint(
+        Connection $conn,
+        string $savepoint,
+        bool $useSavepoint,
+        callable $operation,
+        bool $ignoreAllErrors = false,
+    ): bool {
+        if (!$useSavepoint) {
+            try {
+                $operation();
+
+                return true;
+            } catch (TableExistsException) {
+                return false;
+            } catch (Throwable $e) {
+                if ($ignoreAllErrors) {
+                    return false;
+                }
+
+                throw $e;
+            }
+        }
+
+        $conn->createSavepoint($savepoint);
+
+        try {
+            $operation();
+            $conn->releaseSavepoint($savepoint);
+
+            return true;
+        } catch (TableExistsException) {
+            $conn->rollbackSavepoint($savepoint);
+
+            return false;
+        } catch (Throwable $e) {
+            $conn->rollbackSavepoint($savepoint);
+            if ($ignoreAllErrors) {
+                return false;
+            }
+
+            throw $e;
+        }
     }
 
     /**

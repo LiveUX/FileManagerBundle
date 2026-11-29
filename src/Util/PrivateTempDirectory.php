@@ -20,7 +20,12 @@ final class PrivateTempDirectory
         $cacheKey = $tempRoot . '|' . $prefix;
         if (isset(self::$verifiedDirs[$cacheKey])) {
             $cached = self::$verifiedDirs[$cacheKey];
-            if (!is_link($cached) && is_dir($cached)) {
+            $st = @lstat($cached);
+            $isValidDir = is_array($st) && (($st['mode'] & 0170000) === 0040000);
+            if ($isValidDir && function_exists('posix_geteuid')) {
+                $isValidDir = $st['uid'] === posix_geteuid() && (($st['mode'] & 0077) === 0);
+            }
+            if ($isValidDir) {
                 return $cached;
             }
             unset(self::$verifiedDirs[$cacheKey]);

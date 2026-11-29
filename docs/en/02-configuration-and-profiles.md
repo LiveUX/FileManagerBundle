@@ -148,6 +148,10 @@ liveux_file_manager:
 | `chunk_upload.chunk_size` | `'2M'` | Target chunk size. Automatically clamped to **80%** of PHP's `upload_max_filesize` and `post_max_size` (e.g., 1.60 MB on a 2M PHP limit). | Increase to `'5M'` on servers with high PHP limits (e.g., 32M+) for faster large uploads. |
 | `chunk_upload.parallel_uploads` | `3` | Maximum concurrent file uploads (`1`–`10`). | Use `2` on low-resource servers, or `4`–`5` on fast cloud/CDN links. |
 | `chunk_upload.max_retries` | `3` | Exponential-backoff retries per chunk when a network drop occurs (`0`–`10`). | `3`–`5` works well for mobile or flaky networks. |
+| `direct_download.enabled` | `false` | Redirects S3-compatible (`AwsS3`) file downloads to short-lived AWS SigV4 presigned `GetObject` URLs so large bytes stream straight from cloud storage instead of PHP. | Enable (`true`) for cloud buckets serving large videos, archives, or PDFs. |
+| `direct_download.min_size` | `'0'` | Minimum file size threshold before redirecting (`'0'` redirects all eligible files; e.g., `'5M'` streams small files via PHP and redirects larger ones). | Set to `'5M'` or keep `'0'` to offload all S3 bandwidth. |
+| `direct_download.expires` | `300` | Presigned `GetObject` URL lifetime in seconds (`60`–`3600`). | Keep short (`120`–`300`) for private buckets; raise up to `3600` for long video streaming. |
+| `direct_download.inline_preview` | `true` | Allows inline browser previews (PDF/video) to also redirect to presigned URLs when `direct_download.enabled: true`. | Set `false` if only attachment downloads should redirect. |
 | `duplicate_detection.enabled` | `false` | Detects duplicate file uploads via SHA-256 content hashing. | Enable (`true`) to stop editors from uploading the same product photo repeatedly. |
 | `duplicate_detection.policy` | `'warn'` | Action on duplicate detection: `'warn'` (upload & warn), `'reject'` (block upload), or `'reuse'` (return the existing file without duplicating storage). | `'reuse'` delivers significant storage savings in e-commerce and CMS sites. |
 | `duplicate_detection.max_scan_files` | `5000` | Upper bound on files indexed for duplicate detection (`100`–`50000`) to prevent CPU/I/O spikes on huge archives. | Raise to `10000`–`25000` for large media libraries. |
@@ -187,6 +191,7 @@ liveux_file_manager:
 | `thumbnail.on_missing_driver` | `'fallback_original'` | Behavior when neither GD nor Imagick is installed: `'fallback_original'` (show original image), `'icon'` (show file icon), or `'exception'`. |
 | `thumbnail.width` / `height` / `format` / `quality` / `fit` | `320` / `240` / `'webp'` / `80` / `'contain'` | Thumbnail dimensions (`>= 32`), output format (`webp`, `jpeg`, `png`), and fit mode (`contain` = full image visible, `cover` = center-cropped fill). Consider `480`×`360` when using `ui.item_size: 'xl'`. |
 | `thumbnail.lazy_load` | `true` | Adds native `loading="lazy"` to grid card images for faster initial rendering in large folders. |
+| `thumbnail.private_max_age` | `0` | Browser-only `Cache-Control: private, max-age=<N>` lifetime in seconds (`0`–`86400`) for thumbnails served in private/authenticated contexts (`0` sends `private, no-cache, must-revalidate` with ETag revalidation; never sent to shared CDNs). |
 | `thumbnail.cache_dir` | `%kernel.project_dir%/public/media-cache` | Local directory where generated thumbnails are cached. |
 | `trash.enabled` / `directory` / `retention_days` / `max_size` | `true` / `'.trash'` / `30` / `'500M'` | Soft-deletes files into a trash folder instead of destroying them immediately. Automatically falls back to a local `trash-meta.json` sidecar on MIME-restricted cloud buckets. |
 | `zip.enabled` / `max_files` / `max_total_size` | `true` / `100` / `'250M'` | Enables one-click multi-file/folder `.zip` downloads (requires PHP `ext-zip`). |
@@ -216,7 +221,7 @@ liveux_file_manager:
 | `ui.per_page` / `per_page_options` | `24` / `[24, 48, 96]` | Default items per page (`6`–`200`) and user-selectable page size options. | Raise to `48` and `[24, 48, 96, 150]` for high-volume catalogs. |
 | `ui.show_quota` / `show_quota_details` | `true` / `true` | Displays the sidebar storage quota bar and the clickable Detailed Storage Usage modal. (Server-side `storage_quota` enforcement stays active even if hidden.) | Set `show_quota: false` if you don't want to expose quota meters in the UI. |
 | `ui.allow_pdf_preview` / `allow_video_preview` | `true` / `true` | Controls inline PDF Lightbox and HTML5 Video playback (enforced both in the UI and server-side in `DownloadController`). | Set `false` to force direct download instead of inline browser preview. |
-| `ui.remember_last_dir` | `true` | Persists the user's last visited **volume + directory** in `localStorage` (automatically recovers to the parent/root if that folder was deleted). | Set `false` if every session should start at the root directory. |
+| `ui.remember_last_dir` | `true` | Persists the user's last visited **volume + directory** in `localStorage` (automatically recovers to the parent/root if that folder was deleted, and shows a localized restoring indicator pill `messages.restoring_last_dir` while reconnecting to remote cloud volumes). | Set `false` if every session should start at the root directory. |
 | `ui.confirm_delete` / `confirm_move` | `true` / `true` | Prompts for confirmation before deleting or drag-and-drop moving items. | Set `confirm_move: false` for faster reorganization workflows. |
 | `ui.double_click_to_select` | `true` | In Modal/OffCanvas picker mode, double-clicking a file immediately selects it and closes the dialog. | Set `false` if double-clicking should preview instead of selecting. |
 | `ui.allow_context_menu` / `show_context_nav` | `true` / `true` | Enables right-click context menus and the `[ ← \| → \| ↑ \| ↻ ]` quick navigation strip when right-clicking empty space. | Set `false` for locked-down end-user screens. |
@@ -235,7 +240,7 @@ liveux_file_manager:
 #### Security (`security`)
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `security.voter_enabled` | `true` | Enables RBAC enforcement via `FileManagerVoter` and any custom Voters. Always keep `true` in production. |
+| `security.voter_enabled` | `true` | Enables RBAC enforcement via `FileManagerVoter` and any custom Voters. **Fail-closed:** if `symfony/security-bundle` (`AuthorizationCheckerInterface`) is not installed while `voter_enabled: true`, all operations are strictly denied; opt out explicitly with `voter_enabled: false` only for local/unauthenticated prototypes. Always keep `true` in production. |
 | `security.csrf_protection` | `true` | Requires a valid `X-LiveUX-FM-CSRF` header on every `POST` request. |
 | `security.sanitize_svg` | `true` | Sanitizes uploaded and edited SVGs against a strict 55-tag allowlist (`SvgSanitizer`). |
 | `security.allow_remote_url_import` | `false` | Enables the **"Import from URL"** tab in the upload modal (protected against SSRF and DNS rebinding by `RemoteUrlImporter`). |
@@ -623,6 +628,24 @@ liveux_file_manager:
                 parallel_uploads: 3                        # Max concurrent uploads (1..10)
                 max_retries: 3                             # Automatic retries per chunk on network errors (0..10)
 
+            # --- Presigned Direct-to-S3 & Multipart Direct Uploads ---
+            direct_upload:
+                enabled: false                             # Upload large files directly from browser to S3/R2/B2/MinIO
+                multipart_enabled: true                    # Automatically switch to S3 Multipart above multipart_threshold
+                min_size: '5M'                             # Files < min_size upload via PHP; >= min_size go direct to cloud
+                max_size: '5G'                             # Direct upload ceiling (up to 5T with S3 Multipart)
+                multipart_threshold: '20M'                 # Files >= threshold use parallel S3 Multipart UploadPart PUTs
+                part_size: '10M'                           # S3 Multipart part size (S3/R2/B2 minimum: 5 MiB)
+                expires: 900                               # Presigned URL TTL in seconds (60..3600)
+                fallback_to_server: true                   # Fall back to chunked PHP upload on local volumes / SVG
+
+            # --- Presigned Direct-to-S3 Downloads ---
+            direct_download:
+                enabled: false                             # Redirect S3/R2/B2 downloads to short-lived presigned GetObject URLs
+                min_size: '0'                              # Minimum file size to redirect ('0' = all eligible files)
+                expires: 300                               # Presigned GetObject URL TTL in seconds (60..3600)
+                inline_preview: true                       # Also redirect inline PDF/video previews to presigned URLs
+
             # --- Duplicate Detection (SHA-256) ---
             duplicate_detection:
                 enabled: false                             # Detect duplicate content on upload
@@ -670,6 +693,7 @@ liveux_file_manager:
                 quality: 80                                # Compression quality (10..100)
                 fit: 'contain'                             # contain (fit inside) | cover (crop to fill)
                 lazy_load: true                            # Add loading="lazy" to card thumbnails
+                private_max_age: 0                         # Browser-only max-age (0..86400s) for private/authenticated thumbnails (0 = no-cache)
                 cache_dir: '%kernel.project_dir%/public/media-cache' # Local cache directory for generated thumbnails
 
             # --- Trash Bin (Soft Delete) ---
@@ -799,11 +823,6 @@ liveux_file_manager:
 
 ---
 
-[← Previous: 01 — Requirements & Installation](01-requirements-and-installation.md) | [Documentation Index](README.md) | [Next: 03 — Usage Modes & JS API →](03-usage-modes-and-js-api.md)
-
-
----
-
 ## Presigned Direct-to-S3 & Multipart Direct Uploads (November 2026)
 
 To upload large files (50 MB – 5 GB+) directly from the browser to cloud storage (`AWS S3`, `Cloudflare R2`, `Backblaze B2`, `MinIO / RustFS`, `GCS S3 Interop`, `Supabase Storage`) without routing bytes through PHP, enable `direct_upload` on your profile:
@@ -816,6 +835,7 @@ liveux_file_manager:
             upload_max_size: '200M'        # Standard PHP server upload limit
             direct_upload:
                 enabled: true
+                multipart_enabled: true    # Enable parallel S3 Multipart for files >= multipart_threshold
                 min_size: '5M'             # < 5 MB via PHP, >= 5 MB direct to cloud
                 max_size: '5G'             # Direct upload ceiling (up to 5T with Multipart)
                 multipart_threshold: '20M' # Files >= 20 MB automatically use S3 Multipart
@@ -881,10 +901,14 @@ To let administrators configure AWS S3, Cloudflare R2, Backblaze B2, or Supabase
 Store `volumeKey`, `label`, `providerIcon`, `bucket`, `region`, `endpoint`, `accessKey`, `encryptedSecret`, `private`, `directUploadEnabled`, and `active` in your database.
 
 ### Step 2: Encrypt the Secret Key at Rest
-Never store S3 secrets in plaintext — encrypt/decrypt them using `sodium_crypto_secretbox()` with a key derived from `%kernel.secret%` (see the Turkish guide's `StorageSecretCipher` class or Symfony Secrets).
+Never store S3 secrets in plaintext — encrypt/decrypt them using `sodium_crypto_secretbox()` with a key derived from `%kernel.secret%` (or Symfony Secrets). For a complete database-backed `ConfigProviderInterface` implementation and cloud storage wiring walkthrough, see **[07 — Cloud Storage & Dynamic Config](07-cloud-storage-and-dynamic-config.md)**.
 
 ### Step 3: Register a `DatabaseCloudConfigProvider`
 Tag your provider with `#[AutoconfigureTag('liveux_file_manager.config_provider', ['priority' => 10])]` so `ChainConfigProvider` loads active database volumes ahead of `YamlConfigProvider` (`priority: 0`), appends them to the `default` profile's `volumes` list, and enables `direct_upload` dynamically.
 
 ### Step 4: Clear Directory Cache on Admin Save
 After persisting settings from your Admin form (keeping the existing `encryptedSecret` when the password field is left blank), call `$directoryCacheManager->clearAll()`. The new cloud volume appears immediately in the File Manager sidebar with zero `.env` changes!
+
+---
+
+[← Previous: 01 — Requirements & Installation](01-requirements-and-installation.md) | [Documentation Index](README.md) | [Next: 03 — Usage Modes & JS API →](03-usage-modes-and-js-api.md)

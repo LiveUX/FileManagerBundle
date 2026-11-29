@@ -15,7 +15,7 @@ In major open-source projects like Symfony, Laravel, or React, external contribu
 3. **Open a Pull Request (PR):** Submit a request asking maintainers to review and merge your bug fix or feature into the main repository. GitHub automatically presents a **Symfony-style PR summary table and checklist** (`.github/PULL_REQUEST_TEMPLATE.md`).
 4. **Automated CI Checks (GitHub Actions) + Code Review:**
    - The moment a PR is opened or updated, GitHub Actions (`.github/workflows/ci.yml`) spins up cloud runners automatically.
-   - It tests the code across **PHP 8.3 & 8.4**, **Symfony 7.2, 7.4 & 8.0**, and **Node 20 & 22**, and enforces coding standards (**PHP-CS-Fixer**), static type safety (**PHPStan Level 8**), translation completeness (**TranslationParityTest**), YAML documentation schema accuracy (**FullConfigReferenceDocTest**), Agent Skills integrity (**SkillsPackageIntegrityTest**), and XSS/CSP/frontend security (**DomAndCspSecurityTest + `dom_security_test.mjs` + `frontend_audit_test.mjs`**).
+   - It tests the code across **PHP 8.3 & 8.4**, **Symfony 6.4 LTS, 7.4 & 8.0**, and **Node 20 & 22**, and enforces coding standards (**PHP-CS-Fixer**), static type safety (**PHPStan Level 8**), translation completeness (**TranslationParityTest**), YAML documentation schema accuracy (**FullConfigReferenceDocTest**), Agent Skills integrity (**SkillsPackageIntegrityTest**), and XSS/CSP/frontend security (**DomAndCspSecurityTest + `dom_security_test.mjs` + `frontend_audit_test.mjs`**).
    - **If even a single check fails, GitHub blocks the Merge button.**
 
 ---
@@ -30,7 +30,7 @@ In major open-source projects like Symfony, Laravel, or React, external contribu
 | [`phpunit.xml.dist`](../../phpunit.xml.dist) | Runs all PHP unit and security tests (**57 test files, 360 tests, 3,500+ assertions**) standalone without requiring a host application. |
 | [`phpstan.dist.neon`](../../phpstan.dist.neon) | Configures **PHPStan Level 8** static analysis to catch hidden type mismatches, invalid arguments, and undefined method calls before runtime. |
 | [`.php-cs-fixer.dist.php`](../../.php-cs-fixer.dist.php) | Enforces PSR-12 + Symfony coding style across all PHP files (`declare(strict_types=1)`, strict `===`, alphabetically sorted `use` imports). |
-| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Runs **6 parallel CI jobs** automatically on every new or updated Pull Request. |
+| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Runs **7 parallel CI jobs** automatically on every new or updated Pull Request. |
 | [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md) | Pre-populates every new PR with a Symfony-style summary table (`Bug fix?`, `BC breaks?`, `Tests pass?`) and checklist. |
 | [`.github/ISSUE_TEMPLATE/`](../../.github/ISSUE_TEMPLATE/) | Provides structured forms for bug reports (`bug_report.yml`) and feature requests (`feature_request.yml`). |
 | [`CONTRIBUTING.md`](../../CONTRIBUTING.md) | International contributor guidelines automatically linked by GitHub on every new PR and Issue screen. |
@@ -40,7 +40,7 @@ In major open-source projects like Symfony, Laravel, or React, external contribu
 
 Even if a human reviewer misses one of the issues below, **the automated test suite catches it and fails the PR immediately**:
 
-1. **Missing Translations (`TranslationParityTest`):** If a new UI string is added to English but missing from any of the **12 built-in UI languages** (`en`, `tr`, `fr`, `de`, `es`, `ar`, `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN`), the test **FAILS**.
+1. **Missing Translations (`TranslationParityTest`):** If a new UI string is added to English but missing from any of the **12 built-in UI languages** (`en`, `tr`, `fr`, `de`, `es`, `ar`, `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN` — 497 keys each), the test **FAILS**.
 2. **Missing `strict_types` (`TranslationParityTest`):** If even a single PHP file under `src/` omits `declare(strict_types=1);`, the test **FAILS**.
 3. **XSS / CSP / Frontend Security Violations (`DomAndCspSecurityTest` + `dom_security_test.mjs` + `frontend_audit_test.mjs`):** Adding inline handlers like `onclick="..."` or `|raw` in Twig, or breaking `javascript:` URL / DOM sanitization in JS, causes the test to **FAIL**.
 4. **Documentation YAML Schema Drift (`FullConfigReferenceDocTest`):** All `liveux_file_manager:` YAML blocks in the [Configuration & Profiles](02-configuration-and-profiles.md) reference (`docs/tr/02-yapilandirma-ve-profiller.md`) are validated against the real `Configuration.php` schema.
@@ -61,13 +61,13 @@ Even if a human reviewer misses one of the issues below, **the automated test su
 ### How It Works
 
 1. **Readable Source Files:** All development and security tests run against cleanly formatted, commented source files:
-   - `assets/controllers/{browser,dialog,picker}_controller.js`
-   - `assets/js/file_manager_api.js` and `assets/js/integrations/{tinymce,ckeditor5,tiptap}_adapter.js`
-   - `assets/styles/core.css` and `assets/images/liveux-logo.webp`
-2. **Minified Production Output (`assets/dist/`):** The [`assets/build.mjs`](../../assets/build.mjs) script uses **`esbuild`** to minify each JS file as a standalone ESM module (keeping `@hotwired/stimulus` external and preserving relative imports) and compiles `core.css` into `assets/dist/`.
+   - `assets/controllers/{browser,dialog,picker}_controller.js` (all 3 lazy-loaded via Stimulus)
+   - `assets/js/file_manager_api.js`, modular lazy feature chunks (`assets/js/*_module.js`), and all **9 editor adapters** (`assets/js/integrations/{tinymce,ckeditor5,tiptap,quill,trix,summernote,editorjs,grapesjs,lexical}_adapter.js` + `_url_guard.js`)
+   - Split CSS stylesheets (`assets/styles/{core,dialog,browser,browser-overlays,picker,picker-gallery}.css`, `assets/styles/themes/*`) and `assets/images/liveux-logo.webp`
+2. **Minified Production Output (`assets/dist/`):** The [`assets/build.mjs`](../../assets/build.mjs) script uses **`esbuild`** to minify each JS controller, lazy ES module (`assets/dist/js/*_module.js`), and all 9 editor adapters as standalone ESM modules (keeping `@hotwired/stimulus` external and preserving relative imports), and compiles the split CSS entrypoints (`dialog.css`, `browser.css`, `picker.css`, `browser-overlays.css`, `picker-gallery.css`, `themes/*`) into `assets/dist/`.
 3. **Automatic Resolution (Zero Breaking Changes):**
    - `prependAssetMapper()` in [`FileManagerBundle.php`](../../src/FileManagerBundle.php) automatically maps the `@liveux/file-manager-bundle` namespace to `assets/dist/` whenever `assets/dist` exists.
-   - The `"exports"` and `"symfony.controllers.*.main"` entries in [`assets/package.json`](../../assets/package.json) ensure Webpack Encore consumes the `dist/` files directly as well.
+   - The `"exports"` and `"symfony.controllers.*.main"` entries in [`assets/package.json`](../../assets/package.json) ensure both AssetMapper and Webpack Encore consume the lazy `dist/` controllers and split CSS `autoimport` entrypoints directly (0 KB on non-file-manager pages).
    - Because `assets/dist/` is committed to Git, **end users never need Node.js or npm**. `.gitattributes` excludes only build tooling (`assets/node_modules`, `assets/build.mjs`, `assets/package-lock.json`) from Packagist archives while keeping `assets/package.json` and `assets/dist/` included.
 
 ### Measured Size Savings
@@ -77,7 +77,7 @@ Even if a human reviewer misses one of the issues below, **the automated test su
 | `controllers/browser_controller.js` | 518.3 KB | **259.5 KB** | 60.9 KB | **49.2 KB** |
 | `controllers/picker_controller.js` | 45.0 KB | **24.3 KB** | 7.0 KB | **6.2 KB** |
 | `controllers/dialog_controller.js` | 27.5 KB | **13.9 KB** | 4.7 KB | **4.1 KB** |
-| `js/file_manager_api.js` + 3 editor adapters | 24.5 KB | **11.0 KB** | 5.1 KB | **4.6 KB** |
+| `js/file_manager_api.js` + lazy `*_module.js` + 9 editor adapters | modular ESM | **lazy on demand** | — | — |
 | `styles/core.css` | 131.8 KB | **101.5 KB** | 15.3 KB | **12.9 KB** |
 | **TOTAL (`-45.1%` minified)** | **747.2 KB** | **410.2 KB** | **92.9 KB** | **76.9 KB** |
 
@@ -206,10 +206,11 @@ Once the workflow files are in the repository, CI runs automatically — but to 
      - [x] *Dismiss stale pull request approvals when new commits are pushed*
    - [x] **Require status checks to pass** *(most important setting)*
      - [x] *Require branches to be up to date before merging*
-     - After the first CI run completes, use **Add checks** to require all **6 jobs**:
-       - `PHP 8.3 (Symfony 7.2.*, lowest)`
+     - After the first CI run completes, use **Add checks** to require all **7 jobs**:
+       - `PHP 8.3 (Symfony 6.4.*, lowest)`
+       - `PHP 8.3 (Symfony 7.4.*, lowest)`
        - `PHP 8.3 (Symfony 7.4.*, highest)`
-       - `PHP 8.4 (Symfony 8.0.*, highest)`
+       - `PHP 8.4 (Symfony ^8.0, highest)`
        - `JavaScript Syntax & DOM Security (Node 20)`
        - `JavaScript Syntax & DOM Security (Node 22)`
        - `Static Analysis (PHPStan) & Coding Standards (CS-Fixer)`
@@ -223,7 +224,7 @@ To publish the bundle as `LiveUX/file-manager-bundle` on GitHub and Packagist:
 
 1. Create a new empty **Public** repository named `file-manager-bundle` under the `LiveUX` GitHub organization.
 2. Push the contents of `bundles/liveux-file-manager-bundle/` as the initial commit (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
-3. Verify in the **GitHub Actions** tab that all 6 CI jobs pass with green checkmarks.
+3. Verify in the **GitHub Actions** tab that all 7 CI jobs pass with green checkmarks.
 4. Enable the **Ruleset** settings from **Section 4** above.
 5. Tag `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) and submit `https://github.com/LiveUX/file-manager-bundle` on [Packagist.org](https://packagist.org).
 6. Anyone can now install the bundle with a single command: `composer require liveux/file-manager-bundle`.

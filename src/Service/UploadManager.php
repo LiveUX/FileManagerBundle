@@ -243,14 +243,12 @@ final readonly class UploadManager
 
             if ($exceededMax) {
                 $this->cleanupChunkDir($chunkDir);
-                @rmdir($chunkDir);
             } elseif ($persistResult['receivedCount'] >= $totalChunks && $this->allChunksPresent($chunkDir, $totalChunks)) {
                 try {
                     $assembledPath = $this->assembleChunks($chunkDir, $totalChunks, $maxBytes, $maxLabel, $clientName);
                     $assembledTempPath = $this->detachAssembledTempFile($assembledPath);
                 } finally {
                     $this->cleanupChunkDir($chunkDir);
-                    @rmdir($chunkDir);
                 }
             }
         } finally {
@@ -464,7 +462,6 @@ final readonly class UploadManager
                 return false;
             }
             $this->cleanupChunkDir($chunkDir);
-            @rmdir($chunkDir);
         } finally {
             $this->releaseChunkSessionLock($lock);
         }
@@ -855,7 +852,6 @@ final readonly class UploadManager
             }
 
             $this->cleanupChunkDir($chunkDir);
-            @rmdir($chunkDir);
         } finally {
             if ($lock !== null) {
                 $this->releaseChunkSessionLock($lock);
@@ -893,21 +889,19 @@ final readonly class UploadManager
         return 'user:' . $user->getUserIdentifier();
     }
 
-    private function cleanupChunkDir(string $chunkDir, string $skipBasename = ''): void
+    private function cleanupChunkDir(string $chunkDir): void
     {
         if (!is_dir($chunkDir)) {
             return;
         }
 
         foreach (scandir($chunkDir) ?: [] as $entry) {
-            if ($entry === '.' || $entry === '..' || ($skipBasename !== '' && $entry === $skipBasename)) {
+            if ($entry === '.' || $entry === '..') {
                 continue;
             }
             @unlink($chunkDir . DIRECTORY_SEPARATOR . $entry);
         }
-        if ($skipBasename === '') {
-            @rmdir($chunkDir);
-        }
+        @rmdir($chunkDir);
     }
 
     /**

@@ -319,6 +319,9 @@ export function openUploadModal(ctrl, targetOverride = null) {
         `);
     // Set AFTER openModal() because reopening from Cancel-Upload-Confirm runs _resetModalState() which clears uploadTargetDir.
     ctrl.uploadTargetDir = targetDir;
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
 
     ctrl.modalBodyTarget.querySelectorAll('[data-up-tab]').forEach((btn) => {
         btn.addEventListener('click', () => {

@@ -85,6 +85,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             </div>
         </div>
     `);
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
 
     const treeBox = ctrl.modalBodyTarget.querySelector('[data-move-tree-box]');
     const targetPreview = ctrl.modalBodyTarget.querySelector('[data-move-target-preview]');

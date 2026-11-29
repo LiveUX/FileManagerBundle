@@ -496,7 +496,7 @@ export default class extends Controller {
             return;
         }
         this.loadRuntimeModule().then((mod) => {
-            if (!this.isDisconnected && this.dialogTarget?.open) {
+            if (!this.isDisconnected && this.hasDialogTarget !== false && this.dialogTarget?.open) {
                 mod.focusDialogInitial(this);
             }
         }).catch(() => {});

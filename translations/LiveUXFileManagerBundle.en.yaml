@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "Storage backend is currently unavailable."
     extension_mime_mismatch: 'File extension ".%ext%" does not match detected content type "%mime%".'
     folder_drop_truncated: "Maximum %max% files per folder drop reached; extra files were skipped."
+    invalid_path: "Invalid file or folder path."
+    invalid_target_directory: "Invalid target directory: a file already exists at the parent path."

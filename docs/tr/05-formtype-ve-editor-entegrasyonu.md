@@ -498,15 +498,15 @@ Ve herhangi bir Twig sayfanızda bu bileşeni tek satırla çağırın:
 
 ---
 
-## 6. Zengin Metin & Blok Editörü Entegrasyonları — 7 Hazır Adaptör (Sıfırdan Adım Adım)
+## 6. Zengin Metin, Blok & Sayfa Oluşturucu Entegrasyonları — 9 Hazır Adaptör (Sıfırdan Adım Adım)
 
 > **Hiç Bilmeyenler İçin Kısa Özet:**  
-> Blog yazısı veya ürün açıklaması yazarken metnin ortasına resim/PDF eklemek istersiniz. LiveUX FileManagerBundle'ın içinde **7 popüler açık kaynak editör** için hazır JavaScript köprüsü (**adapter**) gelir: **TinyMCE (5/6/7/8)**, **CKEditor 5**, **Tiptap 2**, **Quill 2**, **Trix (EasyAdmin `TextEditorField`)**, **Summernote** ve **Editor.js**. Bu köprüler:
+> Blog yazısı veya ürün açıklaması yazarken metnin ortasına resim/PDF eklemek istersiniz. LiveUX FileManagerBundle'ın içinde **9 popüler açık kaynak editör ve sayfa oluşturucu** için hazır JavaScript köprüsü (**adapter**) gelir: **TinyMCE (5/6/7/8)**, **CKEditor 5**, **Tiptap 2**, **Quill 2**, **Trix (EasyAdmin `TextEditorField`)**, **Summernote**, **Editor.js**, **GrapesJS** ve **Meta Lexical**. Bu köprüler:
 > - Dosya yöneticisini native `<dialog>` Top Layer üzerinde açar (editörün kendi popup'larının arkasında kalma / `z-index` veya odak tuzağı sorunu **asla** yaşanmaz),
 > - Seçilen görselin `alt` / `title` / `caption` SEO bilgisini otomatik taşır,
 > - Dönen tüm URL'leri `javascript:` / yol atlama (`../`) XSS saldırılarına karşı otomatik doğrular.
 
-Yedi adaptörün tamamı şu ortak seçenekleri kabul eder:  
+Dokuz adaptörün tamamı şu ortak seçenekleri kabul eder:  
 `profile`, `volume`, `path`, `mode` (`'modal'`|`'offcanvas'`), `position` (`'start'`|`'end'`|`'top'`|`'bottom'`), `mobileMode` (`'auto'`|`'fullscreen'`|`'sheet'`), `locale`, `theme`, `iconSet`, `multiple`, `type`.
 
 > [!IMPORTANT]
@@ -522,6 +522,8 @@ Yedi adaptörün tamamı şu ortak seçenekleri kabul eder:
 > '@liveux/file-manager-bundle/js/integrations/trix_adapter.js'       => ['path' => '@liveux/file-manager-bundle/js/integrations/trix_adapter.js'],
 > '@liveux/file-manager-bundle/js/integrations/summernote_adapter.js' => ['path' => '@liveux/file-manager-bundle/js/integrations/summernote_adapter.js'],
 > '@liveux/file-manager-bundle/js/integrations/editorjs_adapter.js'   => ['path' => '@liveux/file-manager-bundle/js/integrations/editorjs_adapter.js'],
+> '@liveux/file-manager-bundle/js/integrations/grapesjs_adapter.js'   => ['path' => '@liveux/file-manager-bundle/js/integrations/grapesjs_adapter.js'],
+> '@liveux/file-manager-bundle/js/integrations/lexical_adapter.js'    => ['path' => '@liveux/file-manager-bundle/js/integrations/lexical_adapter.js'],
 > ```
 
 ---

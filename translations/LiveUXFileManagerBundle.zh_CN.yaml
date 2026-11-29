@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "存储后端当前不可用。"
     extension_mime_mismatch: "文件扩展名“.%ext%”与检测到的内容类型“%mime%”不匹配。"
     folder_drop_truncated: "单次拖放文件夹已达到最多 %max% 个文件的上限，其余文件已跳过。"
+    invalid_path: "无效的文件或文件夹路径。"
+    invalid_target_directory: "无效的目标目录：父路径中已存在同名文件。"

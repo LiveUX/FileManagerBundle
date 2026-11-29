@@ -33,7 +33,7 @@ use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.2.0';
+    public const string VERSION = '0.2.2';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -46,7 +46,7 @@ final class FileManagerBundle extends AbstractBundle
     {
         parent::build($container);
         $container->addCompilerPass(new FlysystemServiceLocatorPass());
-        $container->addCompilerPass(new DetectExternalVotersPass(), PassConfig::TYPE_BEFORE_REMOVING);
+        $container->addCompilerPass(new DetectExternalVotersPass(), PassConfig::TYPE_BEFORE_REMOVING, 10);
     }
 
     public function configure(DefinitionConfigurator $definition): void
@@ -83,7 +83,9 @@ final class FileManagerBundle extends AbstractBundle
 
         $container->import('../config/services.php');
         if ($autoInjectDialogHost === false && $builder->hasDefinition(AutoInjectDialogHostSubscriber::class)) {
-            $builder->getDefinition(AutoInjectDialogHostSubscriber::class)->clearTag('kernel.event_subscriber');
+            $builder->getDefinition(AutoInjectDialogHostSubscriber::class)
+                ->setAutoconfigured(false)
+                ->clearTag('kernel.event_subscriber');
         }
         $builder->registerForAutoconfiguration(AssetUsageCheckerInterface::class)
             ->addTag('liveux_file_manager.usage_checker');
@@ -205,10 +207,14 @@ final class FileManagerBundle extends AbstractBundle
             return;
         }
 
+        $assetMapperEnabled = null;
         foreach ($builder->getExtensionConfig('framework') as $frameworkConfig) {
-            if (isset($frameworkConfig['asset_mapper']['enabled']) && $frameworkConfig['asset_mapper']['enabled'] === false) {
-                return;
+            if (is_array($frameworkConfig['asset_mapper'] ?? null) && array_key_exists('enabled', $frameworkConfig['asset_mapper'])) {
+                $assetMapperEnabled = $frameworkConfig['asset_mapper']['enabled'];
             }
+        }
+        if ($assetMapperEnabled === false) {
+            return;
         }
 
         $paths = $this->resolveAssetMapperPaths($this->getPath());

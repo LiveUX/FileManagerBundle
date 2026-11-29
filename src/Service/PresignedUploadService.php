@@ -154,6 +154,7 @@ final readonly class PresignedUploadService
         $reservedPath = $profile->overwritePolicy === 'rename' ? $relativePath : null;
 
         try {
+            $relativePath = $this->pathNormalizer->normalize($relativePath);
             $this->securityGuard->assertAccessiblePath($relativePath, $profile);
             $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
 
@@ -627,7 +628,7 @@ final readonly class PresignedUploadService
         if ($profile->uploadSubfolder !== null && trim($profile->uploadSubfolder) !== '') {
             $sub = $this->pathNormalizer->normalize($this->pathResolver->resolve($profile->uploadSubfolder));
             if ($sub !== '') {
-                $cleanDir = $cleanDir !== '' ? $cleanDir . '/' . $sub : $sub;
+                $cleanDir = $this->pathNormalizer->join($cleanDir, $sub);
             }
         }
 
@@ -671,10 +672,10 @@ final readonly class PresignedUploadService
         $mimesToCheck = array_values(array_unique(array_filter([$candidate, $guessed[0] ?? null])));
         foreach ($mimesToCheck as $mime) {
             if ($this->securityGuard->matchesMimeList($mime, $profile->uploadDeny)) {
-                throw new UploadValidationException(sprintf('File type "%s" is denied.', $mime), 'errors.mime_not_allowed', ['%mime%' => $mime]);
+                throw new UploadValidationException(sprintf('File type "%s" is denied.', $mime), 'errors.upload_mime_denied', ['%mime%' => $mime]);
             }
             if ($profile->uploadAllow !== [] && !$this->securityGuard->matchesMimeList($mime, $profile->uploadAllow)) {
-                throw new UploadValidationException(sprintf('File type "%s" is not allowed.', $mime), 'errors.mime_not_allowed', ['%mime%' => $mime]);
+                throw new UploadValidationException(sprintf('File type "%s" is not allowed.', $mime), 'errors.upload_mime_not_allowed', ['%mime%' => $mime]);
             }
         }
 
@@ -764,7 +765,7 @@ final readonly class PresignedUploadService
         }
 
         if ($dirExists) {
-            throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $filename), 'errors.file_already_exists', ['%name%' => $filename]);
+            throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $filename), 'errors.folder_exists', ['%name%' => $filename]);
         }
 
         if ($profile->overwritePolicy === 'overwrite') {
@@ -780,7 +781,7 @@ final readonly class PresignedUploadService
             return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => $existingSize];
         }
 
-        throw new UploadValidationException(sprintf('File "%s" already exists.', $filename), 'errors.file_already_exists', ['%name%' => $filename]);
+        throw new UploadValidationException(sprintf('File "%s" already exists.', $filename), 'errors.upload_file_exists', ['%name%' => $filename]);
     }
 
     /**

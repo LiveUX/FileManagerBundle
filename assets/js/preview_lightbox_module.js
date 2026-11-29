@@ -95,7 +95,9 @@ export function openPreview(ctrl, itemOrPath) {
     ctrl.lightboxTarget.hidden = false;
     ctrl.lightboxTarget.classList.remove('liveux-fm-hidden');
     renderLightboxCurrent(ctrl);
-    ctrl.lightboxControlsTarget?.querySelector?.('button:not(.liveux-fm-hidden)')?.focus?.();
+    if (ctrl.hasLightboxControlsTarget) {
+        ctrl.lightboxControlsTarget?.querySelector?.('button:not(.liveux-fm-hidden)')?.focus?.();
+    }
 }
 
 export function openLightbox(ctrl, url, caption) {
@@ -111,7 +113,9 @@ export function openLightbox(ctrl, url, caption) {
     ctrl.lightboxTarget.hidden = false;
     ctrl.lightboxTarget.classList.remove('liveux-fm-hidden');
     renderLightboxCurrent(ctrl);
-    ctrl.lightboxControlsTarget?.querySelector?.('button:not(.liveux-fm-hidden)')?.focus?.();
+    if (ctrl.hasLightboxControlsTarget) {
+        ctrl.lightboxControlsTarget?.querySelector?.('button:not(.liveux-fm-hidden)')?.focus?.();
+    }
 }
 
 export async function renderLightboxCurrent(ctrl) {
@@ -258,7 +262,8 @@ export async function renderLightboxCurrent(ctrl) {
             });
             const data = await res.json().catch(() => ({}));
             if (
-                controller?.signal?.aborted
+                ctrl.isDisconnected
+                || controller?.signal?.aborted
                 || ctrl.lightboxAbortController !== controller
                 || !ctrl.isLightboxOpen()
                 || ctrl.lightboxItems[ctrl.lightboxIndex]?.path !== item.path
@@ -286,7 +291,7 @@ export async function renderLightboxCurrent(ctrl) {
             if (err?.name === 'AbortError' || controller?.signal?.aborted || ctrl.lightboxAbortController !== controller) {
                 return;
             }
-            if (ctrl.isLightboxOpen()) {
+            if (ctrl.isLightboxOpen() && !ctrl.isDisconnected) {
                 ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.network'))}</div>`;
             }
         } finally {

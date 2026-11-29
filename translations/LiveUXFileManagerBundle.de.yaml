@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "Das Speicher-Backend ist derzeit nicht verfügbar."
     extension_mime_mismatch: "Die Dateierweiterung \".%ext%\" stimmt nicht mit dem erkannten Inhaltstyp \"%mime%\" überein."
     folder_drop_truncated: "Maximal %max% Dateien pro Ordner-Drop erreicht; weitere Dateien wurden übersprungen."
+    invalid_path: "Ungültiger Datei- oder Ordnerpfad."
+    invalid_target_directory: "Ungültiges Zielverzeichnis: Im übergeordneten Pfad existiert bereits eine Datei."

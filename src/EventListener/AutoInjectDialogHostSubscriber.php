@@ -976,7 +976,7 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
             }
         }
 
-        $cacheKey = $request->getBaseUrl() . '|' . $profileName . '|' . $locale . '|' . $zIndex . '|' . ($passive ? '1' : '0');
+        $cacheKey = $request->getBaseUrl() . '|' . $request->getLocale() . '|' . $profileName . '|' . $locale . '|' . $zIndex . '|' . ($passive ? '1' : '0');
         if (isset($this->renderedHostCache[$cacheKey])) {
             return $this->renderedHostCache[$cacheKey];
         }

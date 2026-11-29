@@ -15,14 +15,14 @@ Every file manager event extends the common **`AbstractFileManagerEvent`** base 
 
 | Event Class (`LiveUX\FileManagerBundle\Event\*`) | Dispatched When | Properties |
 | :--- | :--- | :--- |
-| `FileUploadedEvent` | A file is uploaded, imported from URL, saved by the Image Editor, or extracted from a ZIP archive | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$size`, `$mimeType`, `$fromArchiveExtraction` |
+| `FileUploadedEvent` | A file is uploaded, imported from URL, saved by the Image Editor, or extracted from a ZIP archive | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$size`, `$mimeType`, `$fromArchiveExtraction`, `$localTempPath` |
 | `FileDeletedEvent` | A file is deleted (moved to trash or permanently deleted) | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$movedToTrash`, `$trashCanonicalPath` |
 | `FolderCreatedEvent` | A folder is created (including during ZIP extraction) | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$fromArchiveExtraction` |
 | `FolderDeletedEvent` | A folder is deleted | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$movedToTrash`, `$trashCanonicalPath`, `$deletedChildCanonicalPaths`, `$deletedChildPaths` |
-| `ItemRenamedEvent` | A file or folder is renamed | `$profile`, `$volume`, `$oldPath`, `$oldCanonicalPath`, `$newPath`, `$newCanonicalPath`, `$isFolder` |
-| `ItemMovedEvent` | An item is moved or copied (including cross-volume transfers) | `$profile`, `$sourceVolume`, `$sourcePath`, `$sourceCanonicalPath`, `$targetVolume`, `$targetPath`, `$targetCanonicalPath`, `$isFolder`, `$isCopy` |
-| `ItemClonedEvent` | An item is duplicated/cloned | `$profile`, `$volume`, `$sourcePath`, `$sourceCanonicalPath`, `$clonedPath`, `$clonedCanonicalPath`, `$isFolder` |
-| `TrashRestoredEvent` | An item is restored from the trash | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$originalCanonicalPath`, `$isFolder` |
+| `ItemRenamedEvent` | A file or folder is renamed | `$profile`, `$volume`, `$oldPath`, `$oldCanonicalPath`, `$newPath`, `$newCanonicalPath`, `$isFolder`, `$childPaths` |
+| `ItemMovedEvent` | An item is moved or copied (including cross-volume transfers) | `$profile`, `$sourceVolume`, `$sourcePath`, `$sourceCanonicalPath`, `$targetVolume`, `$targetPath`, `$targetCanonicalPath`, `$isFolder`, `$isCopy`, `$childPaths` |
+| `ItemClonedEvent` | An item is duplicated/cloned | `$profile`, `$volume`, `$sourcePath`, `$sourceCanonicalPath`, `$clonedPath`, `$clonedCanonicalPath`, `$isFolder`, `$childPaths` |
+| `TrashRestoredEvent` | An item is restored from the trash | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$originalCanonicalPath`, `$isFolder`, `$childPaths` |
 | `TrashPurgedEvent` | One or more items are permanently purged from the trash | `$profile`, `$volume`, `$path`, `$canonicalPath`, `$purgedCount`, `$originalCanonicalPath`, `$trashCanonicalPath` |
 
 ### Example Event Listener (`#[AsEventListener]`)
@@ -69,7 +69,7 @@ final readonly class MediaAuditListener
 | :--- | :--- | :--- |
 | `file-manager:doctor` | `--check-remote` | Checks PHP version, `upload_max_filesize`, `post_max_size`, cURL CA Bundle, GD/Imagick, EXIF, WebP, `ext-zip`, and every profile/volume configuration. Add `--check-remote` to run live S3/R2/Supabase/MinIO connectivity tests (`ListObjectsV2`). |
 | `file-manager:cache:clear [profile]` | `--volume`, `--path` | Clears directory and quota caches for all profiles or a specific profile/volume/path (`--volume`/`--path` require the `profile` argument; never wipes unrelated keys in `cache.app`). |
-| `file-manager:thumbs:warmup [profile]` | Aliases: `thumbs:generate`, `thumbs:rebuild`<br>`--volume`, `--path`, `-f`/`--force`, `--limit`, `--dry-run` | Pre-generates image thumbnails ahead of time so editors never wait on first load. |
+| `file-manager:thumbs:warmup [profile]` | Aliases: `file-manager:thumbs:generate`, `file-manager:thumbs:rebuild`<br>`--volume`, `--path`, `-f`/`--force`, `--limit`, `--dry-run` | Pre-generates image thumbnails ahead of time so editors never wait on first load. |
 | `file-manager:thumbs:clear [profile]` | `--volume`, `--path`, `--orphans`, `--dry-run` | Clears cached thumbnails. `--orphans` removes only thumbnails whose source file no longer exists (cannot be combined with `--volume`/`--path`, and automatically protects `{user_id}` / `{Y}/{m}/{d}` shared directories). |
 | `file-manager:images:optimize [profile]` | `--volume`, `--path`, `-f`/`--force`, `--allow-webp-rename`, `--limit`, `--dry-run` | Retroactively optimizes existing images (safety/memory cap: `25 MB` max per image). |
 | `file-manager:duplicates [profile]` | `--volume`, `--min-size`, `--json` | Detects duplicate files using SHA-256 content hashes and reports reclaimable disk space. |
@@ -98,7 +98,7 @@ final readonly class MediaAuditListener
 - **Canonical Key Synchronization:** If two profiles point to the same physical directory, uploading or modifying a file in one automatically invalidates the other profile's cache as well.
 - **Self-Healing `remember_last_dir`:** If the user's last visited directory was deleted externally (via FTP or an S3 console), the file manager gracefully walks up to the nearest existing parent folder or root instead of failing.
 - **HTTP 304 & Context-Aware Thumbnail Caching (`ThumbnailController`):**
-  - **Private / Authenticated Context** (`private: true` volume, `{user_id}` dynamic volume, Voter-protected profile, `Authorization` header, or session cookie present): sends `Cache-Control: private, no-cache, must-revalidate` + `Vary: Cookie, Authorization` to prevent shared CDN leakage.
+  - **Private / Authenticated Context** (`private: true` volume, `{user_id}` dynamic volume, Voter-protected profile, `Authorization` header, or session cookie present): sends `Cache-Control: private, no-cache, must-revalidate` + `Vary: Cookie, Authorization` by default (`thumbnail.private_max_age: 0`) to prevent shared CDN leakage. Setting `thumbnail.private_max_age` (`1`–`86400` seconds) emits `Cache-Control: private, max-age=<N>` for browser-only caching without ever exposing thumbnails to shared CDNs.
   - **Public Context:**
     - With `?v=<version>` cache-buster parameter → `Cache-Control: public, max-age=2592000, s-maxage=2592000, immutable` (30 days).
     - Without `?v=` → `Cache-Control: public, max-age=3600, must-revalidate` (1 hour + `ETag` / `304 Not Modified`).
@@ -108,9 +108,9 @@ final readonly class MediaAuditListener
 
 ---
 
-## 4. Global Localization (`493` Keys), BCP-47 / POSIX / RTL & Custom Languages
+## 4. Global Localization (`497` Keys), BCP-47 / POSIX / RTL & Custom Languages
 
-LiveUX FileManagerBundle ships out of the box with **12 built-in UI languages**—**English (`en` — guaranteed fallback), Turkish (`tr`), French (`fr`), German (`de`), Spanish (`es`), Arabic (`ar`), Italian (`it`), Portuguese (`pt`), Dutch (`nl`), Polish (`pl`), Japanese (`ja`), and Simplified Chinese (`zh_CN`)**—with full parity across all **493 translation keys**.
+LiveUX FileManagerBundle ships out of the box with **12 built-in UI languages**—**English (`en` — guaranteed fallback), Turkish (`tr`), French (`fr`), German (`de`), Spanish (`es`), Arabic (`ar`), Italian (`it`), Portuguese (`pt`), Dutch (`nl`), Polish (`pl`), Japanese (`ja`), and Simplified Chinese (`zh_CN`)**—with full parity across all **497 translation keys**.
 
 - **BCP-47 & POSIX `.UTF-8` Support:** `MessageTranslator` automatically resolves regional and POSIX locale strings such as `tr_TR.UTF-8`, `de_DE@euro`, and `zh-Hans-CN` (`zh_Hans_CN` → `zh_Hans` → `zh_CN` → `zh` → `en`). `toBcp47()` outputs valid BCP-47 codes for HTML `lang` attributes.
 - **Automatic Right-to-Left (RTL) Detection:** **15 RTL languages and scripts**—including Arabic (`ar`), Persian (`fa`), Hebrew (`he`), Urdu (`ur`), Pashto (`ps`), and Central Kurdish (`ckb`) (`Arab`, `Hebr`, `Syrc`, `Thaa`, etc.)—are detected automatically, switching the component layout to `dir="rtl"`.

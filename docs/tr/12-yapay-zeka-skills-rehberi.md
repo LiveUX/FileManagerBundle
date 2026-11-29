@@ -20,7 +20,7 @@ Skill'ler **kademeli yükleme (progressive disclosure)** prensibine göre bölü
 | `liveux-file-manager-theming-and-icons` | 9 hazır tema, Dark Mode (`color_scheme`), CSS-only veya 10 Twig bloklu özel tema, 3 katmanlı SVG ikon sistemi (49 UI + 14 klasör rozeti) | `references/theme-tokens-and-blocks.md` |
 | `liveux-file-manager-security-and-rbac` | `security.yaml` firewall, 17 Voter yetkisi, klasör bazlı özel Voter (`unanimous`), Kullanım Koruması (`AssetUsageCheckerInterface` — delete/rename/move/overwrite), imzalı paylaşım linkleri, Audit Log, Apache/Nginx | `references/permissions-and-security-checklist.md` |
 | `liveux-file-manager-extensions-and-ai` | Dinamik DB `ConfigProviderInterface`, özel `FolderMetadataStorageInterface`, 9 Symfony Event dinleyici, Symfony AI (`AssetEnricherInterface`) ve tüm CLI komutları | `references/contracts-and-events.md` |
-| `liveux-file-manager-contributing` | Bundle'ın kendi kaynak kodunu geliştirirken uyulması gereken PHP 8.3/SF 7.2+8.0 kuralları, güvenlik değişmezleri, çeviri eşitliği ve `composer qa` PR kapısı | `AGENTS.md` (paket kökü) |
+| `liveux-file-manager-contributing` | Bundle'ın kendi kaynak kodunu geliştirirken uyulması gereken PHP 8.3 / SF 6.4 LTS, 7.2+, 8.0 kuralları, güvenlik değişmezleri, çeviri eşitliği ve `composer qa` PR kapısı | `AGENTS.md` (paket kökü) |
 
 ---
 
@@ -88,9 +88,9 @@ npx skills add LiveUX/file-manager-bundle
 
 Bundle kök dizininde yer alan `AGENTS.md`, doğrudan paket üzerinde geliştirme yapan (katkıcı / maintainer) yapay zeka ajanları için otomatik aktif kurallar içerir:
 - Sıfır CSS framework bağımlılığı ve opsiyonel köprü kuralları
-- PHP `strict_types`, Symfony 7.2 / 8.0 uyumlu test stub'ları
+- PHP `strict_types`, Symfony 6.4 LTS / 7.2+ / 8.0 uyumlu test stub'ları
 - Twig'de `|raw` yasağı, JS'te `isSafeUrl()` / `escapeHtml()` zorunluluğu
-- CSRF-önce doğrulama, özel/Voter cache izolasyonu ve `%100` 12 dilli (`en`, `tr`, `fr`, `de`, `es`, `ar`, `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN` — `493` anahtar) çeviri + `%placeholder%` eşitliği
+- CSRF-önce doğrulama, özel/Voter cache izolasyonu ve `%100` 12 dilli (`en`, `tr`, `fr`, `de`, `es`, `ar`, `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN` — `497` anahtar) çeviri + `%placeholder%` eşitliği
 
 ---
 

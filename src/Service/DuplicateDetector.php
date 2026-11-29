@@ -698,7 +698,10 @@ final class DuplicateDetector implements ResetInterface
         $realPath = $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $relPath);
         if ($realPath !== null) {
             $size = @filesize($realPath);
-            if (is_int($size) && $size > 0 && $size <= self::MAX_HASHABLE_FILE_BYTES) {
+            if (is_int($size)) {
+                if ($size <= 0 || $size > self::MAX_HASHABLE_FILE_BYTES) {
+                    return null;
+                }
                 $hash = @hash_file('sha256', $realPath);
                 if (is_string($hash)) {
                     return $hash;

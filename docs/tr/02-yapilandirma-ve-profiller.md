@@ -148,6 +148,10 @@ liveux_file_manager:
 | `chunk_upload.chunk_size` | `'2M'` | Her parçanın boyutu. Sunucudaki PHP `upload_max_filesize` ve `post_max_size` değerlerinin **%80'ine** otomatik kırpılır (ör. PHP 2M ise parça 1.60 MB olur). | Sunucu limitiniz yüksekse (ör. 32M) `'5M'` yapmak büyük dosya yüklemesini hızlandırır. |
 | `chunk_upload.parallel_uploads` | `3` | Aynı anda kaç dosyanın paralel yükleneceği (`1`–`10`). | Zayıf sunucularda `2`, güçlü bulut/CDN bağlantısında `4`–`5`. |
 | `chunk_upload.max_retries` | `3` | Parça yüklemesi ağ hatasıyla düşerse artan bekleme süresiyle (exponential backoff) kaç kez tekrar deneneceği (`0`–`10`). | Mobil/kararsız bağlantılar için `3`–`5` idealdir. |
+| `direct_download.enabled` | `false` | S3 uyumlu (`AwsS3`) dosya indirmelerini kısa ömürlü AWS SigV4 imzalı `GetObject` URL'lerine yönlendirerek büyük dosyaların PHP'den geçmeden doğrudan buluttan akmasını sağlar. | Büyük video, arşiv veya PDF barındıran bulut bucket'larında `true` yapın. |
+| `direct_download.min_size` | `'0'` | Doğrudan yönlendirme için minimum dosya boyutu (`'0'` = uygun tüm dosyalar; ör. `'5M'` küçükleri PHP'den, büyükleri doğrudan buluttan indirir). | Tüm S3 trafiğini devretmek için `'0'` bırakın veya `'5M'` eşiği koyun. |
+| `direct_download.expires` | `300` | İmzalı `GetObject` URL geçerlilik süresi (saniye, `60`–`3600`). | Özel bucket'larda kısa (`120`–`300`), uzun video akışlarında `3600`'e kadar tutun. |
+| `direct_download.inline_preview` | `true` | `direct_download.enabled: true` iken satır içi tarayıcı önizlemelerinin (PDF/video) de imzalı URL'ye yönlendirilmesine izin verir. | Yalnızca ek dosya indirmeleri yönlendirilsin istiyorsanız `false` yapın. |
 | `duplicate_detection.enabled` | `false` | SHA-256 içerik özetiyle aynı dosyanın tekrar yüklenmesini tespit eder. | Aynı ürün görselinin defalarca yüklenmesini önlemek için `true`. |
 | `duplicate_detection.policy` | `'warn'` | Yinelenen dosya bulunduğunda: `'warn'` (yükler + uyarır), `'reject'` (yüklemeyi reddeder), `'reuse'` (tekrar kaydetmeden mevcut dosyayı döndürür — disk tasarrufu!). | E-ticaret ve CMS'de `'reuse'` harika disk tasarrufu sağlar. |
 | `duplicate_detection.max_scan_files` | `5000` | Yinelenen dosya hash indeksinde taranacak en fazla dosya sayısı (`100`–`50000`). Aşırı büyük arşivlerde CPU/I/O taşmasını önler. | Çok büyük medya kütüphanelerinde `10000`–`25000` yapılabilir. |
@@ -187,6 +191,7 @@ liveux_file_manager:
 | `thumbnail.on_missing_driver` | `'fallback_original'` | Sunucuda GD ve Imagick yoksa ne yapılacağı: `'fallback_original'` (orijinal görseli göster), `'icon'` (dosya ikonu göster), `'exception'` (hata fırlat). |
 | `thumbnail.width` / `height` / `format` / `quality` / `fit` | `320` / `240` / `'webp'` / `80` / `'contain'` | Üretilen thumbnail boyutları (`>= 32`), çıktı formatı (`webp`, `jpeg`, `png`) ve sığdırma modu (`contain` = tam görünüm, `cover` = kırparak doldur). `ui.item_size: 'xl'` için `480`×`360` yapabilirsiniz. |
 | `thumbnail.lazy_load` | `true` | Kart görsellerine tarayıcı seviyesinde `loading="lazy"` ekler (çok görselli klasörlerde açılışı hızlandırır). |
+| `thumbnail.private_max_age` | `0` | Özel/kimlik doğrulamalı bağlamlarda sunulan thumbnail'ler için yalnızca tarayıcıya özel `Cache-Control: private, max-age=<N>` süresi (saniye, `0`–`86400`; `0` = ETag doğrulamalı `private, no-cache, must-revalidate`, paylaşımlı CDN'lerde asla önbelleklenmez). |
 | `thumbnail.cache_dir` | `%kernel.project_dir%/public/media-cache` | Üretilen küçük resimlerin tutulduğu yerel önbellek klasörü. |
 | `trash.enabled` / `directory` / `retention_days` / `max_size` | `true` / `'.trash'` / `30` / `'500M'` | Silinen dosyaları hemen yok etmek yerine çöp kutusuna taşır. MIME-kısıtlı bulut bucket'larında üst veriyi otomatik olarak yerel `trash-meta.json`'a yedekler. |
 | `zip.enabled` / `max_files` / `max_total_size` | `true` / `100` / `'250M'` | Çoklu seçilen dosyaları tek tıkla ZIP olarak indirme (PHP `ext-zip` gerekir). |
@@ -216,7 +221,7 @@ liveux_file_manager:
 | `ui.per_page` / `per_page_options` | `24` / `[24, 48, 96]` | Sayfa başına gösterilen öğe sayısı (`6`–`200`) ve kullanıcının seçebileceği limit seçenekleri. | Yoğun kataloglarda `per_page: 48`, `[24, 48, 96, 150]`. |
 | `ui.show_quota` / `show_quota_details` | `true` / `true` | Sol menüdeki disk doluluk çubuğunu ve tıklandığında açılan Ayrıntılı Disk Kullanımı modalını gösterir. (`false` yapılsa bile sunucudaki `storage_quota` limiti çalışmaya devam eder.) | Kotayı kullanıcıya göstermek istemiyorsanız `show_quota: false`. |
 | `ui.allow_pdf_preview` / `allow_video_preview` | `true` / `true` | PDF Lightbox önizlemesini ve Video oynatıcıyı (hem arayüzde hem sunucu `DownloadController` seviyesinde) açıp kapatır. | PDF/video tarayıcıda açılmayıp doğrudan indirilsin istiyorsanız `false`. |
-| `ui.remember_last_dir` | `true` | Kullanıcının son çalıştığı **volume + klasörü** `localStorage`'da hatırlar (silinmiş klasörlerde kendini otomatik üst klasöre/köke onarır). | Her açılışta mutlaka kök dizinden başlanmasını isterseniz `false`. |
+| `ui.remember_last_dir` | `true` | Kullanıcının son çalıştığı **volume + klasörü** `localStorage`'da hatırlar (silinmiş klasörlerde kendini otomatik üst klasöre/köke onarır; uzak bulut diskine yeniden bağlanırken yerelleştirilmiş yükleme göstergesini `messages.restoring_last_dir` gösterir). | Her açılışta mutlaka kök dizinden başlanmasını isterseniz `false`. |
 | `ui.confirm_delete` / `confirm_move` | `true` / `true` | Silme ve sürükle-bırak taşıma öncesi onay penceresi gösterir. | Hızlı düzenleme akışında `confirm_move: false` yapabilirsiniz. |
 | `ui.double_click_to_select` | `true` | Modal/OffCanvas seçici modunda dosyaya çift tıklayınca doğrudan seçip pencereyi kapatır. | Çift tıklamanın seçim yerine önizleme açması için `false`. |
 | `ui.allow_context_menu` / `show_context_nav` | `true` / `true` | Sağ-tık menüsü ve boş alana sağ tıklayınca üstte çıkan `[ ← \| → \| ↑ \| ↻ ]` hızlı navigasyon çubuğu. | Sadeleştirilmiş kullanıcı ekranlarında `false`. |
@@ -235,7 +240,7 @@ liveux_file_manager:
 #### Güvenlik (`security`)
 | Parametre | Varsayılan | Açıklama |
 | :--- | :--- | :--- |
-| `security.voter_enabled` | `true` | `FileManagerVoter` ve özel Voter'lar üzerinden RBAC kontrolünü etkinleştirir. Canlıda daima `true` olmalıdır. |
+| `security.voter_enabled` | `true` | `FileManagerVoter` ve özel Voter'lar üzerinden RBAC kontrolünü etkinleştirir. **Fail-closed (varsayılan kapalı):** `voter_enabled: true` iken `symfony/security-bundle` (`AuthorizationCheckerInterface`) kurulu değilse tüm işlemler kesin olarak reddedilir; yalnızca yerel/girişsiz prototiplerde açıkça `voter_enabled: false` ile devre dışı bırakılabilir. Canlıda daima `true` olmalıdır. |
 | `security.csrf_protection` | `true` | Tüm `POST` isteklerinde `X-LiveUX-FM-CSRF` başlığını zorunlu kılar. |
 | `security.sanitize_svg` | `true` | Yüklenen ve düzenlenen SVG'leri katı 55-etiketli izin listesiyle (`SvgSanitizer`) temizler. |
 | `security.allow_remote_url_import` | `false` | Yükle modalında **"URL'den İçe Aktar"** sekmesini açar (SSRF & DNS rebinding korumalı `RemoteUrlImporter`). |
@@ -622,6 +627,24 @@ liveux_file_manager:
                 parallel_uploads: 3                        # Aynı anda yüklenecek maksimum dosya sayısı (1..10)
                 max_retries: 3                             # Ağ kopmasında parça başına otomatik tekrar deneme (0..10)
 
+            # --- İmzalı Doğrudan Buluta (S3) & Parçalı (Multipart) Yükleme ---
+            direct_upload:
+                enabled: false                             # Büyük dosyaları tarayıcıdan doğrudan S3/R2/B2/MinIO'ya yükle
+                multipart_enabled: true                    # multipart_threshold üzerindeki dosyalarda otomatik S3 Multipart kullan
+                min_size: '5M'                             # min_size altı PHP'den, üzeri doğrudan buluta yüklenir
+                max_size: '5G'                             # Doğrudan bulut üst limiti (S3 Multipart ile 5T'ye kadar)
+                multipart_threshold: '20M'                 # Bu eşik ve üzerinde paralel S3 Multipart UploadPart PUT kullan
+                part_size: '10M'                           # S3 Multipart parça boyutu (S3/R2/B2 standardı: min 5 MiB)
+                expires: 900                               # İmzalı URL geçerlilik süresi (sn; 60..3600)
+                fallback_to_server: true                   # Yerel disklerde veya SVG durumunda parçalı PHP yüklemesine düş
+
+            # --- İmzalı Doğrudan Buluttan (S3) İndirme ---
+            direct_download:
+                enabled: false                             # S3/R2/B2 indirmelerini kısa ömürlü imzalı GetObject URL'ine yönlendir
+                min_size: '0'                              # Yönlendirme için minimum dosya boyutu ('0' = uygun tüm dosyalar)
+                expires: 300                               # İmzalı GetObject URL geçerlilik süresi (sn; 60..3600)
+                inline_preview: true                       # Satır içi PDF/video önizlemelerini de imzalı URL'e yönlendir
+
             # --- Yinelenen Dosya Tespiti (SHA-256) ---
             duplicate_detection:
                 enabled: false                             # Aynı içeriğin tekrar yüklenmesini algıla
@@ -669,6 +692,7 @@ liveux_file_manager:
                 quality: 80                                # Sıkıştırma kalitesi (10..100)
                 fit: 'contain'                             # contain (tamamını göster) | cover (kırparak doldur)
                 lazy_load: true                            # Tarayıcıda loading="lazy" uygula
+                private_max_age: 0                         # Özel/yetkili thumbnail'ler için tarayıcı önbellek süresi (0..86400 sn; 0 = no-cache)
                 cache_dir: '%kernel.project_dir%/public/media-cache' # Üretilen thumbnail'ların yerel önbellek dizini
 
             # --- Çöp Kutusu (Soft-Delete) ---
@@ -798,11 +822,6 @@ liveux_file_manager:
 
 ---
 
-[← Önceki: 01 — Gereksinimler ve Kurulum](01-gereksinimler-ve-kurulum.md) | [Ana İndeks](README.md) | [Sonraki: 03 — Kullanım Modları & JS API →](03-kullanim-modlari-ve-js-api.md)
-
-
----
-
 ## Presigned Direct-to-S3 & Parçalı (S3 Multipart) Doğrudan Yükleme (Kasım 2026)
 
 Büyük dosyaları (50 MB – 5 GB+) PHP sunucunuzdan hiç geçirmeden tarayıcıdan **doğrudan** buluta (`AWS S3`, `Cloudflare R2`, `Backblaze B2`, `MinIO / RustFS`, `GCS S3 Interop`, `Supabase Storage`) yüklemek için profil altında `direct_upload` bölümünü etkinleştirebilirsiniz:
@@ -815,6 +834,7 @@ liveux_file_manager:
             upload_max_size: '200M'       # Sunucu içi (PHP) yükleme limiti
             direct_upload:
                 enabled: true
+                multipart_enabled: true   # multipart_threshold üzerindeki dosyalarda paralel S3 Multipart
                 min_size: '5M'            # 5 MB altı PHP'den, 5 MB+ doğrudan buluta gider
                 max_size: '5G'            # Doğrudan bulut üst limiti (Multipart ile 5T'ye kadar)
                 multipart_threshold: '20M' # 20 MB+ dosyalarda otomatik S3 Multipart (parçalı paralel)
@@ -1119,3 +1139,7 @@ final readonly class DatabaseCloudConfigProvider implements ConfigProviderInterf
 Admin formunuzda (standart Symfony Form veya EasyAdmin CRUD) ayarlar kaydedildiğinde yalnızca şu 2 şeyi yapın:
 1. Secret alanı doldurulduysa `$setting->setEncryptedSecret($cipher->encrypt($plainSecret))` ile şifreleyip veritabanına kaydedin (boş bırakıldıysa mevcut şifreli değeri koruyun).
 2. `$directoryCacheManager->clearAll()` çağırın — **bir sonraki sayfa yenilemesinde yeni bulut diski File Manager sol menüsünde anında görünür ve doğrudan yükleme aktif olur!**
+
+---
+
+[← Önceki: 01 — Gereksinimler ve Kurulum](01-gereksinimler-ve-kurulum.md) | [Ana İndeks](README.md) | [Sonraki: 03 — Kullanım Modları & JS API →](03-kullanim-modlari-ve-js-api.md)

@@ -7,12 +7,34 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 - Releases in the `0.x` series are pre-`1.0` releases where minor versions (`0.1` → `0.2`) may introduce configuration or API refinements before the `1.0.0` Backward Compatibility (BC) promise is frozen.
 - Patch versions (`0.1.0` → `0.1.1`) contain bug fixes and security patches only.
 
-[Unreleased]
-------------
+## [Unreleased]
+
+## [0.2.2] - 2026-11-29
+
+### Security
+ * **Early Authorization Guard in `DirectoryLister::listFullTree()`:** When no external Symfony voters are registered and root `VIEW` access is denied, `listFullTree()` now returns `[]` immediately before triggering any Flysystem/cloud `listContents()` tree scan.
+ * **Atomic `@lstat()` Verification in `PrivateTempDirectory::resolve()`:** Hardened the cached directory fast-path to verify directory mode (`0040000`), POSIX UID ownership, and `0700` permissions in a single `@lstat()` call, eliminating TOCTOU windows against symlink/permission swaps.
+ * **Presigned Upload & Path Hardening (Sweep 4):** Added over-depth path validation before S3 presigning with valid translation keys, hardened direct-upload replay/metadata checks, and tightened server-side authorization invariants.
+
+### Fixed
+ * **Compiler Pass & Autoconfiguration Ordering (`FileManagerBundle`):** Registered `DetectExternalVotersPass` at `PassConfig::TYPE_BEFORE_REMOVING` priority `10` (ahead of Symfony's `RegisterListenersPass` at priority `0`), disabled autoconfiguration (`setAutoconfigured(false)`) alongside `clearTag('kernel.event_subscriber')` when `defaults.auto_inject_dialog_host: false`, and evaluated the final `framework.asset_mapper.enabled` value across all config layers so environment overrides (e.g. `when@dev`) take effect properly.
+ * **PostgreSQL Active-Transaction Savepoints (`DoctrineDbalMetadataStorage::ensureTable()`):** Wrapped `createTable()` and `CREATE INDEX` DDL inside DBAL savepoints when an outer PostgreSQL transaction is active so concurrent `TableExistsException` or index errors never poison the transaction (`SQLSTATE 25P02`).
+ * **Locale-Isolated DialogHost Render Cache (`AutoInjectDialogHostSubscriber`):** Included `$request->getLocale()` in the rendered `DialogHost` cache key so requests in different locales never share stale HTML when `profile.locale` is pinned.
+ * **Frontend, 12-Locale i18n & Documentation Polish:** Hardened client-side lazy modules, multipart upload/picker edge cases, 12-locale translation parity, and updated bundle version constant (`FileManagerBundle::VERSION = '0.2.2'`) and guides.
+
+## [0.2.1] - 2026-11-29
+
+### Documentation
+ * Synchronized root `README.md` (`url_prefix` Quick Start fix) and English/Turkish documentation guides (`01`, `02`, `05`, `08`, `11`, `12`, and index READMEs) with the `0.2.x` architecture: 16 routes (including `/api/i18n` and `/upload/presign*`), lazy Stimulus controllers & split CSS autoimports (`dialog.css`, `browser.css`, `picker.css`) with passive `DialogHost`, `direct_download`, `direct_upload.multipart_enabled`, `thumbnail.private_max_age`, 9 WYSIWYG/page-builder adapters, 497 translation keys across 12 languages, `ext-mbstring` / `psr/log` requirements, and the 7-job CI matrix (Symfony 6.4 LTS, 7.4 & 8.0).
+
+## [0.2.0] - 2026-11-28
 
 ### Added
- * **Presigned Direct-to-S3 & Parallel S3 Multipart Direct Upload (`direct_upload`):** Browser-to-cloud direct uploads for AWS S3, Cloudflare R2, Backblaze B2, MinIO/RustFS, GCS S3 Interop & Supabase Storage (`POST /_liveux-file-manager/upload/presign`, `/upload/presign/complete`, `/upload/presign/abort`). Files below `multipart_threshold` (`20M`) use single-shot AWS SigV4 `PutObject`; larger files automatically switch to parallel **S3 Multipart** (`CreateMultipartUpload` → 3 concurrent `UploadPart` PUTs with Pause/Resume, per-part retry, `ETag` verification, and `AbortMultipartUpload` on cancel). Verified live on Backblaze B2 (`eu-central-003`).
- * **`remember_last_dir` Restoring Indicator (12 Languages, Desktop & Mobile):** Displays a subtle localized loading pill (`messages.restoring_last_dir`) with spinner when restoring a saved remote cloud volume/folder on connect.
+ * **Presigned Direct-to-S3 & Parallel S3 Multipart Direct Upload (`direct_upload`):** Browser-to-cloud direct uploads for AWS S3, Cloudflare R2, Backblaze B2, MinIO/RustFS, GCS S3 Interop & Supabase Storage (`POST /_liveux-file-manager/upload/presign`, `/upload/presign/complete`, `/upload/presign/abort`). Files below `multipart_threshold` (`20M`) use single-shot AWS SigV4 `PutObject`; larger files automatically switch to parallel **S3 Multipart** (`multipart_enabled: true`, `CreateMultipartUpload` → 3 concurrent `UploadPart` PUTs with Pause/Resume, per-part retry, `ETag` verification, and `AbortMultipartUpload` on cancel). Verified live on Backblaze B2 (`eu-central-003`).
+ * **Presigned Direct-to-S3 Downloads (`direct_download`):** Optional short-lived AWS SigV4 presigned `GetObject` redirect (`enabled`, `min_size`, `expires`, `inline_preview`) for offloading large S3/R2/B2 downloads and inline previews from PHP.
+ * **Modular Lazy JS & Split CSS Architecture (0 KB Idle Footprint):** Switched all 3 Stimulus controllers (`dialog`, `browser`, `picker`) to `"fetch": "lazy"` with split CSS autoimports (`dialog.css`, `browser.css`, `picker.css`), passive `DialogHost` promotion, modular lazy ES chunks (`assets/dist/js/*_module.js`), and lazy UI translation hydration (`GET /_liveux-file-manager/api/i18n`).
+ * **Configurable Private Thumbnail Cache (`thumbnail.private_max_age`):** Optional browser-only `Cache-Control: private, max-age=<N>` (`0..86400`, default `0`) for private/authenticated thumbnail responses.
+ * **`remember_last_dir` Restoring Indicator (12 Languages, 497 Keys, Desktop & Mobile):** Displays a subtle localized loading pill (`messages.restoring_last_dir`) with spinner when restoring a saved remote cloud volume/folder on connect.
  * **November 2026 Cloud & Admin Panel DB-Config Docs:** Added complete 2026 cloud provider limits/CORS matrix and a step-by-step Admin Panel dynamic cloud configuration guide (`ConfigProviderInterface` + `sodium_crypto_secretbox` without `.env`).
 
 ### Security

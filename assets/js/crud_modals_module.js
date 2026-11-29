@@ -313,6 +313,9 @@ export async function openDeleteModal(ctrl, paths, label) {
             <button type="button" class="liveux-fm-btn liveux-fm-btn-danger" style="padding: 5px 14px;" data-fm-confirm-del${usageGuardEnabled ? ' disabled' : ''}>${ctrl.escapeHtml(ctrl.t('actions.delete'))}</button>
         </div>
     `);
+    if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
+        return;
+    }
 
     const confirmBtn = ctrl.modalBodyTarget.querySelector('[data-fm-confirm-del]');
     const cancelBtn = ctrl.modalBodyTarget.querySelector('[data-fm-cancel]');
@@ -407,7 +410,7 @@ function buildShortcutsHtml(ctrl) {
 
 function buildAboutHtml(ctrl) {
     const esc = (v) => ctrl.escapeHtml(v);
-    const version = esc(ctrl.bundleVersionValue || '0.2.0');
+    const version = esc(ctrl.bundleVersionValue || '0.2.2');
     return `<div class="liveux-fm-about-hero">
         <div class="liveux-fm-about-hero-row">
             <span class="liveux-fm-about-logo" role="img" aria-label="LiveUX for Symfony"></span>

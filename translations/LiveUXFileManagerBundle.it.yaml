@@ -516,3 +516,5 @@ errors:
     storage_unavailable: "Il backend di archiviazione non è attualmente disponibile."
     extension_mime_mismatch: "L'estensione \".%ext%\" non corrisponde al tipo di contenuto rilevato \"%mime%\"."
     folder_drop_truncated: "Raggiunto il limite massimo di %max% file per cartella rilasciata; i file in eccesso sono stati ignorati."
+    invalid_path: "Percorso del file o della cartella non valido."
+    invalid_target_directory: "Cartella di destinazione non valida: esiste già un file nel percorso principale."

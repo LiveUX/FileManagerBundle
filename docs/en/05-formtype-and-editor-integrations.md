@@ -6,7 +6,7 @@
 
 > **At a Glance: What Does This Guide Cover?**  
 > When building a product, blog post, or user profile form, instead of using a basic `<input type="file">`, `FileManagerPickerType` gives you a ready-made Symfony Form field that **opens the file manager so users can pick existing assets or upload new ones**.  
-> You'll also learn how to integrate **CollectionType / LiveCollectionType**, **7 popular WYSIWYG & block editors** (TinyMCE, CKEditor 5, Tiptap, Quill 2, Trix, Summernote, Editor.js), and **EasyAdmin 4/5** with just a few lines of code.
+> You'll also learn how to integrate **CollectionType / LiveCollectionType**, **9 popular WYSIWYG, block & page-builder editors** (TinyMCE, CKEditor 5, Tiptap, Quill 2, Trix, Summernote, Editor.js, GrapesJS, Meta Lexical), and **EasyAdmin 4/5** with just a few lines of code.
 
 > [!NOTE]
 > The form theme (`@LiveUXFileManager/form/picker.html.twig`) and the `DialogHost` container are **automatically registered and injected** by the bundle — you don't need to touch `twig.yaml` or `base.html.twig`.
@@ -500,15 +500,15 @@ Then render the component anywhere in Twig with a single tag:
 
 ---
 
-## 6. Rich Text & Block Editor Integrations — 7 Built-In Adapters (Step-by-Step)
+## 6. Rich Text, Block & Page-Builder Integrations — 9 Built-In Adapters (Step-by-Step)
 
 > **Quick Overview for Beginners:**  
-> Whenever editors write blog posts or product descriptions, they need a seamless way to insert images or PDFs right into the content. LiveUX FileManagerBundle ships with **7 ready-made JavaScript adapters** for the most popular open-source editors: **TinyMCE (5/6/7/8)**, **CKEditor 5**, **Tiptap 2**, **Quill 2**, **Trix (EasyAdmin `TextEditorField`)**, **Summernote**, and **Editor.js**. Every adapter:
+> Whenever editors write blog posts or product descriptions, they need a seamless way to insert images or PDFs right into the content. LiveUX FileManagerBundle ships with **9 ready-made JavaScript adapters** for the most popular open-source editors and page builders: **TinyMCE (5/6/7/8)**, **CKEditor 5**, **Tiptap 2**, **Quill 2**, **Trix (EasyAdmin `TextEditorField`)**, **Summernote**, **Editor.js**, **GrapesJS**, and **Meta Lexical**. Every adapter:
 > - Opens the file manager on the browser's native `<dialog>` Top Layer (**zero `z-index` conflicts** or focus-trap bugs behind editor popups),
 > - Automatically carries over SEO metadata (`alt` / `title` / `caption`) for selected images,
 > - Validates every returned URL against `javascript:` and path-traversal (`../`) XSS vectors.
 
-All seven adapters accept the same common options:  
+All nine adapters accept the same common options:  
 `profile`, `volume`, `path`, `mode` (`'modal'`|`'offcanvas'`), `position` (`'start'`|`'end'`|`'top'`|`'bottom'`), `mobileMode` (`'auto'`|`'fullscreen'`|`'sheet'`), `locale`, `theme`, `iconSet`, `multiple`, `type`.
 
 > [!IMPORTANT]
@@ -524,6 +524,8 @@ All seven adapters accept the same common options:
 > '@liveux/file-manager-bundle/js/integrations/trix_adapter.js'       => ['path' => '@liveux/file-manager-bundle/js/integrations/trix_adapter.js'],
 > '@liveux/file-manager-bundle/js/integrations/summernote_adapter.js' => ['path' => '@liveux/file-manager-bundle/js/integrations/summernote_adapter.js'],
 > '@liveux/file-manager-bundle/js/integrations/editorjs_adapter.js'   => ['path' => '@liveux/file-manager-bundle/js/integrations/editorjs_adapter.js'],
+> '@liveux/file-manager-bundle/js/integrations/grapesjs_adapter.js'   => ['path' => '@liveux/file-manager-bundle/js/integrations/grapesjs_adapter.js'],
+> '@liveux/file-manager-bundle/js/integrations/lexical_adapter.js'    => ['path' => '@liveux/file-manager-bundle/js/integrations/lexical_adapter.js'],
 > ```
 
 ---

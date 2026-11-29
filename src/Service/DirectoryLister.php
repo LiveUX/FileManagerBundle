@@ -640,6 +640,10 @@ final class DirectoryLister implements ResetInterface
     public function listFullTree(ProfileConfig $profile, ?string $volumeName = null, int $maxDepth = 6, bool $forceRefresh = false): array
     {
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $needsPerNodeVoter = $this->authChecker !== null && $profile->isVoterEnabled() && $this->hasExternalVoters;
+        if (!$needsPerNodeVoter && !$this->isViewGrantedCached($profile, $volume, '')) {
+            return [];
+        }
         $rawTree = $this->loadCachedRawTree($profile, $volume, $forceRefresh);
         $resolved = $this->resolveVisibleTreeAndCounts($profile, $volume, $rawTree);
         $visibleNodes = $resolved['visibleNodes'];
