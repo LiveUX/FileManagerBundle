@@ -180,7 +180,7 @@ function resolveVerticalArrowIndex(ctrl, cards, paths, idx, arrowKey) {
         : Math.max(0, idx - step);
 }
 
-export function trapFocusInOverlay(event, container) {
+function trapFocusInOverlay(event, container) {
     if (!container || typeof container.querySelectorAll !== 'function' || typeof document === 'undefined') {
         return false;
     }

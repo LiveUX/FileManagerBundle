@@ -3,7 +3,7 @@
  * for LiveUX FileManagerBundle. Loaded on demand via dynamic `import('../js/upload_modal_module.js')`.
  */
 
-export function formatImageConstraintsHint(ctrl) {
+function formatImageConstraintsHint(ctrl) {
     const c = ctrl.getImageConstraints?.() ?? ctrl.imageConstraintsValue ?? {};
     const parts = [];
     if (c.minWidth || c.minHeight) {
@@ -21,7 +21,7 @@ export function formatImageConstraintsHint(ctrl) {
     return ctrl.t('modals.upload_image_constraints', { rules: parts.join(', ') });
 }
 
-export function parseAspectRatioValue(raw) {
+function parseAspectRatioValue(raw) {
     const m = String(raw || '').trim().match(/^(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)$/);
     if (!m) {
         return null;
@@ -392,7 +392,7 @@ export function openUploadModal(ctrl, targetOverride = null) {
     renderUploadQueue(ctrl);
 }
 
-export function openCancelUploadConfirmModal(ctrl, message, onConfirm) {
+function openCancelUploadConfirmModal(ctrl, message, onConfirm) {
     if (!ctrl.hasModalBackdropTarget || !ctrl.hasModalBodyTarget) {
         onConfirm();
         return;
@@ -454,7 +454,7 @@ function formatUploadJobProgress(ctrl, job) {
 const uploadQueueDelegatedState = new WeakMap();
 const MAX_VISIBLE_QUEUE_ROWS = 24;
 
-export function detachUploadQueueDelegation(container) {
+function detachUploadQueueDelegation(container) {
     if (!container) {
         return;
     }

@@ -33,7 +33,7 @@ export function stripCssCommentsPreservingStrings(s) {
     return String(s || '').replace(CSS_COMMENT_OR_STRING_RE, (m) => (m.startsWith('/*') ? ' ' : m));
 }
 
-export function hasDangerousCssTokens(css) {
+function hasDangerousCssTokens(css) {
     const compact = String(css || '').replace(CSS_WS_RE, '');
     if (CSS_DANGEROUS_TOKENS_RE.test(compact)) {
         return true;

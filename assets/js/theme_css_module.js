@@ -5,8 +5,6 @@
 
 import { isCoreCssLoaded, waitForStylesheetLink } from './url_guard_module.js';
 
-export { waitForStylesheetLink };
-
 export const LAZY_BUILTIN_THEMES = new Set([
     'tailwind',
     'shadcn',
@@ -18,7 +16,7 @@ export const LAZY_BUILTIN_THEMES = new Set([
     'unstyled',
 ]);
 
-export function isCoreCssPresent() {
+function isCoreCssPresent() {
     return isCoreCssLoaded();
 }
 

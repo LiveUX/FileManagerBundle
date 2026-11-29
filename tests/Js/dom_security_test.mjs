@@ -5879,6 +5879,211 @@ test('Performance Round 16: Paket 1B P0 FOUC/SWR/a11y/URL fixes, Paket 2 disable
     }
 });
 
+test('Deep Audit Hardening: GrapesJS/Editor.js HTML escaping, sanitizeInlineSvg prefix/quote-safe resize, builtin_icons prototype guard, dialog showModal recovery', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const { openFileManagerForGrapesJs } = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/grapesjs_adapter.js')).href);
+    const { openFileManagerForEditorJs } = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/editorjs_adapter.js')).href);
+    const builtinIconsMod = await import(pathToFileURL(path.join(assetsDir, 'js/builtin_icons_module.js')).href);
+
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevDOMParser = globalThis.DOMParser;
+    const prevXMLSerializer = globalThis.XMLSerializer;
+    const prevFetch = globalThis.fetch;
+
+    try {
+        // 1. [SEC-1] GrapesJS link content HTML escaping
+        const xssTitle = 'Report <img src=x onerror="alert(1)"> & "quotes"';
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [{ url: '/uploads/report.pdf', name: xssTitle, isImage: false }],
+            },
+        };
+        globalThis.document = undefined;
+        const gjsComponents = [];
+        await openFileManagerForGrapesJs({
+            getSelected: () => null,
+            addComponents: (cmp) => gjsComponents.push(cmp),
+        }, { multiple: true });
+        assert.equal(gjsComponents.length, 1);
+        assert.equal(gjsComponents[0].type, 'link');
+        assert.ok(!gjsComponents[0].content.includes('<img'), 'GrapesJS link content must escape HTML tags');
+        assert.ok(gjsComponents[0].content.includes('&lt;img') && gjsComponents[0].content.includes('&quot;quotes&quot;'));
+
+        // 2. [SEC-2] Editor.js image caption HTML escaping (both image and simpleImage block types)
+        const xssCaption = 'Cap <svg onload=alert(1)> & "test"';
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [{ url: '/uploads/pic.png', name: 'pic.png', isImage: true, meta: { caption: xssCaption } }],
+            },
+        };
+        const ejsBlocks = [];
+        const fakeEjs = { blocks: { insert: (type, data) => ejsBlocks.push({ type, data }) } };
+        await openFileManagerForEditorJs(fakeEjs, { imageBlockType: 'image' });
+        await openFileManagerForEditorJs(fakeEjs, { imageBlockType: 'simpleImage' });
+        assert.equal(ejsBlocks.length, 2);
+        for (const blk of ejsBlocks) {
+            assert.ok(!blk.data.caption.includes('<svg'), `Editor.js ${blk.type} caption must escape HTML tags`);
+            assert.ok(blk.data.caption.includes('&lt;svg') && blk.data.caption.includes('&quot;test&quot;'));
+        }
+
+        // 3. [SEC-3] sanitizeInlineSvg rejects namespace-prefixed SVG roots & resizes templates with '>' inside quoted attrs
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const bCtrl = new BrowserController();
+        globalThis.DOMParser = class {
+            parseFromString(src) {
+                if (src.includes('x:svg')) {
+                    return {
+                        documentElement: {
+                            localName: 'svg',
+                            prefix: 'x',
+                            namespaceURI: SVG_NS,
+                            attributes: [],
+                            querySelectorAll: () => [],
+                        },
+                        querySelector: () => null,
+                    };
+                }
+                const svgEl = {
+                    localName: 'svg',
+                    prefix: null,
+                    namespaceURI: SVG_NS,
+                    attributes: [
+                        { name: 'viewBox', localName: 'viewBox', value: '0 0 24 24' },
+                        { name: 'aria-label', localName: 'aria-label', value: 'a > b' },
+                        { name: 'width', localName: 'width', value: '24' },
+                        { name: 'height', localName: 'height', value: '24' },
+                    ],
+                    querySelectorAll: () => [],
+                    setAttribute() {},
+                    removeAttribute() {},
+                };
+                return {
+                    documentElement: svgEl,
+                    querySelector: () => null,
+                    createTreeWalker: () => ({ nextNode: () => null }),
+                };
+            }
+        };
+        globalThis.XMLSerializer = class {
+            serializeToString() {
+                return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-label="a > b" width="24" height="24"><path d="M0 0h24v24H0z"/></svg>';
+            }
+        };
+
+        const prefixedRes = bCtrl.sanitizeInlineSvg('<x:svg xmlns:x="http://www.w3.org/2000/svg"><x:path d="M0 0"/></x:svg>', 24);
+        assert.equal(prefixedRes, '', 'sanitizeInlineSvg must reject namespace-prefixed SVG roots');
+
+        const quoteGtSrc = '<svg xmlns="http://www.w3.org/2000/svg" aria-label="a > b" width="24" height="24"><path d="M0 0h24v24H0z"/></svg>';
+        const firstPass = bCtrl.sanitizeInlineSvg(quoteGtSrc, 24);
+        assert.ok(firstPass.includes('aria-label="a > b"'));
+        const cachedResize = bCtrl.sanitizeInlineSvg(quoteGtSrc, 48);
+        assert.ok(cachedResize.includes('aria-label="a > b"'), 'Cached SVG resize must preserve quoted attributes containing >');
+        assert.ok(cachedResize.includes('width="48" height="48">'), `Cached SVG resize must cleanly inject new dimensions, got: ${cachedResize}`);
+        assert.ok(!cachedResize.includes('width="24"'), 'Cached SVG resize must strip previous width attribute');
+
+        // 4. [SEC-4] builtin_icons_module.patchPendingBuiltinIcons guards prototype keys
+        let outerHtmlMutated = false;
+        let removedAttrs = [];
+        const protoSlot = {
+            dataset: { pendingBuiltinFolder: 'toString', iconPx: '22' },
+            firstElementChild: {
+                tagName: 'svg',
+                set outerHTML(_) { outerHtmlMutated = true; },
+            },
+            removeAttribute(a) { removedAttrs.push(a); },
+        };
+        builtinIconsMod.patchPendingBuiltinIcons({
+            isDisconnected: false,
+            element: {
+                querySelectorAll(sel) {
+                    return sel === '[data-pending-builtin-folder]' ? [protoSlot] : [];
+                },
+            },
+        }, () => '');
+        assert.equal(outerHtmlMutated, false, 'patchPendingBuiltinIcons must NOT read Object.prototype properties such as toString');
+        assert.ok(removedAttrs.includes('data-pending-builtin-folder'));
+
+        // 5. [BUG-1] DialogController.handleGlobalOpen recovers cleanly when dialog.showModal() throws InvalidStateError
+        const dlgCtrl = new DialogController();
+        let scrollLockArg = null;
+        let fetchCalled = false;
+        globalThis.fetch = async () => { fetchCalled = true; return { ok: true, text: async () => '' }; };
+        dlgCtrl.hasDialogTarget = true;
+        dlgCtrl.dialogTarget = {
+            open: false,
+            removeAttribute() {},
+            setAttribute() {},
+            showModal() {
+                const err = new Error('The element is not connected.');
+                err.name = 'InvalidStateError';
+                throw err;
+            },
+        };
+        dlgCtrl.frameUrlValue = '/_liveux-file-manager/dialog';
+        dlgCtrl.profileValue = 'default';
+        dlgCtrl.isBrowserCssLoaded = () => true;
+        dlgCtrl.applyDialogLocale = () => {};
+        dlgCtrl.syncScrollLock = (v) => { scrollLockArg = v; };
+
+        let resolvedFiles = null;
+        await dlgCtrl.handleGlobalOpen({
+            detail: {
+                resolve: (files) => { resolvedFiles = files; },
+            },
+        });
+        assert.deepEqual(resolvedFiles, [], 'handleGlobalOpen must resolve pendingResolve([]) when dialog.showModal() throws');
+        assert.equal(dlgCtrl.pendingResolve, null, 'handleGlobalOpen must clear pendingResolve on showModal() failure');
+        assert.equal(scrollLockArg, false, 'handleGlobalOpen must call syncScrollLock(false) on showModal() failure');
+        assert.equal(fetchCalled, false, 'handleGlobalOpen must return early without fetching when showModal() throws');
+
+        // 6. Verify dead internal exports were removed from assets/js/*.js
+        const [cssMod, imgEdMod, inspMod, kbMod, navMod, themeMod, upEngMod, upModMod, urlMod] = await Promise.all([
+            import(pathToFileURL(path.join(assetsDir, 'js/css_sanitizer_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/image_editor_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/inspector_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/keyboard_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/theme_css_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/upload_modal_module.js')).href),
+            import(pathToFileURL(path.join(assetsDir, 'js/url_guard_module.js')).href),
+        ]);
+        const removedChecks = [
+            ['css_sanitizer_module.hasDangerousCssTokens', cssMod.hasDangerousCssTokens],
+            ['image_editor_module.openImageEditorModalImpl', imgEdMod.openImageEditorModalImpl],
+            ['inspector_module.detachInspectorDelegation', inspMod.detachInspectorDelegation],
+            ['keyboard_module.trapFocusInOverlay', kbMod.trapFocusInOverlay],
+            ['navigation_async_module.ensurePagerListeners', navMod.ensurePagerListeners],
+            ['theme_css_module.waitForStylesheetLink', themeMod.waitForStylesheetLink],
+            ['theme_css_module.isCoreCssPresent', themeMod.isCoreCssPresent],
+            ['upload_engine_module.uploadPartViaPresignedPut', upEngMod.uploadPartViaPresignedPut],
+            ['upload_engine_module.processDirectMultipartJob', upEngMod.processDirectMultipartJob],
+            ['upload_engine_module.processDirectUploadJob', upEngMod.processDirectUploadJob],
+            ['upload_engine_module.hasActiveImageConstraints', upEngMod.hasActiveImageConstraints],
+            ['upload_engine_module.stopAndNotifyCancelledJob', upEngMod.stopAndNotifyCancelledJob],
+            ['upload_modal_module.formatImageConstraintsHint', upModMod.formatImageConstraintsHint],
+            ['upload_modal_module.parseAspectRatioValue', upModMod.parseAspectRatioValue],
+            ['upload_modal_module.openCancelUploadConfirmModal', upModMod.openCancelUploadConfirmModal],
+            ['upload_modal_module.detachUploadQueueDelegation', upModMod.detachUploadQueueDelegation],
+            ['url_guard_module.UNSAFE_URL_CONTROL_RE', urlMod.UNSAFE_URL_CONTROL_RE],
+            ['url_guard_module.URL_FILLER_RE', urlMod.URL_FILLER_RE],
+            ['url_guard_module.ENCODED_CONTROL_URL_RE', urlMod.ENCODED_CONTROL_URL_RE],
+            ['url_guard_module.SAFE_ROOT_URL_RE', urlMod.SAFE_ROOT_URL_RE],
+        ];
+        for (const [label, val] of removedChecks) {
+            assert.equal(val, undefined, `Internal helper/constant ${label} must not be exported`);
+        }
+    } finally {
+        globalThis.window = prevWindow;
+        globalThis.document = prevDocument;
+        globalThis.DOMParser = prevDOMParser;
+        globalThis.XMLSerializer = prevXMLSerializer;
+        globalThis.fetch = prevFetch;
+    }
+});
+
 
 
 

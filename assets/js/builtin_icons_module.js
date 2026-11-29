@@ -39,7 +39,9 @@ export function patchPendingBuiltinIcons(ctrl, synthesizeFileSvg) {
     ctrl.element?.querySelectorAll?.('[data-pending-builtin-folder]')?.forEach((slot) => {
         const setName = slot.dataset.pendingBuiltinFolder;
         const px = Math.max(8, Math.min(256, parseInt(slot.dataset.iconPx || '22', 10) || 22));
-        const body = EXTRA_BUILTIN_FOLDER_BODIES?.[setName];
+        const body = setName && Object.prototype.hasOwnProperty.call(EXTRA_BUILTIN_FOLDER_BODIES, setName)
+            ? EXTRA_BUILTIN_FOLDER_BODIES[setName]
+            : '';
         const oldSvg = slot.firstElementChild;
         if (body && oldSvg && oldSvg.tagName?.toLowerCase() === 'svg') {
             oldSvg.outerHTML = `<svg width="${px}" height="${px}" viewBox="0 0 48 48" fill="none">${body}</svg>`;

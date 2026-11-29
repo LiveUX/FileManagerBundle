@@ -195,7 +195,17 @@ export default class extends Controller {
         this.applyDialogLocale(locale);
 
         if (!dialog.open) {
-            dialog.showModal();
+            try {
+                dialog.showModal();
+            } catch (_) {
+                const r = this.pendingResolve;
+                this.pendingResolve = null;
+                if (typeof r === 'function') {
+                    r([]);
+                }
+                this.syncScrollLock(false);
+                return;
+            }
         }
         this.syncScrollLock(true);
 

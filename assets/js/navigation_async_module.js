@@ -903,7 +903,7 @@ export function sortByColumn(ctrl, col) {
     ctrl.applyClientView();
 }
 
-export function ensurePagerListeners(ctrl) {
+function ensurePagerListeners(ctrl) {
     if (!ctrl.hasPagerGroupTarget) {
         return;
     }

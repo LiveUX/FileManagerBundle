@@ -24,7 +24,7 @@ const INSPECTOR_ACTION_SELECTOR = [
     '[data-insp-delete]',
 ].join(', ');
 
-export function detachInspectorDelegation(container) {
+function detachInspectorDelegation(container) {
     if (!container) {
         return;
     }

@@ -238,23 +238,6 @@ final class UnicodeHelper
         return is_string($key) ? $key : null;
     }
 
-    public static function compareNatural(string $a, string $b, ?string $locale = null): int
-    {
-        if ($a === $b) {
-            return 0;
-        }
-
-        $collator = self::resolveCollator($locale);
-        if ($collator !== null) {
-            $cmp = $collator->compare(self::toNfc($a), self::toNfc($b));
-            if (is_int($cmp)) {
-                return $cmp;
-            }
-        }
-
-        return strnatcmp(self::foldForSearch($a), self::foldForSearch($b));
-    }
-
     public static function truncateStemBytes(string $stem, int $maxBytes = 200): string
     {
         if (strlen($stem) <= $maxBytes) {

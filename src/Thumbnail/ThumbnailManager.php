@@ -251,36 +251,6 @@ final class ThumbnailManager implements ResetInterface
         return false;
     }
 
-    public function regenerate(ProfileConfig $profile, string $canonicalPath, string $sourceBinary): ?string
-    {
-        $driver = $this->resolveDriver($profile);
-        if ($driver === null) {
-            return null;
-        }
-
-        $targetPath = $this->getCachedPath($profile, $canonicalPath);
-        if ($targetPath === '') {
-            return null;
-        }
-
-        return $this->withThumbnailLock($targetPath, function () use ($driver, $profile, $canonicalPath, $targetPath, $sourceBinary): ?string {
-            $ok = $driver->generate(
-                sourceBinary: $sourceBinary,
-                targetFilePath: $targetPath,
-                width: max(1, (int) ($profile->thumbnail['width'] ?? 320)),
-                height: max(1, (int) ($profile->thumbnail['height'] ?? 240)),
-                format: $this->resolveEffectiveFormat($profile, $driver),
-                quality: min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80))),
-                fit: (string) ($profile->thumbnail['fit'] ?? 'contain'),
-            );
-            if ($ok) {
-                $this->deleteAlternateCachedThumbnails($profile, $canonicalPath, $targetPath);
-            }
-
-            return $ok ? $targetPath : null;
-        });
-    }
-
     /**
      * Prevents thumbnail cache stampedes when concurrent requests hit an uncached image simultaneously:
      * only one PHP worker runs GD/Imagick while peers wait on the per-hash lock and reuse the result.
@@ -655,47 +625,6 @@ final class ThumbnailManager implements ResetInterface
                 $current = rtrim(str_replace('\\', '/', $parent), '/');
             }
         }
-    }
-
-    /**
-     * Deletes cached thumbnail files inside $cacheDir whose normalized path is NOT in $validPathsMap.
-     *
-     * @param array<string, true> $validPathsMap Map of normalized real/absolute thumbnail paths to keep
-     */
-    public function purgeOrphans(string $cacheDir, array $validPathsMap, bool $dryRun = false): int
-    {
-        $resolved = $this->resolveSafeCacheDir($cacheDir);
-        if ($resolved === null) {
-            return 0;
-        }
-
-        $deleted = 0;
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::CHILD_FIRST,
-        );
-
-        /** @var SplFileInfo $file */
-        foreach ($iterator as $file) {
-            if ($file->isDir()) {
-                if (!$dryRun && !$file->isLink()) {
-                    @rmdir($file->getPathname());
-                }
-                continue;
-            }
-            if (!$file->isFile() || !$this->isManagedCacheFile($file)) {
-                continue;
-            }
-            $normalized = str_replace('\\', '/', $file->getRealPath() ?: $file->getPathname());
-            if (isset($validPathsMap[$normalized])) {
-                continue;
-            }
-            if ($dryRun || @unlink($file->getPathname())) {
-                ++$deleted;
-            }
-        }
-
-        return $deleted;
     }
 
     /**

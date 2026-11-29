@@ -26,7 +26,7 @@ export function openImageEditorModal(ctrl, path, name, url, downloadUrl = null) 
     return openImageEditorModalImpl.call(ctrl, path, name, url, downloadUrl);
 }
 
-export function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
+function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                         const foundItem = this._activeItemsByPath?.get?.(path)
                             || ((this.dirCache && typeof this.getActiveItemList === 'function')
                                 ? this.getActiveItemList().find((i) => i.path === path) || null

@@ -35,7 +35,7 @@ function markPostUploadScope(ctrl, volume, targetDir) {
     dirs.add(dir);
 }
 
-export function uploadPartViaPresignedPut(uploadUrl, blob, headers, onProgress, onRegisterAbort) {
+function uploadPartViaPresignedPut(uploadUrl, blob, headers, onProgress, onRegisterAbort) {
     return new Promise((resolve, reject) => {
         if (typeof XMLHttpRequest === 'undefined') {
             reject(new Error('XMLHttpRequest is unavailable'));
@@ -74,7 +74,7 @@ export function uploadPartViaPresignedPut(uploadUrl, blob, headers, onProgress, 
     });
 }
 
-export async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
+async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
     const jobVolume = job.volume || ctrl.volumeValue || '';
     const parts = Array.isArray(presignData.parts) ? presignData.parts : [];
     const partSize = Number(presignData.partSize || 10485760);
@@ -291,7 +291,7 @@ export async function processDirectMultipartJob(ctrl, job, presignData, runToken
     }
 }
 
-export async function processDirectUploadJob(ctrl, job, runToken) {
+async function processDirectUploadJob(ctrl, job, runToken) {
     const jobVolume = job.volume || ctrl.volumeValue || '';
     const fallbackEnabled = (ctrl.getDirectUpload?.() ?? ctrl.directUploadValue)?.fallbackToServer !== false;
 
@@ -803,7 +803,7 @@ export async function maybeFlushPostUploadRefresh(ctrl) {
     }
 }
 
-export function hasActiveImageConstraints(ctrl) {
+function hasActiveImageConstraints(ctrl) {
     const c = ctrl.getImageConstraints?.() ?? ctrl.imageConstraintsValue ?? {};
     return Boolean(c.minWidth || c.minHeight || c.maxWidth || c.maxHeight || c.aspectRatio);
 }
@@ -938,7 +938,7 @@ export function resumeUploadJob(ctrl, jobId) {
     ctrl.pumpUploadQueue();
 }
 
-export function stopAndNotifyCancelledJob(ctrl, job) {
+function stopAndNotifyCancelledJob(ctrl, job) {
     const shouldCleanupServer = !job.directUpload
         && job.totalChunks > 1
         && !job.preFlightError

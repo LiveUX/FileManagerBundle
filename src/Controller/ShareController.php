@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Controller;
 use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
+use League\Flysystem\SymbolicLinkEncountered;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
@@ -174,6 +175,8 @@ final readonly class ShareController
             );
         } catch (HttpExceptionInterface $e) {
             throw $e;
+        } catch (SymbolicLinkEncountered) {
+            throw new NotFoundHttpException($this->messageTranslator->trans('errors.file_not_found', [], $locale, 'File not found.'));
         } catch (FilesystemException|RuntimeException $e) {
             $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'share', $resolvedVolume->name, $resolvedVolume->driver);
 

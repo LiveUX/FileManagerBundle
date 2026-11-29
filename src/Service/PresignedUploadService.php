@@ -246,10 +246,13 @@ final readonly class PresignedUploadService
         // Single-use completion tokens: claim the token ID atomically so replays (or concurrent duplicate
         // completions) can never re-run size rollback deletes or re-dispatch FileUploadedEvent.
         $this->claimCompletionTokenId($claims);
+        $irreversible = false;
         try {
-            $actualSize = $this->finalizeAndVerifyUploadedObject($profile, $volume, $relativePath, $claims, $parts);
+            $actualSize = $this->finalizeAndVerifyUploadedObject($profile, $volume, $relativePath, $claims, $parts, $irreversible);
         } catch (Throwable $e) {
-            $this->releaseCompletionTokenId($claims);
+            if (!$irreversible) {
+                $this->releaseCompletionTokenId($claims);
+            }
 
             throw $e;
         }
@@ -287,10 +290,12 @@ final readonly class PresignedUploadService
         string $relativePath,
         array $claims,
         ?array $parts,
+        bool &$irreversible = false,
     ): int {
         if ($claims['mode'] === 'multipart') {
             try {
                 $this->finalizeMultipartUpload($volume, $relativePath, $claims['uid'], $parts ?? []);
+                $irreversible = true;
             } catch (Throwable $e) {
                 $this->releaseInFlightReservation($profile, $volume, $relativePath);
 
@@ -302,6 +307,7 @@ final readonly class PresignedUploadService
         $maxAllowedSize = $this->resolveMaxSizeBytes($profile, $volume);
         try {
             $actualSize = $this->verifyUploadedObject($volume, $filesystem, $relativePath, $claims, $maxAllowedSize);
+            $irreversible = true;
             $this->enforcePostUploadQuota($profile, $volume, $filesystem, $relativePath, $claims['ow']);
         } finally {
             $this->releaseInFlightReservation($profile, $volume, $relativePath);
@@ -1187,14 +1193,48 @@ final readonly class PresignedUploadService
 
     private function claimCompletionTokenIdInCache(CacheItemPoolInterface $cache, string $jti, int $ttl): void
     {
-        $item = $cache->getItem('liveux_fm_presign_jti_' . $jti);
-        if ($item->isHit()) {
-            throw new FileManagerException('Direct upload completion token was already used.', 'errors.upload_failed');
+        $this->withReplayCacheLock($jti, static function () use ($cache, $jti, $ttl): void {
+            $item = $cache->getItem('liveux_fm_presign_jti_' . $jti);
+            if ($item->isHit()) {
+                throw new FileManagerException('Direct upload completion token was already used.', 'errors.upload_failed');
+            }
+            $item->set(time() + $ttl);
+            $item->expiresAfter($ttl);
+            if (!$cache->save($item)) {
+                throw new FileManagerException('Unable to record direct upload completion token.', 'errors.upload_failed');
+            }
+        });
+    }
+
+    /**
+     * Serializes PSR-6 check-and-set replay claims across local PHP workers using a bounded 64-stripe lock pool.
+     *
+     * @param callable(): void $callback
+     */
+    private function withReplayCacheLock(string $jti, callable $callback): void
+    {
+        $lockDir = PrivateTempDirectory::resolve('liveux_fm_presign', true);
+        if ($lockDir === null) {
+            $callback();
+
+            return;
         }
-        $item->set(time() + $ttl);
-        $item->expiresAfter($ttl);
-        if (!$cache->save($item)) {
-            throw new FileManagerException('Unable to record direct upload completion token.', 'errors.upload_failed');
+
+        $stripe = sprintf('%02x', ord(hash('sha256', $jti, true)[0]) & 0x3F);
+        $lockFile = $lockDir . DIRECTORY_SEPARATOR . 'jti_' . $stripe . '.lock';
+        $fp = !is_link($lockFile) ? @fopen($lockFile, 'c') : false;
+        if (!is_resource($fp)) {
+            $callback();
+
+            return;
+        }
+
+        try {
+            @flock($fp, LOCK_EX);
+            $callback();
+        } finally {
+            @flock($fp, LOCK_UN);
+            fclose($fp);
         }
     }
 

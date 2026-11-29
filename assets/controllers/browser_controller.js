@@ -6211,7 +6211,7 @@ export default class extends Controller {
                         // without re-running DOMParser + full tree walk for the exact same icon source.
                         if (this.svgSanitizeCache === sharedSvgSanitizeCache && sharedSvgTemplateCache.has(source)) {
                             const tpl = sharedSvgTemplateCache.get(source);
-                            const resized = tpl.replace(/<svg\b([^>]*?)(\/?)>/i, (tag, attrs, slash) => {
+                            const resized = tpl.replace(/<svg\b((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/i, (tag, attrs, slash) => {
                                 const stripped = attrs
                                     .replace(/\s+(?:width|height)="[^"]*"/gi, '');
                                 return `<svg${stripped} width="${safeSize}" height="${safeSize}"${slash}>`;
@@ -6234,7 +6234,7 @@ export default class extends Controller {
                             const doc = new DOMParser().parseFromString(source, 'image/svg+xml');
                             const svg = doc.documentElement;
                             const SVG_NS = 'http://www.w3.org/2000/svg';
-                            if (!svg || svg.localName !== 'svg' || svg.namespaceURI !== SVG_NS || doc.querySelector('parsererror')) {
+                            if (!svg || svg.localName !== 'svg' || svg.prefix || svg.namespaceURI !== SVG_NS || doc.querySelector('parsererror')) {
                                 return '';
                             }
 

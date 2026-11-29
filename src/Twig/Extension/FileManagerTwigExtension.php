@@ -62,6 +62,9 @@ final class FileManagerTwigExtension extends AbstractExtension
     /**
      * Encodes structured data for a single-quoted HTML attribute (`data-x='...'`), escaping `'`, `<`, `>`, `&`
      * as JSON `\u00xx` sequences while leaving `"` literal (saving ~5 bytes per JSON key/value over `&quot;`).
+     *
+     * @internal ONLY safe inside single-quoted HTML attributes (`data-x='{{ val|liveux_fm_json_attr }}'`).
+     *           Never use inside double-quoted HTML attributes (`"..."`).
      */
     public static function encodeJsonAttribute(mixed $value): string
     {

@@ -370,6 +370,9 @@ final class BrowserComponent
     private bool $usageGuardServiceResolved = false;
     private ?CloudErrorClassifier $resolvedCloudErrorClassifier = null;
 
+    private static int $instanceCounter = 0;
+    private ?int $instanceId = null;
+
     /**
      * Worker/request-scoped bundle route URL cache keyed by UrlGeneratorInterface instance and RequestContext base/locale,
      * avoiding 12–16 repeated UrlGenerator::generate() calls per Browser SSR render.
@@ -1371,6 +1374,11 @@ final class BrowserComponent
         self::$staticQueryRouteBaseCache[$this->urlGenerator] = $byGenerator;
 
         return $result;
+    }
+
+    public function getInstanceId(): int
+    {
+        return $this->instanceId ??= ++self::$instanceCounter;
     }
 
     public function getCsrfToken(): string

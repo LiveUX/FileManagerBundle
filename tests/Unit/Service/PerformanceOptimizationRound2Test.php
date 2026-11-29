@@ -33,6 +33,7 @@ use LiveUX\FileManagerBundle\Form\FileManagerPickerType;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
 use LiveUX\FileManagerBundle\Metadata\JsonFileMetadataStorage;
+use LiveUX\FileManagerBundle\Model\FileItem;
 use LiveUX\FileManagerBundle\Model\FolderItem;
 use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
@@ -256,7 +257,8 @@ final class PerformanceOptimizationRound2Test extends TestCase
         mkdir($subDir, 0775, true);
         $heroPath = $subDir . DIRECTORY_SEPARATOR . 'hero.jpg';
         file_put_contents($heroPath, 'img-bytes');
-        touch($heroPath, time() - 3600);
+        // Use a future mtime so POSIX/Linux ctime-clamping (ctime <= mtime) preserves createdAt !== lastModified
+        touch($heroPath, time() + 3600);
         mkdir($subDir . DIRECTORY_SEPARATOR . 'nested', 0775, true);
 
         $configProvider = new YamlConfigProvider(
@@ -317,13 +319,25 @@ final class PerformanceOptimizationRound2Test extends TestCase
         self::assertSame('gallery', $bases['dir']);
         self::assertSame('/uploads', $bases['publicPrefix']);
 
+        $listing = $component->getListing();
+        $hydratedFile = null;
+        foreach ($listing->items as $listedItem) {
+            if ($listedItem instanceof FileItem) {
+                $hydratedFile = $listedItem;
+                self::assertIsInt($listedItem->createdAt, 'Deferred local createdAt must be hydrated on visible FileItem');
+                self::assertGreaterThan(0, $listedItem->createdAt);
+            }
+        }
+        self::assertNotNull($hydratedFile);
+
         $compact = $component->getInitialCompactItemsJson();
         self::assertCount(2, $compact);
         foreach ($compact as $row) {
             self::assertArrayNotHasKey('path', $row, 'Default child path must be omitted when reconstructible from urlBases.dir + name');
             if (($row['kind'] ?? 'file') === 'file') {
                 self::assertArrayNotHasKey('url', $row, 'Default public URL must be omitted when reconstructible from urlBases.publicPrefix');
-                self::assertArrayHasKey('createdAt', $row, 'Deferred local createdAt must still be hydrated for visible items');
+                self::assertArrayHasKey('createdAt', $row, 'Deferred local createdAt must be emitted in compact JSON when it differs from lastModified');
+                self::assertSame($hydratedFile->createdAt, $row['createdAt']);
             }
         }
     }

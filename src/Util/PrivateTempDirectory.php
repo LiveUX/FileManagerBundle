@@ -16,19 +16,21 @@ final class PrivateTempDirectory
 
     public static function resolve(string $prefix, bool $create = true): ?string
     {
-        if (isset(self::$verifiedDirs[$prefix])) {
-            $cached = self::$verifiedDirs[$prefix];
+        $tempRoot = rtrim(sys_get_temp_dir(), '/\\');
+        $cacheKey = $tempRoot . '|' . $prefix;
+        if (isset(self::$verifiedDirs[$cacheKey])) {
+            $cached = self::$verifiedDirs[$cacheKey];
             if (!is_link($cached) && is_dir($cached)) {
                 return $cached;
             }
-            unset(self::$verifiedDirs[$prefix]);
+            unset(self::$verifiedDirs[$cacheKey]);
         }
 
         $ownerScope = function_exists('posix_geteuid')
             ? (string) posix_geteuid()
             : substr(md5((string) get_current_user()), 0, 12);
 
-        $dir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . $prefix . '_' . ($ownerScope !== '' ? $ownerScope : 'default');
+        $dir = $tempRoot . DIRECTORY_SEPARATOR . $prefix . '_' . ($ownerScope !== '' ? $ownerScope : 'default');
         if (is_link($dir)) {
             return null;
         }
@@ -67,7 +69,7 @@ final class PrivateTempDirectory
             }
         }
 
-        return self::$verifiedDirs[$prefix] = $dir;
+        return self::$verifiedDirs[$cacheKey] = $dir;
     }
 
     /**

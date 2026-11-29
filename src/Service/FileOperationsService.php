@@ -182,9 +182,14 @@ final readonly class FileOperationsService
                     throw $e;
                 }
             } elseif ($sanitizedSvgPayload !== null) {
-                $filesystem->write($newPath, $sanitizedSvgPayload);
-                if (!$isCaseOnlyRename) {
-                    $filesystem->delete($cleanPath);
+                if ($isCaseOnlyRename && $volume->isLocalFilesystem()) {
+                    $filesystem->write($cleanPath, $sanitizedSvgPayload);
+                    $this->performCaseOnlyLocalRename($filesystem, $cleanPath, $newPath);
+                } else {
+                    $filesystem->write($newPath, $sanitizedSvgPayload);
+                    if (!$isCaseOnlyRename) {
+                        $filesystem->delete($cleanPath);
+                    }
                 }
             } elseif ($isCaseOnlyRename && $volume->isLocalFilesystem()) {
                 $this->performCaseOnlyLocalRename($filesystem, $cleanPath, $newPath);
@@ -1075,24 +1080,6 @@ final readonly class FileOperationsService
         return $pruned;
     }
 
-    public function updateFolderMetadata(
-        ProfileConfig $profile,
-        string $folderPath,
-        FolderMetadata $metadata,
-        ?string $volumeName = null,
-    ): void {
-        $this->assertMetadataEnabled($profile);
-        $cleanPath = $this->pathNormalizer->normalize($folderPath);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
-        $this->assertGranted($profile, FileManagerPermissions::EDIT_METADATA, $cleanPath, $volume->name);
-        $this->assertFolderExists($profile, $volume->name, $cleanPath);
-
-        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
-        $this->metadataStorage->save($canonical, FolderMetadata::fromArray($metadata->toArray()));
-    }
-
     public function updateFolderAppearance(
         ProfileConfig $profile,
         string $folderPath,
@@ -1234,7 +1221,8 @@ final readonly class FileOperationsService
     ): ?string {
         $oldExt = PathNormalizer::extensionUtf8($sourcePath);
         $newExt = PathNormalizer::extensionUtf8($targetPath);
-        if ($oldExt === $newExt) {
+        $isCaseOnlySvgRename = $newExt === 'svg' && $oldExt === 'svg' && substr($sourcePath, -4) !== substr($targetPath, -4);
+        if ($oldExt === $newExt && !$isCaseOnlySvgRename) {
             return null;
         }
 

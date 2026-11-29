@@ -50,9 +50,10 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
         const caption = String(file.meta?.caption || file.meta?.alt || '');
 
         if (isImageUrl(url) || file.isImage) {
+            const safeCaption = escapeHtml(caption);
             const payload = imageBlockType === 'simpleImage'
-                ? { url, caption, withBorder: false, withBackground: false, stretched: false }
-                : { file: { url }, caption, withBorder: false, withBackground: false, stretched: false };
+                ? { url, caption: safeCaption, withBorder: false, withBackground: false, stretched: false }
+                : { file: { url }, caption: safeCaption, withBorder: false, withBackground: false, stretched: false };
             editor.blocks.insert(imageBlockType, payload);
             inserted.push(file);
         } else {

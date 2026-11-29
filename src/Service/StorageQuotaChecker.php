@@ -203,43 +203,6 @@ final class StorageQuotaChecker implements ResetInterface
     }
 
     /**
-     * Peeks the warm `__quota__` cache entry without triggering a bucket/filesystem scan when cold.
-     *
-     * @return array{bytes: int, capped: bool, maxBytes: int}|null
-     */
-    public function peekCachedUsedBytesState(ProfileConfig $profile, ?string $volumeName = null): ?array
-    {
-        $maxBytes = $this->parseByteSize($profile->storageQuota);
-        if ($maxBytes <= 0) {
-            return null;
-        }
-
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath);
-        $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot(
-            $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath),
-        );
-        $peeked = $this->cacheManager->peek($profile, $quotaKey, $volumeScope, null, $volume->cacheTtl);
-        if (!$peeked['hit']) {
-            return null;
-        }
-
-        $data = $peeked['data'];
-        if (is_int($data)) {
-            return ['bytes' => max(0, $data), 'capped' => false, 'maxBytes' => $maxBytes];
-        }
-        if (is_array($data)) {
-            return [
-                'bytes' => max(0, (int) ($data['bytes'] ?? 0)),
-                'capped' => ($data['capped'] ?? false) === true,
-                'maxBytes' => $maxBytes,
-            ];
-        }
-
-        return null;
-    }
-
-    /**
      * Immediately invalidates cached quota summaries for the target volume so subsequent locked writes
      * observe newly committed bytes even before asynchronous/deferred listeners execute.
      */

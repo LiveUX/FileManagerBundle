@@ -22,7 +22,7 @@
  *       openFileManagerForGrapesJs(editor, { profile: 'default', multiple: true });
  *   });
  */
-import { isImageUrl, isSafeUrl, openFromAdapter } from './_url_guard.js';
+import { escapeHtml, isImageUrl, isSafeUrl, openFromAdapter } from './_url_guard.js';
 
 export function createGrapesJsAssetManagerConfig(options = {}) {
     return {
@@ -120,7 +120,7 @@ export async function openFileManagerForGrapesJs(editor, options = {}) {
         } else if (typeof editor.addComponents === 'function') {
             editor.addComponents({
                 type: 'link',
-                content: title,
+                content: escapeHtml(title),
                 attributes: {
                     href: url,
                     rel: 'noopener noreferrer',

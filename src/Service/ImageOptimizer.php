@@ -8,6 +8,7 @@ use GdImage;
 use Imagick;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use Throwable;
 
 /**
@@ -201,7 +202,11 @@ final readonly class ImageOptimizer
             }
 
             $imagick->setImageCompressionQuality($opt['quality']);
-            $tmpTarget = $localTempPath . '.opt.' . bin2hex(random_bytes(4));
+            $allocated = PrivateTempDirectory::createTempFile('liveux_opt_');
+            if ($allocated === false) {
+                return null;
+            }
+            $tmpTarget = $allocated;
             $outCoder = match ($targetMime) {
                 'image/webp' => 'webp',
                 'image/png' => 'png',
@@ -428,7 +433,10 @@ final readonly class ImageOptimizer
             $targetFilename = $this->replaceExtension($filename, 'webp');
         }
 
-        $tmpTarget = $localTempPath . '.opt.' . bin2hex(random_bytes(4));
+        $tmpTarget = PrivateTempDirectory::createTempFile('liveux_opt_');
+        if ($tmpTarget === false) {
+            return null;
+        }
         $ok = false;
 
         if ($targetMime === 'image/webp' && function_exists('imagewebp')) {
@@ -473,11 +481,15 @@ final readonly class ImageOptimizer
 
     private function replaceTargetAtomically(string $tmpTarget, string $localTempPath): bool
     {
+        @chmod($tmpTarget, 0600);
         if (@rename($tmpTarget, $localTempPath)) {
+            @chmod($localTempPath, 0600);
+
             return true;
         }
 
         if (@copy($tmpTarget, $localTempPath)) {
+            @chmod($localTempPath, 0600);
             @unlink($tmpTarget);
 
             return true;
