@@ -452,10 +452,12 @@ final class DeepAuditHardeningTest extends TestCase
         $pathNormalizer = new PathNormalizer();
         $uriSigner = new UriSigner('share-audit-secret');
         $shareLinkService = new ShareLinkService($volumeRegistry, $pathNormalizer, $urlGen, $uriSigner);
-        $signedUrl = $uriSigner->sign(
-            'https://example.test/share?profile=default&volume=s3&path=escape.txt',
-            new DateTimeImmutable('+5 minutes'),
-        );
+        $expiresAt = new DateTimeImmutable('+5 minutes');
+        $unsignedUrl = 'https://example.test/share?profile=default&volume=s3&path=escape.txt';
+        // Symfony 6.4 UriSigner::sign() only accepts 1 arg; Symfony 7.1+ accepts optional $expiration
+        $signedUrl = method_exists($uriSigner, 'verify')
+            ? $uriSigner->sign($unsignedUrl, $expiresAt)
+            : $uriSigner->sign($unsignedUrl . '&_expiration=' . $expiresAt->getTimestamp());
 
         $controller = new ShareController(
             configProvider: $provider,
