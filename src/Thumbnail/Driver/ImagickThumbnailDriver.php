@@ -115,7 +115,7 @@ final class ImagickThumbnailDriver implements ThumbnailDriverInterface
         $pathWithoutDrive = \PHP_OS_FAMILY === 'Windows'
             ? (preg_replace('/^[A-Za-z]:[\\\\\/]/', '', $sourceFilePath) ?? $sourceFilePath)
             : $sourceFilePath;
-        $needsSafeCopy = preg_match('/[:\[\]%@\x00]/', $pathWithoutDrive) === 1;
+        $needsSafeCopy = preg_match('/[:\[\]%@*?\x00]/', $pathWithoutDrive) === 1;
         if (!$needsSafeCopy) {
             return $this->renderFromSafePath($sourceFilePath, $coder, $targetFilePath, $width, $height, $format, $quality, $fit);
         }

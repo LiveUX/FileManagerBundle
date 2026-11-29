@@ -122,10 +122,6 @@ export default class extends Controller {
         return this._runtimeModulePromise;
     }
 
-    prewarmThemeCss(theme) {
-        return ensureLazyThemeCss(theme);
-    }
-
     syncScrollLock(locked) {
         if (typeof document === 'undefined' || !document.documentElement?.classList) {
             return;

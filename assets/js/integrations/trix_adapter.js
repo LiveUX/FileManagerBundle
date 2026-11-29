@@ -72,7 +72,7 @@ export function bindTrixFileManager(trixElement, buttonElement, options = {}) {
     }
     const onClick = (event) => {
         event.preventDefault();
-        openFileManagerForTrix(trixElement, options);
+        openFileManagerForTrix(trixElement, options).catch(() => {});
     };
     buttonElement.addEventListener('click', onClick);
     return () => buttonElement.removeEventListener('click', onClick);

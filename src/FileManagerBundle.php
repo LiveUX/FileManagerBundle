@@ -72,16 +72,17 @@ final class FileManagerBundle extends AbstractBundle
         $metadata = $config['defaults']['metadata'] ?? [];
         $metadataFile = (string) ($metadata['file'] ?? '%kernel.project_dir%/var/file-manager/metadata.json');
         $container->parameters()->set('liveux_file_manager.metadata_file', $metadataFile);
-        $container->parameters()->set('liveux_file_manager.auto_inject_dialog_host', ($config['defaults']['auto_inject_dialog_host'] ?? true) === true);
+        $autoInjectDialogHost = $config['defaults']['auto_inject_dialog_host'] ?? true;
+        $container->parameters()->set('liveux_file_manager.auto_inject_dialog_host', $autoInjectDialogHost);
         $container->parameters()->set('liveux_file_manager.dialog_host_profile', (string) ($config['defaults']['dialog_host_profile'] ?? 'default'));
         $container->parameters()->set('liveux_file_manager.default_z_index', (int) ($config['defaults']['z_index'] ?? 1050));
 
         $auditLog = $config['defaults']['audit_log'] ?? [];
-        $container->parameters()->set('liveux_file_manager.audit_log_enabled', ($auditLog['enabled'] ?? false) === true);
+        $container->parameters()->set('liveux_file_manager.audit_log_enabled', $auditLog['enabled'] ?? false);
         $container->parameters()->set('liveux_file_manager.audit_log_level', (string) ($auditLog['level'] ?? 'info'));
 
         $container->import('../config/services.php');
-        if (($config['defaults']['auto_inject_dialog_host'] ?? true) !== true && $builder->hasDefinition(AutoInjectDialogHostSubscriber::class)) {
+        if ($autoInjectDialogHost === false && $builder->hasDefinition(AutoInjectDialogHostSubscriber::class)) {
             $builder->getDefinition(AutoInjectDialogHostSubscriber::class)->clearTag('kernel.event_subscriber');
         }
         $builder->registerForAutoconfiguration(AssetUsageCheckerInterface::class)
@@ -113,7 +114,7 @@ final class FileManagerBundle extends AbstractBundle
             ->arg('$allowedCatalogLocales', $this->collectAllowedCatalogLocales($config, $builder));
 
         $metadataDriver = (string) ($metadata['driver'] ?? 'json_file');
-        if (($metadata['enabled'] ?? true) !== true || $metadataDriver === 'none') {
+        if (($metadata['enabled'] ?? true) === false || $metadataDriver === 'none') {
             $container->services()->alias(FolderMetadataStorageInterface::class, NullMetadataStorage::class);
         } elseif ($metadataDriver === 'doctrine') {
             $this->registerDoctrineMetadataStorage($metadata, $container);
@@ -137,7 +138,7 @@ final class FileManagerBundle extends AbstractBundle
         $tableName = is_string($metadata['table'] ?? null) && trim($metadata['table']) !== ''
             ? trim($metadata['table'])
             : 'liveux_fm_metadata';
-        $autoCreateTable = ($metadata['auto_create_table'] ?? true) === true;
+        $autoCreateTable = $metadata['auto_create_table'] ?? true;
 
         $fallbackLocatorServices = [
             'fallback' => service('doctrine.dbal.' . $connectionName . '_connection')->nullOnInvalid(),

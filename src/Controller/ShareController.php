@@ -350,9 +350,10 @@ final readonly class ShareController
             ? ($resolvedLocalFile ?? $this->resolveSafeLocalFilePath($resolvedVolume, $getFilesystem(), $cleanPath))
             : null;
         $localMtime = $localFile !== null ? ($resolvedLocalMtime ?? ((@filemtime($localFile)) ?: null)) : null;
-        $ignoreLocalRange = $localFile !== null && $hasRangeHeader && !$this->matchesShareIfRange($request, $localMtime);
+        $remoteMtime = ($s3Head !== null && $s3Head['lastModified'] > 0) ? $s3Head['lastModified'] : null;
+        $ignoreRange = $hasRangeHeader && !$this->matchesShareIfRange($request, $localMtime ?? $remoteMtime);
         $invalidLocalRange = false;
-        if ($localFile !== null && $hasRangeHeader && !$ignoreLocalRange && $fileSize > 0) {
+        if ($localFile !== null && $hasRangeHeader && !$ignoreRange && $fileSize > 0) {
             $rangeHeader = $request->headers->get('Range');
             if (is_string($rangeHeader) && $rangeHeader !== '') {
                 $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
@@ -372,7 +373,7 @@ final readonly class ShareController
         } else {
             $response = $localFile !== null
                 ? new BinaryFileResponse($localFile, Response::HTTP_OK, [], false, null, false, true)
-                : $this->createRangedStreamResponse($request, $getFilesystem(), $resolvedVolume, $cleanPath, $fileSize, $allowRange, $canS3Range);
+                : $this->createRangedStreamResponse($request, $getFilesystem(), $resolvedVolume, $cleanPath, $fileSize, $allowRange && !$ignoreRange, $canS3Range);
         }
         $response->headers->set('X-Content-Type-Options', 'nosniff');
         $response->headers->set('Referrer-Policy', 'no-referrer');
@@ -400,7 +401,7 @@ final readonly class ShareController
                 : "default-src 'none'; sandbox",
         );
 
-        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreLocalRange) {
+        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreRange) {
             $response->prepare($request);
         }
 

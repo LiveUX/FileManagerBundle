@@ -379,6 +379,12 @@ final class InstallSkillsCommand extends Command
             return;
         }
 
+        if ($this->isWindowsDirectoryJunction($path)) {
+            @rmdir($path);
+
+            return;
+        }
+
         if (!is_dir($path)) {
             return;
         }
@@ -396,9 +402,33 @@ final class InstallSkillsCommand extends Command
         @rmdir($path);
     }
 
+    private function isWindowsDirectoryJunction(string $path): bool
+    {
+        if (\PHP_OS_FAMILY !== 'Windows' || (!file_exists($path) && !is_dir($path))) {
+            return false;
+        }
+
+        $realPath = realpath($path);
+        if ($realPath === false) {
+            return true;
+        }
+
+        $parent = dirname($path);
+        $realParent = realpath($parent);
+        $expected = ($realParent !== false ? $realParent : $parent) . DIRECTORY_SEPARATOR . basename($path);
+
+        return $this->normalizeComparablePath($realPath) !== $this->normalizeComparablePath($expected);
+    }
+
     private function assertNoSymlinkedAncestors(string $directory): void
     {
+        $realProject = realpath($this->projectDir);
+        if ($realProject === false) {
+            throw new RuntimeException(sprintf('Unable to resolve canonical project directory "%s".', $this->projectDir));
+        }
+
         $projectComparable = $this->normalizeComparablePath($this->projectDir);
+        $realProjectComparable = $this->normalizeComparablePath($realProject);
         $cursor = $directory;
         $reachedProjectRoot = false;
 
@@ -413,6 +443,13 @@ final class InstallSkillsCommand extends Command
             }
             if (is_link($cursor)) {
                 throw new RuntimeException(sprintf('Refusing to write through symlinked ancestor directory "%s".', $cursor));
+            }
+            if (file_exists($cursor)) {
+                $realCursor = realpath($cursor);
+                $expectedComparable = $realProjectComparable . substr($cursorComparable, strlen($projectComparable));
+                if ($realCursor === false || $this->normalizeComparablePath($realCursor) !== $expectedComparable) {
+                    throw new RuntimeException(sprintf('Refusing to write through redirected ancestor directory "%s".', $cursor));
+                }
             }
             $parent = dirname($cursor);
             if ($parent === $cursor) {

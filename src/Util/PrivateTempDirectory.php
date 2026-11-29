@@ -78,7 +78,10 @@ final class PrivateTempDirectory
      */
     public static function createTempFile(string $filePrefix, string $dirPrefix = 'liveux_fm_work'): string|false
     {
-        $dir = self::resolve($dirPrefix, true) ?? sys_get_temp_dir();
+        $dir = self::resolve($dirPrefix, true);
+        if ($dir === null) {
+            return false;
+        }
         $tmp = @tempnam($dir, $filePrefix);
         if (is_string($tmp)) {
             @chmod($tmp, 0600);

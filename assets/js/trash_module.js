@@ -206,6 +206,9 @@ export async function purgeTrash(ctrl, eventOrPayload) {
             <button type="button" class="liveux-fm-btn liveux-fm-btn-danger" style="padding: 5px 14px;" data-fm-confirm-purge>${ctrl.escapeHtml(ctrl.t('actions.delete_permanent'))}</button>
         </div>
     `);
+    if (!ctrl.hasModalBodyTarget) {
+        return;
+    }
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-fm-confirm-purge]')?.addEventListener('click', async () => {
         ctrl.closeModal();
@@ -234,6 +237,9 @@ export async function emptyTrash(ctrl) {
             <button type="button" class="liveux-fm-btn liveux-fm-btn-danger" style="padding: 5px 14px;" data-fm-confirm-empty>${ctrl.escapeHtml(ctrl.t('actions.empty_trash'))}</button>
         </div>
     `);
+    if (!ctrl.hasModalBodyTarget) {
+        return;
+    }
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-fm-confirm-empty]')?.addEventListener('click', async () => {
         ctrl.closeModal();

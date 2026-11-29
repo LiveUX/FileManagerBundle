@@ -366,6 +366,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 'Bucket' => $ctx['bucket'],
                 'Key' => $objectKey,
                 'Range' => sprintf('bytes=0-%d', $safeMax - 1),
+                '@http' => ['stream' => true],
             ]);
         } catch (Throwable $e) {
             $status = method_exists($e, 'getStatusCode') ? $e->getStatusCode() : null;

@@ -276,9 +276,10 @@ final readonly class DownloadController
             $etag = md5($volume->name . ':' . $cleanPath . ':' . (string) $s3Head['size'] . ':' . (string) $s3Head['lastModified']);
         }
 
-        $ignoreLocalRange = $localFile !== null && $hasRangeHeader && !$this->matchesIfRange($request, $etag, $localMtime);
+        $remoteMtime = ($s3Head !== null && $s3Head['lastModified'] > 0) ? $s3Head['lastModified'] : null;
+        $ignoreRange = $hasRangeHeader && !$this->matchesIfRange($request, $etag, $localMtime ?? $remoteMtime);
         $invalidLocalRange = false;
-        if ($localFile !== null && $hasRangeHeader && !$ignoreLocalRange && $fileSize > 0) {
+        if ($localFile !== null && $hasRangeHeader && !$ignoreRange && $fileSize > 0) {
             $rangeHeader = $request->headers->get('Range');
             if (is_string($rangeHeader) && $rangeHeader !== '') {
                 $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
@@ -298,7 +299,7 @@ final readonly class DownloadController
         } else {
             $response = $localFile !== null
                 ? new BinaryFileResponse($localFile, Response::HTTP_OK, [], false, null, false, true)
-                : $this->buildStreamResponse($request, $getFilesystem(), $volume, $cleanPath, $fileSize, $allowRange, $canS3Range);
+                : $this->buildStreamResponse($request, $getFilesystem(), $volume, $cleanPath, $fileSize, $allowRange && !$ignoreRange, $canS3Range);
         }
         $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
@@ -335,7 +336,7 @@ final readonly class DownloadController
             }
         }
 
-        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreLocalRange) {
+        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreRange) {
             $response->prepare($request);
         }
 

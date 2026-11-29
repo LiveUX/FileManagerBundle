@@ -1295,7 +1295,8 @@ final class TrashManager implements ResetInterface
     private function withTrashLock(ProfileConfig $profile, VolumeConfig $volume, callable $callback): mixed
     {
         $lockScope = $this->resolveTrashLockScope($profile, $volume);
-        $lockKey = 'trash_' . hash('sha256', $lockScope);
+        $lockHash = hash('sha256', $lockScope);
+        $lockKey = 'trash_' . $lockHash;
 
         if ((self::$heldTrashLocks[$lockKey] ?? 0) > 0) {
             ++self::$heldTrashLocks[$lockKey];
@@ -1311,7 +1312,11 @@ final class TrashManager implements ResetInterface
             throw new FileManagerException('Unable to create trash lock directory.', 'errors.action_failed');
         }
 
-        $lockPath = $lockDir . DIRECTORY_SEPARATOR . $lockKey . '.lock';
+        // Bounded 256-stripe OS lock pool prevents unbounded /tmp inode growth while keeping exact in-process re-entrancy keys.
+        $lockPath = $lockDir . DIRECTORY_SEPARATOR . 'trash_' . substr($lockHash, 0, 2) . '.lock';
+        if (is_link($lockPath)) {
+            throw new FileManagerException('Unable to acquire trash lock.', 'errors.action_failed');
+        }
         $lockFp = @fopen($lockPath, 'c');
         if ($lockFp === false || !@flock($lockFp, LOCK_EX)) {
             if (is_resource($lockFp)) {

@@ -748,7 +748,7 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
         ctrl.runActiveDragCleanup?.();
         return;
     }
-    const sourceVolume = ctrl.volumeValue;
+    const sourceVolume = dropCtx.sourceVolume || ctrl.volumeValue;
     const sameVolume = !targetVolume || targetVolume === sourceVolume;
     const rawPaths = Array.isArray(dragItem.paths) && dragItem.paths.length > 0
         ? dragItem.paths
@@ -862,6 +862,9 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
             </div>
         `);
 
+    if (!ctrl.hasModalBodyTarget) {
+        return;
+    }
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-fm-confirm-move]')?.addEventListener('click', async () => {
         ctrl.closeModal();

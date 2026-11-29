@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
@@ -73,7 +74,13 @@ final class ThumbnailClearCommand extends Command
 
                 return Command::FAILURE;
             }
-            $deleted = $this->clearOrphansForProfiles($profiles, $dryRun, $io);
+            try {
+                $deleted = $this->clearOrphansForProfiles($profiles, $dryRun, $io);
+            } catch (FileManagerException|FilesystemException $e) {
+                $io->error($e->getMessage());
+
+                return Command::FAILURE;
+            }
             $this->reportSummary($io, $deleted, $dryRun, 'orphaned thumbnail');
 
             return Command::SUCCESS;
@@ -81,7 +88,7 @@ final class ThumbnailClearCommand extends Command
 
         try {
             $deleted = $this->clearThumbnails($profiles, $profileName, $volumeFilter, $subPath, $dryRun, $io);
-        } catch (FileManagerException $e) {
+        } catch (FileManagerException|FilesystemException $e) {
             $io->error($e->getMessage());
 
             return Command::FAILURE;

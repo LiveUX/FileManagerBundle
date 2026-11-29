@@ -6084,6 +6084,559 @@ test('Deep Audit Hardening: GrapesJS/Editor.js HTML escaping, sanitizeInlineSvg 
     }
 });
 
+test('Deep Audit Hardening 2: PDF iframe fail-closed, S3 multipart retry reset & progress guard, preFlightError retry guard, detached context-menu leak & crop bounds', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const previewMod = await import(pathToFileURL(path.join(assetsDir, 'js/preview_lightbox_module.js')).href);
+    const uploadEngMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href);
+    const ctxMod = await import(pathToFileURL(path.join(assetsDir, 'js/context_menu_module.js')).href);
+    const crudMod = await import(pathToFileURL(path.join(assetsDir, 'js/crud_modals_module.js')).href);
+    const clipMod = await import(pathToFileURL(path.join(assetsDir, 'js/clipboard_bulk_module.js')).href);
+    const trixMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/trix_adapter.js')).href);
+
+    const prevFetch = globalThis.fetch;
+    const prevXhr = globalThis.XMLHttpRequest;
+    const prevWindow = globalThis.window;
+
+    try {
+        // 1a. PDF lightbox fails closed when downloadUrl is missing (never falls back to raw item.url in unsandboxed <iframe>)
+        const bPdf = new BrowserController();
+        bPdf.i18nValue = { 'errors.preview_unsupported': 'Preview not supported', 'preview.loading': 'Loading...' };
+        bPdf.capabilitiesValue = { allowPdfPreview: true, download: true };
+        bPdf.profileValue = 'default';
+        bPdf.volumeValue = 'local';
+        bPdf.localeValue = 'en';
+        const stageEl = createFakeElement('div');
+        bPdf.hasLightboxStageTarget = true;
+        bPdf.lightboxStageTarget = stageEl;
+        bPdf.hasLightboxCounterTarget = false;
+        bPdf.hasLightboxTitleTarget = false;
+        bPdf.hasLightboxDownloadTarget = false;
+        bPdf.hasLightboxMetaTarget = false;
+        bPdf.hasLightboxPrevTarget = false;
+        bPdf.hasLightboxNextTarget = false;
+        bPdf.lightboxItems = [{
+            kind: 'file',
+            name: 'polyglot.pdf',
+            path: 'polyglot.pdf',
+            extension: 'pdf',
+            url: '/uploads/polyglot.pdf',
+            downloadUrl: '',
+        }];
+        bPdf.lightboxIndex = 0;
+        bPdf.isLightboxOpen = () => true;
+
+        await previewMod.renderLightboxCurrent(bPdf);
+        assert.doesNotMatch(stageEl.innerHTML, /<iframe\b/i, 'PDF without hardened downloadUrl must NOT render an <iframe>');
+        assert.match(stageEl.innerHTML, /Preview not supported/, 'PDF without hardened downloadUrl must show preview_unsupported fallback');
+
+        // 1b. previewTextUrl guards empty URL and uses & when query string already exists
+        let fetchedTextUrls = [];
+        globalThis.fetch = async (url) => {
+            fetchedTextUrls.push(String(url));
+            return { ok: true, json: async () => ({ ok: true, content: 'hello' }) };
+        };
+        bPdf.lightboxItems = [{ kind: 'file', name: 'readme.txt', path: 'readme.txt', extension: 'txt' }];
+        bPdf.lightboxIndex = 0;
+        bPdf.previewTextUrlValue = '';
+        await previewMod.renderLightboxCurrent(bPdf);
+        assert.equal(fetchedTextUrls.length, 0, 'Empty previewTextUrl must not call fetch');
+        assert.match(stageEl.innerHTML, /Preview not supported/);
+
+        bPdf.previewTextUrlValue = '/_liveux-file-manager/preview-text?v=1';
+        await previewMod.renderLightboxCurrent(bPdf);
+        assert.equal(fetchedTextUrls.length, 1);
+        assert.match(fetchedTextUrls[0], /\/preview-text\?v=1&profile=default/, 'previewTextUrl with existing query must append with &');
+
+        // 2a. Direct S3 multipart fatal part error clears job.directMultipart and best-effort aborts completionToken
+        const abortedTokens = [];
+        let capturedProgressHandler = null;
+        let xhrMode = 'missing-etag';
+        globalThis.XMLHttpRequest = class FakeXhr {
+            constructor() {
+                this.upload = {};
+                this.status = 200;
+            }
+            open() {}
+            setRequestHeader() {}
+            abort() { this.onabort?.(); }
+            getResponseHeader(name) {
+                if (xhrMode === 'ok' && name.toLowerCase() === 'etag') {
+                    return '"etag-part-1"';
+                }
+                return null;
+            }
+            send() {
+                capturedProgressHandler = this.upload.onprogress || null;
+                if (xhrMode === 'progress-only') {
+                    return;
+                }
+                queueMicrotask(() => {
+                    this.onload?.();
+                });
+            }
+        };
+
+        globalThis.fetch = async (url, init) => {
+            const u = String(url);
+            if (u.includes('/presign-abort')) {
+                const body = JSON.parse(init.body);
+                abortedTokens.push(body.completionToken);
+                return { ok: true, json: async () => ({ ok: true }) };
+            }
+            if (u.includes('/presign-complete')) {
+                return { ok: false, status: 400, json: async () => ({ ok: false, error: 'Expired upload token' }) };
+            }
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    ok: true,
+                    mode: 'multipart',
+                    completionToken: 'tok-mp-fatal',
+                    partSize: 5242880,
+                    parts: [{ partNumber: 1, size: 1024, uploadUrl: 'https://s3.example.com/bucket/part1' }],
+                }),
+            };
+        };
+
+        const makeUploadCtrl = () => ({
+            isDisconnected: false,
+            profileValue: 'default',
+            volumeValue: 's3',
+            maxRetriesValue: 0,
+            parallelUploadsValue: 1,
+            directUploadValue: { enabled: true, fallbackToServer: false },
+            presignUrlValue: '/_liveux-file-manager/presign',
+            presignCompleteUrlValue: '/_liveux-file-manager/presign-complete',
+            presignAbortUrlValue: '/_liveux-file-manager/presign-abort',
+            uploadJobs: [],
+            activeUploads: 1,
+            shouldUseDirectUpload: () => true,
+            maybeFlushPostUploadRefresh: async () => {},
+            csrfHeaders: () => ({}),
+            t: (k) => k,
+            showStatus: () => {},
+            renderUploadQueue: () => {},
+            pumpUploadQueue: () => {},
+        });
+
+        const uCtrl = makeUploadCtrl();
+        const mpJob = {
+            id: 'job-mp-1',
+            file: { name: 'big.bin', size: 1024, type: 'application/octet-stream', slice: () => new Uint8Array(1024) },
+            targetDir: '',
+            volume: 's3',
+            status: 'uploading',
+            paused: false,
+            cancelled: false,
+            error: null,
+            retryCount: 0,
+            totalChunks: 1,
+            chunkIndex: 0,
+            directUpload: true,
+            directMultipart: null,
+        };
+        uCtrl.uploadJobs = [mpJob];
+        await uploadEngMod.processUploadJob(uCtrl, mpJob);
+        assert.equal(mpJob.status, 'error');
+        assert.equal(mpJob.directMultipart, null, 'Fatal part error must clear job.directMultipart so Retry re-presigns cleanly');
+        assert.deepEqual(abortedTokens, ['tok-mp-fatal'], 'Fatal part error must best-effort abort presigned multipart upload');
+
+        // 2b. Non-5xx presignComplete failure (400) clears job.directMultipart and best-effort aborts completionToken
+        abortedTokens.length = 0;
+        xhrMode = 'ok';
+        const mpJob2 = {
+            id: 'job-mp-2',
+            file: { name: 'big2.bin', size: 1024, type: 'application/octet-stream', slice: () => new Uint8Array(1024) },
+            targetDir: '',
+            volume: 's3',
+            status: 'uploading',
+            paused: false,
+            cancelled: false,
+            error: null,
+            retryCount: 0,
+            totalChunks: 1,
+            chunkIndex: 0,
+            directUpload: true,
+            directMultipart: null,
+        };
+        uCtrl.uploadJobs = [mpJob2];
+        uCtrl.activeUploads = 1;
+        await uploadEngMod.processUploadJob(uCtrl, mpJob2);
+        assert.equal(mpJob2.status, 'error');
+        assert.equal(mpJob2.directMultipart, null, 'Non-5xx presignComplete failure must clear job.directMultipart');
+        assert.deepEqual(abortedTokens, ['tok-mp-fatal'], 'Non-5xx presignComplete failure must best-effort abort completionToken');
+
+        // 2c. Multipart onprogress guard ignores stale progress after job is paused
+        xhrMode = 'progress-only';
+        capturedProgressHandler = null;
+        let progressRenderCalls = 0;
+        const uCtrlProg = makeUploadCtrl();
+        uCtrlProg.renderUploadQueue = () => { progressRenderCalls += 1; };
+        const mpJobProg = {
+            id: 'job-mp-3',
+            file: { name: 'prog.bin', size: 1024, type: 'application/octet-stream', slice: () => new Uint8Array(1024) },
+            targetDir: '',
+            volume: 's3',
+            status: 'uploading',
+            paused: false,
+            cancelled: false,
+            error: null,
+            retryCount: 0,
+            totalChunks: 1,
+            chunkIndex: 0,
+            directUpload: true,
+            directMultipart: null,
+        };
+        uCtrlProg.uploadJobs = [mpJobProg];
+        const pumpPromise = uploadEngMod.processUploadJob(uCtrlProg, mpJobProg);
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(typeof capturedProgressHandler, 'function');
+        const stateRef = mpJobProg.directMultipart;
+        mpJobProg.paused = true;
+        const rendersBeforeStaleProgress = progressRenderCalls;
+        capturedProgressHandler({ lengthComputable: true, loaded: 512 });
+        assert.equal(stateRef.inFlightBytes.size, 0, 'Paused job must ignore stale multipart onprogress events');
+        assert.equal(progressRenderCalls, rendersBeforeStaleProgress, 'Paused job must not re-render queue on stale progress');
+        mpJobProg.abortController?.abort();
+        await pumpPromise;
+
+        // 3. resumeUploadJob refuses to resume preFlightError jobs
+        let pumpedPreFlight = false;
+        const pfCtrl = makeUploadCtrl();
+        pfCtrl.pumpUploadQueue = () => { pumpedPreFlight = true; };
+        const pfJob = {
+            id: 'job-pf-1',
+            status: 'error',
+            error: 'File too large',
+            preFlightError: true,
+            paused: false,
+            cancelled: false,
+        };
+        pfCtrl.uploadJobs = [pfJob];
+        uploadEngMod.resumeUploadJob(pfCtrl, 'job-pf-1');
+        assert.equal(pumpedPreFlight, false, 'resumeUploadJob must NOT resume preFlightError jobs');
+        assert.equal(pfJob.status, 'error');
+        assert.equal(pfJob.error, 'File too large');
+
+        // 4. Context menu delegation extracts elVolume instead of retaining live DOM element el
+        const menuEl = createFakeElement('div');
+        let menuClickHandler = null;
+        menuEl.addEventListener = (ev, fn) => {
+            if (ev === 'click') {
+                menuClickHandler = fn;
+            }
+        };
+        menuEl.contains = () => true;
+        let navigated = null;
+        const bCtx = new BrowserController();
+        bCtx.i18nValue = { 'actions.open': 'Open' };
+        bCtx.capabilitiesValue = { allowContextMenu: true };
+        bCtx.volumeValue = 'local';
+        bCtx.pathValue = '';
+        bCtx.hasContextMenuTarget = true;
+        bCtx.contextMenuTarget = menuEl;
+        bCtx.hasContentAreaTarget = false;
+        bCtx.selectedMap = new Map();
+        bCtx.pinnedFolders = new Set();
+        bCtx.hideContextMenu = () => {};
+        bCtx.closeSettingsPopover = () => {};
+        bCtx.navigateTo = (p, v) => { navigated = { p, v }; };
+        globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+
+        const folderEl = createFakeElement('div');
+        folderEl.dataset = { ctxKind: 'folder', path: 'docs', name: 'docs', volume: 'archive' };
+        ctxMod.showContextMenuForElement(bCtx, folderEl, 20, 20);
+        // Mutate the original DOM element's dataset to prove state stored primitive elVolume, not live el
+        folderEl.dataset.volume = 'mutated';
+        assert.equal(typeof menuClickHandler, 'function');
+        const openBtn = { dataset: { ctx: 'open' }, closest: (sel) => (sel === '[data-ctx]' ? openBtn : null) };
+        await menuClickHandler({ target: openBtn, stopPropagation: () => {} });
+        assert.deepEqual(navigated, { p: 'docs', v: 'archive' }, 'Context menu must use snapshotted elVolume rather than live DOM el');
+
+        // 5. Image editor crop bounds clamp sx/sy to [0, rotW - 1] / [0, rotH - 1]
+        const imgEdSrc = fs.readFileSync(path.join(assetsDir, 'js/image_editor_module.js'), 'utf8');
+        assert.match(imgEdSrc, /Math\.min\(Math\.max\(0,\s*rotW\s*-\s*1\),\s*Math\.max\(0,\s*Math\.round\(rect\.x\s*\*\s*rotW\)\)\)/);
+        assert.match(imgEdSrc, /Math\.min\(Math\.max\(0,\s*rotH\s*-\s*1\),\s*Math\.max\(0,\s*Math\.round\(rect\.y\s*\*\s*rotH\)\)\)/);
+
+        // 6. Post-await isDisconnected guards in crud_modals_module & clipboard_bulk_module + trix_adapter .catch
+        let trashFetched = false;
+        let dirRefreshed = false;
+        const discCtrl = {
+            isDisconnected: false,
+            trashMode: true,
+            volumeValue: 'local',
+            pathValue: '',
+            capabilitiesValue: { confirmDelete: false, usageGuard: false, clearCache: true },
+            getCapabilities: () => ({ confirmDelete: false, usageGuard: false, clearCache: true }),
+            closeSettingsPopover: () => {},
+            callAction: async () => {
+                discCtrl.isDisconnected = true;
+                return true;
+            },
+            pruneClipboardPaths: () => {},
+            clearSelection: () => {},
+            invalidateClientCaches: () => {},
+            invalidateScope: () => {},
+            fetchTrash: async () => { trashFetched = true; },
+            refreshFullTree: async () => { dirRefreshed = true; },
+            refreshDirectoryAndTree: async () => { dirRefreshed = true; },
+        };
+        await crudMod.openDeleteModal(discCtrl, ['a.txt'], 'a.txt');
+        assert.equal(trashFetched, false, 'openDeleteModal must not call fetchTrash after controller disconnects');
+        assert.equal(dirRefreshed, false, 'openDeleteModal must not refresh tree after controller disconnects');
+
+        discCtrl.isDisconnected = false;
+        await clipMod.clearCache(discCtrl, 'dir');
+        assert.equal(dirRefreshed, false, 'clearCache must not refresh tree/directory after controller disconnects');
+
+        // trix_adapter bindTrixFileManager swallows rejected openFileManagerForTrix without unhandled rejection
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: () => Promise.reject(new Error('dialog unavailable')),
+            },
+        };
+        let clickCb = null;
+        const fakeBtn = {
+            addEventListener: (ev, fn) => { if (ev === 'click') { clickCb = fn; } },
+            removeEventListener: () => {},
+        };
+        const unbind = trixMod.bindTrixFileManager({ editor: {} }, fakeBtn);
+        assert.equal(typeof clickCb, 'function');
+        clickCb({ preventDefault: () => {} });
+        await new Promise((r) => setTimeout(r, 10));
+        unbind();
+    } finally {
+        globalThis.fetch = prevFetch;
+        globalThis.XMLHttpRequest = prevXhr;
+        globalThis.window = prevWindow;
+    }
+});
+
+test('Deep Audit Hardening 3: fetchDirectory import-failure cleanup, picker writeGalleryValues/clearSingle, cancelTrashState, drop sourceVolume snapshot & dead-code removal', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const DialogController = await loadStimulusController('controllers/dialog_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const [navMod, dragMod, trashMod, sidebarMod, cssMod] = await Promise.all([
+        import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/drag_drop_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/trash_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/sidebar_async_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/css_sanitizer_module.js')).href),
+    ]);
+
+    const prevFetch = globalThis.fetch;
+    try {
+        // 1. fetchDirectory() lazy import failure recovery
+        let capturedSignal = null;
+        globalThis.fetch = (_url, init) => {
+            capturedSignal = init?.signal || null;
+            return new Promise(() => {});
+        };
+        const fdCtrl = new BrowserController();
+        fdCtrl.isDisconnected = false;
+        fdCtrl.listUrlValue = '/_liveux-file-manager/list';
+        fdCtrl.profileValue = 'default';
+        fdCtrl.volumeValue = 'local';
+        fdCtrl.localeValue = 'en';
+        fdCtrl.dirCache = new Map();
+        fdCtrl.dirMeta = new Map();
+        fdCtrl.dirEtags = new Map();
+        fdCtrl.i18nValue = { 'errors.network': 'Network error', 'errors.action_failed': 'Action failed' };
+        const loadingStates = [];
+        const statusCalls = [];
+        fdCtrl.setLoading = (v) => loadingStates.push(v);
+        fdCtrl.showStatus = (msg, type) => statusCalls.push({ msg, type });
+        fdCtrl.loadNavigationAsyncModule = async () => { throw new Error('chunk 404'); };
+
+        const fdRes = await fdCtrl.fetchDirectory('local', '', false);
+        assert.equal(fdRes, false, 'fetchDirectory must return false when lazy navigation module fails to load');
+        assert.equal(capturedSignal?.aborted, true, 'fetchDirectory must abort in-flight fetch on lazy import failure');
+        assert.equal(fdCtrl.abortController, null, 'fetchDirectory must clear abortController on lazy import failure');
+        assert.deepEqual(loadingStates, [true, false], 'fetchDirectory must reset loading state to false');
+        assert.equal(statusCalls.length, 1);
+        assert.equal(statusCalls[0].msg, 'Network error');
+        assert.equal(statusCalls[0].type, 'danger');
+
+        // Silent mode must not emit toast
+        statusCalls.length = 0;
+        const fdSilent = await fdCtrl.fetchDirectory('local', '', true);
+        assert.equal(fdSilent, false);
+        assert.equal(statusCalls.length, 0, 'silent fetchDirectory must not call showStatus on lazy import failure');
+
+        // 2. _tryLoad and copyTextToClipboard swallow lazy chunk rejections cleanly
+        statusCalls.length = 0;
+        fdCtrl.loadClipboardBulkModule = async () => { throw new Error('offline'); };
+        const tryRes = await fdCtrl._tryLoad('loadClipboardBulkModule');
+        assert.equal(tryRes, null);
+        assert.equal(statusCalls.length, 1);
+        assert.equal(statusCalls[0].msg, 'Action failed');
+
+        const copyRes = await fdCtrl.copyTextToClipboard('https://example.com/a.jpg');
+        assert.equal(copyRes, false, 'copyTextToClipboard must return false on lazy module load failure');
+
+        // Event-driven methods using _tryLoad must not leak unhandled rejections
+        fdCtrl.loadDragDropModule = async () => { throw new Error('offline'); };
+        fdCtrl.hideContextMenu = () => {};
+        fdCtrl.hideDropOverlay = () => {};
+        fdCtrl.cancelSearchTimers = () => {};
+        fdCtrl.cancelRecursiveSearch = () => {};
+        assert.equal(await fdCtrl.navigateTo('docs', 'local'), null);
+        assert.equal(await fdCtrl.refreshCurrent(), undefined);
+        assert.equal(await fdCtrl.refreshDirectoryAndTree(), null);
+        assert.equal(await fdCtrl.fetchServerPage(2), null);
+
+        // 3. Missing target guards: drag_drop_module, trash_module, PickerController.clearSingle
+        const modalLessCtrl = new BrowserController();
+        modalLessCtrl.dirCache = new Map();
+        modalLessCtrl.selectedMap = new Map();
+        modalLessCtrl.confirmMoveValue = true;
+        modalLessCtrl.volumeValue = 'volA';
+        modalLessCtrl.volumeLabelValue = 'Vol A';
+        modalLessCtrl.capabilitiesValue = { move: true, copy: true };
+        modalLessCtrl.i18nValue = {
+            'modals.move_confirm_title': 'Confirm Move',
+            'modals.move_confirm_message': 'Move {name} to {target}?',
+            'modals.target': 'Target',
+            'actions.move_verb': 'Move',
+            'actions.cancel': 'Cancel',
+            'trash.confirm_purge_title': 'Purge',
+            'trash.confirm_purge_message': 'Purge?',
+            'trash.confirm_empty_title': 'Empty',
+            'trash.confirm_empty_message': 'Empty?',
+            'actions.delete_permanent': 'Delete',
+            'actions.empty_trash': 'Empty',
+        };
+        modalLessCtrl.hasModalBodyTarget = false;
+        modalLessCtrl.openModal = () => {};
+        modalLessCtrl.runActiveDragCleanup = () => {};
+        modalLessCtrl.ensureOverlayCssLoaded = async () => {};
+        modalLessCtrl.trashMode = true;
+        await assert.doesNotReject(async () => {
+            await dragMod.handleFolderDropSnapshot(modalLessCtrl, {
+                targetDir: 'dest',
+                targetVolume: 'volA',
+                sourceVolume: 'volA',
+                ctrlKey: false,
+                altKey: false,
+                dragItem: { path: 'a.txt', name: 'a.txt', hasFolder: false },
+                snapshot: { items: [], files: [] },
+            });
+            await trashMod.purgeTrash(modalLessCtrl, 'trash-1');
+            await trashMod.emptyTrash(modalLessCtrl);
+        });
+
+        const picker = new PickerController();
+        picker.hasInputTarget = false;
+        picker.isDisabled = () => false;
+        assert.doesNotThrow(() => picker.clearSingle(), 'clearSingle must guard missing inputTarget');
+
+        // 4. cancelTrashState aborts trashAbortController, resets flags, bumps token & syncs UI
+        let trashAborted = false;
+        let trashUiSynced = 0;
+        const trashCtrl = {
+            _pendingTrashEnter: true,
+            _trashToggleToken: 4,
+            trashAbortController: { abort: () => { trashAborted = true; } },
+            trashMode: true,
+            syncTrashUi: () => { trashUiSynced += 1; },
+        };
+        navMod.cancelTrashState(trashCtrl);
+        assert.equal(trashAborted, true);
+        assert.equal(trashCtrl.trashAbortController, null);
+        assert.equal(trashCtrl._pendingTrashEnter, false);
+        assert.equal(trashCtrl._trashToggleToken, 5);
+        assert.equal(trashCtrl.trashMode, false);
+        assert.equal(trashUiSynced, 1);
+
+        // 5. onFolderDrop snapshots sourceVolume before lazy drag-drop import resolves
+        let receivedDropCtx = null;
+        const dropCtrl = new BrowserController();
+        dropCtrl.volumeValue = 'vol_source';
+        dropCtrl.trashMode = false;
+        dropCtrl.isDisconnected = false;
+        dropCtrl.dragging = { path: 'photo.jpg', name: 'photo.jpg', hasFolder: false };
+        dropCtrl.hideDropOverlay = () => {};
+        dropCtrl.snapshotDataTransfer = () => ({ items: [], files: [] });
+        dropCtrl.loadDragDropModule = async () => {
+            // Simulate user switching active volume while lazy module is loading
+            dropCtrl.volumeValue = 'vol_switched';
+            return {
+                handleFolderDropSnapshot: (_c, ctx) => {
+                    receivedDropCtx = ctx;
+                },
+            };
+        };
+        await dropCtrl.onFolderDrop({
+            preventDefault: () => {},
+            stopPropagation: () => {},
+            currentTarget: {
+                classList: { remove: () => {} },
+                dataset: { folderPath: 'archive', volume: 'vol_dest' },
+            },
+            ctrlKey: false,
+            altKey: false,
+            dataTransfer: null,
+        });
+        assert.equal(receivedDropCtx?.sourceVolume, 'vol_source', 'onFolderDrop must snapshot sourceVolume synchronously');
+
+        // Verify handleFolderDropSnapshot forwards dropCtx.sourceVolume to callAction
+        const moveCalls = [];
+        const moveCtrl = new BrowserController();
+        moveCtrl.dirCache = new Map();
+        moveCtrl.selectedMap = new Map();
+        moveCtrl.volumeValue = 'vol_switched';
+        moveCtrl.confirmMoveValue = false;
+        moveCtrl.capabilitiesValue = { move: true, copy: true };
+        moveCtrl.runActiveDragCleanup = () => {};
+        moveCtrl.pruneClipboardPaths = () => {};
+        moveCtrl.clearSelection = () => {};
+        moveCtrl.invalidateScope = () => {};
+        moveCtrl.refreshDirectoryAndTree = async () => {};
+        moveCtrl.callAction = async (action, payload) => {
+            moveCalls.push({ action, payload });
+            return true;
+        };
+        await dragMod.handleFolderDropSnapshot(moveCtrl, {
+            targetDir: 'archive',
+            targetVolume: 'vol_dest',
+            sourceVolume: 'vol_source',
+            ctrlKey: false,
+            altKey: false,
+            dragItem: { path: 'photo.jpg', name: 'photo.jpg', hasFolder: false },
+            snapshot: { items: [], files: [] },
+        });
+        assert.equal(moveCalls.length, 1);
+        assert.equal(moveCalls[0].payload.volume, 'vol_source', 'handleFolderDropSnapshot must use snapshotted dropCtx.sourceVolume');
+
+        // 6. PickerController.writeGalleryValues filters invalid entries before serializing & dispatching
+        const galleryPicker = new PickerController();
+        galleryPicker.multipleValue = true;
+        galleryPicker.hasInputTarget = true;
+        galleryPicker.inputTarget = { value: '' };
+        galleryPicker.notifyInputUpdated = () => {};
+        let dispatchedDetail = null;
+        galleryPicker.element = {
+            dispatchEvent: (ev) => { dispatchedDetail = ev.detail; },
+        };
+        galleryPicker.writeGalleryValues(['a.jpg', '', null, 42, 'b.png']);
+        assert.equal(galleryPicker.inputTarget.value, JSON.stringify(['a.jpg', 'b.png']));
+        assert.deepEqual(dispatchedDetail?.values, ['a.jpg', 'b.png']);
+
+        // 7. Verified dead code removed
+        assert.equal(sidebarMod.readSessionTree, undefined, 'Dead sidebar_async_module.readSessionTree must be removed');
+        assert.equal(typeof DialogController.prototype.prewarmThemeCss, 'undefined', 'Dead DialogController.prewarmThemeCss must be removed');
+        assert.equal(typeof BrowserController.prototype.hasFixedContainingBlockAncestor, 'undefined', 'Dead BrowserController.hasFixedContainingBlockAncestor must be removed');
+        assert.equal(typeof BrowserController.prototype.applyLightboxZoom, 'undefined', 'Dead BrowserController.applyLightboxZoom must be removed');
+        assert.equal(typeof PickerController.prototype.hasDangerousUrlSegments, 'undefined', 'Dead PickerController.hasDangerousUrlSegments must be removed');
+        assert.equal(cssMod.decodeCssEscapes, undefined, 'css_sanitizer_module.decodeCssEscapes must not be exported');
+        assert.equal(cssMod.stripCssCommentsPreservingStrings, undefined, 'css_sanitizer_module.stripCssCommentsPreservingStrings must not be exported');
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+});
+
+
 
 
 

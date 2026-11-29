@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
 use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
@@ -92,7 +93,7 @@ final class TrashPurgeCommand extends Command
             }
 
             $trashDir = trim((string) ($profile->trash['directory'] ?? '.trash'), '/\\');
-            $retentionDays = max(1, (int) ($profile->trash['retention_days'] ?? 30));
+            $retentionDays = max(0, (int) ($profile->trash['retention_days'] ?? 30));
             foreach ($volumes as $volume) {
                 ++$matchedVolumes;
                 if ($this->scanner->volumeUsesUserIdToken($profile, $volume->name)) {
@@ -123,18 +124,24 @@ final class TrashPurgeCommand extends Command
             }
         }
 
-        foreach ($targets as $target) {
-            if ($dryRun) {
-                $totalPurged += $this->countExpiredEntries($target['profile'], $target['volumeName'], $overrideDays);
-                continue;
+        try {
+            foreach ($targets as $target) {
+                if ($dryRun) {
+                    $totalPurged += $this->countExpiredEntries($target['profile'], $target['volumeName'], $overrideDays);
+                    continue;
+                }
+                $purge = fn (): int => $this->trashManager->purgeExpired($target['profile'], $target['volumeName'], $overrideDays);
+                $wrappedPurge = $this->metadataSyncListener !== null
+                    ? fn (): int => $this->metadataSyncListener->runInBatch($purge)
+                    : $purge;
+                $totalPurged += $this->cacheInvalidationListener !== null
+                    ? $this->cacheInvalidationListener->runInBatch($wrappedPurge)
+                    : $wrappedPurge();
             }
-            $purge = fn (): int => $this->trashManager->purgeExpired($target['profile'], $target['volumeName'], $overrideDays);
-            $wrappedPurge = $this->metadataSyncListener !== null
-                ? fn (): int => $this->metadataSyncListener->runInBatch($purge)
-                : $purge;
-            $totalPurged += $this->cacheInvalidationListener !== null
-                ? $this->cacheInvalidationListener->runInBatch($wrappedPurge)
-                : $wrappedPurge();
+        } catch (FileManagerException|FilesystemException $e) {
+            $io->error($e->getMessage());
+
+            return Command::FAILURE;
         }
 
         if ($volumeFilter !== null && $matchedVolumes === 0) {

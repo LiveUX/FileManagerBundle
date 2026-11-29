@@ -156,23 +156,6 @@ final readonly class ProfileFileScanner
     }
 
     /**
-     * Scans a volume (or subfolder) for eligible raster image files while honoring
-     * dot-file, trash, and exclude_patterns rules on every path segment.
-     *
-     * @param list<string> $allowedExtensions Defaults to FileSecurityGuard::SAFE_RASTER_EXTENSIONS
-     *
-     * @return list<array{path: string, canonical: string, extension: string, size: int}>
-     */
-    public function scanRasterImages(
-        ProfileConfig $profile,
-        VolumeConfig $volume,
-        string $subPath = '',
-        array $allowedExtensions = FileSecurityGuard::SAFE_RASTER_EXTENSIONS,
-    ): array {
-        return iterator_to_array($this->iterateRasterImages($profile, $volume, $subPath, $allowedExtensions), false);
-    }
-
-    /**
      * @param (callable(array{path: string, canonical: string, extension: string, size: int}): void)|null $onImage
      * @param list<string>                                                                                $allowedExtensions
      *
@@ -273,36 +256,6 @@ final readonly class ProfileFileScanner
             'files' => $files,
             'folders' => count($seenFolders),
             'bytes' => $bytes,
-        ];
-    }
-
-    /**
-     * Single-pass summary + raster image scan for CLI stats without double traversing storage.
-     *
-     * @param list<string> $allowedExtensions Defaults to FileSecurityGuard::SAFE_RASTER_EXTENSIONS
-     *
-     * @return array{files: int, folders: int, bytes: int, images: list<array{path: string, canonical: string, extension: string, size: int}>}
-     */
-    public function scanStorageSummaryWithImages(
-        ProfileConfig $profile,
-        VolumeConfig $volume,
-        array $allowedExtensions = FileSecurityGuard::SAFE_RASTER_EXTENSIONS,
-    ): array {
-        $images = [];
-        $summary = $this->scanStorageSummary(
-            $profile,
-            $volume,
-            static function (array $img) use (&$images): void {
-                $images[] = $img;
-            },
-            $allowedExtensions,
-        );
-
-        return [
-            'files' => $summary['files'],
-            'folders' => $summary['folders'],
-            'bytes' => $summary['bytes'],
-            'images' => $images,
         ];
     }
 

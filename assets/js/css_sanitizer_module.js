@@ -17,7 +17,7 @@ const CSS_COMMENT_OR_STRING_RE = /"[^"\\\r\n\f]*(?:\\.[^"\\\r\n\f]*)*"|'[^'\\\r\
 const CSS_STRING_RE = /"[^"\\\r\n\f]*(?:\\.[^"\\\r\n\f]*)*"|'[^'\\\r\n\f]*(?:\\.[^'\\\r\n\f]*)*'/g;
 const CSS_COMPLEX_SYNTAX_RE = /[\\("'/@*]/;
 
-export function decodeCssEscapes(s) {
+function decodeCssEscapes(s) {
     return String(s || '')
         .replace(CSS_ESCAPE_LINE_RE, '')
         .replace(CSS_ESCAPE_CHAR_RE, (_, hex, ch) => {
@@ -29,7 +29,7 @@ export function decodeCssEscapes(s) {
         });
 }
 
-export function stripCssCommentsPreservingStrings(s) {
+function stripCssCommentsPreservingStrings(s) {
     return String(s || '').replace(CSS_COMMENT_OR_STRING_RE, (m) => (m.startsWith('/*') ? ' ' : m));
 }
 

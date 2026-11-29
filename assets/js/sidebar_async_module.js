@@ -141,26 +141,6 @@ export function persistSessionTree(ctrl, volume, folders, etag = '') {
     }
 }
 
-export function readSessionTree(ctrl, volume) {
-    if (!ctrl.profileValue || !volume || typeof sessionStorage === 'undefined') {
-        return null;
-    }
-    try {
-        const raw = sessionStorage.getItem(`liveux_fm_swr_tree:${ctrl.profileValue}:${volume}`);
-        if (!raw) {
-            return null;
-        }
-        const parsed = JSON.parse(raw);
-        if (!parsed || !Array.isArray(parsed.folders) || (Date.now() - Number(parsed.ts || 0)) > 60000) {
-            sessionStorage.removeItem(`liveux_fm_swr_tree:${ctrl.profileValue}:${volume}`);
-            return null;
-        }
-        return parsed;
-    } catch (_) {
-        return null;
-    }
-}
-
 export function clearSessionTrees(ctrl) {
     if (ctrl._sessionTreePersistTimers) {
         ctrl._sessionTreePersistTimers.forEach((h) => {

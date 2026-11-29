@@ -1171,6 +1171,17 @@ export default class extends Controller {
         }
     }
 
+    async _tryLoad(loaderName, silent = false) {
+        try {
+            return await this[loaderName]();
+        } catch (_) {
+            if (!silent && !this.isDisconnected) {
+                this.showStatus?.(this.t('errors.action_failed'), 'danger');
+            }
+            return null;
+        }
+    }
+
     loadNavigationAsyncModule() {
         return this._loadLazy('_navigationAsyncModulePromise', () => import('../js/navigation_async_module.js'), '_navigationAsyncModule', { overlayCss: false, i18n: false });
     }
@@ -1221,8 +1232,8 @@ export default class extends Controller {
             this.clearSelection();
         }
 
-        const mod = await this.loadNavigationAsyncModule();
-        if (this.isDisconnected || this._dialogOpenToken !== openToken) {
+        const mod = await this._tryLoad('loadNavigationAsyncModule');
+        if (!mod || this.isDisconnected || this._dialogOpenToken !== openToken) {
             return;
         }
         return mod.onDialogOpened(this, event, openToken);
@@ -1836,8 +1847,8 @@ export default class extends Controller {
             return;
         }
         const token = (this._settingsToken = (this._settingsToken || 0) + 1);
-        const mod = await this.loadCrudModalsModule();
-        if (this.isDisconnected || token !== this._settingsToken) {
+        const mod = await this._tryLoad('loadCrudModalsModule');
+        if (!mod || this.isDisconnected || token !== this._settingsToken) {
             return;
         }
         mod.openSettingsPopover(this, trigger);
@@ -1935,8 +1946,8 @@ export default class extends Controller {
     async fetchRecursiveSearch() {
         const wasRecursive = Boolean(this.recursiveSearch);
         const expectedToken = this.searchRequestToken || 0;
-        const mod = await this.loadNavigationAsyncModule();
-        if (this.isDisconnected || (wasRecursive && !this.recursiveSearch) || (this.searchRequestToken || 0) !== expectedToken) {
+        const mod = await this._tryLoad('loadNavigationAsyncModule');
+        if (!mod || this.isDisconnected || (wasRecursive && !this.recursiveSearch) || (this.searchRequestToken || 0) !== expectedToken) {
             return;
         }
         return mod.fetchRecursiveSearch(this, expectedToken, wasRecursive);
@@ -1967,8 +1978,8 @@ export default class extends Controller {
         if (!col) {
             return;
         }
-        const mod = await this.loadNavigationAsyncModule();
-        if (!this.isDisconnected) {
+        const mod = await this._tryLoad('loadNavigationAsyncModule');
+        if (mod && !this.isDisconnected) {
             mod.sortByColumn(this, col);
         }
     }
@@ -1982,12 +1993,6 @@ export default class extends Controller {
             return;
         }
         this.applyClientView();
-    }
-
-    hasFixedContainingBlockAncestor(el) {
-        return this._navigationAsyncModule
-            ? this._navigationAsyncModule.hasFixedContainingBlockAncestor(el)
-            : false;
     }
 
     _detachFullscreenListener() {
@@ -2631,8 +2636,8 @@ export default class extends Controller {
         if (!this._getApiUrl('treeUrlValue')) {
             return;
         }
-        const mod = await this.loadSidebarAsyncModule();
-        if (this.isDisconnected || this._treeLoadToken !== loadToken || this.volumeValue !== requestedVol) {
+        const mod = await this._tryLoad('loadSidebarAsyncModule', true);
+        if (!mod || this.isDisconnected || this._treeLoadToken !== loadToken || this.volumeValue !== requestedVol) {
             return;
         }
         return mod.refreshFullTree(this, force, serverRefresh, allowHidden, requestedVol, loadToken);
@@ -2664,8 +2669,8 @@ export default class extends Controller {
         this._pendingTrashEnter = false;
         const navToken = this.navToken;
         const trashToken = this._trashToggleToken;
-        const mod = this._navigationAsyncModule || await this.loadNavigationAsyncModule();
-        if (this.isDisconnected || this.navToken !== navToken || this._trashToggleToken !== trashToken) {
+        const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
+        if (!mod || this.isDisconnected || this.navToken !== navToken || this._trashToggleToken !== trashToken) {
             return null;
         }
         return mod.navigateTo(this, targetPath, targetVolume, forceReload, options, navToken, hadRecursiveState);
@@ -2854,15 +2859,15 @@ export default class extends Controller {
                 }
 
     async refreshCurrent() {
-        const mod = this._navigationAsyncModule || await this.loadNavigationAsyncModule();
-        if (!this.isDisconnected) {
+        const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
+        if (mod && !this.isDisconnected) {
             return mod.refreshCurrent(this);
         }
     }
 
     async refreshDirectoryAndTree(opts = {}) {
-        const mod = this._navigationAsyncModule || await this.loadNavigationAsyncModule();
-        return this.isDisconnected ? null : mod.refreshDirectoryAndTree(this, opts);
+        const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
+        return (!mod || this.isDisconnected) ? null : mod.refreshDirectoryAndTree(this, opts);
     }
 
     _buildListParams(volume, path, { activeType = 'all', activeSearch = '', serverRefresh = false, allowFallback = false, includeTree = false } = {}) {
@@ -2968,7 +2973,22 @@ export default class extends Controller {
         }
         const fetchPromise = fetch(`${this.listUrlValue}?${listMeta.params.toString()}`, { signal: controller.signal, headers: reqHeaders });
         fetchPromise.catch(() => {});
-        const mod = this._navigationAsyncModule || await this.loadNavigationAsyncModule();
+        let mod = this._navigationAsyncModule;
+        if (!mod) {
+            try {
+                mod = await this.loadNavigationAsyncModule();
+            } catch (_) {
+                controller.abort();
+                if (this.abortController === controller) {
+                    this.abortController = null;
+                    this.setLoading(false);
+                }
+                if (!silent && !this.isDisconnected) {
+                    this.showStatus?.(this.t('errors.network'), 'danger');
+                }
+                return false;
+            }
+        }
         if (this.isDisconnected || this.trashMode || requestToken !== this.dirRequestToken) {
             if (this.abortController === controller) {
                 this.abortController = null;
@@ -3140,8 +3160,8 @@ export default class extends Controller {
                             path: this.pathValue || '',
                             requestToken,
                         };
-                        const mod = await this.loadNavigationAsyncModule();
-                        if (this.isDisconnected || this.trashMode || this.dirRequestToken !== requestToken) {
+                        const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
+                        if (!mod || this.isDisconnected || this.trashMode || this.dirRequestToken !== requestToken) {
                             return null;
                         }
                         return mod.fetchServerPage(this, targetPage, force, guard);
@@ -4130,8 +4150,8 @@ export default class extends Controller {
                             return;
                         }
                         const token = (this._ctxMenuToken = (this._ctxMenuToken || 0) + 1);
-                        const mod = await this.loadContextMenuModule();
-                        if (this.isDisconnected || this.trashMode || token !== this._ctxMenuToken) {
+                        const mod = await this._tryLoad('loadContextMenuModule');
+                        if (!mod || this.isDisconnected || this.trashMode || token !== this._ctxMenuToken) {
                             return;
                         }
                         return mod.showEmptyAreaContextMenu(this, clientX, clientY);
@@ -4156,8 +4176,8 @@ export default class extends Controller {
                             return;
                         }
                         const token = (this._ctxMenuToken = (this._ctxMenuToken || 0) + 1);
-                        const mod = await this.loadContextMenuModule();
-                        if (this.isDisconnected || this.trashMode || token !== this._ctxMenuToken || el.isConnected === false) {
+                        const mod = await this._tryLoad('loadContextMenuModule');
+                        if (!mod || this.isDisconnected || this.trashMode || token !== this._ctxMenuToken || el.isConnected === false) {
                             return;
                         }
                         return mod.showContextMenuForElement(this, el, clientX, clientY);
@@ -5017,17 +5037,6 @@ export default class extends Controller {
                     lightboxZoomOut() { return this._callLightbox('lightboxZoomOut'); }
                     lightboxZoomReset() { return this._callLightbox('lightboxZoomReset'); }
 
-                    applyLightboxZoom() {
-                        if (this._previewLightboxModule) {
-                            this._previewLightboxModule.applyLightboxZoom(this);
-                            return;
-                        }
-                        const img = this.hasLightboxStageTarget ? this.lightboxStageTarget.querySelector('.liveux-fm-lightbox-img') : null;
-                        if (img) {
-                            img.style.transform = `scale(${this.lightboxZoom})`;
-                        }
-                    }
-
                     closeLightbox() {
                         this._lightboxOpenToken = (this._lightboxOpenToken || 0) + 1;
                         const wasOpen = this.isLightboxOpen();
@@ -5693,8 +5702,8 @@ export default class extends Controller {
                             return;
                         }
 
-                        const mod = await this.loadInspectorModule();
-                        if (renderToken !== this._inspectorRenderToken || this.isDisconnected || this.isInspectorBreakpointHidden()) {
+                        const mod = await this._tryLoad('loadInspectorModule', true);
+                        if (!mod || renderToken !== this._inspectorRenderToken || this.isDisconnected || this.isInspectorBreakpointHidden()) {
                             return;
                         }
                         if (this.inspectorModeValue === 'on_select') {
@@ -5893,8 +5902,8 @@ export default class extends Controller {
                         }
                         // Capture DataTransfer entries/files synchronously before any async import clears them.
                         const snapshot = this.snapshotDataTransfer(dataTransfer);
-                        const mod = await this.loadDragDropModule();
-                        if (this.isDisconnected) {
+                        const mod = await this._tryLoad('loadDragDropModule');
+                        if (!mod || this.isDisconnected) {
                             return;
                         }
                         return mod.handleDataTransferSnapshot(this, snapshot, baseTargetDir, targetVolume);
@@ -5915,8 +5924,8 @@ export default class extends Controller {
                         if (this.isDisconnected) {
                             return;
                         }
-                        const mod = await this.loadUploadEngine();
-                        if (this.isDisconnected) {
+                        const mod = await this._tryLoad('loadUploadEngine');
+                        if (!mod || this.isDisconnected) {
                             return;
                         }
                         return mod.enqueueFiles(this, files, targetDir, targetVolume, options);
@@ -6095,21 +6104,32 @@ export default class extends Controller {
                         const dropCtx = {
                             targetDir: event.currentTarget.dataset.folderPath ?? event.currentTarget.dataset.path ?? '',
                             targetVolume: event.currentTarget.dataset.volume || null,
+                            sourceVolume: this.volumeValue,
                             ctrlKey: Boolean(event.ctrlKey),
                             altKey: Boolean(event.altKey),
                             dragItem: this.dragging ? { ...this.dragging } : null,
                             snapshot: this.snapshotDataTransfer(event.dataTransfer),
                         };
-                        const mod = await this.loadDragDropModule();
-                        if (this.isDisconnected) {
+                        const mod = await this._tryLoad('loadDragDropModule');
+                        if (!mod || this.isDisconnected) {
                             return;
                         }
                         return mod.handleFolderDropSnapshot(this, dropCtx);
                     }
 
                     async copyTextToClipboard(text) {
-                        const mod = await this.loadClipboardBulkModule();
-                        return mod.copyTextToClipboard(this, text);
+                        if (this.isDisconnected) {
+                            return false;
+                        }
+                        try {
+                            const mod = await this.loadClipboardBulkModule();
+                            if (this.isDisconnected) {
+                                return false;
+                            }
+                            return await mod.copyTextToClipboard(this, text);
+                        } catch (_) {
+                            return false;
+                        }
                     }
 
                     onOutsideClick(event) {

@@ -176,14 +176,14 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             return;
         }
         const {
-            el, path, name, url, downloadUrl, color, icon, isFolder,
+            elVolume, path, name, url, downloadUrl, color, icon, isFolder,
             isMultiSelected, selectedPaths, selectedCount,
         } = st;
         if (action === 'open') {
-            const targetVol = el?.dataset?.volume || c.volumeValue;
+            const targetVol = elVolume || c.volumeValue;
             c.navigateTo(path, targetVol);
         } else if (action === 'pasteIntoFolder') {
-            const targetVol = el?.dataset?.volume || c.volumeValue;
+            const targetVol = elVolume || c.volumeValue;
             await c.pasteClipboard(path, targetVol);
         } else if (action === 'newSubfolder') {
             c.openNewFolderModal(path);
@@ -536,7 +536,7 @@ export function showContextMenuForElement(ctrl, el, clientX, clientY) {
     openPositionedMenu(ctrl, menu, clientX, clientY);
     ensureContextMenuDelegation(ctrl, menu, {
         mode: 'item',
-        el,
+        elVolume: el?.dataset?.volume || '',
         path,
         name,
         url,

@@ -480,10 +480,10 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         if (item && item.kind !== 'folder' && item.url && ctrl.isSafeUrl(item.url)) {
             event.preventDefault();
             ctrl.copyTextToClipboard(item.url).then((copied) => {
-                if (copied) {
+                if (copied && !ctrl.isDisconnected) {
                     ctrl.showStatus(ctrl.t('actions.copied'), 'success');
                 }
-            });
+            }).catch(() => {});
         }
     } else if (keyLower === 's' && ctrl.selectedMap.size === 1 && caps.share && !ctrl.trashMode) {
         const item = ctrl.getSingleSelectedItem();

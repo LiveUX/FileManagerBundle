@@ -106,9 +106,11 @@ function ensureInspectorDelegation(container, ctrl, activeItem) {
             if (!curCtrl.isSafeUrl(item.url)) {
                 return;
             }
-            if (await curCtrl.copyTextToClipboard(item.url)) {
-                curCtrl.showStatus(curCtrl.t('actions.copied'), 'success');
-            }
+            try {
+                if (await curCtrl.copyTextToClipboard(item.url) && !curCtrl.isDisconnected) {
+                    curCtrl.showStatus(curCtrl.t('actions.copied'), 'success');
+                }
+            } catch (_) { }
         } else if (trigger.hasAttribute('data-insp-share-link')) {
             curCtrl.openShareLinkModal(item);
         } else if (trigger.hasAttribute('data-insp-rename')) {

@@ -974,7 +974,12 @@ final readonly class ZipArchiveService
                 ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock, true, $destBase)
                 : $extractUnderLock();
         } finally {
-            // Dispatch file/folder events AFTER releasing the exclusive quota lock so host listeners cannot block or deadlock the lock.
+            $zip->close();
+            if ($cleanupArchiveTemp) {
+                @unlink($archivePathOnDisk);
+            }
+            // Dispatch file/folder events AFTER releasing the exclusive quota lock and cleaning up archive handles/temp files
+            // so a throwing listener can neither deadlock the lock nor leak handles or temp archives.
             if ($this->eventDispatcher !== null) {
                 foreach ($pendingUploadEvents as $uploadEvent) {
                     $this->eventDispatcher->dispatch($uploadEvent);
@@ -984,10 +989,6 @@ final readonly class ZipArchiveService
             if ($extracted > 0 || $createdDirs > 0) {
                 $destCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $destBase, $profile->basePath);
                 $this->eventDispatcher?->dispatch(new FolderCreatedEvent($profile, $volume, $destBase, $destCanonical, true));
-            }
-            $zip->close();
-            if ($cleanupArchiveTemp) {
-                @unlink($archivePathOnDisk);
             }
         }
     }

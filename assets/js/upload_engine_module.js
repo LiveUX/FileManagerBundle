@@ -35,6 +35,22 @@ function markPostUploadScope(ctrl, volume, targetDir) {
     dirs.add(dir);
 }
 
+function abortPresignedMultipartUpload(ctrl, completionToken, volume = '') {
+    const presignAbortUrl = ctrl._getApiUrl?.('presignAbortUrlValue') ?? ctrl.presignAbortUrlValue;
+    if (!completionToken || !presignAbortUrl || typeof fetch !== 'function') {
+        return;
+    }
+    fetch(presignAbortUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...ctrl.csrfHeaders() },
+        body: JSON.stringify({
+            profile: ctrl.profileValue,
+            volume: volume || ctrl.volumeValue || '',
+            completionToken,
+        }),
+    }).catch(() => {});
+}
+
 function uploadPartViaPresignedPut(uploadUrl, blob, headers, onProgress, onRegisterAbort) {
     return new Promise((resolve, reject) => {
         if (typeof XMLHttpRequest === 'undefined') {
@@ -166,6 +182,9 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
                         blob,
                         {},
                         (loaded) => {
+                            if (ctrl.isDisconnected || job.cancelled || job.paused || job.runToken !== runToken || fatalError) {
+                                return;
+                            }
                             state.inFlightBytes.set(part.partNumber, Math.min(part.size, loaded));
                             updateProgress(false);
                         },
@@ -234,6 +253,10 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
         return true;
     }
     if (fatalError) {
+        if (state.completionToken) {
+            abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume);
+        }
+        job.directMultipart = null;
         job.status = 'error';
         job.error = fatalError;
         ctrl.showStatus(`${job.file.name} — ${fatalError}`, 'danger');
@@ -271,6 +294,12 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
             markPostUploadScope(ctrl, jobVolume, job.targetDir);
             ctrl.renderUploadQueue();
             return true;
+        }
+        if (completeRes.status < 500) {
+            if (state.completionToken) {
+                abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume);
+            }
+            job.directMultipart = null;
         }
         job.status = 'error';
         job.error = completeData?.error || `${ctrl.t('errors.upload_failed')} (HTTP ${completeRes.status})`;
@@ -926,7 +955,7 @@ export function pauseUploadJob(ctrl, jobId, deferRender = false) {
 
 export function resumeUploadJob(ctrl, jobId) {
     const job = ctrl.uploadJobs.find((j) => j.id === jobId);
-    if (!job || job.cancelled) {
+    if (!job || job.cancelled || job.preFlightError) {
         return;
     }
     job.paused = false;
@@ -948,17 +977,8 @@ function stopAndNotifyCancelledJob(ctrl, job) {
     job.status = 'cancelled';
     abortUploadJob(job);
 
-    const presignAbortUrl = ctrl._getApiUrl?.('presignAbortUrlValue') ?? ctrl.presignAbortUrlValue;
-    if (job.directMultipart?.completionToken && presignAbortUrl) {
-        fetch(presignAbortUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...ctrl.csrfHeaders() },
-            body: JSON.stringify({
-                profile: ctrl.profileValue,
-                volume: job.volume || ctrl.volumeValue || '',
-                completionToken: job.directMultipart.completionToken,
-            }),
-        }).catch(() => {});
+    if (job.directMultipart?.completionToken) {
+        abortPresignedMultipartUpload(ctrl, job.directMultipart.completionToken, job.volume || ctrl.volumeValue || '');
     }
 
     if (shouldCleanupServer && (ctrl._getApiUrl?.('actionUrlValue') ?? ctrl.actionUrlValue)) {

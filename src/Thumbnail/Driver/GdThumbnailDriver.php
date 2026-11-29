@@ -315,7 +315,7 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         }
 
         try {
-            fwrite($stream, substr($sourceBinary, 0, 65536));
+            fwrite($stream, substr($sourceBinary, 0, 262144));
             rewind($stream);
             $exif = @exif_read_data($stream);
         } finally {

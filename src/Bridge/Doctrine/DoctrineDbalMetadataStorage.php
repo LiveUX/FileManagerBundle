@@ -448,10 +448,10 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             return;
         }
 
-        $isMariaDb = $isMysql && str_contains(strtolower($platform::class), 'mariadb');
+        $useLegacyMysqlValues = $isMysql && self::usesLegacyMysqlValuesSyntax($platform);
         $conflictClause = $isPgOrSqlite
             ? 'ON CONFLICT (key_hash) DO UPDATE SET canonical_key = EXCLUDED.canonical_key, payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at'
-            : ($isMariaDb
+            : ($useLegacyMysqlValues
                 ? 'ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)'
                 : 'AS new_row ON DUPLICATE KEY UPDATE canonical_key = new_row.canonical_key, payload = new_row.payload, updated_at = new_row.updated_at');
 
@@ -504,8 +504,8 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         if ($platform instanceof AbstractMySQLPlatform) {
-            $isMariaDb = str_contains(strtolower($platform::class), 'mariadb');
-            $sql = $isMariaDb
+            $useLegacyMysqlValues = self::usesLegacyMysqlValuesSyntax($platform);
+            $sql = $useLegacyMysqlValues
                 ? 'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)'
                 : 'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) AS new_row ON DUPLICATE KEY UPDATE canonical_key = new_row.canonical_key, payload = new_row.payload, updated_at = new_row.updated_at';
             $conn->executeStatement(
@@ -758,14 +758,17 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($normalizedPairs, $prefixQueries, $exactHashQueries, $quotedTable, $now): void {
-            // Query once before opening a transaction so metadata-free moves skip BEGIN/COMMIT
-            // AND annotated moves reuse the already-fetched rows without a redundant second SELECT.
-            $fetchedByHash = $this->fetchRelocationRows($c, $quotedTable, $exactHashQueries, $prefixQueries);
-            if ($fetchedByHash === []) {
+            // Fast-path bailout so metadata-free moves skip BEGIN/COMMIT; inside tx we re-fetch
+            // to avoid acting on a stale pre-transaction snapshot under concurrent writes.
+            if ($this->fetchRelocationRows($c, $quotedTable, $exactHashQueries, $prefixQueries) === []) {
                 return;
             }
 
-            $c->transactional(function (Connection $tx) use ($normalizedPairs, $fetchedByHash, $now): void {
+            $c->transactional(function (Connection $tx) use ($normalizedPairs, $exactHashQueries, $prefixQueries, $quotedTable, $now): void {
+                $fetchedByHash = $this->fetchRelocationRows($tx, $quotedTable, $exactHashQueries, $prefixQueries);
+                if ($fetchedByHash === []) {
+                    return;
+                }
                 /** @var array<string, array{nfcKey: string, payload: string, isExactNfc: bool, mutated: bool, originalHashes: list<string>}> $state */
                 $state = [];
                 foreach ($fetchedByHash as $row) {
@@ -857,7 +860,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 }
 
                 $this->deleteKeyHashesBatch($tx, array_values(array_unique($hashesToDelete)));
-                $this->insertRowsBatch($tx, array_values($inserts));
+                $this->upsertRowsBatch($tx, $quotedTable, array_values($inserts));
             });
         });
 
@@ -878,13 +881,16 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
-            // Combine source + target lookup into 1 SELECT, skip BEGIN/COMMIT on 0 rows, and reuse rows inside tx.
-            $rows = $this->fetchCopyPrefixRows($c, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix);
-            if ($rows === []) {
+            // Fast-path bailout on 0 rows; re-fetch inside tx so concurrent metadata edits are never lost.
+            if ($this->fetchCopyPrefixRows($c, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix) === []) {
                 return;
             }
 
-            $c->transactional(function (Connection $tx) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $rows, $now): void {
+            $c->transactional(function (Connection $tx) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
+                $rows = $this->fetchCopyPrefixRows($tx, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix);
+                if ($rows === []) {
+                    return;
+                }
                 $sourceSlash = self::buildChildPrefix($sourceCanonicalPrefix);
                 $targetSlash = self::buildChildPrefix($targetCanonicalPrefix);
                 $matched = [];
@@ -935,7 +941,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 }
 
                 $this->deleteKeyHashesBatch($tx, $hashesToDelete);
-                $this->insertRowsBatch($tx, array_values($inserts));
+                $this->upsertRowsBatch($tx, $quotedTable, array_values($inserts));
             });
         });
 
@@ -1168,6 +1174,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $schemaManager = $conn->createSchemaManager();
         if (!$schemaManager->tablesExist([$this->tableName])) {
+            if ($conn->isTransactionActive() && $conn->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+                throw new RuntimeException(sprintf('Cannot auto-create metadata table "%s" inside an active MySQL/MariaDB transaction because DDL triggers an implicit commit. Create the table beforehand or disable auto_create_table.', $this->tableName));
+            }
             $table = new Table($this->tableName);
             $table->addColumn('key_hash', 'string', ['length' => 64, 'fixed' => true]);
             $table->addColumn('canonical_key', 'string', ['length' => 4096]);
@@ -1219,35 +1228,11 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
     }
 
-    /**
-     * @param list<array{key_hash: string, canonical_key: string, payload: string, updated_at: string}> $rows
-     */
-    private function insertRowsBatch(Connection $conn, array $rows): void
+    private static function usesLegacyMysqlValuesSyntax(AbstractMySQLPlatform $platform): bool
     {
-        if ($rows === []) {
-            return;
-        }
+        $class = strtolower($platform::class);
 
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
-        foreach (array_chunk($rows, 100) as $chunk) {
-            $tuples = [];
-            $params = [];
-            foreach ($chunk as $row) {
-                $tuples[] = '(?, ?, ?, ?)';
-                $params[] = $row['key_hash'];
-                $params[] = $row['canonical_key'];
-                $params[] = $row['payload'];
-                $params[] = $row['updated_at'];
-            }
-            $conn->executeStatement(
-                sprintf(
-                    'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES %s',
-                    $quotedTable,
-                    implode(', ', $tuples),
-                ),
-                $params,
-            );
-        }
+        return str_contains($class, 'mariadb') || str_contains($class, 'mysql57');
     }
 
     /**

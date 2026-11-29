@@ -202,8 +202,8 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                 return { sx: 0, sy: 0, sw: 0, sh: 0, outW: 0, outH: 0 };
                             }
                             const rect = cropRect || { x: 0, y: 0, w: 1, h: 1 };
-                            const sx = Math.max(0, Math.round(rect.x * rotW));
-                            const sy = Math.max(0, Math.round(rect.y * rotH));
+                            const sx = Math.min(Math.max(0, rotW - 1), Math.max(0, Math.round(rect.x * rotW)));
+                            const sy = Math.min(Math.max(0, rotH - 1), Math.max(0, Math.round(rect.y * rotH)));
                             const sw = Math.max(1, Math.min(rotW - sx, Math.round(rect.w * rotW)));
                             const sh = Math.max(1, Math.min(rotH - sy, Math.round(rect.h * rotH)));
 

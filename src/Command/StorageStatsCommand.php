@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
@@ -50,7 +51,11 @@ final class StorageStatsCommand extends Command
         try {
             $profiles = $this->scanner->resolveTargetProfiles($profileName);
         } catch (FileManagerException $e) {
-            $io->error($e->getMessage());
+            if ($asJson) {
+                $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+            } else {
+                $io->error($e->getMessage());
+            }
 
             return Command::FAILURE;
         }
@@ -58,77 +63,87 @@ final class StorageStatsCommand extends Command
         $report = [];
         $tableRows = [];
 
-        foreach ($profiles as $profile) {
-            foreach ($this->scanner->resolveTargetVolumes($profile, null) as $volume) {
-                if ($this->scanner->volumeUsesUserIdToken($profile, $volume->name)) {
-                    if (!$asJson) {
-                        $io->note(sprintf('Skipping volume "%s" on profile "%s" (uses runtime {user_id} token).', $volume->name, $profile->name));
-                    }
-                    continue;
-                }
-                if ($this->scanner->volumeUsesDateTokens($profile, $volume->name) && !$asJson) {
-                    $io->note(sprintf('Volume "%s" on profile "%s" uses date tokens ({Y}/{m}/{d}): scanning current period only.', $volume->name, $profile->name));
-                }
-                $thumbFiles = 0;
-                $thumbBytes = 0;
-                $storage = $this->scanner->scanStorageSummary(
-                    $profile,
-                    $volume,
-                    function (array $img) use ($profile, &$thumbFiles, &$thumbBytes): void {
-                        foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
-                            if (is_file($cachedPath)) {
-                                ++$thumbFiles;
-                                $thumbBytes += (int) @filesize($cachedPath);
-                                break;
-                            }
+        try {
+            foreach ($profiles as $profile) {
+                foreach ($this->scanner->resolveTargetVolumes($profile, null) as $volume) {
+                    if ($this->scanner->volumeUsesUserIdToken($profile, $volume->name)) {
+                        if (!$asJson) {
+                            $io->note(sprintf('Skipping volume "%s" on profile "%s" (uses runtime {user_id} token).', $volume->name, $profile->name));
                         }
-                    },
-                    FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS,
-                );
-                $thumbStats = ['files' => $thumbFiles, 'bytes' => $thumbBytes];
-                $trashEntries = $this->trashManager->listTrash($profile, $volume->name);
-                $trashBytes = 0;
-                foreach ($trashEntries as $entry) {
-                    $trashBytes += $entry->size;
+                        continue;
+                    }
+                    if ($this->scanner->volumeUsesDateTokens($profile, $volume->name) && !$asJson) {
+                        $io->note(sprintf('Volume "%s" on profile "%s" uses date tokens ({Y}/{m}/{d}): scanning current period only.', $volume->name, $profile->name));
+                    }
+                    $thumbFiles = 0;
+                    $thumbBytes = 0;
+                    $storage = $this->scanner->scanStorageSummary(
+                        $profile,
+                        $volume,
+                        function (array $img) use ($profile, &$thumbFiles, &$thumbBytes): void {
+                            foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
+                                if (is_file($cachedPath)) {
+                                    ++$thumbFiles;
+                                    $thumbBytes += (int) @filesize($cachedPath);
+                                    break;
+                                }
+                            }
+                        },
+                        FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS,
+                    );
+                    $thumbStats = ['files' => $thumbFiles, 'bytes' => $thumbBytes];
+                    $trashEntries = $this->trashManager->listTrash($profile, $volume->name);
+                    $trashBytes = 0;
+                    foreach ($trashEntries as $entry) {
+                        $trashBytes += $entry->size;
+                    }
+                    // Reuse already-scanned active + trash bytes to avoid a second full recursive storage scan on cold cache.
+                    $quota = $this->quotaChecker->buildSummaryFromUsedBytes($profile, $storage['bytes'] + $trashBytes);
+
+                    $report[] = [
+                        'profile' => $profile->name,
+                        'volume' => $volume->name,
+                        'files' => $storage['files'],
+                        'folders' => $storage['folders'],
+                        'bytes' => $storage['bytes'],
+                        'sizeFormatted' => $this->scanner->formatBytes($storage['bytes']),
+                        'quota' => $quota,
+                        'thumbnails' => [
+                            'files' => $thumbStats['files'],
+                            'bytes' => $thumbStats['bytes'],
+                            'sizeFormatted' => $this->scanner->formatBytes($thumbStats['bytes']),
+                        ],
+                        'trash' => [
+                            'items' => count($trashEntries),
+                            'bytes' => $trashBytes,
+                            'sizeFormatted' => $this->scanner->formatBytes($trashBytes),
+                        ],
+                    ];
+
+                    $quotaLabel = $quota['enabled']
+                        ? sprintf('%s / %s (%.1f%%)', $quota['usedFormatted'], $quota['maxFormatted'], $quota['percent'])
+                        : 'Unlimited';
+
+                    $tableRows[] = [
+                        $profile->name,
+                        $volume->name,
+                        $storage['files'],
+                        $storage['folders'],
+                        $this->scanner->formatBytes($storage['bytes']),
+                        $quotaLabel,
+                        sprintf('%d (%s)', $thumbStats['files'], $this->scanner->formatBytes($thumbStats['bytes'])),
+                        sprintf('%d (%s)', count($trashEntries), $this->scanner->formatBytes($trashBytes)),
+                    ];
                 }
-                // Reuse already-scanned active + trash bytes to avoid a second full recursive storage scan on cold cache.
-                $quota = $this->quotaChecker->buildSummaryFromUsedBytes($profile, $storage['bytes'] + $trashBytes);
-
-                $report[] = [
-                    'profile' => $profile->name,
-                    'volume' => $volume->name,
-                    'files' => $storage['files'],
-                    'folders' => $storage['folders'],
-                    'bytes' => $storage['bytes'],
-                    'sizeFormatted' => $this->scanner->formatBytes($storage['bytes']),
-                    'quota' => $quota,
-                    'thumbnails' => [
-                        'files' => $thumbStats['files'],
-                        'bytes' => $thumbStats['bytes'],
-                        'sizeFormatted' => $this->scanner->formatBytes($thumbStats['bytes']),
-                    ],
-                    'trash' => [
-                        'items' => count($trashEntries),
-                        'bytes' => $trashBytes,
-                        'sizeFormatted' => $this->scanner->formatBytes($trashBytes),
-                    ],
-                ];
-
-                $quotaLabel = $quota['enabled']
-                    ? sprintf('%s / %s (%.1f%%)', $quota['usedFormatted'], $quota['maxFormatted'], $quota['percent'])
-                    : 'Unlimited';
-
-                $tableRows[] = [
-                    $profile->name,
-                    $volume->name,
-                    $storage['files'],
-                    $storage['folders'],
-                    $this->scanner->formatBytes($storage['bytes']),
-                    $quotaLabel,
-                    sprintf('%d (%s)', $thumbStats['files'], $this->scanner->formatBytes($thumbStats['bytes'])),
-                    sprintf('%d (%s)', count($trashEntries), $this->scanner->formatBytes($trashBytes)),
-                ];
             }
+        } catch (FileManagerException|FilesystemException $e) {
+            if ($asJson) {
+                $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+            } else {
+                $io->error($e->getMessage());
+            }
+
+            return Command::FAILURE;
         }
 
         if ($asJson) {

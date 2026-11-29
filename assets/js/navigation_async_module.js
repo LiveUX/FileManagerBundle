@@ -550,6 +550,19 @@ export function clearFilters(ctrl) {
     ctrl.applyClientView();
 }
 
+export function cancelTrashState(ctrl) {
+    ctrl._pendingTrashEnter = false;
+    ctrl._trashToggleToken = (ctrl._trashToggleToken || 0) + 1;
+    if (ctrl.trashAbortController) {
+        try {
+            ctrl.trashAbortController.abort();
+        } catch (_) { }
+        ctrl.trashAbortController = null;
+    }
+    ctrl.trashMode = false;
+    ctrl.syncTrashUi();
+}
+
 export async function setTypeFilter(ctrl, filter) {
     ctrl.cancelSearchTimers?.();
     const wasTrash = ctrl.trashMode;
@@ -567,8 +580,7 @@ export async function setTypeFilter(ctrl, filter) {
     }
     if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady()) {
         if (wasTrash) {
-            ctrl.trashMode = false;
-            ctrl.syncTrashUi();
+            cancelTrashState(ctrl);
         }
         await ctrl.fetchRecursiveSearch();
         return;
@@ -610,16 +622,7 @@ export async function toggleRecursiveSearch(ctrl) {
             await ctrl.exitTrashAndRestoreView();
             return;
         }
-        ctrl._pendingTrashEnter = false;
-        ctrl._trashToggleToken = (ctrl._trashToggleToken || 0) + 1;
-        if (ctrl.trashAbortController) {
-            try {
-                ctrl.trashAbortController.abort();
-            } catch (_) { }
-            ctrl.trashAbortController = null;
-        }
-        ctrl.trashMode = false;
-        ctrl.syncTrashUi();
+        cancelTrashState(ctrl);
     }
     if (queryReady) {
         ctrl.ensureOverlayCssLoaded?.();
@@ -643,8 +646,7 @@ export async function onSearchInput(ctrl, rawValue) {
     }
     if (ctrl.recursiveSearch) {
         if (wasTrash) {
-            ctrl.trashMode = false;
-            ctrl.syncTrashUi();
+            cancelTrashState(ctrl);
         }
         if (ctrl.isRecursiveQueryReady()) {
             ctrl.recursiveTimer = setTimeout(() => {

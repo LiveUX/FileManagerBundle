@@ -92,14 +92,14 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         if (!$container->hasParameter('liveux_file_manager.audit_log_enabled')) {
             return;
         }
-        if ($container->getParameter('liveux_file_manager.audit_log_enabled') === true) {
+        if ($container->getParameter('liveux_file_manager.audit_log_enabled') !== false) {
             return;
         }
         // Keep listener subscribed if host app replaced ConfigProviderInterface with a custom/DB provider
         // or registered additional config providers beyond the built-in YamlConfigProvider.
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
         foreach ($profiles as $profileCfg) {
-            if (is_array($profileCfg) && (($profileCfg['security']['audit_log'] ?? false) === true)) {
+            if (is_array($profileCfg) && ($profileCfg['security']['audit_log'] ?? false) !== false) {
                 return;
             }
         }
@@ -130,7 +130,7 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
 
         $defaultsMeta = is_array($defaults['metadata'] ?? null) ? $defaults['metadata'] : [];
-        $metadataEnabled = ($defaultsMeta['enabled'] ?? true) === true
+        $metadataEnabled = ($defaultsMeta['enabled'] ?? true) !== false
             && ($defaultsMeta['driver'] ?? 'json_file') !== 'none';
 
         $autoEnrichActive = $this->hasAnyProfileWithAutoEnrichActive($defaults, $profiles);
@@ -165,7 +165,7 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         $defaultsThumb = is_array($defaults['thumbnail'] ?? null) ? $defaults['thumbnail'] : [];
 
         if ($profiles === []) {
-            $defaultActive = ($defaultsThumb['enabled'] ?? true) === true
+            $defaultActive = ($defaultsThumb['enabled'] ?? true) !== false
                 && ($defaultsThumb['driver'] ?? 'auto') !== 'none';
             if (!$defaultActive) {
                 $container->getDefinition(ThumbnailCleanupListener::class)->clearTag('kernel.event_subscriber');
@@ -179,8 +179,13 @@ final class DetectExternalVotersPass implements CompilerPassInterface
                 continue;
             }
             $profileThumb = is_array($profileCfg['thumbnail'] ?? null) ? $profileCfg['thumbnail'] : [];
-            $effectiveThumb = array_merge($defaultsThumb, $profileThumb);
-            if (($effectiveThumb['enabled'] ?? true) === true && ($effectiveThumb['driver'] ?? 'auto') !== 'none') {
+            $effEnabled = ($profileThumb['enabled'] ?? null) !== null
+                ? $profileThumb['enabled']
+                : ($defaultsThumb['enabled'] ?? true);
+            $effDriver = ($profileThumb['driver'] ?? null) !== null
+                ? $profileThumb['driver']
+                : ($defaultsThumb['driver'] ?? 'auto');
+            if ($effEnabled !== false && $effDriver !== 'none') {
                 return;
             }
         }
@@ -214,8 +219,10 @@ final class DetectExternalVotersPass implements CompilerPassInterface
                 $profileCache = is_array($profileCfg) && is_array($profileCfg['cache'] ?? null)
                     ? $profileCfg['cache']
                     : [];
-                $effective = array_merge($defaultsCache, $profileCache);
-                if (($effective['enabled'] ?? true) !== false) {
+                $effectiveEnabled = ($profileCache['enabled'] ?? null) !== null
+                    ? $profileCache['enabled']
+                    : ($defaultsCache['enabled'] ?? true);
+                if ($effectiveEnabled !== false) {
                     return;
                 }
             }
@@ -232,8 +239,8 @@ final class DetectExternalVotersPass implements CompilerPassInterface
     {
         $defaultsAi = is_array($defaults['ai'] ?? null) ? $defaults['ai'] : [];
         if ($profiles === []) {
-            return ($defaultsAi['enabled'] ?? false) === true
-                && ($defaultsAi['auto_enrich_on_upload'] ?? false) === true;
+            return ($defaultsAi['enabled'] ?? false) !== false
+                && ($defaultsAi['auto_enrich_on_upload'] ?? false) !== false;
         }
 
         foreach ($profiles as $profileCfg) {
@@ -241,8 +248,13 @@ final class DetectExternalVotersPass implements CompilerPassInterface
                 continue;
             }
             $profileAi = is_array($profileCfg['ai'] ?? null) ? $profileCfg['ai'] : [];
-            $effectiveAi = array_merge($defaultsAi, $profileAi);
-            if (($effectiveAi['enabled'] ?? false) === true && ($effectiveAi['auto_enrich_on_upload'] ?? false) === true) {
+            $effEnabled = ($profileAi['enabled'] ?? null) !== null
+                ? $profileAi['enabled']
+                : ($defaultsAi['enabled'] ?? false);
+            $effAutoEnrich = ($profileAi['auto_enrich_on_upload'] ?? null) !== null
+                ? $profileAi['auto_enrich_on_upload']
+                : ($defaultsAi['auto_enrich_on_upload'] ?? false);
+            if ($effEnabled !== false && $effAutoEnrich !== false) {
                 return true;
             }
         }

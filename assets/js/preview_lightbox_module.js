@@ -198,11 +198,12 @@ export async function renderLightboxCurrent(ctrl) {
     }
 
     if (kind === 'pdf') {
-        // Prefer hardened DownloadController with inline=1 so finfo MIME verification,
+        // Require hardened DownloadController with inline=1 so finfo MIME verification,
         // nosniff, and strict PDF CSP protect against polyglot HTML/PDF files on public disks.
+        // Never fall back to raw item.url in an unsandboxed <iframe>.
         const pdfRawUrl = (item.downloadUrl && ctrl.isSafeHttpOrPathUrl(item.downloadUrl))
             ? `${item.downloadUrl}${item.downloadUrl.includes('?') ? '&' : '?'}inline=1`
-            : (ctrl.isSafeHttpOrPathUrl(item.url) ? item.url : '');
+            : '';
         if (!pdfRawUrl) {
             ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.preview_unsupported'))}</div>`;
             return;
@@ -247,7 +248,11 @@ export async function renderLightboxCurrent(ctrl) {
         });
         try {
             const previewTextUrl = ctrl._getApiUrl?.('previewTextUrlValue') ?? ctrl.previewTextUrlValue;
-            const res = await fetch(`${previewTextUrl}?${params.toString()}`, {
+            if (!previewTextUrl) {
+                ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.preview_unsupported'))}</div>`;
+                return;
+            }
+            const res = await fetch(`${previewTextUrl}${previewTextUrl.includes('?') ? '&' : '?'}${params.toString()}`, {
                 signal: controller?.signal,
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
             });

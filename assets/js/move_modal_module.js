@@ -324,16 +324,10 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             searchRaf = null;
         }
     };
-    const cleanupMoveTimers = () => {
-        clearMoveSearchTimers();
-        if (typeof ctrl._unregisterModalCloseCleanup === 'function') {
-            ctrl._unregisterModalCloseCleanup('moveModal:timers');
-        }
-    };
     if (typeof ctrl._registerModalCloseCleanup === 'function') {
         ctrl._registerModalCloseCleanup('moveModal:timers', clearMoveSearchTimers);
     } else {
-        ctrl._registerDisconnectCleanup?.('moveModal:timers', cleanupMoveTimers);
+        ctrl._registerDisconnectCleanup?.('moveModal:timers', clearMoveSearchTimers);
     }
 
     const onMoveSearch = (e) => {

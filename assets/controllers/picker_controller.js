@@ -2,7 +2,6 @@ import { Controller } from '@hotwired/stimulus';
 import { openFileManager, ensureFileManagerGlobal } from '../js/file_manager_api.js';
 import {
     SAFE_DATA_IMAGE_RE as PICKER_SAFE_DATA_IMAGE_RE,
-    hasDangerousUrlSegments as checkDangerousUrlSegments,
     isSafeUrl as checkSafeUrl,
     isSafeRelativePath as checkSafeRelativePath,
     escapeHtml as escapeHtmlText,
@@ -458,7 +457,7 @@ export default class extends Controller {
     }
 
     clearSingle() {
-        if (this.isDisabled()) {
+        if (!this.hasInputTarget || this.isDisabled()) {
             return;
         }
         this.inputTarget.value = '';
@@ -877,11 +876,11 @@ export default class extends Controller {
 
     writeGalleryValues(values) {
         const clean = Array.isArray(values) ? values.filter((v) => typeof v === 'string' && v !== '') : [];
-        this.inputTarget.value = JSON.stringify(values);
+        this.inputTarget.value = JSON.stringify(clean);
         this._galleryRaw = this.inputTarget.value || '[]';
         this._galleryParsed = clean;
         this.notifyInputUpdated();
-        this.dispatchChanged(values);
+        this.dispatchChanged(clean);
     }
 
     dispatchChanged(values) {
@@ -1020,10 +1019,6 @@ export default class extends Controller {
             }
         }
         return this.isSafeUrl(candidate) ? candidate : '';
-    }
-
-    hasDangerousUrlSegments(rawUrl) {
-        return checkDangerousUrlSegments(rawUrl);
     }
 
     isSafeUrl(url) {

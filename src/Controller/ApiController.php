@@ -677,8 +677,8 @@ final class ApiController implements ResetInterface
             SessionLockReleaser::release($request, $this->tokenStorage);
 
             if ($full) {
+                $this->assertGranted($profile, FileManagerPermissions::VIEW, '', $vol->name);
                 $allowTreeRefresh = $forceRefresh
-                    && $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name)
                     && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, '', $vol->name);
 
                 return $this->privateConditionalJsonResponse($request, [

@@ -253,13 +253,16 @@ export async function openDeleteModal(ctrl, paths, label) {
             } else {
                 ctrl.invalidateClientCaches();
             }
+            if (ctrl.isDisconnected) {
+                return;
+            }
             if (ctrl.trashMode) {
                 const tasks = [ctrl.fetchTrash()];
                 if (needsTree) {
                     tasks.push(ctrl.refreshFullTree(true));
                 }
                 await Promise.all(tasks);
-            } else if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
+            } else if (ctrl.volumeValue === sourceVolume) {
                 await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
             }
         }

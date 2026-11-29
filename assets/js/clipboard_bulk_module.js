@@ -305,10 +305,12 @@ export async function clearCache(ctrl, eventOrScope) {
     ctrl.closeSettingsPopover();
     if (await ctrl.callAction('clearCache', { scope, path: ctrl.pathValue })) {
         ctrl.invalidateClientCaches();
-        if (ctrl.trashMode) {
-            await ctrl.refreshFullTree(true);
-        } else {
-            await ctrl.refreshDirectoryAndTree();
+        if (!ctrl.isDisconnected) {
+            if (ctrl.trashMode) {
+                await ctrl.refreshFullTree(true);
+            } else {
+                await ctrl.refreshDirectoryAndTree();
+            }
         }
     }
 }
