@@ -216,7 +216,8 @@ liveux_file_manager:
 | `ui.tree_lines` | `true` | Sol klasör ağacında hiyerarşi bağlantı çizgileri. | Daha minimalist görünüm için `false`. |
 | `ui.show_folder_item_count` | `true` | Klasörlerin yanında içerdiği öğe sayısını rozet olarak gösterir (`12`). Yetkilendirme açıkken kullanıcının erişemediği alt klasörleri sızdırmadan yalnızca görünür alt ağaçtan hesaplanır. | Klasör doluluğunu hızlı görmek için `true`. |
 | `ui.folder_count_mode` | `'recursive_files'` | Sayaç hesaplama yöntemi: `'recursive_files'` (alt klasörler dahil tüm dosyalar), `'files'` (sadece doğrudan içindeki dosyalar), `'items'` (dosya + alt klasör). | Hızlı doğrudan sayı isterseniz `'files'`. |
-| `ui.inspector_mode` | `'on_select'` | Sağ bilgi/önizleme paneli: `'on_select'` (öğe seçilince açılır), `'always'` (hep açık), `'hidden'` (tamamen gizli). | Dar modal seçicilerde `'hidden'`. |
+| `ui.inspector_mode` | `'on_select'` | Sağ bilgi/önizleme paneli: `'on_select'` (dosya seçilince açılır), `'always'` (hep açık), `'hidden'` (tamamen gizli). | Dar modal seçicilerde `'hidden'`. |
+| `ui.inspector_on_folder` | `false` | Klasöre tıklandığında sağ önizleme/Inspector panelinin açılıp açılmayacağı (`false`: yalnızca dosyalarda açılır; `true`: klasörlerde de açılır). | Klasör detaylarını tek tıkla görmek isteyen profillerde `true`. |
 | `ui.folder_open_on` | `'dblclick'` | Klasöre giriş hareketi: `'dblclick'` (tek tık seçer, çift tık açar — masaüstü alışkanlığı) veya `'click'` (tek tıkla hemen açar — web/mobil). | Tek tıkla hızlı gezinme isteyen admin panellerinde `'click'`. |
 | `ui.per_page` / `per_page_options` | `24` / `[24, 48, 96]` | Sayfa başına gösterilen öğe sayısı (`6`–`200`) ve kullanıcının seçebileceği limit seçenekleri. | Yoğun kataloglarda `per_page: 48`, `[24, 48, 96, 150]`. |
 | `ui.show_quota` / `show_quota_details` | `true` / `true` | Sol menüdeki disk doluluk çubuğunu ve tıklandığında açılan Ayrıntılı Disk Kullanımı modalını gösterir. (`false` yapılsa bile sunucudaki `storage_quota` limiti çalışmaya devam eder.) | Kotayı kullanıcıya göstermek istemiyorsanız `show_quota: false`. |
@@ -225,6 +226,7 @@ liveux_file_manager:
 | `ui.confirm_delete` / `confirm_move` | `true` / `true` | Silme ve sürükle-bırak taşıma öncesi onay penceresi gösterir. | Hızlı düzenleme akışında `confirm_move: false` yapabilirsiniz. |
 | `ui.double_click_to_select` | `true` | Modal/OffCanvas seçici modunda dosyaya çift tıklayınca doğrudan seçip pencereyi kapatır. | Çift tıklamanın seçim yerine önizleme açması için `false`. |
 | `ui.allow_context_menu` / `show_context_nav` | `true` / `true` | Sağ-tık menüsü ve boş alana sağ tıklayınca üstte çıkan `[ ← \| → \| ↑ \| ↻ ]` hızlı navigasyon çubuğu. | Sadeleştirilmiş kullanıcı ekranlarında `false`. |
+| `ui.context_menu_size` | `'compact'` | Sağ-tık bağlam menüsü yoğunluğu: `'compact'` (daha dar ve kompakt masaüstü görünümü), `'normal'` (standart) veya `'comfortable'` (dokunmatik dostu geniş aralık). | Tablet/dokunmatik panellerde `'normal'` veya `'comfortable'`. |
 | `ui.allow_drag_move` / `allow_dropzone_upload` | `true` / `true` | Dosyaları sürükleyip klasöre taşıma ve bilgisayardan dosya/klasör sürükleyip yükleme. | Salt okunur kütüphanelerde `false`. |
 | `ui.keyboard_shortcuts` | `true` | Klavye kısayolları (`Ctrl+A`, `Ctrl+C/X/V`, `F2`, `Delete`, `Space`, `/`, `R`, `F`, `?` vb.). | Ana sayfanızda kendi klavye kısayollarınızla çakışma olmaması için gerekirse `false`. |
 | `ui.show_*` bayrakları | *(çoğu `true`, `show_perf_badge: false`)* | `show_perf_badge`, `show_nav_buttons`, `show_history_buttons`, `show_up_button`, `show_refresh_button`, `show_breadcrumbs`, `show_search`, `show_type_filter`, `show_view_toggle`, `show_pagination`, `show_per_page_selector`, `show_sort`, `show_fullscreen_button`, `show_settings_button`, `show_footer`, `show_context_nav`. | Arayüzü sadeleştirmek için istemediğiniz araç çubuğu elemanlarını tek tek gizleyebilirsiniz. *(Not: Ayarlar menüsündeki "Hakkında" ve "GitHub" bağlantıları yerleşik lisans/atıf alanlarıdır ve YAML ile kapatılamaz.)* |
@@ -784,6 +786,7 @@ liveux_file_manager:
                 folder_open_on: 'dblclick'                 # dblclick (çift tıkla aç) | click (tek tıkla aç)
                 volume_order: 'local_first'                # local_first | network_first | configured
                 inspector_mode: 'on_select'                # on_select | always | hidden
+                inspector_on_folder: false                 # true: klasörde de açılır; false: yalnızca dosyalarda açılır
                 show_folder_tree: true                     # Sol klasör ağacı panelini göster
                 tree_lines: true                           # Klasör ağacında hiyerarşi çizgilerini göster
                 show_folder_item_count: true               # Klasörlerde öğe sayısı rozetini göster
@@ -808,6 +811,7 @@ liveux_file_manager:
                 show_settings_button: true                 # Ayarlar (⚙) açılır menüsünü göster
                 show_footer: true                          # Alt durum çubuğunu göster
                 show_context_nav: true                     # Boş alan sağ tık menüsünde hızlı gezinme barını göster
+                context_menu_size: 'compact'               # compact | normal | comfortable
                 allow_dropzone_upload: true                # İçerik alanına bilgisayardan sürükle-bırak yükleme
                 remember_last_dir: true                    # Son çalışılan disk ve klasörü hatırla (silindiyse otomatik iyileşir)
                 confirm_delete: true                       # Silmeden önce onay penceresi göster

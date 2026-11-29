@@ -9,6 +9,18 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-11-29
+
+### Added
+- **Per-Profile Folder Inspector Toggle (`ui.inspector_on_folder`, default `false`):** Selecting a folder no longer opens the right-hand Inspector panel by default (preventing layout shifts and skipping lazy `inspector_module.js` loads on folder clicks). Profiles can opt back in with `ui.inspector_on_folder: true`.
+- **Per-Profile Context Menu Density (`ui.context_menu_size`, default `'compact'`):** Added `'compact'` (new crisp desktop default: `164px` min-width, tighter padding/icons/buttons), `'normal'` (`196px`), and `'comfortable'` (`216px`) presets via `data-ctx-size` with zero extra JS overhead.
+
+### Fixed
+- **Symfony 6.4 / 7.4 DI Test Compatibility (`DeepAuditHardening5Test`):** Switched `FileManagerBundle::loadExtension()` test setup to `ContainerConfigurator` with required kernel parameters so all 7 GitHub Actions CI matrix jobs (Symfony 6.4 LTS, 7.4, 8.0 on PHP 8.3 & 8.4) pass cleanly.
+
+### Documentation
+- Documented `ui.inspector_on_folder` and `ui.context_menu_size` in English (`docs/en/02-configuration-and-profiles.md`) and Turkish (`docs/tr/02-yapilandirma-ve-profiller.md`).
+
 ## [0.2.2] - 2026-11-29
 
 ### Security

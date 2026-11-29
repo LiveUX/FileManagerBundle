@@ -243,6 +243,7 @@ final class BrowserComponent
         'showFullscreenButton' => true,
         'showFooter' => true,
         'showContextNav' => true,
+        'inspectorOnFolder' => false,
         'allowContextMenu' => true,
         'allowPdfPreview' => true,
         'allowVideoPreview' => true,
@@ -1779,6 +1780,13 @@ final class BrowserComponent
         return in_array($raw, ['auto', 'fullscreen', 'sheet'], true) ? $raw : 'auto';
     }
 
+    public function getResolvedContextMenuSize(): string
+    {
+        $raw = $this->getProfileConfig()->ui['context_menu_size'] ?? 'compact';
+
+        return in_array($raw, ['compact', 'normal', 'comfortable'], true) ? $raw : 'compact';
+    }
+
     public function getFolderOpenOn(): string
     {
         return ($this->getProfileConfig()->ui['folder_open_on'] ?? 'dblclick') === 'click' ? 'click' : 'dblclick';
@@ -2548,6 +2556,7 @@ final class BrowserComponent
             'showSettingsButton' => ($config->ui['show_settings_button'] ?? true) === true,
             'showFooter' => ($config->ui['show_footer'] ?? true) === true,
             'showContextNav' => ($config->ui['show_context_nav'] ?? true) === true,
+            'inspectorOnFolder' => ($config->ui['inspector_on_folder'] ?? false) === true,
             'allowContextMenu' => ($config->ui['allow_context_menu'] ?? true) === true,
             'allowPdfPreview' => ($config->ui['allow_pdf_preview'] ?? true) !== false,
             'allowVideoPreview' => ($config->ui['allow_video_preview'] ?? true) !== false,

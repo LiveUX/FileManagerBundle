@@ -33,7 +33,7 @@ use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.2.2';
+    public const string VERSION = '0.2.3';
 
     protected string $extensionAlias = Configuration::ALIAS;
 

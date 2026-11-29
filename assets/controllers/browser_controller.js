@@ -56,6 +56,7 @@ const DEFAULT_CAPABILITIES = Object.freeze({
     showFullscreenButton: true,
     showFooter: true,
     showContextNav: true,
+    inspectorOnFolder: false,
     allowContextMenu: true,
     allowPdfPreview: true,
     allowVideoPreview: true,
@@ -5685,7 +5686,11 @@ export default class extends Controller {
 
                         this.releaseMediaElements(this.inspectorTarget);
 
-                        const hasSelection = selectedPaths.length > 0;
+                        const inspectorOnFolder = this.getCapabilities().inspectorOnFolder === true;
+                        const itemsByPath = this.getActiveItemsByPathMap();
+                        const folderOnlySelection = !inspectorOnFolder && selectedPaths.length > 0
+                            && selectedPaths.every((p) => itemsByPath.get(p)?.kind === 'folder');
+                        const hasSelection = selectedPaths.length > 0 && !folderOnlySelection;
                         if (this.inspectorModeValue === 'on_select' && !hasSelection) {
                             this.inspectorTarget.hidden = true;
                             this.inspectorTarget.classList.add('liveux-fm-hidden');

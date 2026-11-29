@@ -2473,15 +2473,15 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
 .liveux-fm-ctx-menu {
     position: fixed;
     z-index: calc(var(--liveux-fm-z-base, 1050) + 30);
-    min-width: 196px;
+    min-width: 164px;
     overflow: visible;
     background: var(--liveux-fm-bg);
     border: 1px solid var(--liveux-fm-border-strong);
     border-radius: var(--liveux-fm-radius-card);
     box-shadow: var(--liveux-fm-shadow-float);
-    padding: 5px;
+    padding: 4px;
     display: none;
-    font-size: 0.78rem;
+    font-size: 0.75rem;
 }
 
 .liveux-fm-ctx-menu.is-open {
@@ -2491,15 +2491,15 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
 .liveux-fm-ctx-nav {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 2px 6px;
-    margin-bottom: 4px;
+    gap: 2px;
+    padding: 1px 1px 4px;
+    margin-bottom: 3px;
     border-bottom: 1px solid var(--liveux-fm-border);
 }
 
 .liveux-fm-ctx-nav-btn {
     flex: 1 1 0;
-    height: 28px;
+    height: 24px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2523,32 +2523,32 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
 }
 
 .liveux-fm-ctx-header {
-    padding: 5px 9px 6px;
-    font-size: 0.7rem;
+    padding: 3px 7px 4px;
+    font-size: 0.67rem;
     font-weight: 600;
     color: var(--liveux-fm-text-muted);
     border-bottom: 1px solid var(--liveux-fm-border);
-    margin-bottom: 4px;
+    margin-bottom: 3px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 220px;
+    max-width: 184px;
     unicode-bidi: plaintext;
 }
 
 .liveux-fm-ctx-actions {
     display: flex;
     align-items: center;
-    gap: 3px;
-    padding: 2px 2px 6px;
-    margin-bottom: 4px;
+    gap: 2px;
+    padding: 1px 1px 4px;
+    margin-bottom: 3px;
     border-bottom: 1px solid var(--liveux-fm-border);
 }
 
 .liveux-fm-ctx-action-btn {
     flex: 1 1 0;
-    height: 30px;
-    min-width: 32px;
+    height: 24px;
+    min-width: 26px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2586,23 +2586,24 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
 .liveux-fm-ctx-item {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     width: 100%;
     text-align: start;
     border: 0;
     background: transparent;
     color: var(--liveux-fm-text);
-    padding: 6px 9px;
+    padding: 4px 8px;
     border-radius: 5px;
     cursor: pointer;
     text-decoration: none;
     font-family: inherit;
-    font-size: 0.78rem;
+    font-size: 0.75rem;
+    line-height: 1.25;
 }
 
 .liveux-fm-ctx-icon {
-    width: 15px;
-    height: 15px;
+    width: 14px;
+    height: 14px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2634,7 +2635,7 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
 .liveux-fm-ctx-sep {
     height: 1px;
     background: var(--liveux-fm-border);
-    margin: 4px 0;
+    margin: 3px 0;
 }
 
 .liveux-fm-ctx-sub {
@@ -2650,14 +2651,99 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
     position: absolute;
     inset-inline-start: 100%;
     margin-inline-start: 2px;
-    top: -5px;
-    min-width: 175px;
+    top: -4px;
+    min-width: 152px;
     background: var(--liveux-fm-bg);
     border: 1px solid var(--liveux-fm-border-strong);
     border-radius: var(--liveux-fm-radius-card);
     box-shadow: var(--liveux-fm-shadow-float);
-    padding: 5px;
+    padding: 4px;
     z-index: calc(var(--liveux-fm-z-base, 1050) + 32);
+}
+
+/* Profile-configurable context menu density presets (default: compact) */
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-menu {
+    min-width: 196px;
+    padding: 5px;
+    font-size: 0.78rem;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-nav,
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-actions {
+    gap: 3px;
+    padding: 2px 2px 6px;
+    margin-bottom: 4px;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-nav-btn {
+    height: 28px;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-action-btn {
+    height: 30px;
+    min-width: 32px;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-header {
+    padding: 5px 9px 6px;
+    font-size: 0.7rem;
+    margin-bottom: 4px;
+    max-width: 220px;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-item {
+    gap: 8px;
+    padding: 6px 9px;
+    font-size: 0.78rem;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-icon {
+    width: 15px;
+    height: 15px;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-sep {
+    margin: 4px 0;
+}
+.liveux-fm-root[data-ctx-size="normal"] .liveux-fm-ctx-submenu {
+    top: -5px;
+    min-width: 175px;
+    padding: 5px;
+}
+
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-menu {
+    min-width: 216px;
+    padding: 6px;
+    font-size: 0.84rem;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-nav,
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-actions {
+    gap: 4px;
+    padding: 3px 3px 7px;
+    margin-bottom: 5px;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-nav-btn {
+    height: 32px;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-action-btn {
+    height: 34px;
+    min-width: 34px;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-header {
+    padding: 6px 11px 7px;
+    font-size: 0.74rem;
+    margin-bottom: 5px;
+    max-width: 240px;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-item {
+    gap: 9px;
+    padding: 8px 11px;
+    font-size: 0.84rem;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-icon {
+    width: 16px;
+    height: 16px;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-sep {
+    margin: 5px 0;
+}
+.liveux-fm-root[data-ctx-size="comfortable"] .liveux-fm-ctx-submenu {
+    top: -6px;
+    min-width: 192px;
+    padding: 6px;
 }
 
 .liveux-fm-ctx-submenu::before {

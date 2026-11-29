@@ -6907,22 +6907,77 @@ test('Deep Audit Hardening 5: picker hasInputTarget guards, stale fetch abort, d
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(focusModCalled, false, 'focusDialogInitial must not invoke runtime helper when hasDialogTarget is false');
 
-        // 5. Version sync (0.2.2) across package.json, package-lock.json, and crud_modals_module.js
+        // 5. Version sync (0.2.3) across package.json, package-lock.json, and crud_modals_module.js
         const pkgRaw = fs.readFileSync(path.join(assetsDir, 'package.json'), 'utf8');
         assert.equal(pkgRaw.endsWith('\n'), true, 'assets/package.json must end with a trailing newline');
-        assert.equal(JSON.parse(pkgRaw).version, '0.2.2', 'assets/package.json version must be 0.2.2');
+        assert.equal(JSON.parse(pkgRaw).version, '0.2.3', 'assets/package.json version must be 0.2.3');
 
         const lockJson = JSON.parse(fs.readFileSync(path.join(assetsDir, 'package-lock.json'), 'utf8'));
-        assert.equal(lockJson.version, '0.2.2', 'assets/package-lock.json root version must be 0.2.2');
-        assert.equal(lockJson.packages[''].version, '0.2.2', 'assets/package-lock.json root package version must be 0.2.2');
+        assert.equal(lockJson.version, '0.2.3', 'assets/package-lock.json root version must be 0.2.3');
+        assert.equal(lockJson.packages[''].version, '0.2.3', 'assets/package-lock.json root package version must be 0.2.3');
 
         const crudSrc = fs.readFileSync(path.join(assetsDir, 'js/crud_modals_module.js'), 'utf8');
-        assert.match(crudSrc, /ctrl\.bundleVersionValue\s*\|\|\s*'0\.2\.2'/, 'crud_modals_module.js fallback version must be 0.2.2');
+        assert.match(crudSrc, /ctrl\.bundleVersionValue\s*\|\|\s*'0\.2\.3'/, 'crud_modals_module.js fallback version must be 0.2.3');
     } finally {
         globalThis.fetch = prevFetch;
         globalThis.window = prevWindow;
         globalThis.document = prevDocument;
     }
+});
+
+test('UI options: inspector_on_folder default false hides folder-only Inspector & context_menu_size presets in CSS', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const folderItem = { kind: 'folder', name: 'docs', path: 'docs' };
+    const fileItem = { kind: 'file', name: 'hero.png', path: 'hero.png', extension: 'png', isImage: true, size: 123 };
+
+    const makeCtrl = (inspectorOnFolder) => {
+        const ctrl = new BrowserController();
+        ctrl.inspectorModeValue = 'on_select';
+        ctrl.hasInspectorTarget = true;
+        ctrl.inspectorTarget = createFakeElement('aside');
+        ctrl.inspectorTarget.hidden = false;
+        ctrl.hasFooterStatusTarget = false;
+        ctrl.isInspectorBreakpointHidden = () => false;
+        ctrl.cancelInspectorImageProbe = () => { };
+        ctrl.releaseMediaElements = () => { };
+        ctrl.getCapabilities = () => ({ inspectorOnFolder });
+        ctrl.getActiveItemsByPathMap = () => new Map([['docs', folderItem], ['hero.png', fileItem]]);
+        let rendered = 0;
+        ctrl._tryLoad = async () => ({
+            renderInspectorPanel() {
+                rendered += 1;
+            },
+        });
+        ctrl._getRendered = () => rendered;
+        return ctrl;
+    };
+
+    // 1. Default inspectorOnFolder=false: clicking a folder hides Inspector and never loads module
+    const ctrlDefault = makeCtrl(false);
+    ctrlDefault.selectedMap = new Map([['docs', folderItem]]);
+    await ctrlDefault.renderInspector();
+    assert.equal(ctrlDefault.inspectorTarget.hidden, true, 'Folder-only selection must hide Inspector when inspectorOnFolder is false');
+    assert.equal(ctrlDefault.inspectorTarget.classList.contains('liveux-fm-hidden'), true);
+    assert.equal(ctrlDefault._getRendered(), 0);
+
+    // 2. Default inspectorOnFolder=false: selecting a file opens Inspector normally
+    ctrlDefault.selectedMap = new Map([['hero.png', fileItem]]);
+    await ctrlDefault.renderInspector();
+    assert.equal(ctrlDefault.inspectorTarget.hidden, false, 'File selection must open Inspector when inspectorOnFolder is false');
+    assert.equal(ctrlDefault._getRendered(), 1);
+
+    // 3. Opt-in inspectorOnFolder=true: clicking a folder opens Inspector
+    const ctrlOptIn = makeCtrl(true);
+    ctrlOptIn.selectedMap = new Map([['docs', folderItem]]);
+    await ctrlOptIn.renderInspector();
+    assert.equal(ctrlOptIn.inspectorTarget.hidden, false, 'Folder selection must open Inspector when inspectorOnFolder is true');
+    assert.equal(ctrlOptIn._getRendered(), 1);
+
+    // 4. Context menu CSS defaults to compact (164px) and provides normal & comfortable presets
+    const cssSrc = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
+    assert.match(cssSrc, /\.liveux-fm-ctx-menu\s*\{[^}]*min-width:\s*164px/s, 'Default context menu must be compact (164px)');
+    assert.match(cssSrc, /\.liveux-fm-root\[data-ctx-size="normal"\]\s+\.liveux-fm-ctx-menu/, 'Normal context menu preset must exist');
+    assert.match(cssSrc, /\.liveux-fm-root\[data-ctx-size="comfortable"\]\s+\.liveux-fm-ctx-menu/, 'Comfortable context menu preset must exist');
 });
 
 

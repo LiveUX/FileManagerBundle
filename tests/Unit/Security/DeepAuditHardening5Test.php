@@ -36,7 +36,7 @@ final class DeepAuditHardening5Test extends TestCase
 {
     public function testBundleVersionCompilerPassPriorityAndAutoInjectDisabling(): void
     {
-        self::assertSame('0.2.2', FileManagerBundle::VERSION);
+        self::assertSame('0.2.3', FileManagerBundle::VERSION);
 
         $bundle = new FileManagerBundle();
         $container = new ContainerBuilder();
@@ -265,5 +265,28 @@ final class DeepAuditHardening5Test extends TestCase
                 @rmdir($dir);
             }
         }
+    }
+
+    public function testUiConfigDefaultsAndOverridesForInspectorOnFolderAndContextMenuSize(): void
+    {
+        $processor = new Processor();
+        $defaultConfig = $processor->processConfiguration(new Configuration(), [
+            [
+                'profiles' => [
+                    'default' => [],
+                    'custom' => [
+                        'ui' => [
+                            'inspector_on_folder' => true,
+                            'context_menu_size' => 'comfortable',
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        self::assertFalse($defaultConfig['profiles']['default']['ui']['inspector_on_folder']);
+        self::assertSame('compact', $defaultConfig['profiles']['default']['ui']['context_menu_size']);
+        self::assertTrue($defaultConfig['profiles']['custom']['ui']['inspector_on_folder']);
+        self::assertSame('comfortable', $defaultConfig['profiles']['custom']['ui']['context_menu_size']);
     }
 }

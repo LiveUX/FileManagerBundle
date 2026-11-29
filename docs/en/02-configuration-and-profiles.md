@@ -216,7 +216,8 @@ liveux_file_manager:
 | `ui.tree_lines` | `true` | Renders hierarchy connector lines inside the folder tree. | Set `false` for a cleaner, minimalist sidebar. |
 | `ui.show_folder_item_count` | `true` | Displays item count badges (`12`) next to folders. Respects authorization so restricted subfolders are never leaked in counts. | Keep `true` for quick folder visibility. |
 | `ui.folder_count_mode` | `'recursive_files'` | How folder badges are counted: `'recursive_files'` (all files including subfolders), `'files'` (direct files only), or `'items'` (direct files + subfolders). | Choose `'files'` for direct counts only. |
-| `ui.inspector_mode` | `'on_select'` | Right details/preview panel: `'on_select'` (opens when an item is selected), `'always'`, or `'hidden'`. | Set `'hidden'` inside narrow modal pickers. |
+| `ui.inspector_mode` | `'on_select'` | Right details/preview panel: `'on_select'` (opens when a file is selected), `'always'`, or `'hidden'`. | Set `'hidden'` inside narrow modal pickers. |
+| `ui.inspector_on_folder` | `false` | Controls whether selecting a folder opens the Inspector panel (`false`: only files open the Inspector; `true`: folders also open the Inspector). | Set `true` if users inspect folder metadata/details on single-click. |
 | `ui.folder_open_on` | `'dblclick'` | Folder navigation gesture: `'dblclick'` (single click selects, double click opens—desktop convention) or `'click'` (single click opens immediately—web/mobile convention). | Use `'click'` for fast single-click browsing in admin panels. |
 | `ui.per_page` / `per_page_options` | `24` / `[24, 48, 96]` | Default items per page (`6`–`200`) and user-selectable page size options. | Raise to `48` and `[24, 48, 96, 150]` for high-volume catalogs. |
 | `ui.show_quota` / `show_quota_details` | `true` / `true` | Displays the sidebar storage quota bar and the clickable Detailed Storage Usage modal. (Server-side `storage_quota` enforcement stays active even if hidden.) | Set `show_quota: false` if you don't want to expose quota meters in the UI. |
@@ -225,6 +226,7 @@ liveux_file_manager:
 | `ui.confirm_delete` / `confirm_move` | `true` / `true` | Prompts for confirmation before deleting or drag-and-drop moving items. | Set `confirm_move: false` for faster reorganization workflows. |
 | `ui.double_click_to_select` | `true` | In Modal/OffCanvas picker mode, double-clicking a file immediately selects it and closes the dialog. | Set `false` if double-clicking should preview instead of selecting. |
 | `ui.allow_context_menu` / `show_context_nav` | `true` / `true` | Enables right-click context menus and the `[ ← \| → \| ↑ \| ↻ ]` quick navigation strip when right-clicking empty space. | Set `false` for locked-down end-user screens. |
+| `ui.context_menu_size` | `'compact'` | Right-click context menu density: `'compact'` (narrower, tighter desktop menu), `'normal'` (standard), or `'comfortable'` (larger touch-friendly spacing). | Use `'normal'` or `'comfortable'` for tablet/touch admin panels. |
 | `ui.allow_drag_move` / `allow_dropzone_upload` | `true` / `true` | Enables drag-and-drop moving between folders and dragging files/folders from the OS to upload. | Set `false` for read-only asset libraries. |
 | `ui.keyboard_shortcuts` | `true` | Enables keyboard shortcuts (`Ctrl+A`, `Ctrl+C/X/V`, `F2`, `Delete`, `Space`, `/`, `R`, `F`, `?`, etc.). | Disable (`false`) if your host page binds conflicting global shortcuts. |
 | `ui.show_*` flags | *(mostly `true`, `show_perf_badge: false`)* | `show_perf_badge`, `show_nav_buttons`, `show_history_buttons`, `show_up_button`, `show_refresh_button`, `show_breadcrumbs`, `show_search`, `show_type_filter`, `show_view_toggle`, `show_pagination`, `show_per_page_selector`, `show_sort`, `show_fullscreen_button`, `show_settings_button`, `show_footer`, `show_context_nav`. | Toggle individual toolbar controls on or off to streamline the interface. *(Note: the "About" and "GitHub" entries inside Settings are built-in attribution items and are not disabled via YAML.)* |
@@ -785,6 +787,7 @@ liveux_file_manager:
                 folder_open_on: 'dblclick'                 # dblclick | click
                 volume_order: 'local_first'                # local_first | network_first | configured
                 inspector_mode: 'on_select'                # on_select | always | hidden
+                inspector_on_folder: false                 # true: open Inspector on folder click; false: files only
                 show_folder_tree: true                     # Show left folder tree sidebar
                 tree_lines: true                           # Show hierarchy connector lines in folder tree
                 show_folder_item_count: true               # Show item count badges on folders
@@ -809,6 +812,7 @@ liveux_file_manager:
                 show_settings_button: true                 # Show Settings (⚙) dropdown
                 show_footer: true                          # Show bottom status bar
                 show_context_nav: true                     # Show quick navigation strip in empty-area context menu
+                context_menu_size: 'compact'               # compact | normal | comfortable
                 allow_dropzone_upload: true                # Allow dragging files/folders from OS onto the file list
                 remember_last_dir: true                    # Remember last volume & folder (auto-heals if deleted)
                 confirm_delete: true                       # Show confirmation modal before deleting
