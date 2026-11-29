@@ -35,6 +35,7 @@ final class DeepAuditHardening5Test extends TestCase
 
         $bundle = new FileManagerBundle();
         $container = new ContainerBuilder();
+        $container->setParameter('kernel.environment', 'test');
 
         $passPriority11 = new class implements CompilerPassInterface {
             public function process(ContainerBuilder $container): void
