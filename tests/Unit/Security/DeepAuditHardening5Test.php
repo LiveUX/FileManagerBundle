@@ -8,6 +8,7 @@ use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Config\YamlConfigProvider;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\DetectExternalVotersPass;
+use LiveUX\FileManagerBundle\DependencyInjection\Configuration;
 use LiveUX\FileManagerBundle\EventListener\AutoInjectDialogHostSubscriber;
 use LiveUX\FileManagerBundle\FileManagerBundle;
 use LiveUX\FileManagerBundle\Metadata\NullMetadataStorage;
@@ -20,9 +21,13 @@ use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
+use Symfony\Component\Config\Definition\Processor;
+use Symfony\Component\Config\FileLocator;
 use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\Compiler\PassConfig;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\DependencyInjection\Loader\PhpFileLoader;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Twig\Environment;
@@ -85,15 +90,28 @@ final class DeepAuditHardening5Test extends TestCase
         self::assertLessThan($priority9Index, $detectIndex);
         self::assertLessThan($priority0Index, $detectIndex, 'DetectExternalVotersPass must run before priority 0 RegisterListenersPass.');
 
-        $extension = $bundle->getContainerExtension();
-        self::assertNotNull($extension);
-        $extension->load([
+        $container->setParameter('kernel.project_dir', sys_get_temp_dir());
+        $container->setParameter('kernel.secret', 'test-secret');
+        $container->setParameter('kernel.debug', false);
+
+        $processor = new Processor();
+        $config = $processor->processConfiguration(new Configuration(), [
             [
                 'defaults' => [
                     'auto_inject_dialog_host' => false,
                 ],
             ],
-        ], $container);
+        ]);
+        $loader = new PhpFileLoader($container, new FileLocator(dirname(__DIR__, 3) . '/config'));
+        $instanceof = [];
+        $configurator = new ContainerConfigurator(
+            $container,
+            $loader,
+            $instanceof,
+            dirname(__DIR__, 3) . '/src/FileManagerBundle.php',
+            'FileManagerBundle.php',
+        );
+        $bundle->loadExtension($config, $configurator, $container);
 
         self::assertTrue($container->hasDefinition(AutoInjectDialogHostSubscriber::class));
         $definition = $container->getDefinition(AutoInjectDialogHostSubscriber::class);
