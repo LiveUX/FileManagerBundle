@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Raggiunto il limite massimo di %max% file per cartella rilasciata; i file in eccesso sono stati ignorati."
     invalid_path: "Percorso del file o della cartella non valido."
     invalid_target_directory: "Cartella di destinazione non valida: esiste già un file nel percorso principale."
+    file_exists: "Il file di destinazione esiste già e non può essere sovrascritto."
+    operation_failed: "Impossibile completare l'operazione richiesta sul file."

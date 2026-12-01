@@ -22,6 +22,7 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
         return [];
     }
 
+    const hadConfiguration = Boolean(editor.configuration);
     const holder = editor.configuration?.holder;
     const hadStringHolder = typeof holder === 'string' && holder !== ''
         && typeof document !== 'undefined' && typeof document.getElementById === 'function'
@@ -29,6 +30,9 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
 
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
+        return [];
+    }
+    if (!editor.blocks || typeof editor.blocks.insert !== 'function' || (hadConfiguration && !editor.configuration)) {
         return [];
     }
     const currentHolder = editor.configuration?.holder ?? holder;

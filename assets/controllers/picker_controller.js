@@ -10,7 +10,7 @@ import {
     waitForStylesheetLink,
 } from '../js/url_guard_module.js';
 
-const IMAGE_REGEX = /\.(jpe?g|png|gif|webp|avif|svg|bmp|ico)(\?.*)?$/i;
+const IMAGE_REGEX = /\.(jpe?g|png|gif|webp|avif|svg|bmp|ico)$/i;
 const STRIP_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u061C]+/g;
 const QUERY_HASH_TAIL_RE = /[?#].*$/;
 const PATH_SPLIT_RE = /[\\/]/;
@@ -476,13 +476,34 @@ export default class extends Controller {
         const idx = parseInt(event.currentTarget.dataset.index, 10);
         const list = this.readGalleryValues();
         if (!Number.isNaN(idx) && idx >= 0 && idx < list.length) {
+            const hadFocusInsideGrid = typeof document !== 'undefined'
+                && this.hasGalleryGridTarget
+                && Boolean(this.galleryGridTarget.contains?.(document.activeElement));
             list.splice(idx, 1);
             this.writeGalleryValues(list);
-            if (this.removeGalleryDomInPlace(idx, list.length)) {
+            if (!this.removeGalleryDomInPlace(idx, list.length)) {
+                this.syncView();
+            }
+            if (hadFocusInsideGrid) {
+                this._restoreGalleryFocusAfterRemove(idx, list.length);
+            }
+        }
+    }
+
+    _restoreGalleryFocusAfterRemove(removedIndex, remainingCount) {
+        if (remainingCount > 0 && this.hasGalleryGridTarget) {
+            const targetIdx = Math.min(removedIndex, remainingCount - 1);
+            const item = this.galleryGridTarget.querySelector?.(`[data-reorder-index="${targetIdx}"]`);
+            const focusTarget = item?.querySelector?.('.liveux-fm-picker-remove') || item;
+            if (typeof focusTarget?.focus === 'function') {
+                focusTarget.focus();
                 return;
             }
-            this.syncView();
         }
+        const fallback = this.element?.querySelector?.('[data-picker-action="open"]:not([disabled]), .liveux-fm-picker-add:not([disabled]), .liveux-fm-picker-avatar-add:not([disabled])')
+            || (this.hasDropzoneTarget && !this.dropzoneTarget.classList?.contains('liveux-fm-hidden') ? this.dropzoneTarget : null)
+            || this.element?.querySelector?.('button:not([disabled])');
+        fallback?.focus?.();
     }
 
     safeDecodeUriComponent(str) {
@@ -620,7 +641,7 @@ export default class extends Controller {
             return true;
         }
         if (this.isUrlValue(raw)) {
-            return IMAGE_REGEX.test(raw.split('#')[0]);
+            return IMAGE_REGEX.test(raw.split('#')[0].split('?')[0]);
         }
         return false;
     }

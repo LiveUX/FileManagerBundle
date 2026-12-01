@@ -14,8 +14,8 @@ final class PathNormalizer implements ResetInterface
     private const int MAX_PATH_LENGTH = 1024;
     private const int MAX_PATH_BYTES = 3072;
     private const int MAX_DEPTH = 32;
-    private const string FAST_CLOUD_KEY_PATTERN = '#^\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?:/\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)*$#';
-    private const string WINDOWS_RESERVED_SEGMENT_PATTERN = '#(?:^|/)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|/|$)#i';
+    private const string FAST_CLOUD_KEY_PATTERN = '#^\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?:/\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)*$#D';
+    private const string WINDOWS_RESERVED_SEGMENT_PATTERN = '#(?:^|/)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|/|$)#iD';
 
     private const array WINDOWS_RESERVED_MAP = [
         'con' => true, 'prn' => true, 'aux' => true, 'nul' => true, 'conin$' => true, 'conout$' => true,
@@ -258,7 +258,8 @@ final class PathNormalizer implements ResetInterface
         $bucket = is_string($volume->driverOptions['bucket'] ?? null) ? $volume->driverOptions['bucket'] : '';
         $endpoint = is_string($volume->driverOptions['endpoint'] ?? null) ? $volume->driverOptions['endpoint'] : '';
         $prefix = is_string($volume->driverOptions['prefix'] ?? null) ? $volume->driverOptions['prefix'] : '';
-        $cacheKey = $volume->driver . "\0" . $volume->name . "\0" . ($volume->path ?? '') . "\0" . $bucket . "\0" . $endpoint . "\0" . $prefix . "\0" . $basePath;
+        $service = is_string($volume->driverOptions['service'] ?? null) ? trim($volume->driverOptions['service']) : '';
+        $cacheKey = $volume->driver . "\0" . $volume->name . "\0" . ($volume->path ?? '') . "\0" . $bucket . "\0" . $endpoint . "\0" . $prefix . "\0" . $service . "\0" . $basePath;
 
         if (isset($this->volumeRootPrefixCache[$cacheKey])) {
             return $this->volumeRootPrefixCache[$cacheKey];
@@ -273,6 +274,9 @@ final class PathNormalizer implements ResetInterface
         } elseif ($volume->driver === 'LocalFileSystem' && $volume->path !== null) {
             $relativeToBase = $this->computeRelativeToBase(UnicodeHelper::toNfc($volume->path), UnicodeHelper::toNfc($basePath));
             $resolved = UnicodeHelper::toNfc($relativeToBase === '' ? 'local::' : 'local::' . $relativeToBase);
+        } elseif ($volume->driver === 'FlysystemService' && $service !== '') {
+            $serviceScope = substr(hash('sha256', $service), 0, 12);
+            $resolved = UnicodeHelper::toNfc(sprintf('flysystemservice::%s:%s', $serviceScope, $volume->name));
         } else {
             $resolved = UnicodeHelper::toNfc(sprintf('%s::%s', strtolower($volume->driver), $volume->name));
         }
@@ -556,7 +560,11 @@ final class PathNormalizer implements ResetInterface
         // On Windows, comparing UTF-8 case-folded `$targetReal === $abs` also rejects NTFS directory
         // junctions inside `$rootReal` where `is_link()` returns false while `realpath()` redirects.
         if (\PHP_OS_FAMILY === 'Windows') {
-            return $cmpTarget === mb_strtolower($abs, 'UTF-8') ? $targetReal : null;
+            $winTarget = mb_strtolower(str_replace('/', '\\', $targetReal), 'UTF-8');
+            $winPrefix = mb_strtolower(str_replace('/', '\\', $rootPrefix), 'UTF-8');
+            $winAbs = mb_strtolower(str_replace('/', '\\', $abs), 'UTF-8');
+
+            return str_starts_with($winTarget, $winPrefix) && $winTarget === $winAbs ? $targetReal : null;
         }
 
         // On case-sensitive POSIX systems, `$targetReal === $abs` proves no ancestor segment inside
@@ -583,5 +591,88 @@ final class PathNormalizer implements ResetInterface
         }
 
         return $path;
+    }
+
+    public static function buildCanonicalChildPrefix(string $canonicalPrefix): string
+    {
+        return str_ends_with($canonicalPrefix, '::') ? $canonicalPrefix : $canonicalPrefix . '/';
+    }
+
+    /**
+     * Extracts all query values whose raw or URL-decoded (including PHP `parse_str` leading-space-stripped)
+     * parameter name is `path`, catching `%70ath`, `%20path`, `+path`, and HPP duplicates.
+     * Returns `null` when array syntax (`path[]=...` / `+path[0]=...`) or non-string HPP mangling is encountered.
+     *
+     * @return ?list<string>
+     */
+    public static function extractQueryPathValues(string $rawQuery): ?array
+    {
+        if ($rawQuery === '') {
+            return [];
+        }
+
+        $hasMangleChars = str_contains($rawQuery, '%')
+            || str_contains($rawQuery, '+')
+            || str_contains($rawQuery, '[')
+            || str_contains($rawQuery, ' ')
+            || str_contains($rawQuery, '.')
+            || str_contains($rawQuery, "\0");
+        if (!$hasMangleChars && stripos($rawQuery, 'path') === false) {
+            return [];
+        }
+
+        $values = [];
+        foreach (explode('&', $rawQuery) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+            $kv = explode('=', $pair, 2);
+            $rawKey = $kv[0];
+            if (!$hasMangleChars) {
+                if (strtolower($rawKey) === 'path') {
+                    $values[] = $kv[1] ?? '';
+                }
+                continue;
+            }
+            $decodedOnce = rawurldecode(str_replace('+', ' ', $rawKey));
+            $decodedTwice = rawurldecode($decodedOnce);
+            foreach ([$rawKey, $decodedOnce, $decodedTwice] as $candKey) {
+                $trimmedLower = strtolower(ltrim($candKey, " \t\n\r\0\x0B"));
+                if (str_starts_with($trimmedLower, 'path[')) {
+                    return null;
+                }
+                $nulPos = strpos($trimmedLower, "\0");
+                if ($nulPos !== false) {
+                    $beforeNul = substr($trimmedLower, 0, $nulPos);
+                    if ($beforeNul === 'path' || str_starts_with($beforeNul, 'path[')) {
+                        return null;
+                    }
+                }
+            }
+            $canonicalKey = strtolower(ltrim($decodedOnce, " \t\n\r\0\x0B"));
+            $canonicalTwice = strtolower(ltrim($decodedTwice, " \t\n\r\0\x0B"));
+            if ($rawKey === 'path' || $canonicalKey === 'path' || $canonicalTwice === 'path') {
+                $values[] = $kv[1] ?? '';
+            }
+        }
+
+        if ($hasMangleChars) {
+            parse_str($rawQuery, $parsed);
+            if (array_key_exists('path', $parsed)) {
+                if (!is_string($parsed['path'])) {
+                    return null;
+                }
+                if ($values === []) {
+                    $values[] = $parsed['path'];
+                } else {
+                    $lastExtracted = rawurldecode(str_replace('+', ' ', $values[count($values) - 1]));
+                    if ($parsed['path'] !== $lastExtracted) {
+                        return null;
+                    }
+                }
+            }
+        }
+
+        return $values;
     }
 }

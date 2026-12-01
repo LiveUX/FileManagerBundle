@@ -482,7 +482,7 @@ final class ThumbnailManager implements ResetInterface
                 }
                 continue;
             }
-            if (!$file->isFile() || !$this->isManagedCacheFile($file)) {
+            if ($file->isLink() || !$file->isFile() || !$this->isManagedCacheFile($file)) {
                 continue;
             }
             if ($dryRun || @unlink($file->getPathname())) {
@@ -514,7 +514,7 @@ final class ThumbnailManager implements ResetInterface
 
         /** @var SplFileInfo $file */
         foreach ($iterator as $file) {
-            if (!$file->isFile() || !$this->isManagedCacheFile($file)) {
+            if ($file->isLink() || !$file->isFile() || !$this->isManagedCacheFile($file)) {
                 continue;
             }
             $normalized = str_replace('\\', '/', $file->getRealPath() ?: $file->getPathname());
@@ -646,7 +646,7 @@ final class ThumbnailManager implements ResetInterface
 
         /** @var SplFileInfo $file */
         foreach ($iterator as $file) {
-            if ($file->isFile()) {
+            if ($file->isFile() && !$file->isLink() && $this->isManagedCacheFile($file)) {
                 ++$files;
                 $bytes += (int) $file->getSize();
             }

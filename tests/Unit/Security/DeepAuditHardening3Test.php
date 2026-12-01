@@ -84,7 +84,7 @@ final class DeepAuditHardening3Test extends TestCase
         };
 
         $registry = new VolumeRegistry($provider, $factory);
-        $authChecker = $this->createMock(AuthorizationCheckerInterface::class);
+        $authChecker = $this->createStub(AuthorizationCheckerInterface::class);
         $authChecker->method('isGranted')->willReturnCallback(
             static function (mixed $attribute, mixed $subject = null): bool {
                 if ($attribute === FileManagerPermissions::VIEW && $subject instanceof FileManagerSubject) {
@@ -186,7 +186,7 @@ final class DeepAuditHardening3Test extends TestCase
         $registry = new VolumeRegistry($provider, $factory);
         $pathNormalizer = new PathNormalizer();
         $uriSigner = new UriSigner('deep3-share-secret');
-        $urlGenerator = $this->createMock(UrlGeneratorInterface::class);
+        $urlGenerator = $this->createStub(UrlGeneratorInterface::class);
         $urlGenerator->method('generate')->willReturnCallback(
             static fn (string $route, array $params = []): string => 'https://example.test/share?' . http_build_query($params),
         );

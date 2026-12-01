@@ -48,15 +48,18 @@ final class HttpByteRangeParser
         }
 
         if ($rawStart === '') {
-            $suffix = (int) $rawEnd;
+            $suffix = self::parseClampedNonNegativeInt($rawEnd);
             if ($suffix <= 0) {
                 return ['status' => 'invalid'];
             }
             $start = max(0, $fileSize - $suffix);
             $end = $fileSize - 1;
         } else {
-            $start = (int) $rawStart;
-            $end = $rawEnd !== '' ? min((int) $rawEnd, $fileSize - 1) : ($fileSize - 1);
+            if ($rawEnd !== '' && self::isDecimalGreaterThan($rawStart, $rawEnd)) {
+                return ['status' => 'invalid'];
+            }
+            $start = self::parseClampedNonNegativeInt($rawStart);
+            $end = $rawEnd !== '' ? min(self::parseClampedNonNegativeInt($rawEnd), $fileSize - 1) : ($fileSize - 1);
         }
 
         if ($start < 0 || $start >= $fileSize || $end < $start) {
@@ -64,6 +67,44 @@ final class HttpByteRangeParser
         }
 
         return ['status' => 'ok', 'start' => $start, 'end' => $end];
+    }
+
+    /**
+     * Parses a non-negative ASCII digit string into `int`, clamping values above `PHP_INT_MAX`
+     * without triggering PHP 8.5's float-string-to-int overflow `E_WARNING`.
+     */
+    private static function parseClampedNonNegativeInt(string $digits): int
+    {
+        $stripped = ltrim($digits, '0');
+        if ($stripped === '') {
+            return 0;
+        }
+
+        $maxStr = (string) PHP_INT_MAX;
+        $len = strlen($stripped);
+        $maxLen = strlen($maxStr);
+        if ($len > $maxLen || ($len === $maxLen && strcmp($stripped, $maxStr) > 0)) {
+            return PHP_INT_MAX;
+        }
+
+        return (int) $stripped;
+    }
+
+    private static function isDecimalGreaterThan(string $leftDigits, string $rightDigits): bool
+    {
+        $left = ltrim($leftDigits, '0');
+        $right = ltrim($rightDigits, '0');
+        if ($left === $right) {
+            return false;
+        }
+
+        $leftLen = strlen($left);
+        $rightLen = strlen($right);
+        if ($leftLen !== $rightLen) {
+            return $leftLen > $rightLen;
+        }
+
+        return strcmp($left, $right) > 0;
     }
 
     /**

@@ -79,7 +79,9 @@ export function startSidebarResize(ctrl, { resizer, startX, startWidth, dirFacto
     const applyPending = (clientX) => {
         pendingWidth = Math.min(480, Math.max(175, Math.round(startWidth + (clientX - startX) * dirFactor)));
         if (typeof requestAnimationFrame !== 'function') {
-            ctrl.sidebarTarget.style.width = `${pendingWidth}px`;
+            if (!ctrl.isDisconnected && ctrl.hasSidebarTarget) {
+                ctrl.sidebarTarget.style.width = `${pendingWidth}px`;
+            }
             return;
         }
         if (resizeRaf !== null) {
@@ -457,7 +459,11 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
     const cleanBaseDir = String(baseTargetDir || '').replace(/^\/+|\/+$/g, '');
 
     const walk = async (entry, relParent, depth) => {
-        if (ctrl.isDisconnected || depth > MAX_SCAN_DEPTH) {
+        if (ctrl.isDisconnected) {
+            return;
+        }
+        if (depth > MAX_SCAN_DEPTH) {
+            scanTruncated = true;
             return;
         }
         const cleanName = String(entry.name || '').trim();
@@ -804,7 +810,9 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
             if (!isCopy) {
                 ctrl.pruneClipboardPaths(validPaths, sourceVolume);
             }
-            ctrl.clearSelection();
+            if (!ctrl.isDisconnected) {
+                ctrl.clearSelection();
+            }
             const needsTree = involvesFolder || folderDropCaps.showFolderItemCount === true;
             const resolvedVol = targetVolume || sourceVolume;
             if (!involvesFolder && typeof ctrl.invalidateScope === 'function') {
@@ -838,9 +846,12 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
         ? (findVolumeLabel(ctrl, resolvedTargetVol) || resolvedTargetVol)
         : (ctrl.volumeLabelValue || resolvedTargetVol);
     const targetLabel = targetDir ? `/${targetDir}` : `/ (${targetVolLabel})`;
+    const singleLabel = (validPaths[0] === dragItem.path && dragItem.name)
+        ? dragItem.name
+        : (validPaths[0].split('/').pop() || validPaths[0]);
     const itemLabel = validPaths.length > 1
         ? `${validPaths.length} ${ctrl.t('inspector.selected_count')}`
-        : (dragItem.name || validPaths[0]);
+        : singleLabel;
     const msg = ctrl.t(isCopy ? 'modals.copy_confirm_message' : 'modals.move_confirm_message', {
         name: itemLabel,
         target: targetLabel,

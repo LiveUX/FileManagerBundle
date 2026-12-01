@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\DuplicateDetector;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -49,18 +51,14 @@ final class DuplicatesCommand extends Command
         $volumeFilter = is_string($volumeOpt) && trim($volumeOpt) !== '' ? trim($volumeOpt) : null;
         $rawMinSize = is_string($minSizeOpt) ? trim($minSizeOpt) : '0';
         if (!ctype_digit($rawMinSize)) {
-            $io->error(sprintf('Invalid --min-size value "%s". Expected a non-negative integer byte count.', (string) $minSizeOpt));
-
-            return Command::FAILURE;
+            return $this->fail($io, $output, $asJson, sprintf('Invalid --min-size value "%s". Expected a non-negative integer byte count.', (string) $minSizeOpt));
         }
         $minSize = (int) $rawMinSize;
 
         try {
             $profiles = $this->scanner->resolveTargetProfiles($profileName);
         } catch (FileManagerException $e) {
-            $io->error($e->getMessage());
-
-            return Command::FAILURE;
+            return $this->fail($io, $output, $asJson, $e->getMessage());
         }
 
         $report = [];
@@ -77,9 +75,8 @@ final class DuplicatesCommand extends Command
                 if ($profileName === null && $volumeFilter !== null) {
                     continue;
                 }
-                $io->error($e->getMessage());
 
-                return Command::FAILURE;
+                return $this->fail($io, $output, $asJson, $e->getMessage());
             }
 
             foreach ($volumes as $volume) {
@@ -100,7 +97,13 @@ final class DuplicatesCommand extends Command
                     continue;
                 }
                 $seenPhysicalVolumes[$volKey] = true;
-                $groups = $this->duplicateDetector->findAllDuplicates($profile, $volume->name, $minSize);
+                try {
+                    $groups = $this->duplicateDetector->findAllDuplicates($profile, $volume->name, $minSize);
+                } catch (FileManagerException|FilesystemException $e) {
+                    $safeMessage = (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage());
+
+                    return $this->fail($io, $output, $asJson, $safeMessage);
+                }
                 foreach ($groups as $hash => $entries) {
                     ++$totalGroups;
                     $sizeEach = (int) ($entries[0]['size'] ?? 0);
@@ -130,9 +133,7 @@ final class DuplicatesCommand extends Command
         }
 
         if ($volumeFilter !== null && $matchedVolumes === 0) {
-            $io->error(sprintf('Volume "%s" is not attached to any matched profile.', $volumeFilter));
-
-            return Command::FAILURE;
+            return $this->fail($io, $output, $asJson, sprintf('Volume "%s" is not attached to any matched profile.', $volumeFilter));
         }
 
         if ($asJson) {
@@ -163,6 +164,17 @@ final class DuplicatesCommand extends Command
         return Command::SUCCESS;
     }
 
+    private function fail(SymfonyStyle $io, OutputInterface $output, bool $asJson, string $message): int
+    {
+        if ($asJson) {
+            $output->writeln(json_encode(['error' => $message], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+        } else {
+            $io->error($message);
+        }
+
+        return Command::FAILURE;
+    }
+
     private function normalizePhysicalPath(?string $rawPath): string
     {
         if ($rawPath === null || trim($rawPath) === '') {
@@ -172,6 +184,6 @@ final class DuplicatesCommand extends Command
         $resolved = is_string($real) ? $real : $rawPath;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
     }
 }

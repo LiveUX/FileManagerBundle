@@ -8,6 +8,7 @@ use GdImage;
 use Imagick;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use Throwable;
 
@@ -20,12 +21,13 @@ final readonly class ImageOptimizer
 {
     private const int MAX_SOURCE_DIMENSION = 8192;
     private const int MAX_SOURCE_PIXELS = 40_000_000;
+    private const int MAX_IN_MEMORY_FALLBACK_BYTES = 52_428_800;
     private const array OPTIMIZABLE_MIMES = ['image/jpeg', 'image/png', 'image/webp'];
 
     /**
      * @param array<int|string, mixed>|null $precomputedInfo Optional result of `getimagesize($localTempPath)`
      *
-     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool, width?: int, height?: int}
+     * @return array{path: string, filename: string, mime: string, size: int, optimized: bool, metadataStripped?: bool, width?: int, height?: int}
      */
     public function optimizeIfEnabled(
         string $localTempPath,
@@ -54,7 +56,26 @@ final readonly class ImageOptimizer
             return $fallback;
         }
 
-        if ($this->isAnimatedWebp($localTempPath, $normalizedMime) || $this->isAnimatedPng($localTempPath, $normalizedMime)) {
+        $isAnimWebp = $this->isAnimatedWebp($localTempPath, $normalizedMime);
+        $isAnimPng = !$isAnimWebp && $this->isAnimatedPng($localTempPath, $normalizedMime);
+        if ($isAnimWebp || $isAnimPng) {
+            $options = $this->normalizeOptions($cfg);
+            if ($options['stripExif']) {
+                $stripped = $isAnimWebp
+                    ? $this->stripWebpMetadataChunks($localTempPath)
+                    : $this->stripPngMetadataChunks($localTempPath);
+                if ($stripped) {
+                    clearstatcache(true, $localTempPath);
+                    $updatedSize = @filesize($localTempPath);
+                    if (is_int($updatedSize) && $updatedSize > 0) {
+                        $fallback['size'] = $updatedSize;
+                        if ($updatedSize < $size) {
+                            $fallback['metadataStripped'] = true;
+                        }
+                    }
+                }
+            }
+
             return $fallback;
         }
 
@@ -137,9 +158,10 @@ final readonly class ImageOptimizer
 
         $imagick = null;
         $tmpTarget = null;
+        $previousLimits = [];
         try {
             $imagick = new Imagick();
-            $this->applyImagickResourceLimits($imagick);
+            $previousLimits = $this->applyImagickResourceLimits($imagick);
             // Enable libjpeg DCT shrink-on-load when substantially downscaling large camera JPEGs.
             // Use a square hint of 2x max(maxWidth, maxHeight) so EXIF 90°/270° autoOrient never undershoots.
             if ($coder === 'jpeg') {
@@ -149,10 +171,15 @@ final readonly class ImageOptimizer
                 }
             }
             if ($this->hasUnsafeImagickPathChars($localTempPath)) {
+                $sourceBytes = @filesize($localTempPath);
+                if (!is_int($sourceBytes) || $sourceBytes <= 0 || $sourceBytes > self::MAX_IN_MEMORY_FALLBACK_BYTES) {
+                    return null;
+                }
                 $rawSource = @file_get_contents($localTempPath);
                 if (!is_string($rawSource) || $rawSource === '') {
                     return null;
                 }
+                $imagick->setFormat($coder);
                 $imagick->readImageBlob($rawSource);
                 unset($rawSource);
                 if ($imagick->getNumberImages() > 1) {
@@ -170,6 +197,8 @@ final readonly class ImageOptimizer
                 return null;
             }
 
+            $iccProfile = $this->normalizeImagickColorAndExtractIcc($imagick);
+
             if ($opt['autoOrient']) {
                 $imagick->autoOrient();
                 $w = $imagick->getImageWidth();
@@ -186,6 +215,13 @@ final readonly class ImageOptimizer
 
             if ($opt['stripExif']) {
                 $imagick->stripImage();
+                if ($iccProfile !== null) {
+                    try {
+                        $imagick->profileImage('icc', $iccProfile);
+                    } catch (Throwable) {
+                        // Best-effort ICC profile preservation.
+                    }
+                }
             }
 
             $targetMime = $mimeType;
@@ -249,8 +285,32 @@ final readonly class ImageOptimizer
             return null;
         } finally {
             if ($imagick instanceof Imagick) {
+                $this->restoreImagickResourceLimits($imagick, $previousLimits);
                 $imagick->clear();
             }
+        }
+    }
+
+    private function normalizeImagickColorAndExtractIcc(Imagick $imagick): ?string
+    {
+        if (defined('Imagick::COLORSPACE_CMYK') && defined('Imagick::COLORSPACE_SRGB')) {
+            try {
+                if ($imagick->getImageColorspace() === Imagick::COLORSPACE_CMYK) {
+                    $imagick->transformImageColorspace(Imagick::COLORSPACE_SRGB);
+
+                    return null;
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        try {
+            $profiles = $imagick->getImageProfiles('icc', true);
+            $icc = $profiles['icc'] ?? null;
+
+            return is_string($icc) && $icc !== '' && strlen($icc) <= 65_536 ? $icc : null;
+        } catch (Throwable) {
+            return null;
         }
     }
 
@@ -264,29 +324,63 @@ final readonly class ImageOptimizer
         };
     }
 
-    private function applyImagickResourceLimits(Imagick $imagick): void
+    /**
+     * Applies per-operation MagickCore limits (never loosening stricter host limits) and returns
+     * the previous process-global values so `finally` restores them cleanly on shared workers.
+     *
+     * @return array<int, int>
+     */
+    private function applyImagickResourceLimits(Imagick $imagick): array
     {
+        $targets = [];
         if (defined('Imagick::RESOURCETYPE_MEMORY')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_MEMORY, 134_217_728);
+            $targets[Imagick::RESOURCETYPE_MEMORY] = 268_435_456; // 256 MiB
         }
         if (defined('Imagick::RESOURCETYPE_MAP')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_MAP, 268_435_456);
+            $targets[Imagick::RESOURCETYPE_MAP] = 536_870_912; // 512 MiB
         }
         if (defined('Imagick::RESOURCETYPE_AREA')) {
-            // RESOURCETYPE_AREA is measured in bytes (width * height * bytes_per_pixel), not raw pixel count.
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_AREA, 134_217_728);
+            // Q16 RGBA pixel cache for 40 MP = ~320 MiB (bytes = width * height * 8).
+            $targets[Imagick::RESOURCETYPE_AREA] = 335_544_320;
         }
         if (defined('Imagick::RESOURCETYPE_WIDTH')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_WIDTH, self::MAX_SOURCE_DIMENSION);
+            $targets[Imagick::RESOURCETYPE_WIDTH] = self::MAX_SOURCE_DIMENSION;
         }
         if (defined('Imagick::RESOURCETYPE_HEIGHT')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_HEIGHT, self::MAX_SOURCE_DIMENSION);
+            $targets[Imagick::RESOURCETYPE_HEIGHT] = self::MAX_SOURCE_DIMENSION;
         }
         if (defined('Imagick::RESOURCETYPE_DISK')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_DISK, 268_435_456);
+            $targets[Imagick::RESOURCETYPE_DISK] = 536_870_912; // 512 MiB
         }
         if (defined('Imagick::RESOURCETYPE_TIME')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_TIME, 15);
+            $targets[Imagick::RESOURCETYPE_TIME] = 15;
+        }
+
+        $previous = [];
+        foreach ($targets as $type => $limit) {
+            try {
+                $current = $imagick->getResourceLimit($type);
+                $previous[$type] = $current;
+                if ($current <= 0 || $current > $limit) {
+                    $imagick->setResourceLimit($type, $limit);
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        return $previous;
+    }
+
+    /**
+     * @param array<int, int> $previous
+     */
+    private function restoreImagickResourceLimits(Imagick $imagick, array $previous): void
+    {
+        foreach ($previous as $type => $value) {
+            try {
+                $imagick->setResourceLimit($type, $value);
+            } catch (Throwable) {
+            }
         }
     }
 
@@ -326,7 +420,7 @@ final readonly class ImageOptimizer
 
             return $this->encodeGdToFile($src, $localTempPath, $filename, $mimeType, $opt);
         } finally {
-            imagedestroy($src);
+            unset($src);
         }
     }
 
@@ -340,6 +434,11 @@ final readonly class ImageOptimizer
         };
         if ($decoded instanceof GdImage) {
             return $decoded;
+        }
+
+        $fileSize = @filesize($localTempPath);
+        if (!is_int($fileSize) || $fileSize <= 0 || $fileSize > self::MAX_IN_MEMORY_FALLBACK_BYTES) {
+            return null;
         }
 
         $binary = @file_get_contents($localTempPath);
@@ -385,8 +484,6 @@ final readonly class ImageOptimizer
 
         $rotated = @imagerotate($image, $angle, 0);
         if ($rotated instanceof GdImage) {
-            imagedestroy($image);
-
             return $rotated;
         }
 
@@ -413,7 +510,6 @@ final readonly class ImageOptimizer
         imagealphablending($dst, false);
         imagesavealpha($dst, true);
         imagecopyresampled($dst, $src, 0, 0, 0, 0, $newW, $newH, $w, $h);
-        imagedestroy($src);
 
         return $dst;
     }
@@ -455,9 +551,7 @@ final readonly class ImageOptimizer
             $targetMime = 'image/jpeg';
             $flattened = $mimeType === 'image/jpeg' ? $img : $this->flattenOnWhite($img);
             $ok = @imagejpeg($flattened, $tmpTarget, $opt['quality']);
-            if ($flattened !== $img) {
-                imagedestroy($flattened);
-            }
+            unset($flattened);
         }
 
         clearstatcache(true, $tmpTarget);
@@ -521,19 +615,7 @@ final readonly class ImageOptimizer
 
     private function hasEnoughMemoryForGd(int $width, int $height): bool
     {
-        $raw = trim((string) ini_get('memory_limit'));
-        if ($raw === '' || $raw === '-1') {
-            return true;
-        }
-
-        $unit = strtolower(substr($raw, -1));
-        $num = (int) $raw;
-        $limit = match ($unit) {
-            'g' => $num * 1073741824,
-            'm' => $num * 1048576,
-            'k' => $num * 1024,
-            default => $num,
-        };
+        $limit = ByteSizeParser::parse((string) ini_get('memory_limit'));
         if ($limit <= 0) {
             return true;
         }
@@ -604,21 +686,216 @@ final readonly class ImageOptimizer
             return false;
         }
 
-        $header = fread($handle, 128);
-        fclose($handle);
-        if (!is_string($header) || strlen($header) < 21) {
+        try {
+            $riffHeader = fread($handle, 12);
+            if (!is_string($riffHeader) || strlen($riffHeader) < 12) {
+                return false;
+            }
+            if (substr($riffHeader, 0, 4) !== 'RIFF' || substr($riffHeader, 8, 4) !== 'WEBP') {
+                return false;
+            }
+
+            // Parse structured RIFF chunks (FourCC + 32-bit LE length + even padding) instead of substring scanning.
+            for ($chunks = 0; $chunks < 64 && !feof($handle); ++$chunks) {
+                $chunkHeader = fread($handle, 8);
+                if (!is_string($chunkHeader) || strlen($chunkHeader) < 8) {
+                    return false;
+                }
+                $fourCc = substr($chunkHeader, 0, 4);
+                /** @var array{len: int}|false $unpacked */
+                $unpacked = unpack('Vlen', substr($chunkHeader, 4, 4));
+                if (!is_array($unpacked)) {
+                    return false;
+                }
+                $chunkLen = $unpacked['len'];
+                if ($chunkLen < 0 || $chunkLen > 100_000_000) {
+                    return false;
+                }
+                if ($fourCc === 'ANIM') {
+                    return true;
+                }
+                if ($fourCc === 'VP8X' && $chunkLen >= 1) {
+                    $flagsByte = fread($handle, 1);
+                    if (is_string($flagsByte) && $flagsByte !== '' && (ord($flagsByte) & 0x02) !== 0) {
+                        return true;
+                    }
+                    $skip = ($chunkLen + ($chunkLen & 1)) - 1;
+                    if ($skip > 0 && fseek($handle, $skip, SEEK_CUR) !== 0) {
+                        return false;
+                    }
+                    continue;
+                }
+                if ($fourCc === 'VP8 ' || $fourCc === 'VP8L') {
+                    return false;
+                }
+                $padded = $chunkLen + ($chunkLen & 1);
+                if ($padded > 0 && fseek($handle, $padded, SEEK_CUR) !== 0) {
+                    return false;
+                }
+            }
+
+            return false;
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Losslessly strips `EXIF` and `XMP ` chunks (and clears VP8X EXIF/XMP flags) from RIFF WebP
+     * containers so animated WebP assets retain all animation frames while never leaking GPS/EXIF PII.
+     */
+    private function stripWebpMetadataChunks(string $localTempPath): bool
+    {
+        $fileSize = @filesize($localTempPath);
+        if (!is_int($fileSize) || $fileSize < 12 || $fileSize > self::MAX_IN_MEMORY_FALLBACK_BYTES) {
             return false;
         }
 
-        if (substr($header, 0, 4) !== 'RIFF' || substr($header, 8, 4) !== 'WEBP') {
+        $raw = @file_get_contents($localTempPath);
+        if (!is_string($raw) || strlen($raw) < 12 || substr($raw, 0, 4) !== 'RIFF' || substr($raw, 8, 4) !== 'WEBP') {
             return false;
         }
 
-        if (substr($header, 12, 4) !== 'VP8X') {
+        $len = strlen($raw);
+        /** @var array{len: int}|false $riffHeader */
+        $riffHeader = unpack('Vlen', substr($raw, 4, 4));
+        if (!is_array($riffHeader) || $riffHeader['len'] < 4) {
+            return false;
+        }
+        $riffEnd = 8 + $riffHeader['len'];
+        if ($riffEnd > $len) {
             return false;
         }
 
-        return (ord($header[20]) & 0x02) !== 0 || str_contains(substr($header, 24), 'ANIM');
+        $offset = 12;
+        $keptChunks = [];
+        $modified = false;
+
+        while ($offset + 8 <= $riffEnd) {
+            $fourCc = substr($raw, $offset, 4);
+            /** @var array{len: int}|false $unpacked */
+            $unpacked = unpack('Vlen', substr($raw, $offset + 4, 4));
+            if (!is_array($unpacked)) {
+                return false;
+            }
+            $chunkLen = $unpacked['len'];
+            $paddedLen = $chunkLen + ($chunkLen & 1);
+            if ($chunkLen < 0 || $offset + 8 + $chunkLen > $riffEnd) {
+                return false;
+            }
+            $nextOffset = min($riffEnd, $offset + 8 + $paddedLen);
+
+            if ($fourCc === 'EXIF' || $fourCc === 'XMP ') {
+                $modified = true;
+                $offset = $nextOffset;
+                continue;
+            }
+
+            $chunkBytes = substr($raw, $offset, $nextOffset - $offset);
+            if ($fourCc === 'VP8X' && $chunkLen >= 10) {
+                $origFlags = ord($chunkBytes[8]);
+                $cleanFlags = $origFlags & ~0x0C; // clear EXIF (0x08) and XMP (0x04) bits
+                if ($cleanFlags !== $origFlags) {
+                    $chunkBytes[8] = chr($cleanFlags);
+                    $modified = true;
+                }
+            }
+            if (($chunkLen & 1) === 1 && strlen($chunkBytes) === 8 + $chunkLen) {
+                $chunkBytes .= "\0";
+            }
+            $keptChunks[] = $chunkBytes;
+            $offset = $nextOffset;
+        }
+
+        $hasTrailingBytes = $offset < $len;
+        if (!$modified && !$hasTrailingBytes) {
+            return true;
+        }
+
+        $body = implode('', $keptChunks);
+        $rebuilt = 'RIFF' . pack('V', strlen($body) + 4) . 'WEBP' . $body;
+
+        return $this->writeBytesAtomically($rebuilt, $localTempPath);
+    }
+
+    /**
+     * Losslessly strips `eXIf`, `tEXt`, `zTXt`, and `iTXt` chunks from PNG/APNG containers
+     * so animated PNGs retain all frames (`acTL`/`fcTL`/`fdAT`) while never leaking EXIF/text PII.
+     */
+    private function stripPngMetadataChunks(string $localTempPath): bool
+    {
+        $fileSize = @filesize($localTempPath);
+        if (!is_int($fileSize) || $fileSize < 24 || $fileSize > self::MAX_IN_MEMORY_FALLBACK_BYTES) {
+            return false;
+        }
+
+        $raw = @file_get_contents($localTempPath);
+        if (!is_string($raw) || !str_starts_with($raw, "\x89PNG\r\n\x1A\n")) {
+            return false;
+        }
+
+        $len = strlen($raw);
+        $offset = 8;
+        $keptChunks = ["\x89PNG\r\n\x1A\n"];
+        $modified = false;
+        $seenIend = false;
+
+        while ($offset + 12 <= $len) {
+            /** @var array{len: int}|false $unpacked */
+            $unpacked = unpack('Nlen', substr($raw, $offset, 4));
+            if (!is_array($unpacked)) {
+                return false;
+            }
+            $chunkLen = $unpacked['len'];
+            $type = substr($raw, $offset + 4, 4);
+            $totalChunkBytes = 12 + $chunkLen;
+            if ($chunkLen < 0 || $offset + $totalChunkBytes > $len) {
+                return false;
+            }
+
+            if ($type === 'eXIf' || $type === 'tEXt' || $type === 'zTXt' || $type === 'iTXt') {
+                $modified = true;
+            } else {
+                $keptChunks[] = substr($raw, $offset, $totalChunkBytes);
+            }
+
+            $offset += $totalChunkBytes;
+            if ($type === 'IEND') {
+                $seenIend = true;
+                break;
+            }
+        }
+
+        if (!$seenIend) {
+            return false;
+        }
+        if (!$modified && $offset === $len) {
+            return true;
+        }
+
+        return $this->writeBytesAtomically(implode('', $keptChunks), $localTempPath);
+    }
+
+    private function writeBytesAtomically(string $bytes, string $targetPath): bool
+    {
+        $tmpTarget = PrivateTempDirectory::createTempFile('liveux_opt_');
+        if ($tmpTarget === false) {
+            return false;
+        }
+
+        if (@file_put_contents($tmpTarget, $bytes, LOCK_EX) !== strlen($bytes)) {
+            @unlink($tmpTarget);
+
+            return false;
+        }
+
+        if (!$this->replaceTargetAtomically($tmpTarget, $targetPath)) {
+            @unlink($tmpTarget);
+
+            return false;
+        }
+
+        return true;
     }
 
     public function isAnimatedPng(string $localTempPath, string $mimeType = 'image/png'): bool
@@ -676,6 +953,6 @@ final readonly class ImageOptimizer
             ? (string) preg_replace('/^[A-Za-z]:[\\\\\/]/', '', $path)
             : $path;
 
-        return preg_match('/[:\[\]%@\x00]/', $checkPath) === 1;
+        return preg_match('/[:\[\]%@*?\x00]/', $checkPath) === 1;
     }
 }

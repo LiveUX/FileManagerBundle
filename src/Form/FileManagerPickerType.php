@@ -41,7 +41,8 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
 {
     public const array VARIANTS = ['compact', 'card', 'dropzone', 'avatar', 'input'];
 
-    private ?string $cachedThumbUrl = null;
+    /** @var array<string, string> */
+    private array $cachedThumbUrlByContext = [];
 
     /** @var array<string, string> */
     private array $previewUrlPrefixCache = [];
@@ -72,7 +73,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
 
     public function reset(): void
     {
-        $this->cachedThumbUrl = null;
+        $this->cachedThumbUrlByContext = [];
         $this->previewUrlPrefixCache = [];
         $this->profileUrlPrefixesCache = [];
         $this->translatedLabelsCache = [];
@@ -95,21 +96,35 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
     public function buildForm(FormBuilderInterface $builder, array $options): void
     {
         $isMultiple = $options['multiple'] === true;
+        $maxFiles = $isMultiple && is_int($options['max_files']) && $options['max_files'] > 0 ? $options['max_files'] : null;
+        $hardItemCap = max(500, ($maxFiles ?? 0) + 1);
 
         // Symfony UX LiveCollectionTrait::addCollectionItem() initializes new items as `[]`.
         // Normalize empty arrays cleanly so FileManagerPickerType works directly as a LiveCollectionType entry_type.
-        $builder->addEventListener(FormEvents::PRE_SUBMIT, static function (FormEvent $event) use ($isMultiple): void {
+        $builder->addEventListener(FormEvents::PRE_SUBMIT, static function (FormEvent $event) use ($isMultiple, $hardItemCap): void {
             $data = $event->getData();
             if ($data === []) {
                 $event->setData($isMultiple ? '[]' : '');
             } elseif ($isMultiple && is_array($data)) {
+                if (count($data) > $hardItemCap) {
+                    $event->setData('__liveux_fm_invalid_payload__');
+
+                    return;
+                }
                 $filtered = [];
+                $totalBytes = 0;
                 foreach ($data as $item) {
                     if ($item === null || $item === '') {
                         continue;
                     }
                     if (!is_string($item) || !mb_check_encoding($item, 'UTF-8')) {
                         // Preserve malformed/non-UTF-8 array submissions as invalid payload instead of silently wiping to `[]`.
+                        $event->setData('__liveux_fm_invalid_payload__');
+
+                        return;
+                    }
+                    $totalBytes += strlen($item);
+                    if ($totalBytes > 262144) {
                         $event->setData('__liveux_fm_invalid_payload__');
 
                         return;
@@ -126,7 +141,6 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         $returnType = is_string($options['return_type']) ? $options['return_type'] : 'url';
         $profileName = is_string($options['profile']) ? $options['profile'] : 'default';
         $explicitLocale = is_string($options['locale']) ? $options['locale'] : null;
-        $maxFiles = $isMultiple && is_int($options['max_files']) && $options['max_files'] > 0 ? $options['max_files'] : null;
 
         if ($maxFiles !== null) {
             $builder->addEventListener(FormEvents::POST_SUBMIT, function (FormEvent $event) use ($maxFiles, $translator, $profileName, $explicitLocale): void {
@@ -175,7 +189,6 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         });
 
         if ($isMultiple) {
-            $hardItemCap = max(500, ($maxFiles ?? 0) + 1);
             $builder->addModelTransformer(new CallbackTransformer(
                 static function (mixed $value): string {
                     if (is_array($value)) {
@@ -207,7 +220,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                         throw new TransformationFailedException('Multiple picker JSON payload exceeds maximum allowed size.');
                     }
 
-                    $decoded = json_decode($value, true);
+                    $decoded = json_decode($value, true, 8);
                     if (!is_array($decoded)) {
                         throw new TransformationFailedException('Malformed JSON payload submitted to multiple file picker.');
                     }
@@ -379,8 +392,9 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             return [];
         }
 
-        if (isset($this->profileUrlPrefixesCache[$profile->name])) {
-            return $this->profileUrlPrefixesCache[$profile->name];
+        $scopeKey = $profile->name . "\0" . ($this->volumeRegistry?->getDynamicScopeKey() ?? '');
+        if (isset($this->profileUrlPrefixesCache[$scopeKey])) {
+            return $this->profileUrlPrefixesCache[$scopeKey];
         }
 
         $prefixes = [];
@@ -418,7 +432,11 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             }
         }
 
-        return $this->profileUrlPrefixesCache[$profile->name] = $prefixes;
+        if (count($this->profileUrlPrefixesCache) >= 64) {
+            $this->profileUrlPrefixesCache = array_slice($this->profileUrlPrefixesCache, -32, null, true);
+        }
+
+        return $this->profileUrlPrefixesCache[$scopeKey] = $prefixes;
     }
 
     /**
@@ -490,7 +508,15 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             }
         }
 
-        $urlPath = parse_url($withoutFragment, PHP_URL_PATH);
+        $rawBase = $parts[0];
+        if (preg_match('#^https?://#i', $rawBase) === 1) {
+            $urlPath = parse_url($rawBase, PHP_URL_PATH);
+            if ($urlPath === false) {
+                return false;
+            }
+        } else {
+            $urlPath = $rawBase;
+        }
         if (is_string($urlPath) && $urlPath !== '') {
             $decodedPath = trim(rawurldecode($urlPath), '/');
             if ($decodedPath !== '') {
@@ -619,7 +645,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
 
         $normalized = ($isPureAscii && !str_contains($value, ' '))
             ? $value
-            : preg_replace('/[\x00-\x20\x7F]+/u', '', $value);
+            : preg_replace('/[\x00-\x20\x7F\p{Z}\p{Cf}]+/u', '', $value);
         if ($normalized === null || $normalized === '') {
             return false;
         }
@@ -662,9 +688,10 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             }
         }
 
-        // Any explicit scheme must be plain http(s); javascript:, data:, vbscript:, file: ... are rejected.
+        // Any explicit scheme must be plain http(s) without leading Unicode/invisible filler smuggling;
+        // javascript:, data:, vbscript:, file:, etc. are rejected.
         if (preg_match('#^[a-z][a-z0-9+.\-]*:#i', $normalized) === 1) {
-            if (preg_match('#^https?://#i', $normalized) !== 1) {
+            if (preg_match('#^https?://#i', $normalized) !== 1 || preg_match('#^https?://#i', ltrim($value)) !== 1) {
                 return false;
             }
             if (!self::isSafeHttpPickerUrl($value)) {
@@ -694,9 +721,6 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         if ($rawUrlPath !== '' && !self::areUrlPathSegmentsSafe($rawUrlPath)) {
             return false;
         }
-        if ($rawBase !== $rawUrlPath && preg_match('/^\/(?![\/\\\\\s]|%2[fF]|%5[cC]|%25(?:2[fF]|5[cC]))/', $rawBase) === 1 && !self::areUrlPathSegmentsSafe($rawBase)) {
-            return false;
-        }
 
         $decodedOncePath = str_contains($rawUrlPath, '%') ? rawurldecode($rawUrlPath) : $rawUrlPath;
         $decodedTwicePath = str_contains($decodedOncePath, '%') ? rawurldecode($decodedOncePath) : $decodedOncePath;
@@ -707,7 +731,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             if (str_contains($candidatePath, '?')) {
                 return false;
             }
-            $normalizedPath = preg_replace('/[\x00-\x20\x7F]+/u', '', $candidatePath);
+            $normalizedPath = preg_replace('/[\x00-\x20\x7F\p{Z}\p{Cf}]+/u', '', $candidatePath);
             if ($normalizedPath === null) {
                 return false;
             }
@@ -807,60 +831,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
      */
     private static function extractQueryPathParams(string $rawQuery): ?array
     {
-        if ($rawQuery === '') {
-            return [];
-        }
-
-        $hasMangleChars = str_contains($rawQuery, '%')
-            || str_contains($rawQuery, '+')
-            || str_contains($rawQuery, '[')
-            || str_contains($rawQuery, ' ')
-            || str_contains($rawQuery, '.');
-        if (!$hasMangleChars && stripos($rawQuery, 'path') === false) {
-            return [];
-        }
-
-        $values = [];
-        foreach (explode('&', $rawQuery) as $pair) {
-            if ($pair === '') {
-                continue;
-            }
-            $kv = explode('=', $pair, 2);
-            $rawKey = $kv[0];
-            if (!$hasMangleChars) {
-                if (strtolower($rawKey) === 'path') {
-                    $values[] = $kv[1] ?? '';
-                }
-                continue;
-            }
-            $decodedOnce = rawurldecode(str_replace('+', ' ', $rawKey));
-            $decodedTwice = rawurldecode($decodedOnce);
-            foreach ([$rawKey, $decodedOnce, $decodedTwice] as $candKey) {
-                $trimmedLower = strtolower(ltrim($candKey, " \t\n\r\0\x0B"));
-                if (str_starts_with($trimmedLower, 'path[')) {
-                    return null;
-                }
-            }
-            $canonicalKey = strtolower(ltrim($decodedOnce, " \t\n\r\0\x0B"));
-            $canonicalTwice = strtolower(ltrim($decodedTwice, " \t\n\r\0\x0B"));
-            if ($rawKey === 'path' || $canonicalKey === 'path' || $canonicalTwice === 'path') {
-                $values[] = $kv[1] ?? '';
-            }
-        }
-
-        if ($hasMangleChars) {
-            parse_str($rawQuery, $parsed);
-            if (array_key_exists('path', $parsed)) {
-                if (!is_string($parsed['path'])) {
-                    return null;
-                }
-                if ($values === []) {
-                    $values[] = $parsed['path'];
-                }
-            }
-        }
-
-        return $values;
+        return PathNormalizer::extractQueryPathValues($rawQuery);
     }
 
     private static function areUrlPathSegmentsSafe(string $path): bool
@@ -875,7 +846,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                 if (
                     $foldedSeg === ''
                     || $foldedSeg[0] === '.'
-                    || in_array($foldedSeg, FileSecurityGuard::BLOCKED_FILENAMES, true)
+                    || FileSecurityGuard::isBlockedFilenameSegment(rtrim($foldedSeg, '. '))
                 ) {
                     return false;
                 }
@@ -891,7 +862,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                 || $foldedSeg === '..'
                 || $foldedSeg === '.trash'
                 || str_starts_with($foldedSeg, '.')
-                || in_array($foldedSeg, FileSecurityGuard::BLOCKED_FILENAMES, true)
+                || FileSecurityGuard::isBlockedFilenameSegment(rtrim($foldedSeg, '. '))
             ) {
                 return false;
             }
@@ -1015,7 +986,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
 
         try {
             $profile ??= $this->configProvider->getProfile($profileName);
-            if (($profile->thumbnail['enabled'] ?? true) === true) {
+            if ($profile->isThumbnailEnabled()) {
                 return $this->emitThumbUrlCache[$cacheKey] = true;
             }
             // Keep thumb_url when return_type is 'path' (relative .svg previews still sanitize via /thumb)
@@ -1039,18 +1010,38 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
 
     private function resolveThumbEndpointUrl(): string
     {
-        if ($this->cachedThumbUrl !== null) {
-            return $this->cachedThumbUrl;
+        if ($this->urlGenerator === null) {
+            return '';
         }
 
-        if ($this->urlGenerator === null) {
-            return $this->cachedThumbUrl = '';
+        $ctxKey = $this->resolveRequestContextKey();
+        if (isset($this->cachedThumbUrlByContext[$ctxKey])) {
+            return $this->cachedThumbUrlByContext[$ctxKey];
+        }
+
+        if (count($this->cachedThumbUrlByContext) >= 32) {
+            $this->cachedThumbUrlByContext = array_slice($this->cachedThumbUrlByContext, -16, null, true);
         }
 
         try {
-            return $this->cachedThumbUrl = $this->urlGenerator->generate('liveux_file_manager_thumb');
+            return $this->cachedThumbUrlByContext[$ctxKey] = $this->urlGenerator->generate('liveux_file_manager_thumb');
         } catch (Throwable) {
-            return $this->cachedThumbUrl = '';
+            return $this->cachedThumbUrlByContext[$ctxKey] = '';
+        }
+    }
+
+    private function resolveRequestContextKey(): string
+    {
+        if ($this->urlGenerator === null) {
+            return '';
+        }
+
+        try {
+            $ctx = $this->urlGenerator->getContext();
+
+            return $ctx->getScheme() . '|' . $ctx->getHost() . '|' . $ctx->getHttpPort() . '|' . $ctx->getHttpsPort() . '|' . $ctx->getBaseUrl() . '|' . (string) ($ctx->getParameter('_locale') ?? '');
+        } catch (Throwable) {
+            return '';
         }
     }
 
@@ -1060,9 +1051,12 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             return '';
         }
 
-        $cacheKey = $profileName . '|' . ($volumeName ?? '');
+        $cacheKey = $profileName . '|' . ($volumeName ?? '') . '|' . ($this->volumeRegistry?->getDynamicScopeKey() ?? '');
         if (isset($this->previewUrlPrefixCache[$cacheKey])) {
             return $this->previewUrlPrefixCache[$cacheKey];
+        }
+        if (count($this->previewUrlPrefixCache) >= 64) {
+            $this->previewUrlPrefixCache = array_slice($this->previewUrlPrefixCache, -32, null, true);
         }
 
         try {
@@ -1095,11 +1089,17 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             // so picker_controller.js does not misroute Volume 2 URLs to Volume 1's /thumb endpoint.
             if (($volumeName === null || $volumeName === '') && count($profile->volumes) > 1) {
                 $nestedNeedle = $clean . '/';
-                foreach ($profile->volumes as $otherVolName) {
-                    if (!$this->configProvider->hasVolume($otherVolName)) {
-                        continue;
+                $siblingVolumes = [];
+                if ($this->volumeRegistry !== null) {
+                    $siblingVolumes = $this->volumeRegistry->getVolumesForProfile($profile);
+                } else {
+                    foreach ($profile->volumes as $otherVolName) {
+                        if ($this->configProvider->hasVolume($otherVolName)) {
+                            $siblingVolumes[] = $this->configProvider->getVolume($otherVolName);
+                        }
                     }
-                    $otherVol = $this->configProvider->getVolume($otherVolName);
+                }
+                foreach ($siblingVolumes as $otherVol) {
                     if ($otherVol->private || !is_string($otherVol->urlPrefix) || trim($otherVol->urlPrefix) === '') {
                         continue;
                     }

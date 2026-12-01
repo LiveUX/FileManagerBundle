@@ -30,10 +30,11 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service_locator;
 
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
+use Throwable;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.2.3';
+    public const string VERSION = '0.2.4';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -75,7 +76,7 @@ final class FileManagerBundle extends AbstractBundle
         $autoInjectDialogHost = $config['defaults']['auto_inject_dialog_host'] ?? true;
         $container->parameters()->set('liveux_file_manager.auto_inject_dialog_host', $autoInjectDialogHost);
         $container->parameters()->set('liveux_file_manager.dialog_host_profile', (string) ($config['defaults']['dialog_host_profile'] ?? 'default'));
-        $container->parameters()->set('liveux_file_manager.default_z_index', (int) ($config['defaults']['z_index'] ?? 1050));
+        $container->parameters()->set('liveux_file_manager.default_z_index', $config['defaults']['z_index'] ?? 1050);
 
         $auditLog = $config['defaults']['audit_log'] ?? [];
         $container->parameters()->set('liveux_file_manager.audit_log_enabled', $auditLog['enabled'] ?? false);
@@ -209,8 +210,16 @@ final class FileManagerBundle extends AbstractBundle
 
         $assetMapperEnabled = null;
         foreach ($builder->getExtensionConfig('framework') as $frameworkConfig) {
-            if (is_array($frameworkConfig['asset_mapper'] ?? null) && array_key_exists('enabled', $frameworkConfig['asset_mapper'])) {
-                $assetMapperEnabled = $frameworkConfig['asset_mapper']['enabled'];
+            if (!array_key_exists('asset_mapper', $frameworkConfig)) {
+                continue;
+            }
+            $am = $frameworkConfig['asset_mapper'];
+            if (is_bool($am)) {
+                $assetMapperEnabled = $am;
+            } elseif ($am === null) {
+                $assetMapperEnabled = true;
+            } elseif (is_array($am) && array_key_exists('enabled', $am)) {
+                $assetMapperEnabled = $am['enabled'];
             }
         }
         if ($assetMapperEnabled === false) {
@@ -337,17 +346,32 @@ final class FileManagerBundle extends AbstractBundle
             }
         }
 
+        $paramBag = $builder->getParameterBag();
         if ($builder->hasParameter('kernel.default_locale')) {
-            $defaultLocale = $builder->getParameter('kernel.default_locale');
+            try {
+                $defaultLocale = $paramBag->resolveValue($builder->getParameter('kernel.default_locale'));
+            } catch (Throwable) {
+                $defaultLocale = $builder->getParameter('kernel.default_locale');
+            }
             if (is_string($defaultLocale) && MessageTranslator::isValidLocaleString($defaultLocale)) {
                 $locales[] = trim($defaultLocale);
             }
         }
 
         if ($builder->hasParameter('kernel.enabled_locales')) {
-            $enabledLocales = $builder->getParameter('kernel.enabled_locales');
+            try {
+                $enabledLocales = $paramBag->resolveValue($builder->getParameter('kernel.enabled_locales'));
+            } catch (Throwable) {
+                $enabledLocales = $builder->getParameter('kernel.enabled_locales');
+            }
             if (is_array($enabledLocales)) {
                 foreach ($enabledLocales as $loc) {
+                    if (is_string($loc)) {
+                        try {
+                            $loc = $paramBag->resolveValue($loc);
+                        } catch (Throwable) {
+                        }
+                    }
                     if (is_string($loc) && MessageTranslator::isValidLocaleString($loc)) {
                         $locales[] = trim($loc);
                     }

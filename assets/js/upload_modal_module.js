@@ -192,17 +192,6 @@ async function readClientImageDimensions(file) {
     });
 }
 
-export function getEffectiveMaxUploadForVolume(ctrl, volumeName, isDirectUpload = false) {
-    const directCfg = ctrl.getDirectUpload?.() ?? ctrl.directUploadValue ?? {};
-    const volOverride = directCfg.volumeMaxSizes?.[volumeName || ctrl.volumeValue || ''];
-    if (volOverride && Number(volOverride.bytes) > 0) {
-        return { bytes: Number(volOverride.bytes), label: volOverride.label || ctrl.formatBytes(Number(volOverride.bytes)) };
-    }
-    const bytes = Number((isDirectUpload ? directCfg.maxSize : 0) || ctrl.uploadMaxSizeValue || 0);
-    const label = isDirectUpload ? '' : (ctrl.uploadMaxSizeLabelValue || '');
-    return { bytes, label: label || (bytes > 0 ? ctrl.formatBytes(bytes) : '') };
-}
-
 export async function checkClientImageConstraints(ctrl, file) {
     const ic = ctrl.getImageConstraints?.() ?? ctrl.imageConstraintsValue ?? {};
     if (!(ic.minWidth || ic.minHeight || ic.maxWidth || ic.maxHeight || ic.aspectRatio)) {
@@ -284,7 +273,7 @@ export function openUploadModal(ctrl, targetOverride = null) {
 
     const urlPaneHtml = allowUrl
         ? `<form class="liveux-fm-hidden" data-up-pane="url" data-url-import-form>
-                <input type="url" dir="ltr" class="liveux-fm-input liveux-fm-mono" style="margin-bottom: 8px;" name="url" placeholder="${ctrl.escapeAttr(ctrl.t('modals.url_placeholder'))}" required>
+                <input type="url" dir="ltr" class="liveux-fm-input liveux-fm-mono" style="margin-bottom: 8px;" name="url" aria-label="${ctrl.escapeAttr(ctrl.t('modals.tab_url'))}" placeholder="${ctrl.escapeAttr(ctrl.t('modals.url_placeholder'))}" required>
                 <div class="liveux-fm-muted" style="font-size: 0.7rem; margin-bottom: 12px;">${ctrl.escapeHtml(ctrl.t('modals.url_hint'))}</div>
                 <button type="submit" class="liveux-fm-btn liveux-fm-btn-primary liveux-fm-w-full">${ctrl.escapeHtml(ctrl.t('actions.import_url'))}</button>
                </form>`
@@ -332,15 +321,35 @@ export function openUploadModal(ctrl, targetOverride = null) {
     });
 
     const urlForm = ctrl.modalBodyTarget.querySelector('[data-url-import-form]');
+    let urlImportBusy = false;
     urlForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (urlImportBusy) {
+            return;
+        }
         const fd = new FormData(urlForm);
         const url = String(fd.get('url') || '').trim();
         if (!url) {
             return;
         }
-        ctrl.closeModal();
-        if (await ctrl.callAction('importUrl', { url, targetDir, volume: sourceVolume })) {
+        urlImportBusy = true;
+        const submitBtn = urlForm.querySelector('button[type="submit"]');
+        const urlInput = urlForm.querySelector('input[name="url"]');
+        if (submitBtn) {
+            submitBtn.disabled = true;
+        }
+        if (urlInput) {
+            urlInput.readOnly = true;
+        }
+        const signal = ctrl.createModalActionSignal?.();
+        try {
+            const ok = await ctrl.callAction('importUrl', { url, targetDir, volume: sourceVolume }, signal ? { signal } : {});
+            if (!ok || ctrl.isDisconnected || signal?.aborted) {
+                return;
+            }
+            if (ctrl.hasModalBodyTarget && ctrl.modalBodyTarget?.contains?.(urlForm)) {
+                ctrl.closeModal();
+            }
             const caps = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
             const needsTree = caps.showFolderItemCount === true;
             if (typeof ctrl.invalidateScope === 'function') {
@@ -356,6 +365,14 @@ export function openUploadModal(ctrl, targetOverride = null) {
                 } else {
                     await ctrl.refreshDirectoryAndTree({ includeTree: needsTree });
                 }
+            }
+        } finally {
+            urlImportBusy = false;
+            if (submitBtn && submitBtn.isConnected !== false) {
+                submitBtn.disabled = false;
+            }
+            if (urlInput && urlInput.isConnected !== false) {
+                urlInput.readOnly = false;
             }
         }
     });
@@ -622,7 +639,7 @@ export function renderUploadQueue(ctrl) {
     const { visibleJobs, hiddenCount } = selectVisibleUploadJobs(ctrl.uploadJobs);
     let canPauseAny = false;
     for (const j of ctrl.uploadJobs) {
-        if (!j.error && !j.cancelled && !j.paused && (j.totalChunks > 1 || j.status === 'queued')) {
+        if (!j.error && !j.cancelled && !j.paused && !j.completing && (j.totalChunks > 1 || j.status === 'queued')) {
             canPauseAny = true;
             break;
         }
@@ -634,7 +651,7 @@ export function renderUploadQueue(ctrl) {
         if (j.paused) {
             return `${j.id}:paused`;
         }
-        return `${j.id}:${(j.totalChunks > 1 || j.status === 'queued') ? 'pausable' : 'single'}`;
+        return `${j.id}:${(!j.completing && (j.totalChunks > 1 || j.status === 'queued')) ? 'pausable' : 'single'}`;
     }).join('|');
 
     let cachedHtml = null;
@@ -667,7 +684,7 @@ export function renderUploadQueue(ctrl) {
             }
 
             const { pct, text } = formatUploadJobProgress(ctrl, job);
-            const canPause = job.totalChunks > 1 || job.status === 'queued';
+            const canPause = !job.completing && (job.totalChunks > 1 || job.status === 'queued');
             let pauseResumeBtn = '';
             if (job.paused) {
                 pauseResumeBtn = `<button type="button" class="liveux-fm-btn liveux-fm-btn-xs liveux-fm-upload-ctrl-btn" data-job-resume="${safeJobId}" title="${ctrl.escapeAttr(ctrl.t('actions.resume'))}" aria-label="${ctrl.escapeAttr(ctrl.t('actions.resume'))}">▶</button>`;

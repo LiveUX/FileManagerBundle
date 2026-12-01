@@ -31,6 +31,9 @@ export async function insertFromFileManager(editor, options = {}) {
     const inserted = [];
     const chain = editor.chain().focus();
     const hasLinkMark = !editor.schema?.marks || Boolean(editor.schema.marks.link);
+    const hasImageNode = typeof chain.setImage === 'function' || !editor.schema?.nodes || Boolean(editor.schema.nodes.image);
+    const imageNodeName = editor.schema?.nodes?.image?.name || 'image';
+    let insertedImageCount = 0;
 
     effectiveFiles.forEach((file) => {
         const rawUrl = file.url || file.path || '';
@@ -40,8 +43,14 @@ export async function insertFromFileManager(editor, options = {}) {
         const url = String(rawUrl).trim();
         const name = file.name || url;
 
-        if ((isImageUrl(url) || file.isImage) && typeof chain.setImage === 'function') {
-            chain.setImage({ src: url, alt: file.meta?.alt || name, title: file.meta?.title || undefined });
+        if ((isImageUrl(url) || file.isImage) && hasImageNode && (typeof chain.setImage === 'function' || typeof chain.insertContent === 'function')) {
+            const imgAttrs = { src: url, alt: file.meta?.alt || name, title: file.meta?.title || undefined };
+            if ((insertedImageCount === 0 && typeof chain.setImage === 'function') || typeof chain.insertContent !== 'function') {
+                chain.setImage(imgAttrs);
+            } else {
+                chain.insertContent({ type: imageNodeName, attrs: imgAttrs });
+            }
+            insertedImageCount += 1;
             inserted.push(file);
             return;
         }

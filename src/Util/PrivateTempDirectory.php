@@ -21,7 +21,7 @@ final class PrivateTempDirectory
         if (isset(self::$verifiedDirs[$cacheKey])) {
             $cached = self::$verifiedDirs[$cacheKey];
             $st = @lstat($cached);
-            $isValidDir = is_array($st) && (($st['mode'] & 0170000) === 0040000);
+            $isValidDir = is_array($st) && (($st['mode'] & 0170000) === 0040000) && is_writable($cached);
             if ($isValidDir && function_exists('posix_geteuid')) {
                 $isValidDir = $st['uid'] === posix_geteuid() && (($st['mode'] & 0077) === 0);
             }
@@ -74,6 +74,10 @@ final class PrivateTempDirectory
             }
         }
 
+        if (!is_writable($dir)) {
+            return null;
+        }
+
         return self::$verifiedDirs[$cacheKey] = $dir;
     }
 
@@ -88,10 +92,34 @@ final class PrivateTempDirectory
             return false;
         }
         $tmp = @tempnam($dir, $filePrefix);
-        if (is_string($tmp)) {
-            @chmod($tmp, 0600);
+        if (!is_string($tmp)) {
+            return false;
         }
 
+        // PHP's tempnam() silently falls back to shared sys_get_temp_dir() if $dir becomes unwritable
+        // between resolve() and tempnam(); verify the created file actually lives inside $dir.
+        if (!self::isPathInsideDirectory($tmp, $dir)) {
+            @unlink($tmp);
+
+            return false;
+        }
+
+        @chmod($tmp, 0600);
+
         return $tmp;
+    }
+
+    private static function isPathInsideDirectory(string $filePath, string $expectedDir): bool
+    {
+        $realExpected = realpath($expectedDir);
+        $realParent = realpath(dirname($filePath));
+        $normExpected = rtrim(str_replace('\\', '/', $realExpected !== false ? $realExpected : $expectedDir), '/');
+        $normActual = rtrim(str_replace('\\', '/', $realParent !== false ? $realParent : dirname($filePath)), '/');
+
+        if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
+            return strcasecmp($normActual, $normExpected) === 0;
+        }
+
+        return $normActual === $normExpected;
     }
 }

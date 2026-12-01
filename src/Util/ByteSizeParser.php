@@ -46,4 +46,19 @@ final readonly class ByteSizeParser
 
         return (int) round($bytes);
     }
+
+    public static function format(int $bytes, int $mbDecimals = 2): string
+    {
+        if ($bytes >= 1073741824) {
+            return sprintf('%.2f GB', $bytes / 1073741824);
+        }
+        if ($bytes >= 1048576) {
+            return sprintf(sprintf('%%.%df MB', max(0, $mbDecimals)), $bytes / 1048576);
+        }
+        if ($bytes >= 1024) {
+            return sprintf('%.1f KB', $bytes / 1024);
+        }
+
+        return sprintf('%d B', $bytes);
+    }
 }

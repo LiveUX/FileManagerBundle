@@ -13,6 +13,7 @@ use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
+use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 
@@ -70,7 +71,7 @@ final class DuplicateDetector implements ResetInterface
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $indexKey = $this->pathNormalizer->buildCanonicalKey($volume, '__sha256__', $profile->basePath);
         $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot($this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath));
-        $updated = $this->cacheManager->updateCachedValue(
+        $updated = $this->withIndexLock($indexKey, fn (): bool => $this->cacheManager->updateCachedValue(
             $profile,
             $indexKey,
             static function (mixed $cached) use ($relPath, $size): ?array {
@@ -117,10 +118,42 @@ final class DuplicateDetector implements ResetInterface
             },
             $volume->cacheTtl,
             $volumeScope,
-        );
+        ));
 
         if ($updated && $canonicalPath !== null && $canonicalPath !== '') {
             $this->sizeIndexAdjustedCanonicals[$canonicalPath] = true;
+        }
+    }
+
+    /**
+     * Serializes incremental `__sha256__` size-index read-modify-write updates across concurrent
+     * upload workers using a bounded 64-stripe lock pool so parallel uploads never drop entries.
+     *
+     * @param callable(): bool $callback
+     */
+    private function withIndexLock(string $indexKey, callable $callback): bool
+    {
+        $lockDir = PrivateTempDirectory::resolve('liveux_fm_locks', true);
+        if ($lockDir === null) {
+            return $callback();
+        }
+
+        $stripe = sprintf('%02x', ord(hash('sha256', $indexKey, true)[0]) & 0x3F);
+        $lockFile = $lockDir . DIRECTORY_SEPARATOR . 'dup_' . $stripe . '.lock';
+        $fp = !is_link($lockFile) ? @fopen($lockFile, 'c') : false;
+        if (!is_resource($fp)) {
+            return $callback();
+        }
+
+        try {
+            if (!@flock($fp, LOCK_EX)) {
+                return false;
+            }
+
+            return $callback();
+        } finally {
+            @flock($fp, LOCK_UN);
+            fclose($fp);
         }
     }
 
@@ -636,7 +669,7 @@ final class DuplicateDetector implements ResetInterface
             $tempMap = [];
             $sizeMap = [];
             foreach ($chunk as $cand) {
-                $tmp = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_dup_');
+                $tmp = PrivateTempDirectory::createTempFile('liveux_fm_dup_');
                 if ($tmp === false) {
                     continue;
                 }

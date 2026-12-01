@@ -76,12 +76,13 @@ final class StorageQuotaChecker implements ResetInterface
 
     public function reset(): void
     {
+        $this->authorizer->reset();
         $this->adjustedEventCanonicals = [];
     }
 
     public function assertHasQuota(ProfileConfig $profile, ?string $volumeName, int $incomingBytes): void
     {
-        $maxBytes = $this->parseByteSize($profile->storageQuota);
+        $maxBytes = ByteSizeParser::parse($profile->storageQuota);
         if ($maxBytes <= 0) {
             return;
         }
@@ -114,7 +115,7 @@ final class StorageQuotaChecker implements ResetInterface
         bool $forceLock = false,
         ?string $collisionScope = null,
     ): mixed {
-        $maxQuotaBytes = $this->parseByteSize($profile->storageQuota);
+        $maxQuotaBytes = ByteSizeParser::parse($profile->storageQuota);
         if (!$forceLock && $maxQuotaBytes <= 0) {
             return $callback();
         }
@@ -131,7 +132,7 @@ final class StorageQuotaChecker implements ResetInterface
             // Bounded 256-stripe directory lock pool prevents unbounded /tmp inode accumulation.
             $lockKey = 'dir_' . substr(hash('sha256', $lockScope), 0, 2);
         } else {
-            $lockKey = 'quota_' . hash('sha256', $lockScope);
+            $lockKey = 'quota_' . substr(hash('sha256', $lockScope), 0, 3);
         }
 
         if ((self::$heldLocks[$lockKey] ?? 0) > 0) {
@@ -184,6 +185,13 @@ final class StorageQuotaChecker implements ResetInterface
             return 's3|' . $endpoint . '|' . $bucket . '|' . $prefix;
         }
 
+        if (strtolower($volume->driver) === 'flysystemservice') {
+            $service = trim((string) ($volume->driverOptions['service'] ?? ''));
+            if ($service !== '') {
+                return 'flysystemservice|' . $service;
+            }
+        }
+
         return $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath);
     }
 
@@ -226,7 +234,7 @@ final class StorageQuotaChecker implements ResetInterface
         int $deltaBytes,
         ?string $eventCanonicalPath = null,
     ): bool {
-        if ($this->parseByteSize($profile->storageQuota) <= 0) {
+        if (ByteSizeParser::parse($profile->storageQuota) <= 0) {
             // `getQuotaSummary()` never reads `__quota__` when `storage_quota` is unset;
             // only invalidate `__quota_detail__` if no follow-up event will coalesce it.
             if (
@@ -336,7 +344,7 @@ final class StorageQuotaChecker implements ResetInterface
      */
     public function getQuotaSummary(ProfileConfig $profile, ?string $volumeName = null): array
     {
-        $maxBytes = $this->parseByteSize($profile->storageQuota);
+        $maxBytes = ByteSizeParser::parse($profile->storageQuota);
         if ($maxBytes <= 0) {
             return [
                 'enabled' => false,
@@ -371,7 +379,7 @@ final class StorageQuotaChecker implements ResetInterface
      */
     public function buildSummaryFromUsedBytes(ProfileConfig $profile, int $usedBytes): array
     {
-        $maxBytes = $this->parseByteSize($profile->storageQuota);
+        $maxBytes = ByteSizeParser::parse($profile->storageQuota);
         if ($maxBytes <= 0) {
             return [
                 'enabled' => false,
@@ -421,7 +429,7 @@ final class StorageQuotaChecker implements ResetInterface
         );
 
         $stats = $cached['data'];
-        $maxBytes = $this->parseByteSize($profile->storageQuota);
+        $maxBytes = ByteSizeParser::parse($profile->storageQuota);
         $usedBytes = (int) ($stats['totalBytes'] ?? 0);
         $remainingBytes = $maxBytes > 0 ? max(0, $maxBytes - $usedBytes) : 0;
         $percent = $maxBytes > 0 ? min(100.0, round(($usedBytes / $maxBytes) * 100, 1)) : 0.0;
@@ -942,23 +950,8 @@ final class StorageQuotaChecker implements ResetInterface
         return $result;
     }
 
-    private function parseByteSize(?string $raw): int
-    {
-        return ByteSizeParser::parse($raw);
-    }
-
     private function formatBytes(int $bytes): string
     {
-        if ($bytes >= 1073741824) {
-            return sprintf('%.2f GB', $bytes / 1073741824);
-        }
-        if ($bytes >= 1048576) {
-            return sprintf('%.1f MB', $bytes / 1048576);
-        }
-        if ($bytes >= 1024) {
-            return sprintf('%.1f KB', $bytes / 1024);
-        }
-
-        return sprintf('%d B', $bytes);
+        return ByteSizeParser::format($bytes, 1);
     }
 }

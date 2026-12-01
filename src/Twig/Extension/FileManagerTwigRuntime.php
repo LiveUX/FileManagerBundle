@@ -162,6 +162,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     public function reset(): void
     {
+        $this->fallbackTranslator = null;
         $this->endpointPathCache = [];
         $this->endpointOriginCache = [];
         $this->staticQueryRouteBaseCache = [];
@@ -172,6 +173,22 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         $this->allPublicUrlPrefixesCache = [];
         $this->thumbnailEnabledCache = [];
         $this->describedItemCache = [];
+    }
+
+    private function resolveRequestContextKey(): string
+    {
+        try {
+            $ctx = $this->urlGenerator->getContext();
+
+            return $ctx->getScheme() . '|' . $ctx->getHost() . '|' . $ctx->getHttpPort() . '|' . $ctx->getHttpsPort() . '|' . $ctx->getBaseUrl() . '|' . (string) ($ctx->getParameter('_locale') ?? '');
+        } catch (Throwable) {
+            return '';
+        }
+    }
+
+    private function resolveDynamicScopeKey(): string
+    {
+        return $this->getVolumeRegistry()?->getDynamicScopeKey() ?? '';
     }
 
     private function resolveProfileConfig(string $profileName): ?ProfileConfig
@@ -238,7 +255,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
                 return [];
             }
             if (str_starts_with($trimmed, '[')) {
-                $decoded = json_decode($trimmed, true);
+                $decoded = json_decode($trimmed, true, 8);
                 if (is_array($decoded)) {
                     return array_values(array_filter($decoded, static fn (mixed $v): bool => $v !== null && $v !== ''));
                 }
@@ -262,16 +279,20 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     public function getThumbnailUrl(string $profile, ?string $volume, string $path): string
     {
-        $prefixKey = $profile . "\0" . ($volume ?? "\x01");
+        $ctxKey = $this->resolveRequestContextKey();
+        $prefixKey = $ctxKey . "\0" . $profile . "\0" . ($volume ?? "\x01");
         if (isset($this->thumbUrlBaseCache[$prefixKey])) {
             return $this->thumbUrlBaseCache[$prefixKey] . rawurlencode($path);
         }
 
-        $base = $this->resolveStaticQueryRouteBase('liveux_file_manager_thumb');
+        $base = $this->resolveStaticQueryRouteBase('liveux_file_manager_thumb', $ctxKey);
         if ($base !== null) {
             $prefix = $base . '?profile=' . rawurlencode($profile)
                 . ($volume !== null ? '&volume=' . rawurlencode($volume) : '')
                 . '&path=';
+            if (count($this->thumbUrlBaseCache) >= 64) {
+                $this->thumbUrlBaseCache = array_slice($this->thumbUrlBaseCache, -32, null, true);
+            }
             $this->thumbUrlBaseCache[$prefixKey] = $prefix;
 
             return $prefix . rawurlencode($path);
@@ -286,16 +307,20 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     public function getDownloadUrl(string $profile, ?string $volume, string $path, bool $inline = false): string
     {
-        $prefixKey = $profile . "\0" . ($volume ?? "\x01");
+        $ctxKey = $this->resolveRequestContextKey();
+        $prefixKey = $ctxKey . "\0" . $profile . "\0" . ($volume ?? "\x01");
         if (isset($this->downloadUrlBaseCache[$prefixKey])) {
             return $this->downloadUrlBaseCache[$prefixKey] . rawurlencode($path) . '&inline=' . ($inline ? '1' : '0');
         }
 
-        $base = $this->resolveStaticQueryRouteBase('liveux_file_manager_download');
+        $base = $this->resolveStaticQueryRouteBase('liveux_file_manager_download', $ctxKey);
         if ($base !== null) {
             $prefix = $base . '?profile=' . rawurlencode($profile)
                 . ($volume !== null ? '&volume=' . rawurlencode($volume) : '')
                 . '&path=';
+            if (count($this->downloadUrlBaseCache) >= 64) {
+                $this->downloadUrlBaseCache = array_slice($this->downloadUrlBaseCache, -32, null, true);
+            }
             $this->downloadUrlBaseCache[$prefixKey] = $prefix;
 
             return $prefix . rawurlencode($path) . '&inline=' . ($inline ? '1' : '0');
@@ -309,16 +334,20 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         ]);
     }
 
-    private function resolveStaticQueryRouteBase(string $routeName): ?string
+    private function resolveStaticQueryRouteBase(string $routeName, ?string $ctxKey = null): ?string
     {
-        if (array_key_exists($routeName, $this->staticQueryRouteBaseCache)) {
-            return $this->staticQueryRouteBaseCache[$routeName];
+        $cacheKey = ($ctxKey ?? $this->resolveRequestContextKey()) . "\0" . $routeName;
+        if (array_key_exists($cacheKey, $this->staticQueryRouteBaseCache)) {
+            return $this->staticQueryRouteBaseCache[$cacheKey];
+        }
+        if (count($this->staticQueryRouteBaseCache) >= 32) {
+            $this->staticQueryRouteBaseCache = array_slice($this->staticQueryRouteBaseCache, -16, null, true);
         }
 
         try {
             $base = $this->urlGenerator->generate($routeName);
             if ($base === '' || str_contains($base, '?')) {
-                return $this->staticQueryRouteBaseCache[$routeName] = null;
+                return $this->staticQueryRouteBaseCache[$cacheKey] = null;
             }
             $probe = $this->urlGenerator->generate($routeName, [
                 'profile' => '__p__',
@@ -326,11 +355,11 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
                 'path' => '__k__',
             ]);
 
-            return $this->staticQueryRouteBaseCache[$routeName] = $probe === ($base . '?profile=__p__&volume=__v__&path=__k__')
+            return $this->staticQueryRouteBaseCache[$cacheKey] = $probe === ($base . '?profile=__p__&volume=__v__&path=__k__')
                 ? $base
                 : null;
         } catch (Throwable) {
-            return $this->staticQueryRouteBaseCache[$routeName] = null;
+            return $this->staticQueryRouteBaseCache[$cacheKey] = null;
         }
     }
 
@@ -371,14 +400,14 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             return ['name' => $itemStr !== '' ? self::sanitizeDisplayName($itemStr) : '', 'href' => null, 'imgSrc' => null];
         }
 
-        $cacheKey = $itemStr . "\0" . $profile . "\0" . ($volume ?? "\x01") . "\0" . ($preview ? '1' : '0') . ($preferThumbnail ? '1' : '0');
+        $cacheKey = $itemStr . "\0" . $profile . "\0" . ($volume ?? "\x01") . "\0" . ($preview ? '1' : '0') . ($preferThumbnail ? '1' : '0') . "\0" . $this->resolveRequestContextKey() . "\0" . $this->resolveDynamicScopeKey();
         if (isset($this->describedItemCache[$cacheKey])) {
             return $this->describedItemCache[$cacheKey];
         }
 
         if (str_starts_with($itemStr, '/')) {
             $baseBeforeQuery = explode('?', explode('#', $itemStr, 2)[0], 2)[0];
-            if (self::isSafeRootRelativeUrl($baseBeforeQuery) && !self::hasDangerousRootRelativeSegments($baseBeforeQuery, $itemStr)) {
+            if (self::isSafeRootRelativeUrl($baseBeforeQuery) && !self::hasDangerousRootRelativeSegments($baseBeforeQuery)) {
                 $described = $this->describeUrlFieldItem($itemStr, $preview, $profile, $volume, $preferThumbnail, true);
             } else {
                 $decoded = UnicodeHelper::toNfc(str_replace('\\', '/', self::scrubUtf8(rawurldecode($baseBeforeQuery))));
@@ -427,7 +456,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         $normalizedCheckPath = $urlPathSource !== '' ? '/' . ltrim($urlPathSource, '/') : '';
         if (
             (str_contains($itemStr, '%') && preg_match('/%25(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c|2e)/i', $itemStr) === 1)
-            || (!$validatedRootRelative && $normalizedCheckPath !== '' && self::hasDangerousRootRelativeSegments($normalizedCheckPath, $itemStr))
+            || (!$validatedRootRelative && $normalizedCheckPath !== '' && self::hasDangerousRootRelativeSegments($normalizedCheckPath))
         ) {
             $decodedBase = UnicodeHelper::toNfc(str_replace('\\', '/', self::scrubUtf8(rawurldecode($normalizedCheckPath))));
             $leaf = PathNormalizer::basenameUtf8($decodedBase);
@@ -496,9 +525,18 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         $urlExt = $sameLeaf ? $ext : ($foldedUrlLeaf === $rawUrlLeaf ? $rawUrlPlainExt : PathNormalizer::extensionUtf8($foldedUrlLeaf));
         $isDownload = $rawQueryPath !== '' && $isDownloadEndpoint;
         $isShare = $rawQueryPath !== '' && $isShareEndpoint;
-        $hasUnsafeQueryPath = $hasInvalidQueryPath || self::hasAnyUnsafeQueryPath($queryPathValues ?? [], $itemStr, !$isDownload && !$isShare);
-        $hasBlockedExt = self::isBlockedDocumentExtension($ext) || (!$sameLeaf && self::isBlockedDocumentExtension($urlExt));
-        $hasActiveDoc = self::isActiveDocumentExtension($ext) || (!$sameLeaf && self::isActiveDocumentExtension($urlExt));
+        $hasUnsafeQueryPath = $hasInvalidQueryPath || self::hasAnyUnsafeQueryPath($queryPathValues ?? [], !$isDownload && !$isShare);
+        $hasDoubleActiveExt = FileSecurityGuard::hasDoubleActiveExtension($foldedFileLeaf)
+            || (!$sameLeaf && FileSecurityGuard::hasDoubleActiveExtension($foldedUrlLeaf));
+        $hasLeadingDotBlocked = FileSecurityGuard::findLeadingDotBlockedExtension(strtolower($foldedFileLeaf)) !== null
+            || (!$sameLeaf && FileSecurityGuard::findLeadingDotBlockedExtension(strtolower($foldedUrlLeaf)) !== null);
+        $hasBlockedExt = self::isBlockedDocumentExtension($ext)
+            || (!$sameLeaf && self::isBlockedDocumentExtension($urlExt))
+            || $hasDoubleActiveExt
+            || $hasLeadingDotBlocked;
+        $hasActiveDoc = self::isActiveDocumentExtension($ext)
+            || FileSecurityGuard::isSvgFilename($foldedFileLeaf)
+            || (!$sameLeaf && (self::isActiveDocumentExtension($urlExt) || FileSecurityGuard::isSvgFilename($foldedUrlLeaf)));
 
         $urlLeafDirty = $rawUrlLeaf !== '' && ($isCleanAsciiUrlLeaf
             ? str_ends_with($rawUrlLeaf, '.')
@@ -547,20 +585,24 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     private function resolveBundleEndpointPath(string $routeName, string $fallbackPath): string
     {
-        if (isset($this->endpointPathCache[$routeName])) {
-            return $this->endpointPathCache[$routeName];
+        $cacheKey = $this->resolveRequestContextKey() . "\0" . $routeName;
+        if (isset($this->endpointPathCache[$cacheKey])) {
+            return $this->endpointPathCache[$cacheKey];
+        }
+        if (count($this->endpointPathCache) >= 32) {
+            $this->endpointPathCache = array_slice($this->endpointPathCache, -16, null, true);
         }
 
         try {
             $generated = $this->urlGenerator->generate($routeName);
             $parsed = parse_url($generated, PHP_URL_PATH);
             if (is_string($parsed) && $parsed !== '') {
-                return $this->endpointPathCache[$routeName] = '/' . trim($parsed, '/');
+                return $this->endpointPathCache[$cacheKey] = '/' . trim($parsed, '/');
             }
         } catch (Throwable) {
         }
 
-        return $this->endpointPathCache[$routeName] = $fallbackPath;
+        return $this->endpointPathCache[$cacheKey] = $fallbackPath;
     }
 
     /**
@@ -578,16 +620,20 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             return false;
         }
 
-        if (!array_key_exists($routeName, $this->endpointOriginCache)) {
+        $cacheKey = $this->resolveRequestContextKey() . "\0" . $routeName;
+        if (!array_key_exists($cacheKey, $this->endpointOriginCache)) {
+            if (count($this->endpointOriginCache) >= 32) {
+                $this->endpointOriginCache = array_slice($this->endpointOriginCache, -16, null, true);
+            }
             try {
                 $absoluteUrl = $this->urlGenerator->generate($routeName, [], UrlGeneratorInterface::ABSOLUTE_URL);
-                $this->endpointOriginCache[$routeName] = self::extractNormalizedOrigin($absoluteUrl);
+                $this->endpointOriginCache[$cacheKey] = self::extractNormalizedOrigin($absoluteUrl);
             } catch (Throwable) {
-                $this->endpointOriginCache[$routeName] = null;
+                $this->endpointOriginCache[$cacheKey] = null;
             }
         }
 
-        $expectedOrigin = $this->endpointOriginCache[$routeName];
+        $expectedOrigin = $this->endpointOriginCache[$cacheKey];
 
         return $expectedOrigin !== null && $expectedOrigin === $candidateOrigin;
     }
@@ -638,74 +684,17 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
     }
 
     /**
-     * Extracts all query values whose raw or URL-decoded (including PHP parse_str leading-space-stripped)
-     * parameter name is `path`, catching `%70ath`, `%20path`, `+path`, and HPP duplicates.
-     * Returns null if array syntax (`path[]=...` / `+path[0]=...`) is encountered, which must always be rejected.
-     *
      * @return ?list<string>
      */
     private static function extractRawQueryPathValues(string $queryPart): ?array
     {
-        if ($queryPart === '') {
-            return [];
-        }
-
-        $hasMangleChars = str_contains($queryPart, '%')
-            || str_contains($queryPart, '+')
-            || str_contains($queryPart, '[')
-            || str_contains($queryPart, ' ')
-            || str_contains($queryPart, '.');
-        if (!$hasMangleChars && stripos($queryPart, 'path') === false) {
-            return [];
-        }
-
-        $values = [];
-        foreach (explode('&', $queryPart) as $pair) {
-            if ($pair === '') {
-                continue;
-            }
-            $kv = explode('=', $pair, 2);
-            $rawKey = $kv[0];
-            if (!$hasMangleChars) {
-                if (strtolower($rawKey) === 'path') {
-                    $values[] = $kv[1] ?? '';
-                }
-                continue;
-            }
-            $decodedOnce = rawurldecode(str_replace('+', ' ', $rawKey));
-            $decodedTwice = rawurldecode($decodedOnce);
-            foreach ([$rawKey, $decodedOnce, $decodedTwice] as $candKey) {
-                $trimmedLower = strtolower(ltrim($candKey, " \t\n\r\0\x0B"));
-                if (str_starts_with($trimmedLower, 'path[')) {
-                    return null;
-                }
-            }
-            $canonicalKey = strtolower(ltrim($decodedOnce, " \t\n\r\0\x0B"));
-            $canonicalTwice = strtolower(ltrim($decodedTwice, " \t\n\r\0\x0B"));
-            if ($rawKey === 'path' || $canonicalKey === 'path' || $canonicalTwice === 'path') {
-                $values[] = $kv[1] ?? '';
-            }
-        }
-
-        if ($hasMangleChars) {
-            parse_str($queryPart, $parsed);
-            if (array_key_exists('path', $parsed)) {
-                if (!is_string($parsed['path'])) {
-                    return null;
-                }
-                if ($values === []) {
-                    $values[] = $parsed['path'];
-                }
-            }
-        }
-
-        return $values;
+        return PathNormalizer::extractQueryPathValues($queryPart);
     }
 
     /**
      * @param list<string> $queryPathValues
      */
-    private static function hasAnyUnsafeQueryPath(array $queryPathValues, string $fullUrl, bool $blockActiveLeafExt): bool
+    private static function hasAnyUnsafeQueryPath(array $queryPathValues, bool $blockActiveLeafExt): bool
     {
         foreach ($queryPathValues as $rawQPath) {
             if ($rawQPath === '') {
@@ -713,17 +702,25 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             }
             $decodedQPath = UnicodeHelper::toNfc(str_replace('\\', '/', self::scrubUtf8(rawurldecode(str_replace('+', ' ', $rawQPath)))));
             if (
-                self::hasDangerousRootRelativeSegments('/' . ltrim($rawQPath, '/'), $fullUrl)
-                || ($decodedQPath !== '' && self::hasDangerousRootRelativeSegments('/' . ltrim($decodedQPath, '/'), $fullUrl))
+                self::hasDangerousRootRelativeSegments('/' . ltrim($rawQPath, '/'))
+                || ($decodedQPath !== '' && self::hasDangerousRootRelativeSegments('/' . ltrim($decodedQPath, '/')))
             ) {
                 return true;
             }
-            if ($blockActiveLeafExt && $decodedQPath !== '') {
+            if ($decodedQPath !== '') {
                 $qLeaf = PathNormalizer::basenameUtf8($decodedQPath);
                 $qFolded = UnicodeHelper::trimEdgeInvisiblesAndDots(UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton(UnicodeHelper::toNfkc($qLeaf))));
-                $qExt = PathNormalizer::extensionUtf8($qFolded);
-                if ($qExt !== '' && self::isActiveDocumentExtension($qExt)) {
+                if (
+                    FileSecurityGuard::hasDoubleActiveExtension($qFolded)
+                    || FileSecurityGuard::findLeadingDotBlockedExtension(strtolower($qFolded)) !== null
+                ) {
                     return true;
+                }
+                if ($blockActiveLeafExt) {
+                    $qExt = PathNormalizer::extensionUtf8($qFolded);
+                    if (($qExt !== '' && self::isActiveDocumentExtension($qExt)) || FileSecurityGuard::isSvgFilename($qFolded)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -731,16 +728,18 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         return false;
     }
 
-    private static function hasDangerousRootRelativeSegments(string $basePart, string $fullUrl): bool
+    private static function hasDangerousRootRelativeSegments(string $basePart): bool
     {
-        unset($fullUrl);
         if (!str_contains($basePart, '%') && !str_contains($basePart, '\\') && UnicodeHelper::isPrintableAscii($basePart)) {
-            if (str_starts_with($basePart, '//')) {
+            if (str_starts_with($basePart, '//') || str_contains($basePart, '?')) {
                 return true;
             }
             foreach (explode('/', ltrim($basePart, '/')) as $seg) {
                 $trimmed = ltrim($seg, ' ');
                 if ($trimmed !== '' && $trimmed[0] === '.') {
+                    return true;
+                }
+                if ($trimmed !== '' && FileSecurityGuard::isBlockedFilenameSegment(strtolower(rtrim($trimmed, '. ')))) {
                     return true;
                 }
             }
@@ -757,6 +756,9 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             }
         }
         foreach ($candidates as $candidate) {
+            if (str_contains($candidate, '?')) {
+                return true;
+            }
             $isAscii = UnicodeHelper::isPrintableAscii($candidate);
             if ($isAscii) {
                 if (str_starts_with($candidate, '//')) {
@@ -765,6 +767,9 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
                 foreach (explode('/', ltrim($candidate, '/')) as $seg) {
                     $trimmed = ltrim($seg, ' ');
                     if ($trimmed !== '' && $trimmed[0] === '.') {
+                        return true;
+                    }
+                    if ($trimmed !== '' && FileSecurityGuard::isBlockedFilenameSegment(strtolower(rtrim($trimmed, '. ')))) {
                         return true;
                     }
                 }
@@ -784,6 +789,9 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
                 }
                 $folded = mb_strtolower(UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton(UnicodeHelper::toNfkc($seg))), 'UTF-8');
                 if ($folded === '.' || $folded === '..' || $folded === '.trash' || str_starts_with($folded, '.')) {
+                    return true;
+                }
+                if (FileSecurityGuard::isBlockedFilenameSegment(rtrim($folded, '. '))) {
                     return true;
                 }
             }
@@ -987,13 +995,17 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
      */
     private function resolveAllPublicUrlPrefixes(string $profileName): array
     {
-        if (isset($this->allPublicUrlPrefixesCache[$profileName])) {
-            return $this->allPublicUrlPrefixesCache[$profileName];
+        $cacheKey = $profileName . "\0" . $this->resolveDynamicScopeKey();
+        if (isset($this->allPublicUrlPrefixesCache[$cacheKey])) {
+            return $this->allPublicUrlPrefixesCache[$cacheKey];
+        }
+        if (count($this->allPublicUrlPrefixesCache) >= 64) {
+            $this->allPublicUrlPrefixesCache = array_slice($this->allPublicUrlPrefixesCache, -32, null, true);
         }
         $profile = $this->resolveProfileConfig($profileName);
         $volumeRegistry = $this->getVolumeRegistry();
         if ($profile === null || $volumeRegistry === null) {
-            return $this->allPublicUrlPrefixesCache[$profileName] = [];
+            return $this->allPublicUrlPrefixesCache[$cacheKey] = [];
         }
 
         try {
@@ -1009,9 +1021,9 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             }
             usort($entries, static fn (array $a, array $b): int => strlen($b['prefix']) <=> strlen($a['prefix']));
 
-            return $this->allPublicUrlPrefixesCache[$profileName] = $entries;
+            return $this->allPublicUrlPrefixesCache[$cacheKey] = $entries;
         } catch (Throwable) {
-            return $this->allPublicUrlPrefixesCache[$profileName] = [];
+            return $this->allPublicUrlPrefixesCache[$cacheKey] = [];
         }
     }
 
@@ -1025,7 +1037,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             return $this->thumbnailEnabledCache[$profileName] = false;
         }
 
-        return $this->thumbnailEnabledCache[$profileName] = ($profile->thumbnail['enabled'] ?? true) === true;
+        return $this->thumbnailEnabledCache[$profileName] = $profile->isThumbnailEnabled();
     }
 
     private function resolvePublicUrlForRelativePath(string $cleanRel, string $profileName, ?string $volumeName): ?string
@@ -1042,9 +1054,12 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     private function resolvePublicUrlPrefix(string $profileName, ?string $volumeName): ?string
     {
-        $cacheKey = $profileName . "\0" . ($volumeName ?? "\x01");
+        $cacheKey = $profileName . "\0" . ($volumeName ?? "\x01") . "\0" . $this->resolveDynamicScopeKey();
         if (array_key_exists($cacheKey, $this->publicUrlPrefixCache)) {
             return $this->publicUrlPrefixCache[$cacheKey];
+        }
+        if (count($this->publicUrlPrefixCache) >= 64) {
+            $this->publicUrlPrefixCache = array_slice($this->publicUrlPrefixCache, -32, null, true);
         }
 
         $profile = $this->resolveProfileConfig($profileName);
@@ -1076,7 +1091,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
     public static function isSafeAbsoluteOrRootUrl(string $url): bool
     {
         if (str_starts_with($url, '/')) {
-            return self::isSafeRootRelativeUrl($url) && !self::hasDangerousRootRelativeSegments(explode('?', explode('#', $url, 2)[0], 2)[0], $url);
+            return self::isSafeRootRelativeUrl($url) && !self::hasDangerousRootRelativeSegments(explode('?', explode('#', $url, 2)[0], 2)[0]);
         }
 
         if (preg_match('#^https?://#i', $url) !== 1) {

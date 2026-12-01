@@ -29,12 +29,13 @@ export async function openFileManagerForLexical(editor, options = {}) {
         return [];
     }
 
+    const hadRootEl = typeof editor.getRootElement === 'function' ? Boolean(editor.getRootElement()) : false;
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
     const rootEl = typeof editor.getRootElement === 'function' ? editor.getRootElement() : null;
-    if (rootEl && rootEl.isConnected === false) {
+    if ((hadRootEl && !rootEl) || (rootEl && rootEl.isConnected === false)) {
         return [];
     }
 

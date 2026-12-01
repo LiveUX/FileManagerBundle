@@ -15,6 +15,7 @@ use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
+use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 
 /**
  * Shared profile/volume scanner for CLI maintenance commands (thumbnail warmup/clear,
@@ -170,6 +171,7 @@ final readonly class ProfileFileScanner
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $files = 0;
+        $localFolders = 0;
         $seenFolders = [];
         $bytes = 0;
 
@@ -182,7 +184,7 @@ final readonly class ProfileFileScanner
             fn (string $relPath, string $name): bool => $this->fileSecurityGuard->isChildSegmentIgnored($relPath, $name, $profile),
             static function (string $relPath, string $name, bool $isDir, int $size) use (
                 &$files,
-                &$seenFolders,
+                &$localFolders,
                 &$bytes,
                 $onImage,
                 $allowedExtensions,
@@ -190,7 +192,7 @@ final readonly class ProfileFileScanner
             ): bool {
                 if ($isDir) {
                     if ($relPath !== '') {
-                        $seenFolders[$relPath] = true;
+                        ++$localFolders;
                     }
 
                     return true;
@@ -254,7 +256,7 @@ final readonly class ProfileFileScanner
 
         return [
             'files' => $files,
-            'folders' => count($seenFolders),
+            'folders' => $handledLocal ? $localFolders : count($seenFolders),
             'bytes' => $bytes,
         ];
     }
@@ -277,17 +279,7 @@ final readonly class ProfileFileScanner
 
     public function formatBytes(int $bytes): string
     {
-        if ($bytes >= 1073741824) {
-            return sprintf('%.2f GB', $bytes / 1073741824);
-        }
-        if ($bytes >= 1048576) {
-            return sprintf('%.2f MB', $bytes / 1048576);
-        }
-        if ($bytes >= 1024) {
-            return sprintf('%.1f KB', $bytes / 1024);
-        }
-
-        return sprintf('%d B', $bytes);
+        return ByteSizeParser::format($bytes);
     }
 
     private function shouldSkipPath(string $relPath, ProfileConfig $profile): bool

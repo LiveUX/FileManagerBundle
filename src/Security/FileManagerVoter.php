@@ -8,15 +8,28 @@ use Symfony\Component\Security\Core\Authentication\Token\TokenInterface;
 use Symfony\Component\Security\Core\Authorization\AccessDecisionManagerInterface;
 use Symfony\Component\Security\Core\Authorization\Voter\Vote;
 use Symfony\Component\Security\Core\Authorization\Voter\Voter;
+use Symfony\Contracts\Service\ResetInterface;
+use WeakMap;
 
 /**
  * @extends Voter<string, FileManagerSubject>
  */
-final class FileManagerVoter extends Voter
+final class FileManagerVoter extends Voter implements ResetInterface
 {
+    private const int MAX_ROLE_MEMO_ENTRIES = 256;
+
+    /** @var WeakMap<TokenInterface, array<string, bool>> */
+    private WeakMap $roleMemo;
+
     public function __construct(
         private readonly ?AccessDecisionManagerInterface $accessDecisionManager = null,
     ) {
+        $this->roleMemo = new WeakMap();
+    }
+
+    public function reset(): void
+    {
+        $this->roleMemo = new WeakMap();
     }
 
     public function supportsAttribute(string $attribute): bool
@@ -67,7 +80,7 @@ final class FileManagerVoter extends Voter
         }
 
         if (is_string($rule) && $rule !== '') {
-            return $this->accessDecisionManager->decide($token, [$rule]);
+            return $this->decideSingleRoleMemoized($token, $rule);
         }
 
         if (is_array($rule)) {
@@ -87,11 +100,33 @@ final class FileManagerVoter extends Voter
         }
 
         foreach ($roles as $role) {
-            if (is_string($role) && $role !== '' && $this->accessDecisionManager->decide($token, [$role])) {
+            if (is_string($role) && $role !== '' && $this->decideSingleRoleMemoized($token, $role)) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private function decideSingleRoleMemoized(TokenInterface $token, string $role): bool
+    {
+        if ($this->accessDecisionManager === null) {
+            return false;
+        }
+
+        $memoKey = $token->getUserIdentifier() . "\0" . implode(',', $token->getRoleNames()) . "\0" . $role;
+        $tokenMemo = $this->roleMemo[$token] ?? [];
+        if (isset($tokenMemo[$memoKey])) {
+            return $tokenMemo[$memoKey];
+        }
+
+        $granted = $this->accessDecisionManager->decide($token, [$role]);
+        if (count($tokenMemo) >= self::MAX_ROLE_MEMO_ENTRIES) {
+            $tokenMemo = [];
+        }
+        $tokenMemo[$memoKey] = $granted;
+        $this->roleMemo[$token] = $tokenMemo;
+
+        return $granted;
     }
 }

@@ -6,6 +6,8 @@ namespace LiveUX\FileManagerBundle\Security;
 
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
+use Symfony\Component\Security\Core\Authentication\Token\TokenInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Symfony\Contracts\Service\ResetInterface;
 use WeakMap;
@@ -26,21 +28,35 @@ use WeakMap;
  */
 final class FileManagerAuthorizer implements ResetInterface
 {
-    private const int MAX_MEMO_ENTRIES_PER_PROFILE = 4096;
+    private const int MAX_MEMO_ENTRIES_PER_PROFILE = 16384;
 
     /** @var WeakMap<ProfileConfig, array<string, bool>> */
     private WeakMap $decisionMemo;
 
+    /** @var WeakMap<TokenInterface, int> */
+    private WeakMap $tokenIds;
+
+    private int $nextTokenId = 0;
+
     public function __construct(
         private readonly ?AuthorizationCheckerInterface $authChecker = null,
         private readonly bool $hasExternalVoters = true,
+        private readonly ?TokenStorageInterface $tokenStorage = null,
     ) {
         $this->decisionMemo = new WeakMap();
+        $this->tokenIds = new WeakMap();
     }
 
     public function reset(): void
     {
         $this->decisionMemo = new WeakMap();
+        $this->tokenIds = new WeakMap();
+        $this->nextTokenId = 0;
+    }
+
+    public function hasExternalVoters(): bool
+    {
+        return $this->hasExternalVoters;
     }
 
     public function isGranted(
@@ -83,7 +99,7 @@ final class FileManagerAuthorizer implements ResetInterface
         ?string $volumeName,
         ?string $targetPath,
     ): bool {
-        $memoKey = $attribute . "\0" . $path . "\0" . ($volumeName ?? "\1") . "\0" . ($targetPath ?? "\1");
+        $memoKey = $this->resolveTokenMemoPrefix() . "\0" . $attribute . "\0" . $path . "\0" . ($volumeName ?? "\1") . "\0" . ($targetPath ?? "\1");
         $profileMemo = $this->decisionMemo[$profile] ?? [];
         if (isset($profileMemo[$memoKey])) {
             return $profileMemo[$memoKey];
@@ -97,6 +113,26 @@ final class FileManagerAuthorizer implements ResetInterface
         $this->decisionMemo[$profile] = $profileMemo;
 
         return $granted;
+    }
+
+    public function getTokenMemoKey(): string
+    {
+        return $this->resolveTokenMemoPrefix();
+    }
+
+    private function resolveTokenMemoPrefix(): string
+    {
+        if ($this->tokenStorage === null) {
+            return 'no-ts';
+        }
+        $token = $this->tokenStorage->getToken();
+        if ($token === null) {
+            return 'anon';
+        }
+
+        $tokenId = $this->tokenIds[$token] ??= ++$this->nextTokenId;
+
+        return $tokenId . ':' . $token->getUserIdentifier() . ':' . implode(',', $token->getRoleNames());
     }
 
     /**

@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Limite de %max% fichiers par dépôt de dossier atteinte ; les fichiers supplémentaires ont été ignorés."
     invalid_path: "Chemin de fichier ou de dossier invalide."
     invalid_target_directory: "Dossier cible invalide : un fichier existe déjà au chemin parent."
+    file_exists: "Le fichier cible existe déjà et ne peut pas être écrasé."
+    operation_failed: "L'opération demandée sur le fichier n'a pas pu être effectuée."

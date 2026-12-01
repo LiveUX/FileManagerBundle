@@ -393,7 +393,9 @@ final class UnicodeHelper
                 return '';
             }
 
-            return @mb_convert_encoding(substr($body, 0, $evenLen), 'UTF-8', $encoding);
+            $converted = @mb_convert_encoding(substr($body, 0, $evenLen), 'UTF-8', $encoding);
+
+            return is_string($converted) ? $converted : '';
         }
 
         if (str_starts_with($rawBytes, "\xEF\xBB\xBF")) {

@@ -19,7 +19,9 @@ use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\CloudPathReservationStore;
 use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
+use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use Psr\Cache\CacheItemPoolInterface;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
@@ -46,11 +48,17 @@ final readonly class PresignedUploadService
     /** Single-request presigned URL batch cap to keep PHP signing & JSON payloads fast and bounded. */
     private const int MAX_PRESIGNED_PARTS = 1000;
 
+    /** Maximum total file size representable within MAX_PRESIGNED_PARTS x 5 GiB parts (5 TiB). */
+    private const int MAX_PRESIGNED_MULTIPART_BYTES = self::MAX_SINGLE_PUT_BYTES * self::MAX_PRESIGNED_PARTS;
+
     private const int MIN_TTL_SECONDS = 60;
     private const int MAX_TTL_SECONDS = 3600;
     private const int DEFAULT_TTL_SECONDS = 900;
     private const int DEFAULT_MULTIPART_THRESHOLD = 20971520; // 20 MiB
     private const int DEFAULT_PART_SIZE = 10485760;           // 10 MiB
+
+    /** Clock-skew tolerance (seconds) between app server and S3 object LastModified timestamps. */
+    private const int CLOCK_SKEW_LEEWAY_SECONDS = 5;
 
     /** Per-shard cap of consumed completion-token IDs kept in the local file fallback store. */
     private const int MAX_CONSUMED_IDS_PER_SHARD = 5000;
@@ -114,7 +122,12 @@ final readonly class PresignedUploadService
             throw new FileManagerException(sprintf('Presigned direct uploads are only supported on AwsS3 volumes (got "%s").', $volume->driver), 'errors.direct_upload_unsupported');
         }
 
-        $cleanDir = $this->resolveTargetDirectory($profile, $targetDirectory);
+        $baseDir = $this->pathNormalizer->normalize($targetDirectory);
+        $cleanDir = $this->resolveTargetDirectory($profile, $baseDir);
+        if ($baseDir !== '') {
+            $this->securityGuard->assertAccessiblePath($baseDir, $profile);
+            $this->assertUploadAuthorized($profile, $baseDir, $volume->name);
+        }
         $this->securityGuard->assertAccessiblePath($cleanDir, $profile);
         $this->assertUploadAuthorized($profile, $cleanDir, $volume->name);
 
@@ -134,24 +147,24 @@ final readonly class PresignedUploadService
 
             throw new UploadValidationException(sprintf('Single-part direct upload cannot exceed %s when multipart is disabled.', $limitLabel), 'errors.file_too_large', ['%limit%' => $limitLabel]);
         }
+        if ($multipartEnabled && $fileSize > self::MAX_PRESIGNED_MULTIPART_BYTES) {
+            $limitLabel = $this->formatBytes(self::MAX_PRESIGNED_MULTIPART_BYTES);
+
+            throw new UploadValidationException(sprintf('Multipart direct upload cannot exceed %s.', $limitLabel), 'errors.file_too_large', ['%limit%' => $limitLabel]);
+        }
 
         $folderName = $cleanDir !== '' ? PathNormalizer::basenameUtf8($cleanDir) : '';
         $safeFilename = $this->prepareSafeFilename($profile, $filename, $folderName);
         $resolvedMime = $this->resolveAndValidateMime($profile, $safeFilename, $clientMime);
 
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        if (
-            $cleanDir !== ''
-            && !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $cleanDir, $volume->name)
-            && !$this->directoryExistsSafe($filesystem, $cleanDir)
-        ) {
-            throw new AccessDeniedException('Creating new folders is not permitted.', 'errors.access_denied');
-        }
+        $this->assertSubfolderCreationAllowed($profile, $volume, $filesystem, $baseDir);
+        $this->assertNoAncestorFileCollision($volume, $filesystem, $cleanDir);
 
         $ttl = $this->resolveTtlSeconds($profile);
         $resolvedTarget = $this->resolveUniqueTargetPath($profile, $volume, $filesystem, $cleanDir, $safeFilename, $ttl);
         $relativePath = $resolvedTarget['path'];
-        $reservedPath = $profile->overwritePolicy === 'rename' ? $relativePath : null;
+        $reservedPath = $resolvedTarget['reserved'] ? $relativePath : null;
 
         try {
             $relativePath = $this->pathNormalizer->normalize($relativePath);
@@ -181,7 +194,7 @@ final readonly class PresignedUploadService
                 return $this->initiateMultipart($profile, $volume, $relativePath, $fileSize, $resolvedMime, $partSize, $ttl, $expiresAt, $userScope, $resolvedTarget['overwritesExisting']);
             }
 
-            $presigned = $this->generatePresignedPut($volume, $relativePath, $fileSize, $resolvedMime, $ttl, $profile->overwritePolicy !== 'overwrite');
+            $presigned = $this->generatePresignedPut($volume, $relativePath, $fileSize, $resolvedMime, $ttl, !$resolvedTarget['overwritesExisting']);
             $completionToken = $this->signCompletionToken($this->buildCompletionClaims(
                 'single',
                 '',
@@ -244,15 +257,22 @@ final readonly class PresignedUploadService
         $this->securityGuard->assertAccessiblePath($relativePath, $profile);
         $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
 
+        if ($claims['ow'] === true) {
+            if (!$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $relativePath, $volume->name)) {
+                throw new AccessDeniedException('Overwrite permission denied.', 'errors.access_denied');
+            }
+            $this->usageGuard?->assertAllowed($profile, $volume, $relativePath, false, 'overwrite');
+        }
+
         // Single-use completion tokens: claim the token ID atomically so replays (or concurrent duplicate
         // completions) can never re-run size rollback deletes or re-dispatch FileUploadedEvent.
-        $this->claimCompletionTokenId($claims);
+        $claimNonce = $this->claimCompletionTokenId($claims);
         $irreversible = false;
         try {
             $actualSize = $this->finalizeAndVerifyUploadedObject($profile, $volume, $relativePath, $claims, $parts, $irreversible);
         } catch (Throwable $e) {
             if (!$irreversible) {
-                $this->releaseCompletionTokenId($claims);
+                $this->releaseCompletionTokenId($claims, $claimNonce);
             }
 
             throw $e;
@@ -293,25 +313,36 @@ final readonly class PresignedUploadService
         ?array $parts,
         bool &$irreversible = false,
     ): int {
-        if ($claims['mode'] === 'multipart') {
-            try {
-                $this->finalizeMultipartUpload($volume, $relativePath, $claims['uid'], $parts ?? []);
-                $irreversible = true;
-            } catch (Throwable $e) {
-                $this->releaseInFlightReservation($profile, $volume, $relativePath);
-
-                throw $e;
-            }
-        }
-
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $maxAllowedSize = $this->resolveMaxSizeBytes($profile, $volume);
+
         try {
-            $actualSize = $this->verifyUploadedObject($volume, $filesystem, $relativePath, $claims, $maxAllowedSize);
+            if ($claims['mode'] === 'multipart') {
+                if (!$claims['ow']) {
+                    $s3Head = $this->storageFactory->headS3Object($volume, $relativePath, $filesystem);
+                    $alreadyExists = $s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($relativePath);
+                    if ($alreadyExists) {
+                        $irreversible = true;
+                        $this->abortMultipartUploadBestEffort($volume, $relativePath, $claims['uid']);
+
+                        throw new UploadValidationException('Target file already exists and cannot be overwritten.', 'errors.file_exists');
+                    }
+                }
+
+                $this->finalizeMultipartUpload($volume, $relativePath, $claims['uid'], $parts ?? [], !$claims['ow'], $irreversible);
+                $irreversible = true;
+            }
+
+            $knownLastModified = 0;
+            $actualSize = $this->verifyUploadedObject($profile, $volume, $filesystem, $relativePath, $claims, $maxAllowedSize, $knownLastModified, $irreversible);
             $irreversible = true;
-            $this->enforcePostUploadQuota($profile, $volume, $filesystem, $relativePath, $claims['ow']);
+            $this->enforcePostUploadQuota($profile, $volume, $filesystem, $relativePath, $claims['ow'], $claims['iat'], $knownLastModified);
         } finally {
-            $this->releaseInFlightReservation($profile, $volume, $relativePath);
+            // Only the token that created the in-flight reservation (`ow === false`) may release it,
+            // and keep it alive on retryable failures until retry succeeds, abort() runs, or TTL expires.
+            if ($irreversible && !$claims['ow']) {
+                $this->releaseInFlightReservation($profile, $volume, $relativePath);
+            }
         }
 
         return $actualSize;
@@ -321,26 +352,50 @@ final readonly class PresignedUploadService
      * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool} $claims
      */
     private function verifyUploadedObject(
+        ProfileConfig $profile,
         VolumeConfig $volume,
         FilesystemOperator $filesystem,
         string $relativePath,
         array $claims,
         int $maxAllowedSize,
+        int &$knownLastModified = 0,
+        bool &$irreversible = false,
     ): int {
         $s3Head = $this->storageFactory->headS3Object($volume, $relativePath, $filesystem);
         if ($s3Head !== null) {
             if (!$s3Head['exists']) {
                 throw new UploadValidationException('Direct upload object was not found in remote storage.', 'errors.upload_failed');
             }
+            $knownLastModified = $s3Head['lastModified'];
+            if (!$claims['ow'] && $knownLastModified > 0 && $knownLastModified < ($claims['iat'] - self::CLOCK_SKEW_LEEWAY_SECONDS)) {
+                $irreversible = true;
 
-            return $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $s3Head['size'], $claims['size'], $maxAllowedSize, $claims['iat'], $s3Head['lastModified']);
+                throw new UploadValidationException('Target file already exists and cannot be overwritten.', 'errors.file_exists');
+            }
+
+            $actualSize = $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $s3Head['size'], $claims['size'], $maxAllowedSize, $claims['iat'], $s3Head['lastModified'], $claims['ow'], $irreversible);
+            $this->assertUploadedObjectMimeMatches($profile, $filesystem, $relativePath, $s3Head['mimeType'], $claims['mime'], $claims['iat'], $s3Head['lastModified'], $claims['ow'], true, $irreversible);
+
+            return $actualSize;
         }
 
         if (!$filesystem->fileExists($relativePath)) {
             throw new UploadValidationException('Direct upload object was not found in remote storage.', 'errors.upload_failed');
         }
+        $knownLastModified = $this->readLastModifiedSafe($filesystem, $relativePath);
+        if (!$claims['ow'] && $knownLastModified > 0 && $knownLastModified < ($claims['iat'] - self::CLOCK_SKEW_LEEWAY_SECONDS)) {
+            $irreversible = true;
 
-        return $this->verifyUploadedObjectSize($filesystem, $relativePath, $claims['size'], $maxAllowedSize, $claims['iat']);
+            throw new UploadValidationException('Target file already exists and cannot be overwritten.', 'errors.file_exists');
+        }
+
+        $actualSize = $this->verifyUploadedObjectSize($filesystem, $relativePath, $claims['size'], $maxAllowedSize, $claims['iat'], $claims['ow'], $irreversible);
+        $detectedMime = $this->readMimeTypeSafe($filesystem, $relativePath);
+        if ($detectedMime !== '') {
+            $this->assertUploadedObjectMimeMatches($profile, $filesystem, $relativePath, $detectedMime, $claims['mime'], $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], false, $irreversible);
+        }
+
+        return $actualSize;
     }
 
     /**
@@ -364,20 +419,30 @@ final readonly class PresignedUploadService
         $this->securityGuard->assertAccessiblePath($relativePath, $profile);
         $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
         $this->claimCompletionTokenId($claims);
-        $this->releaseInFlightReservation($profile, $volume, $relativePath);
+        if (!$claims['ow']) {
+            $this->releaseInFlightReservation($profile, $volume, $relativePath);
+        }
 
         if ($claims['mode'] !== 'multipart' || $claims['uid'] === '') {
             return;
         }
 
-        $ctx = $this->storageFactory->createS3PresignContext($volume);
-        $objectKey = $ctx['prefix'] !== '' ? $ctx['prefix'] . '/' . $relativePath : $relativePath;
+        $this->abortMultipartUploadBestEffort($volume, $relativePath, $claims['uid']);
+    }
+
+    private function abortMultipartUploadBestEffort(VolumeConfig $volume, string $relativePath, string $uploadId): void
+    {
+        if ($uploadId === '') {
+            return;
+        }
 
         try {
+            $ctx = $this->storageFactory->createS3PresignContext($volume);
+            $objectKey = $ctx['prefix'] !== '' ? $ctx['prefix'] . '/' . $relativePath : $relativePath;
             $ctx['client']->abortMultipartUpload([
                 'Bucket' => $ctx['bucket'],
                 'Key' => $objectKey,
-                'UploadId' => $claims['uid'],
+                'UploadId' => $uploadId,
             ]);
         } catch (Throwable) {
             // Best-effort abort: upload may already be aborted or expired.
@@ -434,11 +499,7 @@ final readonly class PresignedUploadService
             $partSize = min(self::MAX_SINGLE_PUT_BYTES, (int) ceil($fileSize / self::MAX_PRESIGNED_PARTS));
         }
 
-        if ($fileSize > 0 && (int) ceil($fileSize / $partSize) > self::MAX_MULTIPART_PARTS) {
-            $partSize = (int) ceil($fileSize / self::MAX_MULTIPART_PARTS);
-        }
-
-        return $partSize;
+        return min(self::MAX_SINGLE_PUT_BYTES, $partSize);
     }
 
     public function isFallbackToServerEnabled(ProfileConfig $profile): bool
@@ -567,6 +628,8 @@ final readonly class PresignedUploadService
         string $relativePath,
         string $uploadId,
         array $rawParts,
+        bool $createOnly = false,
+        bool &$irreversible = false,
     ): void {
         if ($uploadId === '' || $rawParts === []) {
             throw new UploadValidationException('Multipart upload completion requires uploaded part ETags.', 'errors.upload_failed');
@@ -594,15 +657,128 @@ final readonly class PresignedUploadService
         ksort($normalized);
         $ctx = $this->storageFactory->createS3PresignContext($volume);
         $objectKey = $ctx['prefix'] !== '' ? $ctx['prefix'] . '/' . $relativePath : $relativePath;
-
-        $ctx['client']->completeMultipartUpload([
+        $params = [
             'Bucket' => $ctx['bucket'],
             'Key' => $objectKey,
             'UploadId' => $uploadId,
             'MultipartUpload' => [
                 'Parts' => array_values($normalized),
             ],
-        ]);
+        ];
+        if ($createOnly && $this->isConditionalPutEnabled($volume)) {
+            $params['IfNoneMatch'] = '*';
+        }
+
+        try {
+            $ctx['client']->completeMultipartUpload($params);
+        } catch (Throwable $e) {
+            if ($createOnly && $this->isS3PreconditionFailed($e)) {
+                $irreversible = true;
+                $this->abortMultipartUploadBestEffort($volume, $relativePath, $uploadId);
+
+                throw new UploadValidationException('Target file already exists and cannot be overwritten.', 'errors.file_exists');
+            }
+
+            throw $e;
+        }
+    }
+
+    private function isS3PreconditionFailed(Throwable $e): bool
+    {
+        if (is_callable([$e, 'getStatusCode']) && $e->getStatusCode() === 412) {
+            return true;
+        }
+
+        return is_callable([$e, 'getAwsErrorCode']) && $e->getAwsErrorCode() === 'PreconditionFailed';
+    }
+
+    private function assertSubfolderCreationAllowed(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $baseDir,
+    ): void {
+        if ($baseDir === '') {
+            return;
+        }
+
+        if (
+            $this->authorizer->isGranted($profile, FileManagerPermissions::CREATE_FOLDER, '', $volume->name)
+            && $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $baseDir, $volume->name)
+        ) {
+            return;
+        }
+
+        if ($this->directoryExistsSafe($filesystem, $baseDir)) {
+            return;
+        }
+
+        $immediateParent = PathNormalizer::dirnameUtf8($baseDir);
+        $existingAncestor = $immediateParent;
+        while ($existingAncestor !== '' && !$this->directoryExistsSafe($filesystem, $existingAncestor)) {
+            $existingAncestor = PathNormalizer::dirnameUtf8($existingAncestor);
+        }
+
+        $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $existingAncestor, $volume->name);
+        if ($immediateParent !== $existingAncestor) {
+            $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $immediateParent, $volume->name);
+        }
+    }
+
+    /**
+     * Prevents creating S3 object keys beneath an existing file key (e.g. uploading into "docs/report.pdf").
+     */
+    private function assertNoAncestorFileCollision(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $dirPath,
+    ): void {
+        if ($dirPath === '') {
+            return;
+        }
+
+        $prefixes = [];
+        $acc = '';
+        foreach (explode('/', $dirPath) as $seg) {
+            if ($seg === '') {
+                continue;
+            }
+            $acc = $acc === '' ? $seg : $acc . '/' . $seg;
+            $prefixes[] = $acc;
+        }
+        if ($prefixes === []) {
+            return;
+        }
+
+        $prefetchedHeads = (count($prefixes) >= 2 && $this->storageFactory->canRunS3CommandPool($volume, $filesystem))
+            ? $this->storageFactory->batchHeadS3Objects($volume, $prefixes, $filesystem, 6)
+            : [];
+
+        foreach ($prefixes as $ancPrefix) {
+            if (isset($prefetchedHeads[$ancPrefix])) {
+                $isFile = $prefetchedHeads[$ancPrefix]['exists'];
+            } elseif (count($prefixes) === 1) {
+                $head = $this->storageFactory->headS3Object($volume, $ancPrefix, $filesystem);
+                $isFile = $head !== null ? $head['exists'] : $this->fileExistsSafe($filesystem, $ancPrefix);
+            } else {
+                $isFile = $this->fileExistsSafe($filesystem, $ancPrefix);
+            }
+
+            if ($isFile) {
+                $basename = PathNormalizer::basenameUtf8($ancPrefix);
+
+                throw new FileManagerException(sprintf('Target "%s" already exists.', $basename), 'errors.target_exists', ['%name%' => $basename]);
+            }
+        }
+    }
+
+    private function fileExistsSafe(FilesystemOperator $filesystem, string $path): bool
+    {
+        try {
+            return $filesystem->fileExists($path);
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     private function assertDirectUploadEnabled(ProfileConfig $profile): void
@@ -644,7 +820,7 @@ final readonly class PresignedUploadService
         $this->securityGuard->assertSafeFilename($normalized);
 
         $ext = PathNormalizer::extensionUtf8($normalized);
-        if ($ext === 'svg') {
+        if ($ext === 'svg' || FileSecurityGuard::isSvgFilename($normalized)) {
             throw new UploadValidationException('SVG files must be uploaded through the server sanitizer rather than direct S3 upload.', 'errors.direct_upload_unsupported');
         }
 
@@ -654,6 +830,9 @@ final readonly class PresignedUploadService
     private function resolveAndValidateMime(ProfileConfig $profile, string $filename, ?string $clientMime): string
     {
         $ext = PathNormalizer::extensionUtf8($filename);
+        if ($ext === '' && FileSecurityGuard::isSvgFilename($filename)) {
+            $ext = 'svg';
+        }
         $guessed = $ext !== '' ? MimeTypes::getDefault()->getMimeTypes($ext) : [];
         $candidate = is_string($clientMime) && trim($clientMime) !== ''
             ? strtolower(trim(explode(';', $clientMime)[0]))
@@ -696,12 +875,14 @@ final readonly class PresignedUploadService
         FilesystemOperator $filesystem,
         string $relativePath,
         bool $overwritesExisting = false,
+        int $issuedAt = 0,
+        int $knownLastModified = 0,
     ): void {
         if ($this->quotaChecker === null || $profile->storageQuota === null || trim($profile->storageQuota) === '') {
             return;
         }
 
-        $this->quotaChecker->withQuotaLock($profile, $volume->name, function () use ($profile, $volume, $filesystem, $relativePath, $overwritesExisting): void {
+        $this->quotaChecker->withQuotaLock($profile, $volume->name, function () use ($profile, $volume, $filesystem, $relativePath, $overwritesExisting, $issuedAt, $knownLastModified): void {
             $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $relativePath, $profile->basePath);
             // Direct-to-S3 uploads land out-of-band concurrently, so always run a single authoritative
             // bucket quota check under the exclusive volume lock to close the parallel TOCTOU window.
@@ -710,7 +891,7 @@ final readonly class PresignedUploadService
                 $this->quotaChecker->assertHasQuota($profile, $volume->name, 0);
                 $this->quotaChecker->markQuotaAdjusted($canonical);
             } catch (UploadValidationException $e) {
-                $this->rollbackOverQuotaObject($filesystem, $volume, $relativePath, $overwritesExisting);
+                $this->rollbackOverQuotaObject($filesystem, $volume, $relativePath, $overwritesExisting, $issuedAt, $knownLastModified);
                 $this->quotaChecker->invalidateQuotaCache($profile, $volume->name);
 
                 throw $e;
@@ -723,6 +904,8 @@ final readonly class PresignedUploadService
         VolumeConfig $volume,
         string $relativePath,
         bool $overwritesExisting,
+        int $issuedAt = 0,
+        int $knownLastModified = 0,
     ): void {
         if ($overwritesExisting) {
             $this->logger?->warning('Direct upload overwrote an existing object and exceeded the storage quota; object kept to avoid losing both versions.', [
@@ -730,6 +913,11 @@ final readonly class PresignedUploadService
                 'path' => $relativePath,
             ]);
 
+            return;
+        }
+
+        $lastModified = $knownLastModified > 0 ? $knownLastModified : $this->readLastModifiedSafe($filesystem, $relativePath);
+        if ($issuedAt > 0 && ($lastModified <= 0 || $lastModified < ($issuedAt - self::CLOCK_SKEW_LEEWAY_SECONDS))) {
             return;
         }
 
@@ -741,7 +929,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @return array{path: string, overwritesExisting: bool, existingSize: int}
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
      */
     private function resolveUniqueTargetPath(
         ProfileConfig $profile,
@@ -755,41 +943,111 @@ final readonly class PresignedUploadService
             return $this->resolveRenameTargetPathLocked($profile, $volume, $filesystem, $cleanDir, $filename, $ttlSeconds);
         }
 
-        $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
-        $head = $this->storageFactory->headS3Object($volume, $candidate, $filesystem);
-        $fileExists = $head !== null ? $head['exists'] : $filesystem->fileExists($candidate);
-        $dirExists = !$fileExists && $this->directoryExistsSafe($filesystem, $candidate);
-
-        if (!$fileExists && !$dirExists) {
-            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0];
+        if ($profile->overwritePolicy === 'reject') {
+            return $this->resolveRejectTargetPathLocked($profile, $volume, $filesystem, $cleanDir, $filename, $ttlSeconds);
         }
 
-        if ($dirExists) {
-            throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $filename), 'errors.folder_exists', ['%name%' => $filename]);
-        }
+        return $this->resolveOverwriteTargetPathLocked($profile, $volume, $filesystem, $cleanDir, $filename, $ttlSeconds);
+    }
 
-        if ($profile->overwritePolicy === 'overwrite') {
-            $existingSize = $head !== null ? max(0, $head['size']) : 0;
-            if ($head === null) {
-                try {
-                    $existingSize = max(0, $filesystem->fileSize($candidate));
-                } catch (Throwable) {
-                    $existingSize = 0;
-                }
+    /**
+     * Resolves an `overwrite_policy: overwrite` target atomically under the directory reservation lock.
+     * Reserves brand-new targets so two concurrent `initiate()` calls cannot both mint `ow: false` tokens
+     * (bypassing `DELETE` authorization), while treating an already-reserved key as an overwrite candidate
+     * so callers WITH `DELETE` permission can still overwrite/retry cleanly.
+     *
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
+     */
+    private function resolveOverwriteTargetPathLocked(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanDir,
+        string $filename,
+        int $ttlSeconds,
+    ): array {
+        $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
+
+        return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
+            $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
+            $head = $this->storageFactory->headS3Object($volume, $candidate, $filesystem);
+            $fileExists = $head !== null ? $head['exists'] : $filesystem->fileExists($candidate);
+            $dirExists = !$fileExists && $this->directoryExistsSafe($filesystem, $candidate);
+
+            if ($dirExists) {
+                throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $filename), 'errors.folder_exists', ['%name%' => $filename]);
             }
 
-            return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => $existingSize];
-        }
+            if ($fileExists) {
+                $existingSize = $head !== null ? max(0, $head['size']) : 0;
+                if ($head === null) {
+                    try {
+                        $existingSize = max(0, $filesystem->fileSize($candidate));
+                    } catch (Throwable) {
+                        $existingSize = 0;
+                    }
+                }
 
-        throw new UploadValidationException(sprintf('File "%s" already exists.', $filename), 'errors.upload_file_exists', ['%name%' => $filename]);
+                return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => $existingSize, 'reserved' => false];
+            }
+
+            $candidateKey = mb_strtolower($candidate, 'UTF-8');
+            if (isset($reserved[$candidateKey])) {
+                return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => 0, 'reserved' => false];
+            }
+
+            $reserved[$candidateKey] = $now + max(30, $ttlSeconds) + 120;
+
+            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0, 'reserved' => true];
+        });
+    }
+
+    /**
+     * Atomically reserves `$candidate` under `overwrite_policy: reject` so concurrent presigned
+     * or server-side uploads cannot both pass existence checks for the same key.
+     *
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
+     */
+    private function resolveRejectTargetPathLocked(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $cleanDir,
+        string $filename,
+        int $ttlSeconds,
+    ): array {
+        $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
+
+        return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
+            $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
+            $candidateKey = mb_strtolower($candidate, 'UTF-8');
+            if (isset($reserved[$candidateKey])) {
+                throw new UploadValidationException(sprintf('File "%s" already exists.', $filename), 'errors.upload_file_exists', ['%name%' => $filename]);
+            }
+
+            $head = $this->storageFactory->headS3Object($volume, $candidate, $filesystem);
+            $fileExists = $head !== null ? $head['exists'] : $filesystem->fileExists($candidate);
+            $dirExists = !$fileExists && $this->directoryExistsSafe($filesystem, $candidate);
+
+            if ($dirExists) {
+                throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $filename), 'errors.folder_exists', ['%name%' => $filename]);
+            }
+            if ($fileExists) {
+                throw new UploadValidationException(sprintf('File "%s" already exists.', $filename), 'errors.upload_file_exists', ['%name%' => $filename]);
+            }
+
+            $reserved[$candidateKey] = $now + max(30, $ttlSeconds) + 120;
+
+            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0, 'reserved' => true];
+        });
     }
 
     /**
      * Resolves a collision-free target path under `overwrite_policy: rename`, guarding against
      * existing files, existing folders, 255-byte UTF-8 filename overflow, and concurrent presigned
-     * initiations targeting the exact same key.
+     * or server-side uploads targeting the exact same key.
      *
-     * @return array{path: string, overwritesExisting: bool, existingSize: int}
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
      */
     private function resolveRenameTargetPathLocked(
         ProfileConfig $profile,
@@ -799,13 +1057,9 @@ final readonly class PresignedUploadService
         string $filename,
         int $ttlSeconds,
     ): array {
-        $reservationFile = $this->resolveReservationFilePath($profile, $volume);
-        $fp = $reservationFile !== null ? @fopen($reservationFile, 'c+') : false;
-        $locked = is_resource($fp) && @flock($fp, LOCK_EX);
+        $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
 
-        try {
-            $now = time();
-            $reserved = $locked && is_resource($fp) ? $this->readReservationsFromHandle($fp, $now) : [];
+        return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
             $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
             $candidateKey = mb_strtolower($candidate, 'UTF-8');
 
@@ -816,26 +1070,14 @@ final readonly class PresignedUploadService
                 $isTaken = $fileExists || $this->directoryExistsSafe($filesystem, $candidate);
             }
 
-            if (!$isTaken) {
-                $chosenPath = $candidate;
-            } else {
-                $chosenPath = $this->pickNextAvailableRenamePath($filesystem, $cleanDir, $filename, $reserved);
-            }
+            $chosenPath = !$isTaken
+                ? $candidate
+                : $this->pickNextAvailableRenamePath($filesystem, $cleanDir, $filename, $reserved);
 
-            if ($locked && is_resource($fp)) {
-                $reserved[mb_strtolower($chosenPath, 'UTF-8')] = $now + max(30, $ttlSeconds) + 120;
-                $this->writeReservationsToHandle($fp, $reserved);
-            }
+            $reserved[mb_strtolower($chosenPath, 'UTF-8')] = $now + max(30, $ttlSeconds) + 120;
 
-            return ['path' => $chosenPath, 'overwritesExisting' => false, 'existingSize' => 0];
-        } finally {
-            if (is_resource($fp)) {
-                if ($locked) {
-                    @flock($fp, LOCK_UN);
-                }
-                fclose($fp);
-            }
-        }
+            return ['path' => $chosenPath, 'overwritesExisting' => false, 'existingSize' => 0, 'reserved' => true];
+        });
     }
 
     /**
@@ -901,12 +1143,15 @@ final readonly class PresignedUploadService
     private function buildSuffixedFilename(string $stem, string $ext, string $suffix): string
     {
         $tail = $ext !== '' ? sprintf('-%s.%s', $suffix, $ext) : sprintf('-%s', $suffix);
-        $maxStemBytes = max(1, 255 - strlen($tail));
+        if (strlen($tail) >= 255) {
+            throw new UploadValidationException('Filename is too long to rename safely.', 'errors.upload_failed');
+        }
+        $maxStemBytes = 255 - strlen($tail);
         $safeStem = strlen($stem) > $maxStemBytes
-            ? rtrim(mb_strcut($stem, 0, $maxStemBytes, 'UTF-8'), ' .')
+            ? UnicodeHelper::truncateStemBytes($stem, $maxStemBytes)
             : $stem;
         if ($safeStem === '') {
-            $safeStem = 'file';
+            $safeStem = substr('file', 0, $maxStemBytes);
         }
 
         return $safeStem . $tail;
@@ -921,99 +1166,11 @@ final readonly class PresignedUploadService
         }
     }
 
-    private function resolveReservationFilePath(ProfileConfig $profile, VolumeConfig $volume): ?string
-    {
-        $dir = PrivateTempDirectory::resolve('liveux_fm_presign', true);
-        if ($dir === null) {
-            return null;
-        }
-
-        $scope = $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath);
-        $file = $dir . DIRECTORY_SEPARATOR . 'res_' . hash('sha256', $scope) . '.json';
-        if (is_link($file)) {
-            return null;
-        }
-
-        return $file;
-    }
-
     private function releaseInFlightReservation(ProfileConfig $profile, VolumeConfig $volume, string $relativePath): void
     {
-        $reservationFile = $this->resolveReservationFilePath($profile, $volume);
-        if ($reservationFile === null || !is_file($reservationFile)) {
-            return;
-        }
-
-        $fp = @fopen($reservationFile, 'c+');
-        if (!is_resource($fp)) {
-            return;
-        }
-
-        $locked = @flock($fp, LOCK_EX);
-        try {
-            if (!$locked) {
-                return;
-            }
-            $reserved = $this->readReservationsFromHandle($fp, time());
-            $key = mb_strtolower($relativePath, 'UTF-8');
-            if (isset($reserved[$key])) {
-                unset($reserved[$key]);
-                $this->writeReservationsToHandle($fp, $reserved);
-            }
-        } finally {
-            if ($locked) {
-                @flock($fp, LOCK_UN);
-            }
-            fclose($fp);
-        }
-    }
-
-    /**
-     * @param resource $fp
-     *
-     * @return array<string, int>
-     */
-    private function readReservationsFromHandle($fp, int $now): array
-    {
-        rewind($fp);
-        $raw = stream_get_contents($fp);
-        if (!is_string($raw) || $raw === '') {
-            return [];
-        }
-
-        $decoded = json_decode($raw, true);
-        if (!is_array($decoded)) {
-            return [];
-        }
-
-        $active = [];
-        foreach ($decoded as $path => $exp) {
-            if (is_string($path) && is_int($exp) && $exp > $now) {
-                $active[$path] = $exp;
-            }
-        }
-
-        return $active;
-    }
-
-    /**
-     * @param resource           $fp
-     * @param array<string, int> $reserved
-     */
-    private function writeReservationsToHandle($fp, array $reserved, int $cap = 250): void
-    {
-        if (count($reserved) > $cap) {
-            asort($reserved);
-            $reserved = array_slice($reserved, -$cap, null, true);
-        }
-
-        rewind($fp);
-        ftruncate($fp, 0);
-        $encoded = json_encode($reserved);
-        if (is_string($encoded)) {
-            fwrite($fp, $encoded);
-            fflush($fp);
-        }
+        $cleanDir = PathNormalizer::dirnameUtf8($relativePath);
+        $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
+        CloudPathReservationStore::release($canonicalDirKey, $relativePath);
     }
 
     /**
@@ -1057,6 +1214,15 @@ final readonly class PresignedUploadService
 
         $command = $ctx['client']->getCommand('PutObject', $params);
         $request = $ctx['client']->createPresignedRequest($command, '+' . $ttlSeconds . ' seconds');
+        $existingLower = array_change_key_case($headers, CASE_LOWER);
+        foreach ($request->getHeaders() as $headerName => $headerValues) {
+            $lowerName = strtolower($headerName);
+            if ($lowerName === 'host' || $lowerName === 'content-length' || isset($existingLower[$lowerName]) || $headerValues === []) {
+                continue;
+            }
+            $headers[$headerName] = implode(', ', $headerValues);
+            $existingLower[$lowerName] = true;
+        }
 
         return [
             'url' => (string) $request->getUri(),
@@ -1088,6 +1254,8 @@ final readonly class PresignedUploadService
         int $expectedSize,
         int $maxAllowedSize,
         int $issuedAt,
+        bool $overwritesExisting,
+        bool &$irreversible = false,
     ): int {
         try {
             $actualSize = $filesystem->fileSize($relativePath);
@@ -1095,13 +1263,13 @@ final readonly class PresignedUploadService
             throw new UploadValidationException('Unable to verify uploaded object size.', 'errors.upload_failed');
         }
 
-        return $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $actualSize, $expectedSize, $maxAllowedSize, $issuedAt, null);
+        return $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $actualSize, $expectedSize, $maxAllowedSize, $issuedAt, null, $overwritesExisting, $irreversible);
     }
 
     /**
      * Rejects size mismatches, but only deletes the object when it was provably written after the
-     * completion token was issued (`lastModified >= iat`) so a forged/early completion can never
-     * delete a pre-existing object this upload did not write.
+     * completion token was issued (`lastModified >= iat`) and is not an overwrite target, so a
+     * forged/early completion or same-second timestamp tie can never delete a pre-existing object.
      */
     private function assertUploadedObjectSizeMatches(
         FilesystemOperator $filesystem,
@@ -1111,21 +1279,99 @@ final readonly class PresignedUploadService
         int $maxAllowedSize,
         int $issuedAt,
         ?int $knownLastModified,
+        bool $overwritesExisting,
+        bool &$irreversible = false,
     ): int {
         if ($actualSize > 0 && $actualSize <= $maxAllowedSize && $actualSize === $expectedSize) {
             return $actualSize;
         }
 
-        $lastModified = $knownLastModified ?? $this->readLastModifiedSafe($filesystem, $relativePath);
-        if ($lastModified > 0 && $lastModified >= $issuedAt) {
-            try {
-                $filesystem->delete($relativePath);
-            } catch (Throwable) {
-                // Best-effort rollback of the mismatched object written by this upload.
+        $irreversible = true;
+
+        if (!$overwritesExisting) {
+            $lastModified = $knownLastModified ?? $this->readLastModifiedSafe($filesystem, $relativePath);
+            if ($lastModified > 0 && $lastModified >= ($issuedAt - self::CLOCK_SKEW_LEEWAY_SECONDS)) {
+                try {
+                    $filesystem->delete($relativePath);
+                } catch (Throwable) {
+                    // Best-effort rollback of the mismatched object written by this upload.
+                }
             }
         }
 
         throw new UploadValidationException('Uploaded object size does not match authorized presigned upload.', 'errors.upload_failed');
+    }
+
+    private function assertUploadedObjectMimeMatches(
+        ProfileConfig $profile,
+        FilesystemOperator $filesystem,
+        string $relativePath,
+        string $rawStoredMime,
+        string $expectedMime,
+        int $issuedAt,
+        ?int $knownLastModified,
+        bool $overwritesExisting,
+        bool $strictMatch,
+        bool &$irreversible = false,
+    ): void {
+        $storedMime = strtolower(trim(explode(';', $rawStoredMime, 2)[0]));
+        $claimedMime = strtolower(trim(explode(';', $expectedMime, 2)[0]));
+
+        if ($storedMime === '') {
+            if (!$strictMatch) {
+                return;
+            }
+            $storedMime = 'application/octet-stream';
+        }
+
+        $isActiveMime = str_ends_with($storedMime, '+xml')
+            || $storedMime === 'image/svg+xml'
+            || in_array($storedMime, FileSecurityGuard::BLOCKED_ACTIVE_MIMES, true);
+
+        $isDenied = $isActiveMime
+            || ($profile->uploadDeny !== [] && $this->securityGuard->matchesMimeList($storedMime, $profile->uploadDeny));
+
+        $matchesClaim = $storedMime === $claimedMime
+            || ($claimedMime === 'application/octet-stream' && $storedMime === 'binary/octet-stream');
+
+        if (!$isDenied && (!$strictMatch || $matchesClaim)) {
+            return;
+        }
+
+        $irreversible = true;
+        $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $issuedAt, $knownLastModified, $overwritesExisting);
+
+        throw new UploadValidationException(sprintf('Uploaded object Content-Type "%s" does not match authorized MIME type.', $storedMime), 'errors.upload_mime_denied', ['%mime%' => $storedMime]);
+    }
+
+    private function rollbackNewlyCreatedObject(
+        FilesystemOperator $filesystem,
+        string $relativePath,
+        int $issuedAt,
+        ?int $knownLastModified,
+        bool $overwritesExisting,
+    ): void {
+        if ($overwritesExisting) {
+            return;
+        }
+
+        $lastModified = $knownLastModified ?? $this->readLastModifiedSafe($filesystem, $relativePath);
+        if ($lastModified > 0 && $lastModified >= ($issuedAt - self::CLOCK_SKEW_LEEWAY_SECONDS)) {
+            try {
+                $filesystem->delete($relativePath);
+            } catch (Throwable) {
+                // Best-effort rollback of the invalid object written by this upload.
+            }
+        }
+    }
+
+    private function readMimeTypeSafe(FilesystemOperator $filesystem, string $relativePath): string
+    {
+        try {
+            return $filesystem->mimeType($relativePath);
+        } catch (Throwable) {
+            return '';
+        }
     }
 
     private function readLastModifiedSafe(FilesystemOperator $filesystem, string $relativePath): int
@@ -1170,16 +1416,18 @@ final readonly class PresignedUploadService
 
     /**
      * Atomically records the completion token ID as consumed, rejecting replays.
+     * Returns an attempt-specific claim nonce so a failed retry cannot release another attempt's claim.
      *
      * @param array{exp: int, jti: string} $claims
      */
-    private function claimCompletionTokenId(array $claims): void
+    private function claimCompletionTokenId(array $claims): string
     {
         $ttl = max(60, $claims['exp'] - time() + 60);
+        $nonce = bin2hex(random_bytes(8));
         if ($this->replayCache !== null) {
-            $this->claimCompletionTokenIdInCache($this->replayCache, $claims['jti'], $ttl);
+            $this->claimCompletionTokenIdInCache($this->replayCache, $claims['jti'], $ttl, $nonce);
 
-            return;
+            return $nonce;
         }
 
         $this->mutateConsumedTokenFile($claims['jti'], static function (array $consumed, string $jti, int $now) use ($ttl): array {
@@ -1190,16 +1438,18 @@ final readonly class PresignedUploadService
 
             return $consumed;
         });
+
+        return $nonce;
     }
 
-    private function claimCompletionTokenIdInCache(CacheItemPoolInterface $cache, string $jti, int $ttl): void
+    private function claimCompletionTokenIdInCache(CacheItemPoolInterface $cache, string $jti, int $ttl, string $nonce): void
     {
-        $this->withReplayCacheLock($jti, static function () use ($cache, $jti, $ttl): void {
+        $this->withReplayCacheLock($jti, static function () use ($cache, $jti, $ttl, $nonce): void {
             $item = $cache->getItem('liveux_fm_presign_jti_' . $jti);
             if ($item->isHit()) {
                 throw new FileManagerException('Direct upload completion token was already used.', 'errors.upload_failed');
             }
-            $item->set(time() + $ttl);
+            $item->set($nonce);
             $item->expiresAfter($ttl);
             if (!$cache->save($item)) {
                 throw new FileManagerException('Unable to record direct upload completion token.', 'errors.upload_failed');
@@ -1240,15 +1490,27 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * Releases a claimed completion token ID after a failed completion so the client may retry.
+     * Releases a claimed completion token ID after a failed completion so the client may retry,
+     * checking ownership under the replay lock so a late failure cannot release a newer concurrent attempt.
      *
      * @param array{jti: string} $claims
      */
-    private function releaseCompletionTokenId(array $claims): void
+    private function releaseCompletionTokenId(array $claims, string $claimNonce = ''): void
     {
         try {
             if ($this->replayCache !== null) {
-                $this->replayCache->deleteItem('liveux_fm_presign_jti_' . $claims['jti']);
+                $cache = $this->replayCache;
+                $jti = $claims['jti'];
+                $this->withReplayCacheLock($jti, static function () use ($cache, $jti, $claimNonce): void {
+                    $key = 'liveux_fm_presign_jti_' . $jti;
+                    if ($claimNonce !== '') {
+                        $item = $cache->getItem($key);
+                        if (!$item->isHit() || $item->get() !== $claimNonce) {
+                            return;
+                        }
+                    }
+                    $cache->deleteItem($key);
+                });
 
                 return;
             }
@@ -1280,8 +1542,8 @@ final readonly class PresignedUploadService
                 throw new FileManagerException('Unable to lock direct upload token store.', 'errors.upload_failed');
             }
             $now = time();
-            $consumed = $mutator($this->readReservationsFromHandle($fp, $now), $jti, $now);
-            $this->writeReservationsToHandle($fp, $consumed, self::MAX_CONSUMED_IDS_PER_SHARD);
+            $consumed = $mutator(CloudPathReservationStore::readFromHandle($fp, $now), $jti, $now);
+            CloudPathReservationStore::writeToHandle($fp, $consumed, self::MAX_CONSUMED_IDS_PER_SHARD);
             @flock($fp, LOCK_UN);
         } finally {
             fclose($fp);
@@ -1392,16 +1654,6 @@ final readonly class PresignedUploadService
 
     private function formatBytes(int $bytes): string
     {
-        if ($bytes >= 1073741824) {
-            return sprintf('%.2f GB', $bytes / 1073741824);
-        }
-        if ($bytes >= 1048576) {
-            return sprintf('%.2f MB', $bytes / 1048576);
-        }
-        if ($bytes >= 1024) {
-            return sprintf('%.1f KB', $bytes / 1024);
-        }
-
-        return $bytes . ' B';
+        return ByteSizeParser::format($bytes);
     }
 }

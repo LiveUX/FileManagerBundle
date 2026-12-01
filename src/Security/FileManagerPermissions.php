@@ -47,6 +47,14 @@ final class FileManagerPermissions
         self::AI_ENRICH => 'ai_enrich',
     ];
 
+    /**
+     * @return list<string>
+     */
+    public static function all(): array
+    {
+        return array_keys(self::ATTRIBUTE_TO_CONFIG_KEY);
+    }
+
     public static function supports(string $attribute): bool
     {
         return isset(self::ATTRIBUTE_TO_CONFIG_KEY[$attribute]);

@@ -59,7 +59,7 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
             return false;
         }
 
-        $normalized = strtolower(trim($mimeType));
+        $normalized = self::normalizeMimeType($mimeType);
 
         return in_array($normalized, self::VISION_MIMES, true)
             || in_array($normalized, self::TEXT_MIMES, true);
@@ -79,7 +79,7 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
             throw new FileManagerException('Symfony AI platform is not installed or configured.', 'errors.ai_unavailable');
         }
 
-        $normalizedMime = strtolower(trim($mimeType));
+        $normalizedMime = self::normalizeMimeType($mimeType);
         if (!$this->supports($normalizedMime)) {
             throw new FileManagerException(sprintf('AI enrichment is not supported for MIME type "%s".', $normalizedMime), 'errors.ai_unsupported_type');
         }
@@ -98,6 +98,11 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
         }
 
         return self::parseJsonResponse($rawText, $maxTags, 'symfony/ai', $model);
+    }
+
+    private static function normalizeMimeType(string $mimeType): string
+    {
+        return trim(explode(';', strtolower($mimeType), 2)[0]);
     }
 
     private function hasPlatformAvailable(): bool
@@ -157,7 +162,7 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
                 : $trimmed;
         }
 
-        $decoded = json_decode($candidate, true);
+        $decoded = json_decode($candidate, true, 8);
         if (!is_array($decoded)) {
             if (
                 str_contains($trimmed, '{')
@@ -186,20 +191,13 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
         if (is_string($rawTags)) {
             $rawTags = preg_split('/[,،、，]+/u', $rawTags) ?: [];
         }
-        $cleanTags = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($rawTags);
-        $tags = array_slice($cleanTags, 0, max(1, $maxTags));
-        $sanitizedMeta = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::fromArray([
-            'alt' => is_string($decoded['alt'] ?? null) ? $decoded['alt'] : null,
-            'title' => is_string($decoded['title'] ?? null) ? $decoded['title'] : null,
-            'caption' => is_string($decoded['caption'] ?? null) ? $decoded['caption'] : null,
-            'tags' => $tags,
-        ]);
+        $tags = is_array($rawTags) ? array_slice($rawTags, 0, max(1, $maxTags)) : [];
 
         return new AssetEnrichmentResult(
-            alt: $sanitizedMeta->alt,
-            title: $sanitizedMeta->title,
-            caption: $sanitizedMeta->caption,
-            tags: $sanitizedMeta->tags,
+            alt: is_string($decoded['alt'] ?? null) ? $decoded['alt'] : null,
+            title: is_string($decoded['title'] ?? null) ? $decoded['title'] : null,
+            caption: is_string($decoded['caption'] ?? null) ? $decoded['caption'] : null,
+            tags: $tags,
             provider: $provider,
             model: $model,
         );

@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Se alcanzó el máximo de %max% archivos al soltar una carpeta; se omitieron los archivos adicionales."
     invalid_path: "Ruta de archivo o carpeta no válida."
     invalid_target_directory: "Directorio de destino no válido: ya existe un archivo en la ruta principal."
+    file_exists: "El archivo de destino ya existe y no se puede sobrescribir."
+    operation_failed: "No se pudo completar la operación de archivo solicitada."

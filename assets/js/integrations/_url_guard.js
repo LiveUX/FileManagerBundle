@@ -4,7 +4,7 @@
 import { openFileManager } from '../file_manager_api.js';
 import { escapeHtml as escapeHtmlText, isSafeHttpOrPathUrl } from '../url_guard_module.js';
 
-const IMAGE_EXT_REGEX = /\.(jpe?g|png|gif|webp|avif|svg|bmp|ico)(\?.*)?$/i;
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|gif|webp|avif|svg|bmp|ico)$/i;
 
 export function isSafeUrl(url) {
     return isSafeHttpOrPathUrl(url);
@@ -12,7 +12,8 @@ export function isSafeUrl(url) {
 
 export function isImageUrl(url) {
     const s = String(url || '').split('#')[0];
-    if (IMAGE_EXT_REGEX.test(s)) {
+    const pathOnly = s.split('?')[0];
+    if (IMAGE_EXT_REGEX.test(pathOnly)) {
         return true;
     }
     const qIdx = s.indexOf('?');
@@ -32,7 +33,7 @@ export function isImageUrl(url) {
             } catch (_) {
                 continue;
             }
-            if ((k.trimStart().toLowerCase() === 'path' || dk.trimStart().toLowerCase() === 'path') && IMAGE_EXT_REGEX.test(dv)) {
+            if ((k.trimStart().toLowerCase() === 'path' || dk.trimStart().toLowerCase() === 'path') && IMAGE_EXT_REGEX.test(dv.split('?')[0])) {
                 return true;
             }
         }

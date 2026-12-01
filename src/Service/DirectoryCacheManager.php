@@ -142,6 +142,7 @@ final class DirectoryCacheManager implements ResetInterface
         }
 
         $effectiveVolumeScope = $volumeScope ?? $this->extractVolumeScope($canonicalDirPath);
+        $writeToken = $this->captureWriteToken($profile, $effectiveVolumeScope, $overrideTtl);
 
         if ($this->resolvedTagAwareCache !== null) {
             if (!$this->resolvedTagAwareCache instanceof CacheItemPoolInterface) {
@@ -153,7 +154,7 @@ final class DirectoryCacheManager implements ResetInterface
                 return false;
             }
             $next = $updater($item->get());
-            if ($next === null) {
+            if ($next === null || !$this->isWriteTokenValid($writeToken)) {
                 return false;
             }
             $item->set($next);
@@ -186,7 +187,7 @@ final class DirectoryCacheManager implements ResetInterface
         }
 
         $next = $updater($item->get());
-        if ($next === null) {
+        if ($next === null || !$this->isWriteTokenValid($writeToken)) {
             return false;
         }
 
@@ -318,36 +319,35 @@ final class DirectoryCacheManager implements ResetInterface
         ?string $volumeScope = null,
         ?string $sharedGroupKey = null,
         ?array $writeToken = null,
-    ): void {
+    ): bool {
         if ($entries === []) {
-            return;
+            return false;
         }
 
         $ttl = $this->resolveTtl($profile, $overrideTtl);
         if ($ttl <= 0) {
-            return;
+            return false;
         }
 
         if ($writeToken !== null && !$this->isWriteTokenValid($writeToken)) {
-            return;
+            return false;
         }
 
         $policyFingerprint = $this->buildProfilePolicyFingerprint($profile);
 
         if ($this->resolvedTagAwareCache !== null) {
             if (!$this->resolvedTagAwareCache instanceof CacheItemPoolInterface) {
-                return;
+                return false;
             }
-            $this->putManyWithTags($this->resolvedTagAwareCache, $profile, $entries, $ttl, $policyFingerprint, $volumeScope, $sharedGroupKey);
 
-            return;
+            return $this->putManyWithTags($this->resolvedTagAwareCache, $profile, $entries, $ttl, $policyFingerprint, $volumeScope, $sharedGroupKey);
         }
 
         if ($this->cachePool === null) {
-            return;
+            return false;
         }
 
-        $this->putManyWithGenerations($this->cachePool, $profile, $entries, $ttl, $policyFingerprint, $volumeScope, $sharedGroupKey);
+        return $this->putManyWithGenerations($this->cachePool, $profile, $entries, $ttl, $policyFingerprint, $volumeScope, $sharedGroupKey);
     }
 
     /**
@@ -361,7 +361,7 @@ final class DirectoryCacheManager implements ResetInterface
         string $policyFingerprint,
         ?string $volumeScope,
         ?string $sharedGroupKey,
-    ): void {
+    ): bool {
         $profileTag = $this->buildProfileTag($profile->name);
         $sharedTag = $sharedGroupKey !== null ? $this->buildDirectoryTag($sharedGroupKey) : null;
         $keyToCanonical = [];
@@ -393,7 +393,7 @@ final class DirectoryCacheManager implements ResetInterface
             $pool->saveDeferred($item);
         }
 
-        $pool->commit();
+        return $pool->commit();
     }
 
     /**
@@ -407,7 +407,7 @@ final class DirectoryCacheManager implements ResetInterface
         string $policyFingerprint,
         ?string $volumeScope,
         ?string $sharedGroupKey,
-    ): void {
+    ): bool {
         $profileGenKey = $this->buildProfileGenKey($profile->name);
         $sharedGenKey = $sharedGroupKey !== null ? $this->buildDirGenKey($sharedGroupKey) : null;
         $genKeys = [self::GLOBAL_GEN_KEY, $profileGenKey];
@@ -450,7 +450,7 @@ final class DirectoryCacheManager implements ResetInterface
             $pool->saveDeferred($item);
         }
 
-        $pool->commit();
+        return $pool->commit();
     }
 
     /**

@@ -8,7 +8,7 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
     const signal = options.signal;
     ctrl.lastActionError = null;
     if (!silent) {
-        ctrl.setLoading(true);
+        ctrl.setLoading(true, 'action');
     }
     try {
         const actionUrl = ctrl._getApiUrl?.('actionUrlValue') ?? ctrl.actionUrlValue;
@@ -53,7 +53,7 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
         return null;
     } finally {
         if (!silent && !ctrl.isDisconnected) {
-            ctrl.setLoading(false);
+            ctrl.setLoading(false, 'action');
         }
     }
 }

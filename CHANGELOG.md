@@ -9,6 +9,20 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-01
+
+### Security
+- **Authorization, Voter & Path Hardening:** Hardened `DirectoryLister` (voter-filtered per-file folder counts when external voters are active, `kind === 'folder'` parity on cached fallbacks), `PresignedUploadService` (full `BLOCKED_ACTIVE_MIMES` enforcement on all fallback paths, `UnicodeHelper::truncateStemBytes()` combining-mark-safe truncation, upload/target-directory authorization checks), `ZipArchiveService` (volume-wide lock scope `null` during extraction), `FileOperationsService` & `TrashManager` (`CloudPathReservationStore` race-free reservation snapshots for cloud move/copy/restore), `RemoteUrlImporter` (SSRF & redirect hardening), `SvgSanitizer`, `FileSecurityGuard`, and `TrashPurgeCommand` (Darwin case-folding & symlink safety).
+- **Frontend & WYSIWYG Security:** Hardened percent-encoded BiDi/C1 URL guards across all 6 JS modules and 9 WYSIWYG/page-builder adapters, strict `FileManagerSubject` / `X-LiveUX-FM-Dialog` checks, and `dir="ltr"` isolation on share URL inputs.
+
+### Performance
+- **Compile-Time `CacheableVoterInterface` Detection (`DetectExternalVotersPass`):** Automatically excludes unrelated application voters (e.g. entity/domain voters implementing `supportsType()` / `supportsAttribute()` that never vote on `FileManagerSubject` or `FILE_MANAGER_*`) while remaining strictly fail-closed for unknown classes, default-valued properties, and `@anonymous` subclasses. Eliminates unnecessary per-node/per-file voter sweeps on warm cache (**~35× faster** on large trees).
+- **Per-Token Role Memoization & Scoped Directory Counting:** Memoized `AccessDecisionManagerInterface::decide()` role checks per token in `FileManagerVoter` (`ResetInterface` + `WeakMap`), raised `FileManagerAuthorizer` per-profile memo cap (`4096` → `16384`), and scoped `DirectoryLister::getFolderCountMapForDirectory()` to only the visible subdirectory slice when external voters are active.
+
+### Fixed
+- **Frontend Async Race & State-Machine Guards:** Guarded `browser_controller.js` cold-load async races (`_loadDirectory`, `_loadTree`, `_restoreLastVisitedLocation`, lazy module loaders, modal/lightbox Escape & focus traps), keyboard/tree ARIA focus handling, RTL/mobile layout edge cases, and 12-locale translation parity across all 12 language packs.
+- **Storage, DBAL, CLI & Thumbnail Reliability:** Fixed `FlysystemStorageFactory` / `VolumeRegistry` service-overlap edge cases, `DoctrineDbalMetadataStorage` transaction/savepoint handling, `ThumbnailManager` / `GdThumbnailDriver` / `ImagickThumbnailDriver` stats & cleanup edge cases, and CLI command robustness across `CacheClearCommand`, `DoctorCommand`, `DuplicatesCommand`, `OptimizeImagesCommand`, `StorageStatsCommand`, `ThumbnailClearCommand`, `ThumbnailWarmupCommand`, and `TrashPurgeCommand`.
+
 ## [0.2.3] - 2026-11-29
 
 ### Added

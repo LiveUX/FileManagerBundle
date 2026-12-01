@@ -13,8 +13,11 @@ use LiveUX\FileManagerBundle\EventListener\DeferredEnrichmentTerminateListener;
 use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\EventListener\ThumbnailCleanupListener;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
+use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
+use LiveUX\FileManagerBundle\Security\FileManagerSubject;
 use LiveUX\FileManagerBundle\Security\FileManagerVoter;
 use LiveUX\FileManagerBundle\Service\DirectoryLister;
+use ReflectionClass;
 use ReflectionMethod;
 use Symfony\Component\DependencyInjection\Argument\IteratorArgument;
 use Symfony\Component\DependencyInjection\Argument\TaggedIteratorArgument;
@@ -24,6 +27,8 @@ use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\Security\Core\Authorization\AccessDecisionManagerInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Component\Security\Core\Authorization\Voter\CacheableVoterInterface;
+use Symfony\Component\Security\Core\Authorization\Voter\Voter;
 use Throwable;
 
 /**
@@ -133,7 +138,7 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         $metadataEnabled = ($defaultsMeta['enabled'] ?? true) !== false
             && ($defaultsMeta['driver'] ?? 'json_file') !== 'none';
 
-        $autoEnrichActive = $this->hasAnyProfileWithAutoEnrichActive($defaults, $profiles);
+        $autoEnrichActive = $metadataEnabled && $this->hasAnyProfileWithAutoEnrichActive($defaults, $profiles);
 
         if (!$autoEnrichActive && $hasTerminateListener) {
             $container->getDefinition(DeferredEnrichmentTerminateListener::class)->clearTag('kernel.event_subscriber');
@@ -283,22 +288,35 @@ final class DetectExternalVotersPass implements CompilerPassInterface
 
         $aliasTarget = (string) $container->getAlias(ConfigProviderInterface::class);
         if ($aliasTarget === YamlConfigProvider::class) {
-            return true;
+            return $this->isPlainServiceDefinition($container, YamlConfigProvider::class, YamlConfigProvider::class);
         }
 
         if ($aliasTarget !== ChainConfigProvider::class) {
             return false;
         }
 
-        $taggedIds = array_keys($container->findTaggedServiceIds('liveux_file_manager.config_provider'));
-        if ($taggedIds !== [YamlConfigProvider::class] || !$container->hasDefinition(YamlConfigProvider::class)) {
+        if (!$this->isPlainServiceDefinition($container, ChainConfigProvider::class, ChainConfigProvider::class)) {
             return false;
         }
 
-        $yamlDef = $container->getDefinition(YamlConfigProvider::class);
-        $resolvedClass = $this->resolveDefinitionClass($container, $yamlDef, YamlConfigProvider::class);
+        $taggedIds = array_keys($container->findTaggedServiceIds('liveux_file_manager.config_provider'));
+        if ($taggedIds !== [YamlConfigProvider::class]) {
+            return false;
+        }
 
-        return $resolvedClass === YamlConfigProvider::class && $yamlDef->getFactory() === null && !$yamlDef->isSynthetic();
+        return $this->isPlainServiceDefinition($container, YamlConfigProvider::class, YamlConfigProvider::class);
+    }
+
+    private function isPlainServiceDefinition(ContainerBuilder $container, string $serviceId, string $expectedClass): bool
+    {
+        if (!$container->hasDefinition($serviceId)) {
+            return false;
+        }
+
+        $def = $container->getDefinition($serviceId);
+        $resolvedClass = $this->resolveDefinitionClass($container, $def, $expectedClass);
+
+        return $resolvedClass === $expectedClass && $def->getFactory() === null && !$def->isSynthetic();
     }
 
     /**
@@ -697,11 +715,16 @@ final class DetectExternalVotersPass implements CompilerPassInterface
             return true;
         }
 
-        $isCore = $expectedCorePrefix !== null
+        $isAnonymous = str_contains($resolvedClass, "\0") || str_contains($resolvedClass, '@anonymous');
+        $isCore = !$isAnonymous && ($expectedCorePrefix !== null
             ? (str_starts_with($resolvedClass, $expectedCorePrefix) || str_starts_with($resolvedClass, 'Symfony\\Bundle\\SecurityBundle\\'))
-            : $this->isBuiltinVoterClass($resolvedClass);
+            : $this->isBuiltinVoterClass($resolvedClass));
 
         if (!$isCore) {
+            if ($expectedCorePrefix === null && !$this->canCustomVoterSupportFileManager($resolvedClass)) {
+                return false;
+            }
+
             return true;
         }
 
@@ -813,8 +836,96 @@ final class DetectExternalVotersPass implements CompilerPassInterface
 
     private function isBuiltinVoterClass(string $className): bool
     {
+        if (str_contains($className, "\0") || str_contains($className, '@anonymous')) {
+            return false;
+        }
+
         return $className === FileManagerVoter::class
             || str_starts_with($className, 'Symfony\\Component\\Security\\')
             || str_starts_with($className, 'Symfony\\Bundle\\SecurityBundle\\');
+    }
+
+    /**
+     * Provably excludes unrelated application voters (e.g. entity/domain voters implementing
+     * Symfony's `CacheableVoterInterface::supportsType()` or `supportsAttribute()`) that can
+     * never vote on `FileManagerSubject` or any `FILE_MANAGER_*` attribute.
+     *
+     * Strictly fail-closed: returns `true` for unknown classes, non-cacheable voters, voters
+     * with default/untyped instance properties, or any thrown Error/Exception.
+     */
+    private function canCustomVoterSupportFileManager(string $className): bool
+    {
+        if (!class_exists($className) || !is_subclass_of($className, CacheableVoterInterface::class)) {
+            return true;
+        }
+
+        try {
+            $reflection = new ReflectionClass($className);
+            if ($reflection->isAbstract() || $reflection->isInterface() || !$this->hasOnlyUninitializedOrNoProperties($reflection)) {
+                return true;
+            }
+
+            /** @var CacheableVoterInterface $probe */
+            $probe = $reflection->newInstanceWithoutConstructor();
+            if ($this->isExplicitlyDeclared($reflection, 'supportsType') && !$probe->supportsType(FileManagerSubject::class)) {
+                return false;
+            }
+
+            if ($this->isExplicitlyDeclared($reflection, 'supportsAttribute')) {
+                return $this->supportsAnyFileManagerAttribute($probe);
+            }
+        } catch (Throwable) {
+            return true;
+        }
+
+        return true;
+    }
+
+    /**
+     * Ensures every instance property in the class hierarchy is strictly typed with no default value,
+     * so `newInstanceWithoutConstructor()` leaves all properties uninitialized and any `$this->prop`
+     * read throws an `Error` (failing closed to `true`) instead of silently reading a default value.
+     *
+     * @param ReflectionClass<CacheableVoterInterface> $reflection
+     */
+    private function hasOnlyUninitializedOrNoProperties(ReflectionClass $reflection): bool
+    {
+        $current = $reflection;
+        while ($current !== false) {
+            foreach ($current->getProperties() as $property) {
+                if ($property->isStatic()) {
+                    continue;
+                }
+                if (!$property->hasType() || $property->hasDefaultValue()) {
+                    return false;
+                }
+            }
+            $current = $current->getParentClass();
+        }
+
+        return true;
+    }
+
+    /**
+     * @param ReflectionClass<CacheableVoterInterface> $reflection
+     */
+    private function isExplicitlyDeclared(ReflectionClass $reflection, string $methodName): bool
+    {
+        if (!$reflection->hasMethod($methodName)) {
+            return false;
+        }
+
+        return $reflection->getMethod($methodName)->getDeclaringClass()->getName() !== Voter::class;
+    }
+
+    private function supportsAnyFileManagerAttribute(CacheableVoterInterface $probe): bool
+    {
+        foreach (FileManagerPermissions::all() as $permission) {
+            if ($probe->supportsAttribute($permission)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

@@ -59,8 +59,14 @@ final readonly class UploadController
             }
             $directory = $this->scalarPostString($post, 'path', '');
             $uploadId = $post['uploadId'] ?? null;
-            $chunkIndex = (int) $this->scalarPostString($post, 'chunkIndex', '0');
-            $totalChunks = max(1, (int) $this->scalarPostString($post, 'totalChunks', '1'));
+            $chunkIndex = $this->parseNonNegativePostInt($post, 'chunkIndex', 0);
+            $totalChunks = $this->parseNonNegativePostInt($post, 'totalChunks', 1);
+            if ($chunkIndex === null || $totalChunks === null || $totalChunks < 1) {
+                return $this->privateJsonResponse([
+                    'ok' => false,
+                    'error' => $this->messageTranslator->trans('errors.invalid_json', [], $this->messageTranslator->resolveLocale($request), 'Invalid request parameter.'),
+                ], Response::HTTP_BAD_REQUEST);
+            }
             $originalName = $post['filename'] ?? null;
 
             try {
@@ -164,11 +170,12 @@ final readonly class UploadController
         ?ProfileConfig $profile,
     ): JsonResponse {
         $locale = $this->messageTranslator->resolveLocale($request, $profile);
-        $volumeName = $request->request->get('volume');
+        $rawVolume = $request->request->all()['volume'] ?? null;
+        $volumeName = is_string($rawVolume) && $rawVolume !== '' ? $rawVolume : null;
         $classified = $this->cloudErrorClassifier->classifyAndLog(
             $exception,
             'upload',
-            is_string($volumeName) && $volumeName !== '' ? $volumeName : null,
+            $volumeName,
         );
 
         $body = [
@@ -241,20 +248,50 @@ final readonly class UploadController
         ], Response::HTTP_UNPROCESSABLE_ENTITY);
     }
 
+    /**
+     * @param array<string, mixed> $post
+     */
+    private function parseNonNegativePostInt(array $post, string $key, int $default): ?int
+    {
+        if (!array_key_exists($key, $post)) {
+            return $default;
+        }
+        $raw = $post[$key];
+        if (is_int($raw)) {
+            return $raw >= 0 ? $raw : null;
+        }
+        if (!is_string($raw)) {
+            return null;
+        }
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return $default;
+        }
+        if (!ctype_digit($trimmed)) {
+            return null;
+        }
+        $digits = ltrim($trimmed, '0');
+        if ($digits === '') {
+            return 0;
+        }
+
+        return strlen($digits) > 9 ? null : (int) $digits;
+    }
+
     private function isPostMaxSizeExceeded(Request $request): bool
     {
-        $contentLength = (int) $request->headers->get('Content-Length', '0');
+        $rawLength = trim((string) $request->headers->get('Content-Length', ''));
+        if ($rawLength === '' || !ctype_digit($rawLength)) {
+            return false;
+        }
+        $digits = ltrim($rawLength, '0');
+        $contentLength = $digits === '' ? 0 : (strlen($digits) > 18 ? PHP_INT_MAX : (int) $digits);
         if ($contentLength <= 0 || $request->request->count() > 0 || $request->files->count() > 0) {
             return false;
         }
 
-        $postMaxBytes = $this->parseIniBytes((string) ini_get('post_max_size'));
+        $postMaxBytes = ByteSizeParser::parse((string) ini_get('post_max_size'));
 
         return $postMaxBytes > 0 && $contentLength > $postMaxBytes;
-    }
-
-    private function parseIniBytes(string $raw): int
-    {
-        return ByteSizeParser::parse($raw);
     }
 }

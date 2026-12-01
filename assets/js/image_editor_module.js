@@ -40,10 +40,14 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             ? 'image/jpeg'
                             : (ext === 'png' ? 'image/png' : (ext === 'webp' ? 'image/webp' : null));
                         const rawDl = downloadUrl || foundItem?.downloadUrl || '';
-                        const inlineDlUrl = rawDl ? `${rawDl}${rawDl.includes('?') ? '&' : '?'}inline=1&proxy=1` : '';
+                        const editorVersion = Number(foundItem?.lastModified) > 0 ? foundItem.lastModified : Date.now();
+                        const inlineDlUrl = rawDl ? `${rawDl}${rawDl.includes('?') ? '&' : '?'}inline=1&proxy=1&v=${encodeURIComponent(String(editorVersion))}` : '';
+                        const fallbackUrl = this.isSafeUrl(url)
+                            ? (typeof this._appendVersionParam === 'function' ? this._appendVersionParam(url, editorVersion) : url)
+                            : '';
                         const editorSrcUrl = (inlineDlUrl && this.isSafeUrl(inlineDlUrl))
                             ? inlineDlUrl
-                            : (this.isSafeUrl(url) ? url : '');
+                            : fallbackUrl;
 
                         // Exact 2x2 screen-space orientation matrix [a, b, c, d] so rotate & flip compose accurately in any order
                         let orientation = [1, 0, 0, 1];
@@ -197,6 +201,8 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             };
                         };
 
+                        const MAX_EXPORT_DIM = 8192;
+                        const MAX_EXPORT_PIXELS = 40_000_000;
                         const computeOutputMetrics = () => {
                             if (!rotW || !rotH) {
                                 return { sx: 0, sy: 0, sw: 0, sh: 0, outW: 0, outH: 0 };
@@ -207,12 +213,17 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             const sw = Math.max(1, Math.min(rotW - sx, Math.round(rect.w * rotW)));
                             const sh = Math.max(1, Math.min(rotH - sy, Math.round(rect.h * rotH)));
 
+                            const effMaxW = maxW > 0 ? Math.max(16, Math.min(MAX_EXPORT_DIM, maxW)) : MAX_EXPORT_DIM;
+                            const effMaxH = maxH > 0 ? Math.max(16, Math.min(MAX_EXPORT_DIM, maxH)) : MAX_EXPORT_DIM;
                             let scale = 1;
-                            if (maxW > 0 && sw > maxW) {
-                                scale = Math.min(scale, maxW / sw);
+                            if (sw > effMaxW) {
+                                scale = Math.min(scale, effMaxW / sw);
                             }
-                            if (maxH > 0 && sh > maxH) {
-                                scale = Math.min(scale, maxH / sh);
+                            if (sh > effMaxH) {
+                                scale = Math.min(scale, effMaxH / sh);
+                            }
+                            if ((sw * scale) * (sh * scale) > MAX_EXPORT_PIXELS) {
+                                scale = Math.min(scale, Math.sqrt(MAX_EXPORT_PIXELS / (sw * sh)));
                             }
                             const outW = Math.max(1, Math.round(sw * scale));
                             const outH = Math.max(1, Math.round(sh * scale));
@@ -384,7 +395,8 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                 const signY = dy < 0 ? -1 : 1;
                                 const maxPxW = (signX > 0 ? (1 - dragStart.x) : dragStart.x) * rotW;
                                 const maxPxH = (signY > 0 ? (1 - dragStart.y) : dragStart.y) * rotH;
-                                let pxW = Math.min(Math.abs(dx) * rotW, maxPxW);
+                                const desiredW = Math.max(Math.abs(dx) * rotW, Math.abs(dy) * rotH * targetRatio);
+                                let pxW = Math.min(desiredW, maxPxW);
                                 let pxH = pxW / targetRatio;
                                 if (pxH > maxPxH) {
                                     pxH = maxPxH;
@@ -426,7 +438,11 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             this.activeDragCleanup = null;
                             cleanupCropDrag();
                             if (cropRect && (cropRect.w < 0.02 || cropRect.h < 0.02)) {
-                                cropRect = null;
+                                if (cropRatio && cropRatio !== 'free') {
+                                    applyCenteredRatioCrop(cropRatio);
+                                } else {
+                                    cropRect = null;
+                                }
                             }
                             renderCropOverlay();
                         };
@@ -520,8 +536,22 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             maxW = Math.max(0, parseInt(e.target.value, 10) || 0);
                             updateOutputDimsLabel();
                         });
+                        maxWInput?.addEventListener('change', (e) => {
+                            if (maxW > 0) {
+                                maxW = Math.max(16, Math.min(MAX_EXPORT_DIM, maxW));
+                                e.target.value = String(maxW);
+                            }
+                            updateOutputDimsLabel();
+                        });
                         maxHInput?.addEventListener('input', (e) => {
                             maxH = Math.max(0, parseInt(e.target.value, 10) || 0);
+                            updateOutputDimsLabel();
+                        });
+                        maxHInput?.addEventListener('change', (e) => {
+                            if (maxH > 0) {
+                                maxH = Math.max(16, Math.min(MAX_EXPORT_DIM, maxH));
+                                e.target.value = String(maxH);
+                            }
                             updateOutputDimsLabel();
                         });
                         formatSelect?.addEventListener('change', (e) => {
@@ -587,7 +617,7 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                             syncFormatUi();
                                             return;
                                         }
-                                        this.setLoading(true);
+                                        this.setLoading(true, 'editor');
                                         const fd = new FormData();
                                         fd.append('profile', this.profileValue);
                                         fd.append('volume', sourceVolume || '');
@@ -675,7 +705,7 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                             }
                                             isSaving = false;
                                             if (!this.isDisconnected) {
-                                                this.setLoading(false);
+                                                this.setLoading(false, 'editor');
                                             }
                                         }
                                     }, outputMime, quality / 100);

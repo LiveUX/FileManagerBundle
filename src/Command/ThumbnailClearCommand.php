@@ -13,6 +13,7 @@ use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Exception\InvalidPathException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -77,7 +78,7 @@ final class ThumbnailClearCommand extends Command
             try {
                 $deleted = $this->clearOrphansForProfiles($profiles, $dryRun, $io);
             } catch (FileManagerException|FilesystemException $e) {
-                $io->error($e->getMessage());
+                $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
                 return Command::FAILURE;
             }
@@ -89,7 +90,7 @@ final class ThumbnailClearCommand extends Command
         try {
             $deleted = $this->clearThumbnails($profiles, $profileName, $volumeFilter, $subPath, $dryRun, $io);
         } catch (FileManagerException|FilesystemException $e) {
-            $io->error($e->getMessage());
+            $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
             return Command::FAILURE;
         }
@@ -122,6 +123,9 @@ final class ThumbnailClearCommand extends Command
         $matchedAnyVolume = false;
 
         foreach ($profiles as $profile) {
+            if (!$profile->isThumbnailEnabled()) {
+                continue;
+            }
             $cacheDir = (string) ($profile->thumbnail['cache_dir'] ?? '');
             if ($cacheDir === '') {
                 continue;
@@ -200,6 +204,9 @@ final class ThumbnailClearCommand extends Command
     {
         $rawTargetDirs = [];
         foreach ($targetProfiles as $profile) {
+            if (!$profile->isThumbnailEnabled()) {
+                continue;
+            }
             $cacheDir = (string) ($profile->thumbnail['cache_dir'] ?? '');
             if ($cacheDir !== '') {
                 $rawTargetDirs[$this->normalizeDirKey($cacheDir)] = $cacheDir;
@@ -220,13 +227,16 @@ final class ThumbnailClearCommand extends Command
             }
         }
 
-        // Two-pass grouping: first mark ALL cache directories shared by profiles with dynamic tokens
-        // so static profiles sharing an unsafe dir never trigger unnecessary volume/S3 scans.
+        // Two-pass grouping: first mark ALL cache directories shared by thumbnail-enabled profiles with
+        // dynamic tokens so static profiles sharing an unsafe dir never trigger unnecessary volume/S3 scans.
         $unsafeDirs = [];
         /** @var list<array{profile: ProfileConfig, cacheDir: string, matchedTargets: list<string>}> $safeProfiles */
         $safeProfiles = [];
         foreach ($this->configProvider->getProfileNames() as $name) {
             $profile = $this->configProvider->getProfile($name);
+            if (!$profile->isThumbnailEnabled()) {
+                continue;
+            }
             $cacheDir = (string) ($profile->thumbnail['cache_dir'] ?? '');
             $dirKey = $cacheDir !== '' ? $this->normalizeDirKey($cacheDir) : '';
             if ($dirKey === '') {
@@ -427,6 +437,9 @@ final class ThumbnailClearCommand extends Command
         $counts = [];
         foreach ($this->configProvider->getProfileNames() as $name) {
             $profile = $this->configProvider->getProfile($name);
+            if (!$profile->isThumbnailEnabled()) {
+                continue;
+            }
             $dir = (string) ($profile->thumbnail['cache_dir'] ?? '');
             if ($dir === '') {
                 continue;

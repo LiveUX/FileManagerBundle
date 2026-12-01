@@ -51,21 +51,18 @@ final class DirectoryLister implements ResetInterface
     private const int MAX_COUNT_DIRS = 5000;
     private const int MAX_CLOUD_TREE_ENTRIES = 25000;
     private const int MAX_CLOUD_PREWARM_DIRS = 250;
+    private const int MAX_CACHED_FILE_NAMES_PER_DIR = 200;
+    private const int MAX_CACHED_TREE_FILE_NAMES = 5000;
 
     private FileManagerAuthorizer $authorizer;
 
     /**
-     * @var array<string, list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>>
+     * @var array<string, list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>>
      */
     private array $requestTreeCache = [];
 
     /**
-     * @var array<string, bool>
-     */
-    private array $requestGrantCache = [];
-
-    /**
-     * @var array<string, array{visibleNodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>, counts: array<string, int>}>
+     * @var array<string, array{visibleNodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>, counts: array<string, int>}>
      */
     private array $requestResolvedTreeCache = [];
 
@@ -75,6 +72,14 @@ final class DirectoryLister implements ResetInterface
      * @var array<string, true>
      */
     private array $requestPrewarmedDirCanonicals = [];
+
+    /**
+     * Transient single-pass cloud directory entries indexed by canonical directory key so
+     * voter-aware folder file counts never issue N+1 cloud ListObjects calls even with cache disabled.
+     *
+     * @var array<string, list<array<string, mixed>>>
+     */
+    private array $requestCloudDirEntries = [];
 
     public function __construct(
         private readonly VolumeRegistry $volumeRegistry,
@@ -93,10 +98,11 @@ final class DirectoryLister implements ResetInterface
 
     public function reset(): void
     {
+        $this->authorizer->reset();
         $this->requestTreeCache = [];
-        $this->requestGrantCache = [];
         $this->requestResolvedTreeCache = [];
         $this->requestPrewarmedDirCanonicals = [];
+        $this->requestCloudDirEntries = [];
     }
 
     public function wasDirectoryPrewarmedInRequest(ProfileConfig $profile, VolumeConfig $volume, string $cleanPath): bool
@@ -432,7 +438,7 @@ final class DirectoryLister implements ResetInterface
                         continue;
                     }
 
-                    $entry = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+                    $entry = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, $rootPrefix);
                     if ($query === '' || str_contains(UnicodeHelper::foldForSearch($name), $query)) {
                         $rawMatches[] = $entry;
                         continue;
@@ -553,7 +559,7 @@ final class DirectoryLister implements ResetInterface
                 $folderMtimes[$itemPath] = $attributes->lastModified() ?? 0;
             } else {
                 $name = PathNormalizer::basenameUtf8($itemPath);
-                $files[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+                $files[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, $rootPrefix);
             }
         }
 
@@ -603,7 +609,7 @@ final class DirectoryLister implements ResetInterface
         }
 
         $cursor = PathNormalizer::dirnameUtf8($itemPath);
-        while ($cursor !== '') {
+        while ($cursor !== '' && $cursor !== $cleanBase) {
             if (!$this->isViewGrantedCached($profile, $volume, $cursor)) {
                 return false;
             }
@@ -613,7 +619,6 @@ final class DirectoryLister implements ResetInterface
             }
             $cursor = $parent;
         }
-        unset($cleanBase);
 
         return true;
     }
@@ -687,10 +692,11 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
-     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>
+     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>
      */
     private function loadCachedRawTree(ProfileConfig $profile, VolumeConfig $volume, bool $forceRefresh = false): array
     {
+        $canMemoize = $this->isTreeCacheActive($profile, $volume);
         $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, self::TREE_CACHE_KEY, $profile->basePath);
         $policyFp = $this->cacheManager->buildProfilePolicyFingerprint($profile);
         $memKey = $canonicalKey . '|' . $profile->name . '|' . $policyFp . '|e' . $this->cacheManager->getInvalidationEpoch();
@@ -699,7 +705,7 @@ final class DirectoryLister implements ResetInterface
             unset($this->requestTreeCache[$memKey]);
             $this->requestResolvedTreeCache = [];
             $this->cacheManager->invalidateDirectory($canonicalKey);
-        } elseif (isset($this->requestTreeCache[$memKey])) {
+        } elseif ($canMemoize && isset($this->requestTreeCache[$memKey])) {
             return $this->requestTreeCache[$memKey];
         }
 
@@ -710,8 +716,9 @@ final class DirectoryLister implements ResetInterface
             }
             $nodeCount = 0;
             $countBudget = self::MAX_COUNT_DIRS;
+            $fileNameBudget = $this->hasExternalVoters ? self::MAX_CACHED_TREE_FILE_NAMES : 0;
 
-            return $this->scanFullFolderTree($profile, $volume, '', 0, self::MAX_GRAPH_DEPTH, $nodeCount, $countBudget)['nodes'];
+            return $this->scanFullFolderTree($profile, $volume, '', 0, self::MAX_GRAPH_DEPTH, $nodeCount, $countBudget, null, null, $fileNameBudget)['nodes'];
         };
 
         try {
@@ -743,10 +750,23 @@ final class DirectoryLister implements ResetInterface
             }
         }
 
-        $storeKey = $canonicalKey . '|' . $profile->name . '|' . $policyFp . '|e' . $this->cacheManager->getInvalidationEpoch();
-        $this->requestTreeCache[$storeKey] = $nodes;
+        if ($canMemoize) {
+            $storeKey = $canonicalKey . '|' . $profile->name . '|' . $policyFp . '|e' . $this->cacheManager->getInvalidationEpoch();
+            $this->requestTreeCache[$storeKey] = $nodes;
+        }
 
         return $nodes;
+    }
+
+    private function isTreeCacheActive(ProfileConfig $profile, VolumeConfig $volume): bool
+    {
+        if (($profile->cache['enabled'] ?? true) !== true) {
+            return false;
+        }
+
+        $ttl = $volume->cacheTtl ?? (is_int($profile->cache['ttl'] ?? null) ? $profile->cache['ttl'] : 3600);
+
+        return $ttl > 0;
     }
 
     /**
@@ -769,26 +789,16 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
-     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}> $rawTree
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $rawTree
      *
-     * @return array{visibleNodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>, counts: array<string, int>}
+     * @return array{visibleNodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>, counts: array<string, int>}
      */
     private function resolveVisibleTreeAndCounts(ProfileConfig $profile, VolumeConfig $volume, array $rawTree): array
     {
-        $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, self::TREE_CACHE_KEY, $profile->basePath);
-        $countMode = $this->shouldResolveFolderCounts($profile) ? $this->resolveFolderCountMode($profile) : 'off';
-        $cacheKey = implode('|', [
-            $canonicalKey,
-            'e' . $this->cacheManager->getInvalidationEpoch(),
-            $profile->name,
-            $this->cacheManager->buildProfilePolicyFingerprint($profile),
-            $volume->name,
-            $countMode,
-            $profile->isVoterEnabled() ? 'v1' : 'v0',
-            $this->hasExternalVoters ? 'ext' : 'int',
-        ]);
+        $canMemoize = $this->isTreeCacheActive($profile, $volume);
+        $cacheKey = $this->buildResolvedTreeCacheKey($profile, $volume);
 
-        if (isset($this->requestResolvedTreeCache[$cacheKey])) {
+        if ($canMemoize && isset($this->requestResolvedTreeCache[$cacheKey])) {
             return $this->requestResolvedTreeCache[$cacheKey];
         }
 
@@ -797,10 +807,33 @@ final class DirectoryLister implements ResetInterface
             ? $this->buildFolderCountsFromRawNodes($profile, $volume, $rawTree, $visibleNodes)
             : [];
 
-        return $this->requestResolvedTreeCache[$cacheKey] = [
+        $resolved = [
             'visibleNodes' => $visibleNodes,
             'counts' => $counts,
         ];
+        if ($canMemoize) {
+            $this->requestResolvedTreeCache[$cacheKey] = $resolved;
+        }
+
+        return $resolved;
+    }
+
+    private function buildResolvedTreeCacheKey(ProfileConfig $profile, VolumeConfig $volume): string
+    {
+        $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, self::TREE_CACHE_KEY, $profile->basePath);
+        $countMode = $this->shouldResolveFolderCounts($profile) ? $this->resolveFolderCountMode($profile) : 'off';
+
+        return implode('|', [
+            $canonicalKey,
+            'e' . $this->cacheManager->getInvalidationEpoch(),
+            $profile->name,
+            $this->cacheManager->buildProfilePolicyFingerprint($profile),
+            $volume->name,
+            $countMode,
+            $profile->isVoterEnabled() ? 'v1' : 'v0',
+            $this->hasExternalVoters ? 'ext' : 'int',
+            $profile->isVoterEnabled() ? $this->authorizer->getTokenMemoKey() : 'no-voter',
+        ]);
     }
 
     /**
@@ -821,7 +854,7 @@ final class DirectoryLister implements ResetInterface
     private function getFolderCountMapForDirectory(ProfileConfig $profile, VolumeConfig $volume, array $rawDirEntries, bool $forceRefresh = false): array
     {
         $rawTree = $this->loadCachedRawTree($profile, $volume, $forceRefresh);
-        $map = $this->resolveVisibleTreeAndCounts($profile, $volume, $rawTree)['counts'];
+        $map = $this->resolveScopedFolderCountsForDirectory($profile, $volume, $rawTree, $rawDirEntries);
 
         // On non-local cloud volumes, rely strictly on the single-pass cached tree walk and never
         // trigger uncached sequential S3 ListObjectsV2 calls per subfolder (even when depth/node caps applied).
@@ -854,6 +887,102 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
+     * When external voters are active, scopes folder count resolution to only the target folders
+     * present in the current directory slice (and their relevant descendants), avoiding full-tree
+     * voter evaluation on every subdirectory listing unless the full tree is already memoized.
+     *
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $rawTree
+     * @param list<array<string, mixed>>                                                                                                                                                                              $rawDirEntries
+     *
+     * @return array<string, int>
+     */
+    private function resolveScopedFolderCountsForDirectory(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        array $rawTree,
+        array $rawDirEntries,
+    ): array {
+        $voterFilteredTree = $this->authChecker !== null && $profile->isVoterEnabled() && $this->hasExternalVoters;
+        if (!$voterFilteredTree) {
+            return $this->resolveVisibleTreeAndCounts($profile, $volume, $rawTree)['counts'];
+        }
+
+        $canMemoize = $this->isTreeCacheActive($profile, $volume);
+        $cacheKey = $this->buildResolvedTreeCacheKey($profile, $volume);
+        if ($canMemoize && isset($this->requestResolvedTreeCache[$cacheKey])) {
+            return $this->requestResolvedTreeCache[$cacheKey]['counts'];
+        }
+
+        $targetPaths = [];
+        $preAuthorizedParents = [];
+        foreach ($rawDirEntries as $entry) {
+            if (($entry['kind'] ?? '') !== 'folder') {
+                continue;
+            }
+            $folderPath = (string) ($entry['path'] ?? '');
+            if ($folderPath === '') {
+                continue;
+            }
+            $targetPaths[$folderPath] = true;
+            $parentPath = PathNormalizer::dirnameUtf8($folderPath);
+            if ($parentPath !== '') {
+                $preAuthorizedParents[$parentPath] = true;
+            }
+        }
+        if ($targetPaths === []) {
+            return [];
+        }
+
+        $scopedRawTree = $this->sliceRawTreeForTargetFolders($rawTree, $targetPaths, $this->resolveFolderCountMode($profile));
+        if (count($scopedRawTree) >= count($rawTree)) {
+            return $this->resolveVisibleTreeAndCounts($profile, $volume, $rawTree)['counts'];
+        }
+
+        $visibleNodes = $this->filterVisibleRawNodes($profile, $volume, $scopedRawTree, $preAuthorizedParents);
+
+        return $this->shouldResolveFolderCounts($profile)
+            ? $this->buildFolderCountsFromRawNodes($profile, $volume, $scopedRawTree, $visibleNodes)
+            : [];
+    }
+
+    /**
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $rawTree
+     * @param array<string, true>                                                                                                                                                                                     $targetPaths
+     *
+     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>
+     */
+    private function sliceRawTreeForTargetFolders(array $rawTree, array $targetPaths, string $mode): array
+    {
+        $sliced = [];
+        $includedPaths = [];
+        foreach ($rawTree as $raw) {
+            $path = $raw['path'];
+            $parent = $raw['parent'];
+            if (isset($targetPaths[$path])) {
+                $includedPaths[$path] = true;
+                $sliced[] = $raw;
+                continue;
+            }
+            if ($mode === 'files') {
+                continue;
+            }
+            if ($mode === 'items') {
+                if (isset($targetPaths[$parent])) {
+                    $includedPaths[$path] = true;
+                    $sliced[] = $raw;
+                }
+                continue;
+            }
+            if (isset($includedPaths[$parent])) {
+                $includedPaths[$path] = true;
+                $sliced[] = $raw;
+            }
+        }
+
+        return $sliced;
+    }
+
+    /**
      * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}> $rawTree
      */
     private function hasTruncatedTreeCounts(array $rawTree): bool
@@ -870,16 +999,8 @@ final class DirectoryLister implements ResetInterface
     private function isViewGrantedCached(ProfileConfig $profile, VolumeConfig $volume, string $path): bool
     {
         $effectivePath = (!$this->hasExternalVoters || !$profile->isVoterEnabled()) ? '' : $path;
-        $key = $profile->name . '|' . $volume->name . '|' . $effectivePath;
-        if (isset($this->requestGrantCache[$key])) {
-            return $this->requestGrantCache[$key];
-        }
 
-        if (count($this->requestGrantCache) >= 16384) {
-            $this->requestGrantCache = array_slice($this->requestGrantCache, -8192, null, true);
-        }
-
-        return $this->requestGrantCache[$key] = $this->authorizer->isGranted(
+        return $this->authorizer->isGranted(
             $profile,
             FileManagerPermissions::VIEW,
             $effectivePath,
@@ -888,19 +1009,24 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
-     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}> $rawTree
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $rawTree
+     * @param array<string, true>                                                                                                                                                                                     $preAuthorizedParents
      *
-     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>
+     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>
      */
-    private function filterVisibleRawNodes(ProfileConfig $profile, VolumeConfig $volume, array $rawTree): array
-    {
+    private function filterVisibleRawNodes(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        array $rawTree,
+        array $preAuthorizedParents = [],
+    ): array {
         $needsPerNodeVoter = $this->authChecker !== null && $profile->isVoterEnabled() && $this->hasExternalVoters;
         if (!$needsPerNodeVoter && !$this->isViewGrantedCached($profile, $volume, '')) {
             return [];
         }
 
         $visible = [];
-        $allowedByPath = [];
+        $allowedByPath = $preAuthorizedParents;
         foreach ($rawTree as $raw) {
             $folderPath = $raw['path'];
             $parentPath = $raw['parent'];
@@ -922,8 +1048,8 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
-     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}> $rawTree
-     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}> $visibleNodes
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $rawTree
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $visibleNodes
      *
      * @return array<string, int>
      */
@@ -960,10 +1086,6 @@ final class DirectoryLister implements ResetInterface
             }
         }
 
-        if (count($visibleNodes) === count($rawTree) && $deepBoundaryPaths === []) {
-            return $this->extractDirectCountsFromRawNodes($profile, $visibleNodes);
-        }
-
         $mode = $this->resolveFolderCountMode($profile);
         /** @var array<string, ?int> $visibleChildCount */
         $visibleChildCount = [];
@@ -971,24 +1093,38 @@ final class DirectoryLister implements ResetInterface
         $directFiles = [];
         $childrenByParent = [];
 
+        $filesystem = $deepBoundaryPaths !== [] ? $this->volumeRegistry->getFilesystem($profile, $volume->name) : null;
+        $volumeScope = $this->resolveVolumeCacheScope($profile, $volume);
+        $deepBudget = self::MAX_COUNT_DIRS;
+
         foreach ($visibleNodes as $raw) {
             $path = $raw['path'];
             $parent = $raw['parent'];
-            $directFiles[$path] = $raw['directFileCount'];
+            if (!isset($deepBoundaryPaths[$path])) {
+                $directFiles[$path] = $this->resolveVoterFilteredDirectFileCount(
+                    $profile,
+                    $volume,
+                    $path,
+                    $raw['directFileCount'],
+                    $raw['directFileNames'] ?? null,
+                    $volumeScope,
+                );
+            } else {
+                $directFiles[$path] = $raw['directFileCount'];
+            }
             $visibleChildCount[$parent] = ($visibleChildCount[$parent] ?? 0) + 1;
             $childrenByParent[$parent][] = $path;
         }
 
-        $filesystem = $deepBoundaryPaths !== [] ? $this->volumeRegistry->getFilesystem($profile, $volume->name) : null;
-        $deepBudget = self::MAX_COUNT_DIRS;
         /** @var array<string, ?int> $recursiveTotals */
         $recursiveTotals = [];
         /** @var array<string, bool> $itemsTruncated */
         $itemsTruncated = [];
+        $needsRecursiveCount = $mode !== 'files' && $mode !== 'items';
         foreach (array_reverse($visibleNodes) as $raw) {
             $path = $raw['path'];
             if (isset($deepBoundaryPaths[$path]) && $filesystem !== null) {
-                $deep = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $path, 0, $deepBudget);
+                $deep = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $path, 0, $deepBudget, null, null, $needsRecursiveCount);
                 $directFiles[$path] = $deep['directFiles'];
                 $visibleChildCount[$path] = $deep['directFolders'];
                 $itemsTruncated[$path] = $deep['directFolders'] === null;
@@ -996,9 +1132,10 @@ final class DirectoryLister implements ResetInterface
                 continue;
             }
             $baseDirect = $directFiles[$path] ?? null;
+            $rawDirectFiles = $raw['directFileCount'];
             $rawRec = $raw['recursiveFileCount'];
             $rawDirItems = $raw['directItemCount'];
-            $expectedRawSubdirs = ($rawDirItems !== null && $baseDirect !== null) ? max(0, $rawDirItems - $baseDirect) : null;
+            $expectedRawSubdirs = ($rawDirItems !== null && $rawDirectFiles !== null) ? max(0, $rawDirItems - $rawDirectFiles) : null;
             $emittedRawSubdirs = count($rawChildrenByParent[$path] ?? []);
             $missingDirectSubdirs = $rawDirItems === null || ($expectedRawSubdirs !== null && $emittedRawSubdirs < $expectedRawSubdirs);
             $itemsTruncated[$path] = $missingDirectSubdirs;
@@ -1035,6 +1172,67 @@ final class DirectoryLister implements ResetInterface
         }
 
         return $map;
+    }
+
+    /**
+     * Resolves a voter-accurate direct file count for a visible folder in pure RAM from cached
+     * raw tree file names (or a warm directory cache entry), preserving zero-I/O warm-cache hits
+     * while never disclosing denied files inside visible folders.
+     *
+     * @param list<string>|null $cachedFileNames
+     */
+    private function resolveVoterFilteredDirectFileCount(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $dirPath,
+        ?int $rawDirectFileCount,
+        ?array $cachedFileNames,
+        string $volumeScope,
+    ): ?int {
+        if ($rawDirectFileCount === 0) {
+            return 0;
+        }
+        if ($rawDirectFileCount === null) {
+            return null;
+        }
+
+        if ($cachedFileNames !== null) {
+            $prefix = $dirPath === '' ? '' : $dirPath . '/';
+            $count = 0;
+            foreach ($cachedFileNames as $fileName) {
+                if ($this->isViewGrantedCached($profile, $volume, $prefix . $fileName)) {
+                    ++$count;
+                }
+            }
+
+            return $count;
+        }
+
+        $dirCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $dirPath, $profile->basePath);
+        $cached = $this->cacheManager->peek($profile, $dirCanonical, $volumeScope, null, $volume->cacheTtl);
+        $entries = ($cached['hit'] && is_array($cached['data']))
+            ? $cached['data']
+            : ($this->requestCloudDirEntries[$dirCanonical] ?? null);
+        if (!is_array($entries)) {
+            return null;
+        }
+
+        $count = 0;
+        foreach ($entries as $entry) {
+            if (
+                !is_array($entry)
+                || ($entry['kind'] ?? '') === 'folder'
+                || ($entry['isFolder'] ?? false) === true
+            ) {
+                continue;
+            }
+            $entryPath = is_string($entry['path'] ?? null) ? $entry['path'] : '';
+            if ($entryPath !== '' && $this->isViewGrantedCached($profile, $volume, $entryPath)) {
+                ++$count;
+            }
+        }
+
+        return $count;
     }
 
     /**
@@ -1131,8 +1329,9 @@ final class DirectoryLister implements ResetInterface
 
     /**
      * @return array{
-     *     nodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>,
+     *     nodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>,
      *     directFiles: ?int,
+     *     directFileNames: list<string>|null,
      *     directFolders: ?int,
      *     recursiveFiles: ?int,
      *     truncated: bool
@@ -1148,6 +1347,7 @@ final class DirectoryLister implements ResetInterface
         int &$countBudget = self::MAX_COUNT_DIRS,
         ?string $resolvedRootReal = null,
         ?string $currentDirAbs = null,
+        int &$fileNameBudget = 0,
     ): array {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         if ($resolvedRootReal === null && $volume->isLocalFilesystem() && $volume->path !== null && $volume->path !== '') {
@@ -1159,6 +1359,9 @@ final class DirectoryLister implements ResetInterface
         $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $childFolders = [];
         $directFiles = 0;
+        $collectNames = $fileNameBudget > 0;
+        /** @var list<string>|null $directFileNames */
+        $directFileNames = $collectNames ? [] : null;
         $truncated = false;
 
         try {
@@ -1172,9 +1375,11 @@ final class DirectoryLister implements ResetInterface
                 $nodeCount,
                 false,
                 true,
+                $fileNameBudget,
             );
             if ($localStep !== null) {
                 $directFiles = $localStep['directFiles'];
+                $directFileNames = $localStep['directFileNames'];
                 $truncated = $localStep['truncated'];
                 foreach ($localStep['childFolders'] as $cf) {
                     $childFolders[] = [
@@ -1201,6 +1406,14 @@ final class DirectoryLister implements ResetInterface
 
                     if (!$attributes instanceof DirectoryAttributes) {
                         ++$directFiles;
+                        if ($directFileNames !== null) {
+                            if (count($directFileNames) < self::MAX_CACHED_FILE_NAMES_PER_DIR && $fileNameBudget > 0) {
+                                $directFileNames[] = $name;
+                                --$fileNameBudget;
+                            } else {
+                                $directFileNames = null;
+                            }
+                        }
                         continue;
                     }
 
@@ -1227,6 +1440,7 @@ final class DirectoryLister implements ResetInterface
             return [
                 'nodes' => [],
                 'directFiles' => null,
+                'directFileNames' => null,
                 'directFolders' => null,
                 'recursiveFiles' => null,
                 'truncated' => true,
@@ -1244,7 +1458,7 @@ final class DirectoryLister implements ResetInterface
         foreach ($childFolders as $folder) {
             $childAbs = is_string($folder['abs'] ?? null) ? $folder['abs'] : null;
             if ($depth + 1 < $maxDepth) {
-                $sub = $this->scanFullFolderTree($profile, $volume, $folder['path'], $depth + 1, $maxDepth, $nodeCount, $countBudget, $resolvedRootReal, $childAbs);
+                $sub = $this->scanFullFolderTree($profile, $volume, $folder['path'], $depth + 1, $maxDepth, $nodeCount, $countBudget, $resolvedRootReal, $childAbs, $fileNameBudget);
             } else {
                 $sub = $this->countDeepSubtree($filesystem, $profile, $volume, $folder['path'], 0, $countBudget, $resolvedRootReal, $childAbs);
             }
@@ -1262,7 +1476,7 @@ final class DirectoryLister implements ResetInterface
                 ? ($sub['directFiles'] + $sub['directFolders'])
                 : null;
 
-            $allNodes[] = [
+            $nodeRow = [
                 'name' => $folder['name'],
                 'path' => $folder['path'],
                 'parent' => $folder['parent'],
@@ -1272,6 +1486,10 @@ final class DirectoryLister implements ResetInterface
                 'directItemCount' => $dirItems,
                 'recursiveFileCount' => $nodeRec,
             ];
+            if (array_key_exists('directFileNames', $sub)) {
+                $nodeRow['directFileNames'] = $sub['directFileNames'];
+            }
+            $allNodes[] = $nodeRow;
             foreach ($sub['nodes'] ?? [] as $descendant) {
                 $allNodes[] = $descendant;
             }
@@ -1280,6 +1498,7 @@ final class DirectoryLister implements ResetInterface
         return [
             'nodes' => $allNodes,
             'directFiles' => $directFiles,
+            'directFileNames' => $directFileNames,
             'directFolders' => $localTruncated ? null : count($childFolders),
             'recursiveFiles' => ($localTruncated || $subtreeTruncated || $hasNullSubtree) ? null : $recursiveFiles,
             'truncated' => $localTruncated || $subtreeTruncated,
@@ -1374,7 +1593,7 @@ final class DirectoryLister implements ResetInterface
      * `realpath()`, prunes ignored/dotfile/.trash entries BEFORE `@lstat()`, counts files inline without
      * per-file array allocations, and forwards verified child `$abs` paths down the recursion.
      *
-     * @return array{directFiles: int, childFolders: list<array{name: string, path: string, abs: string}>, truncated: bool}|null
+     * @return array{directFiles: int, directFileNames: list<string>|null, childFolders: list<array{name: string, path: string, abs: string}>, truncated: bool}|null
      */
     private function scanManagedLocalFolderStep(
         ProfileConfig $profile,
@@ -1386,6 +1605,7 @@ final class DirectoryLister implements ResetInterface
         int &$nodeCount,
         bool $checkVoters,
         bool $enforceNodeCap,
+        int &$fileNameBudget = 0,
     ): ?array {
         $dirReal = $currentDirAbs ?? $this->volumeRegistry->resolveManagedLocalDirectory($volume, $filesystem, $dirPath, $resolvedRootReal);
         if ($dirReal === null) {
@@ -1403,12 +1623,15 @@ final class DirectoryLister implements ResetInterface
         if ($parentDepth >= 32) {
             return [
                 'directFiles' => 0,
+                'directFileNames' => $fileNameBudget > 0 ? [] : null,
                 'childFolders' => [],
                 'truncated' => false,
             ];
         }
         $relPrefix = $trimmedDir !== '' ? $trimmedDir . '/' : '';
         $directFiles = 0;
+        /** @var list<string>|null $directFileNames */
+        $directFileNames = $fileNameBudget > 0 ? [] : null;
         $childFolders = [];
         $truncated = false;
 
@@ -1438,6 +1661,14 @@ final class DirectoryLister implements ResetInterface
             if (!$stat['isDir']) {
                 if (!$checkVoters || !$this->hasExternalVoters || $this->isViewGrantedCached($profile, $volume, $itemPath)) {
                     ++$directFiles;
+                    if ($directFileNames !== null) {
+                        if (count($directFileNames) < self::MAX_CACHED_FILE_NAMES_PER_DIR && $fileNameBudget > 0) {
+                            $directFileNames[] = $normalizedName;
+                            --$fileNameBudget;
+                        } else {
+                            $directFileNames = null;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1462,6 +1693,7 @@ final class DirectoryLister implements ResetInterface
 
         return [
             'directFiles' => $directFiles,
+            'directFileNames' => $directFileNames,
             'childFolders' => $childFolders,
             'truncated' => $truncated,
         ];
@@ -1651,7 +1883,8 @@ final class DirectoryLister implements ResetInterface
     {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $mode = $this->resolveFolderCountMode($profile);
-        $summary = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $folderPath, 0, $budget);
+        $recursive = $mode !== 'files' && $mode !== 'items';
+        $summary = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $folderPath, 0, $budget, null, null, $recursive);
 
         return match ($mode) {
             'files' => $summary['directFiles'],
@@ -1674,6 +1907,7 @@ final class DirectoryLister implements ResetInterface
         int &$budget,
         ?string $resolvedRootReal = null,
         ?string $currentDirAbs = null,
+        bool $recursive = true,
     ): array {
         if ($relDepth > self::MAX_COUNT_DEPTH || $budget <= 0) {
             return ['directFiles' => null, 'directFolders' => null, 'recursiveFiles' => null, 'truncated' => true];
@@ -1725,10 +1959,19 @@ final class DirectoryLister implements ResetInterface
             return ['directFiles' => null, 'directFolders' => null, 'recursiveFiles' => null, 'truncated' => true];
         }
 
+        if (!$recursive) {
+            return [
+                'directFiles' => $directFiles,
+                'directFolders' => count($childDirs),
+                'recursiveFiles' => null,
+                'truncated' => false,
+            ];
+        }
+
         $recursiveFiles = $directFiles;
         $truncated = false;
         foreach ($childDirs as $childDir) {
-            $sub = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $childDir['path'], $relDepth + 1, $budget, $resolvedRootReal, $childDir['abs']);
+            $sub = $this->countDeepSubtreeVoterAware($filesystem, $profile, $volume, $childDir['path'], $relDepth + 1, $budget, $resolvedRootReal, $childDir['abs'], true);
             if ($sub['truncated'] || $sub['recursiveFiles'] === null) {
                 $truncated = true;
             } else {
@@ -1747,7 +1990,7 @@ final class DirectoryLister implements ResetInterface
     /**
      * Single-pass cloud/object-storage tree scanner (avoids O(F) sequential HTTP ListObjectsV2 calls).
      *
-     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}>
+     * @return list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>
      */
     private function scanCloudFolderTree(ProfileConfig $profile, VolumeConfig $volume, int $maxDepth): array
     {
@@ -1759,6 +2002,9 @@ final class DirectoryLister implements ResetInterface
         $folders = [];
         $folderMtimes = [];
         $directFiles = [];
+        /** @var array<string, list<string>|null> $directFileNamesByDir */
+        $directFileNamesByDir = [];
+        $cloudFileNameBudget = $this->hasExternalVoters ? self::MAX_CACHED_TREE_FILE_NAMES : 0;
         $directFolders = [];
         $filesByDir = [];
         $allCloudFiles = [];
@@ -1811,9 +2057,22 @@ final class DirectoryLister implements ResetInterface
             if ($attributes instanceof FileAttributes) {
                 $directFiles[$parent] = ($directFiles[$parent] ?? 0) + 1;
                 $name = PathNormalizer::basenameUtf8($itemPath);
+                if ($this->hasExternalVoters) {
+                    if (!array_key_exists($parent, $directFileNamesByDir)) {
+                        $directFileNamesByDir[$parent] = [];
+                    }
+                    if ($directFileNamesByDir[$parent] !== null) {
+                        if (count($directFileNamesByDir[$parent]) < self::MAX_CACHED_FILE_NAMES_PER_DIR && $cloudFileNameBudget > 0) {
+                            $directFileNamesByDir[$parent][] = $name;
+                            --$cloudFileNameBudget;
+                        } else {
+                            $directFileNamesByDir[$parent] = null;
+                        }
+                    }
+                }
                 $canCollectRaw = count($allCloudFiles) <= 2500;
                 if ($canCollectRaw) {
-                    $rawFile = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+                    $rawFile = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, $rootPrefix);
                     $allCloudFiles[] = $rawFile;
                     if (count($folders) <= self::MAX_CLOUD_PREWARM_DIRS && count($allCloudFiles) <= 2500) {
                         $filesByDir[$parent][] = $rawFile;
@@ -1848,18 +2107,35 @@ final class DirectoryLister implements ResetInterface
                     'entries' => $this->assembleCloudDeepEntries($folders, $folderMtimes, $allCloudFiles),
                 ];
             }
+            $prewarmedDirEntries = [];
             if ($withinFilePrewarmCap && count($folders) <= self::MAX_CLOUD_PREWARM_DIRS) {
-                $batchEntries += $this->buildPrewarmedCloudDirectoryEntries($profile, $volume, $folders, $childrenByParent, $folderMtimes, $filesByDir);
+                $prewarmedDirEntries = $this->buildPrewarmedCloudDirectoryEntries($profile, $volume, $folders, $childrenByParent, $folderMtimes, $filesByDir);
+                $batchEntries += $prewarmedDirEntries;
+                $volumeRootCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath);
+                $volumeRootPrefix = PathNormalizer::buildCanonicalChildPrefix($volumeRootCanonical);
+                foreach (array_keys($this->requestCloudDirEntries) as $existingKey) {
+                    if ($existingKey === $volumeRootCanonical || str_starts_with($existingKey, $volumeRootPrefix)) {
+                        unset($this->requestCloudDirEntries[$existingKey]);
+                    }
+                }
+                foreach ($prewarmedDirEntries as $dirCanonical => $dirEntries) {
+                    $this->requestCloudDirEntries[$dirCanonical] = $dirEntries;
+                }
             }
             if ($batchEntries !== []) {
-                $this->cacheManager->putMany($profile, $batchEntries, $volume->cacheTtl, $volumeScope, null, $writeToken);
+                $persisted = $this->cacheManager->putMany($profile, $batchEntries, $volume->cacheTtl, $volumeScope, null, $writeToken);
+                if ($persisted) {
+                    foreach (array_keys($prewarmedDirEntries) as $dirCanonical) {
+                        $this->requestPrewarmedDirCanonicals[$dirCanonical] = true;
+                    }
+                }
             }
         }
 
         $recursiveTotals = [];
         $nodes = [];
         $nodeCount = 0;
-        $this->flattenSortedCloudNodes('', 0, $maxDepth, $profile->locale, $childrenByParent, $directFiles, $directFolders, $recursiveTotals, $nodes, $nodeCount, $truncated);
+        $this->flattenSortedCloudNodes('', 0, $maxDepth, $profile->locale, $childrenByParent, $directFiles, $directFolders, $recursiveTotals, $nodes, $nodeCount, $truncated, $directFileNamesByDir);
 
         return $nodes;
     }
@@ -1899,7 +2175,6 @@ final class DirectoryLister implements ResetInterface
             }
             $dirCanonical = PathNormalizer::joinCanonicalRoot($rootPrefix, $dirPath);
             $batchEntries[$dirCanonical] = $this->attachSortKeys($entries, $profile->locale);
-            $this->requestPrewarmedDirCanonicals[$dirCanonical] = true;
         }
 
         return $batchEntries;
@@ -1943,11 +2218,12 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
-     * @param array<string, list<array{name: string, path: string, parent: string, canonicalPath: string}>>                                                                      $childrenByParent
-     * @param array<string, int>                                                                                                                                                 $directFiles
-     * @param array<string, int>                                                                                                                                                 $directFolders
-     * @param array<string, int|null>                                                                                                                                            $recursiveTotals
-     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int}> $out
+     * @param array<string, list<array{name: string, path: string, parent: string, canonicalPath: string}>>                                                                                                           $childrenByParent
+     * @param array<string, int>                                                                                                                                                                                      $directFiles
+     * @param array<string, int>                                                                                                                                                                                      $directFolders
+     * @param array<string, int|null>                                                                                                                                                                                 $recursiveTotals
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $out
+     * @param array<string, list<string>|null>                                                                                                                                                                        $directFileNamesByDir
      */
     private function flattenSortedCloudNodes(
         string $parentPath,
@@ -1961,6 +2237,7 @@ final class DirectoryLister implements ResetInterface
         array &$out,
         int &$nodeCount,
         bool $cloudTruncated = false,
+        array $directFileNamesByDir = [],
     ): ?int {
         $children = $childrenByParent[$parentPath] ?? [];
         $this->sortNamedRowsNaturally($children, $locale);
@@ -1974,14 +2251,14 @@ final class DirectoryLister implements ResetInterface
                 ++$nodeCount;
             }
             $childOut = [];
-            $childRec = $this->flattenSortedCloudNodes($path, $depth + 1, $maxDepth, $locale, $childrenByParent, $directFiles, $directFolders, $recursiveTotals, $childOut, $nodeCount, $cloudTruncated);
+            $childRec = $this->flattenSortedCloudNodes($path, $depth + 1, $maxDepth, $locale, $childrenByParent, $directFiles, $directFolders, $recursiveTotals, $childOut, $nodeCount, $cloudTruncated, $directFileNamesByDir);
             if ($childRec === null) {
                 $sumRecursive = null;
             } elseif ($sumRecursive !== null) {
                 $sumRecursive += $childRec;
             }
             if ($emitNode) {
-                $out[] = [
+                $nodeRow = [
                     'name' => $folder['name'],
                     'path' => $path,
                     'parent' => $folder['parent'],
@@ -1991,6 +2268,10 @@ final class DirectoryLister implements ResetInterface
                     'directItemCount' => $cloudTruncated ? null : (($directFiles[$path] ?? 0) + ($directFolders[$path] ?? 0)),
                     'recursiveFileCount' => $cloudTruncated ? null : $childRec,
                 ];
+                if ($this->hasExternalVoters) {
+                    $nodeRow['directFileNames'] = $cloudTruncated ? null : (array_key_exists($path, $directFileNamesByDir) ? $directFileNamesByDir[$path] : []);
+                }
+                $out[] = $nodeRow;
             }
             foreach ($childOut as $descendant) {
                 $out[] = $descendant;
@@ -2041,7 +2322,7 @@ final class DirectoryLister implements ResetInterface
 
             // Defer local createdAt (lstat) resolution until hydrateRawEntries() so large cold folders only
             // lstat the 24..200 sliced page items instead of all N entries in the directory.
-            $entries[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, false, false, null, null, $rootPrefix);
+            $entries[] = $this->buildRawEntry($attributes, $volume, $profile, $itemPath, $name, $rootPrefix);
         }
 
         return $entries;
@@ -2130,10 +2411,6 @@ final class DirectoryLister implements ResetInterface
         ProfileConfig $profile,
         string $itemPath,
         string $name,
-        bool $includeCreatedAt = true,
-        bool $includePublicUrl = false,
-        ?string $cachedRootReal = null,
-        ?string $cachedDirReal = null,
         ?string $rootPrefix = null,
     ): array {
         $canonicalPath = $rootPrefix !== null
@@ -2154,7 +2431,7 @@ final class DirectoryLister implements ResetInterface
         $ext = PathNormalizer::extensionUtf8($name);
         $lastModified = $attributes->lastModified() ?? 0;
 
-        $entry = [
+        return [
             'kind' => 'file',
             'name' => $name,
             'path' => $itemPath,
@@ -2164,14 +2441,6 @@ final class DirectoryLister implements ResetInterface
             'category' => $this->detectCategory($ext),
             'lastModified' => $lastModified,
         ];
-        if ($includeCreatedAt) {
-            $entry['createdAt'] = $this->resolveLocalCreatedAt($volume, $itemPath, $lastModified, $cachedRootReal, $cachedDirReal);
-        }
-        if ($includePublicUrl) {
-            $entry['publicUrl'] = $this->buildPublicUrl($volume, $itemPath);
-        }
-
-        return $entry;
     }
 
     /**
@@ -2214,47 +2483,22 @@ final class DirectoryLister implements ResetInterface
     private function resolveLocalCreatedAt(
         VolumeConfig $volume,
         string $relativePath,
-        int $knownMtime = 0,
-        ?string $cachedRootReal = null,
-        ?string $cachedDirReal = null,
+        int $knownMtime,
+        string $cachedDirReal,
     ): ?int {
-        unset($cachedRootReal);
         if ($volume->driver !== 'LocalFileSystem' || $volume->path === null || $volume->path === '') {
             return null;
         }
 
-        // Fast-path when parent directory realpath was already verified inside volume root:
-        // avoids repeated per-file realpath() ancestor traversals (5x-8x fewer syscalls on Windows/NTFS).
-        if ($cachedDirReal !== null) {
-            $absDirect = $cachedDirReal . DIRECTORY_SEPARATOR . PathNormalizer::basenameUtf8($relativePath);
-            $stat = $this->statConfinedLocalChild($absDirect);
-            if ($stat === null || $stat['isDir'] || $stat['ctime'] <= 0) {
-                return null;
-            }
-
-            $ctime = $stat['ctime'];
-            if (\PHP_OS_FAMILY !== 'Windows' && $knownMtime > 0 && $ctime > $knownMtime) {
-                return $knownMtime;
-            }
-
-            return $ctime;
-        }
-
-        $targetReal = PathNormalizer::resolveConfinedLocalFile($volume->path, $relativePath);
-        if ($targetReal === null) {
+        $absDirect = $cachedDirReal . DIRECTORY_SEPARATOR . PathNormalizer::basenameUtf8($relativePath);
+        $stat = $this->statConfinedLocalChild($absDirect);
+        if ($stat === null || $stat['isDir'] || $stat['ctime'] <= 0) {
             return null;
         }
 
-        $ctime = @filectime($targetReal);
-        if (!is_int($ctime) || $ctime <= 0) {
-            return null;
-        }
-
-        if (\PHP_OS_FAMILY !== 'Windows') {
-            $mtime = $knownMtime > 0 ? $knownMtime : @filemtime($targetReal);
-            if (is_int($mtime) && $mtime > 0 && $ctime > $mtime) {
-                return $mtime;
-            }
+        $ctime = $stat['ctime'];
+        if (PHP_OS_FAMILY !== 'Windows' && $knownMtime > 0 && $ctime > $knownMtime) {
+            return $knownMtime;
         }
 
         return $ctime;
@@ -2292,6 +2536,11 @@ final class DirectoryLister implements ResetInterface
         string $search,
     ): array {
         $query = UnicodeHelper::foldForSearch(UnicodeHelper::trimSpaces($search));
+        $needsPerItemVoter = $this->hasExternalVoters && $profile->isVoterEnabled();
+        if (!$needsPerItemVoter && !$this->isViewGrantedCached($profile, $volume, '')) {
+            return [];
+        }
+
         $filtered = [];
         $pendingMeta = [];
 
@@ -2301,7 +2550,7 @@ final class DirectoryLister implements ResetInterface
             if ($this->fileSecurityGuard->isChildSegmentIgnored($itemPath, $name, $profile)) {
                 continue;
             }
-            if (!$this->isViewGrantedCached($profile, $volume, $itemPath)) {
+            if ($needsPerItemVoter && !$this->isViewGrantedCached($profile, $volume, $itemPath)) {
                 continue;
             }
             if (!$this->matchesRawTypeFilter($raw, $typeFilter)) {
@@ -2409,7 +2658,22 @@ final class DirectoryLister implements ResetInterface
             return $rawItems;
         }
 
-        $multiplier = strtolower($sortDirection) === 'desc' ? -1 : 1;
+        $isDesc = strtolower($sortDirection) === 'desc';
+        if ($sortBy === 'name' && $foldersFirst) {
+            $folderCount = self::detectPreSortedFolderCount($rawItems, $locale, $isDesc);
+            if ($folderCount !== null) {
+                if (!$isDesc) {
+                    return $rawItems;
+                }
+
+                $folders = $folderCount > 0 ? array_reverse(array_slice($rawItems, 0, $folderCount)) : [];
+                $files = $folderCount < count($rawItems) ? array_reverse(array_slice($rawItems, $folderCount)) : [];
+
+                return array_merge($folders, $files);
+            }
+        }
+
+        $multiplier = $isDesc ? -1 : 1;
         $needsNameKey = $sortBy !== 'size' && $sortBy !== 'date';
         $decorated = [];
         $useBinaryKey = true;
@@ -2487,7 +2751,63 @@ final class DirectoryLister implements ResetInterface
             $entries[$idx]['_skl'] = $localeTag;
         }
 
+        if (count($entries) > 1) {
+            usort($entries, static function (array $a, array $b): int {
+                $aFolder = ($a['kind'] ?? '') === 'folder';
+                $bFolder = ($b['kind'] ?? '') === 'folder';
+                if ($aFolder !== $bFolder) {
+                    return $aFolder ? -1 : 1;
+                }
+
+                return ((string) $a['_sk']) <=> ((string) $b['_sk']);
+            });
+        }
+
         return $entries;
+    }
+
+    /**
+     * Verifies whether raw entries are already sorted by `(folder first, cached ICU sort key ascending)`.
+     * Returns the folder partition count when pre-sorted (strictly increasing if `$requireStrict` is true),
+     * or `null` when a full Schwartzian sort is required.
+     *
+     * @param list<array<string, mixed>> $rawItems
+     */
+    private static function detectPreSortedFolderCount(array $rawItems, ?string $locale, bool $requireStrict): ?int
+    {
+        $localeTag = $locale ?? '';
+        $folderCount = 0;
+        $seenFile = false;
+        $prevSk = null;
+        $prevIsFolder = true;
+
+        foreach ($rawItems as $raw) {
+            $sk = $raw['_sk'] ?? null;
+            if (!is_string($sk) || ($raw['_skl'] ?? null) !== $localeTag) {
+                return null;
+            }
+            $isFolder = ($raw['kind'] ?? '') === 'folder';
+            if ($isFolder) {
+                if ($seenFile) {
+                    return null;
+                }
+                ++$folderCount;
+            } else {
+                $seenFile = true;
+            }
+
+            if ($prevSk !== null && $prevIsFolder === $isFolder) {
+                $cmp = $prevSk <=> $sk;
+                if ($requireStrict ? $cmp >= 0 : $cmp > 0) {
+                    return null;
+                }
+            }
+
+            $prevSk = $sk;
+            $prevIsFolder = $isFolder;
+        }
+
+        return $folderCount;
     }
 
     /**
@@ -2558,7 +2878,9 @@ final class DirectoryLister implements ResetInterface
                         if (!array_key_exists($parentDir, $cachedDirRealByDir)) {
                             $cachedDirRealByDir[$parentDir] = PathNormalizer::resolveConfinedLocalDirectory($volume->path, $parentDir);
                         }
-                        $createdAt = $this->resolveLocalCreatedAt($volume, $itemPath, $lastModified, null, $cachedDirRealByDir[$parentDir]);
+                        if ($cachedDirRealByDir[$parentDir] !== null) {
+                            $createdAt = $this->resolveLocalCreatedAt($volume, $itemPath, $lastModified, $cachedDirRealByDir[$parentDir]);
+                        }
                     }
                 }
 

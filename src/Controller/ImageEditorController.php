@@ -28,6 +28,7 @@ use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\CloudPathReservationStore;
 use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
 use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use RuntimeException;
@@ -168,74 +169,109 @@ final readonly class ImageEditorController
             [$workPath, $mime, $binarySize] = $this->prepareSanitizedRasterTempFile($file, $profile, $cleanPath, $mime, $saveMode, $effectiveMaxLabel);
 
             try {
+                $strictDuplicateReject = false;
                 if ($saveMode === 'overwrite') {
                     if ($profile->overwritePolicy === 'reject') {
                         throw new FileManagerException('Overwriting existing files is disabled for this profile.', 'errors.upload_file_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
                     }
                     $this->usageGuard?->assertAllowed($profile, $volume, $cleanPath, false, 'overwrite');
                 } elseif ($this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile) && $this->duplicateDetector->getPolicy($profile) === 'reject') {
-                    $this->assertNotDuplicateFile($profile, $volume->name, $workPath);
+                    $strictDuplicateReject = true;
                 }
 
                 $cleanDir = PathNormalizer::dirnameUtf8($cleanPath);
-                if ($saveMode === 'copy') {
-                    // Authorize target directory upfront before acquiring the per-directory lock.
-                    $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $cleanDir, $volume->name);
-                }
 
                 $targetPath = '';
                 $canonical = '';
+                $duplicateRecorded = false;
                 $commitWrite = function () use (
                     $filesystem,
                     $cleanPath,
+                    $cleanDir,
                     $saveMode,
                     $mime,
                     $workPath,
                     $binarySize,
                     $profile,
                     $volume,
+                    $strictDuplicateReject,
                     &$targetPath,
                     &$canonical,
+                    &$duplicateRecorded,
                 ): void {
-                    $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true);
-                    $this->fileSecurityGuard->assertAccessiblePath($targetPath, $profile);
-                    if ($saveMode === 'copy') {
-                        $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $targetPath, $volume->name);
-                    }
-                    $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $targetPath, $profile->basePath);
-
-                    // Re-read the existing size under the quota lock so concurrent writers cannot skew the quota delta.
-                    $existingSize = $saveMode === 'overwrite' ? $this->readExistingObjectSize($filesystem, $volume, $targetPath) : 0;
-                    $netDelta = $binarySize - $existingSize;
-                    if ($netDelta > 0) {
-                        $this->quotaChecker?->assertHasQuota($profile, $volume->name, $netDelta);
+                    if ($strictDuplicateReject) {
+                        $this->assertNotDuplicateFile($profile, $volume->name, $workPath);
                     }
 
-                    $stream = @fopen($workPath, 'rb');
-                    if (!is_resource($stream)) {
-                        throw new FileManagerException('Unable to read edited image.', 'errors.edited_image_unreadable');
+                    $canonicalDirKey = null;
+                    $reservedTargetPath = null;
+                    if (!$volume->isLocalFilesystem() && $saveMode === 'copy') {
+                        $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
+                        $targetPath = CloudPathReservationStore::withLockedReservations(
+                            $canonicalDirKey,
+                            function (array &$reserved, int $now) use ($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, &$reservedTargetPath): string {
+                                $candidate = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, $reserved);
+                                $reservedTargetPath = $candidate;
+                                $reserved[mb_strtolower($candidate, 'UTF-8')] = $now + 120;
+
+                                return $candidate;
+                            },
+                        );
+                    } else {
+                        $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true);
                     }
+
                     try {
-                        $filesystem->writeStream($targetPath, $stream);
+                        $this->fileSecurityGuard->assertAccessiblePath($targetPath, $profile);
+                        if ($saveMode === 'copy') {
+                            $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $targetPath, $volume->name);
+                            $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $targetPath, $volume->name);
+                        }
+                        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $targetPath, $profile->basePath);
+
+                        // Re-read the existing size under the quota lock only when quota accounting is active (avoids a redundant S3 HeadObject RTT).
+                        $hasQuota = $this->quotaChecker !== null && $profile->storageQuota !== null && trim($profile->storageQuota) !== '';
+                        $existingSize = ($saveMode === 'overwrite' && $hasQuota) ? $this->readExistingObjectSize($filesystem, $volume, $targetPath) : 0;
+                        $netDelta = $binarySize - $existingSize;
+                        if ($hasQuota && $netDelta > 0) {
+                            $this->quotaChecker->assertHasQuota($profile, $volume->name, $netDelta);
+                        }
+
+                        $stream = @fopen($workPath, 'rb');
+                        if (!is_resource($stream)) {
+                            throw new FileManagerException('Unable to read edited image.', 'errors.edited_image_unreadable');
+                        }
+                        try {
+                            $filesystem->writeStream($targetPath, $stream);
+                        } finally {
+                            fclose($stream);
+                        }
+                        $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, $netDelta, $canonical);
+                        if ($strictDuplicateReject && $this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile)) {
+                            $this->duplicateDetector->recordUploadedFile($profile, $volume->name, $targetPath, $binarySize, $canonical);
+                            $duplicateRecorded = true;
+                        }
                     } finally {
-                        fclose($stream);
+                        if ($canonicalDirKey !== null && $reservedTargetPath !== null) {
+                            CloudPathReservationStore::release($canonicalDirKey, $reservedTargetPath);
+                        }
                     }
-                    $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, $netDelta, $canonical);
                 };
 
                 if ($this->quotaChecker !== null) {
-                    $needsCollisionLock = $saveMode === 'copy';
-                    $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, $needsCollisionLock, $cleanDir);
+                    $needsCollisionLock = $saveMode === 'copy' || $strictDuplicateReject;
+                    $lockScope = $strictDuplicateReject ? null : $cleanDir;
+                    $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, $needsCollisionLock, $lockScope);
                 } else {
                     $commitWrite();
                 }
-                if ($this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile)) {
+                if (!$duplicateRecorded && $this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile)) {
                     $this->duplicateDetector->recordUploadedFile($profile, $volume->name, $targetPath, $binarySize, $canonical);
                 }
                 $this->eventDispatcher->dispatch(new FileUploadedEvent($profile, $volume, $targetPath, $canonical, $binarySize, $mime));
                 // Pre-warm the updated thumbnail directly from the single local temp file (0 cloud downloads on grid refresh).
                 try {
-                    if (($profile->thumbnail['enabled'] ?? true) === true) {
+                    if ($profile->isThumbnailEnabled()) {
                         $this->thumbnailManager->regenerateFromFile($profile, $canonical, $workPath);
                     }
                 } catch (Throwable) {
@@ -297,7 +333,7 @@ final readonly class ImageEditorController
 
     private function assertValidUpload(UploadedFile $file, ProfileConfig $profile, string $maxSizeLabel): string
     {
-        $maxBytes = $this->parseByteSize($maxSizeLabel);
+        $maxBytes = ByteSizeParser::parse($maxSizeLabel);
         if ($maxBytes > 0 && $file->getSize() > $maxBytes) {
             throw new FileManagerException(sprintf('Edited image exceeds maximum allowed size (%s).', $maxSizeLabel), 'errors.edited_image_too_large', ['%max%' => $maxSizeLabel]);
         }
@@ -386,7 +422,7 @@ final readonly class ImageEditorController
                 $h,
                 $info,
             );
-            $maxBytes = $this->parseByteSize($maxSizeLabel);
+            $maxBytes = ByteSizeParser::parse($maxSizeLabel);
             if ($maxBytes > 0 && $finalBytes > $maxBytes) {
                 throw new FileManagerException(sprintf('Edited image exceeds maximum allowed size (%s).', $maxSizeLabel), 'errors.edited_image_too_large', ['%max%' => $maxSizeLabel]);
             }
@@ -433,6 +469,8 @@ final readonly class ImageEditorController
             // Overwriting must preserve the original file format.
             $optCfg['convert_to_webp'] = false;
         }
+        // Always strip EXIF/XMP/trailing polyglot metadata from edited uploads regardless of profile default.
+        $optCfg['strip_exif'] = true;
 
         $opt = $this->imageOptimizer->optimizeIfEnabled(
             $workPath,
@@ -448,8 +486,11 @@ final readonly class ImageEditorController
         $optPath = $opt['path'];
         if ($optPath !== $workPath) {
             if (!@rename($optPath, $workPath)) {
-                @copy($optPath, $workPath);
+                $copied = @copy($optPath, $workPath);
                 @unlink($optPath);
+                if (!$copied) {
+                    throw new FileManagerException('Image processing backend failed to persist the optimized image.', 'errors.edited_image_invalid');
+                }
             }
         }
 
@@ -554,6 +595,9 @@ final readonly class ImageEditorController
         }
     }
 
+    /**
+     * @param array<string, int> $reservedLowerPaths Lowercased in-flight reserved paths in the same directory
+     */
     private function resolveTargetPath(
         FilesystemOperator $filesystem,
         VolumeConfig $volume,
@@ -562,6 +606,7 @@ final readonly class ImageEditorController
         string $mime,
         ProfileConfig $profile,
         bool $sourceVerified = false,
+        array $reservedLowerPaths = [],
     ): string {
         $isLocalFilesystem = $volume->isLocalFilesystem();
         if ($saveMode === 'overwrite') {
@@ -614,11 +659,16 @@ final readonly class ImageEditorController
         $this->fileSecurityGuard->assertSafeFilename($firstFilename);
         $firstCandidate = $this->pathNormalizer->join($dir, $firstFilename);
         $this->fileSecurityGuard->assertAccessiblePath($firstCandidate, $profile);
-        $firstS3Head = !$isLocalFilesystem ? $this->storageFactory?->headS3Object($volume, $firstCandidate, $filesystem) : null;
-        if ($firstS3Head !== null) {
-            $firstTaken = $firstS3Head['exists'] || $filesystem->directoryExists($firstCandidate);
+        $firstReserved = isset($reservedLowerPaths[mb_strtolower($firstCandidate, 'UTF-8')]);
+        if ($firstReserved) {
+            $firstTaken = true;
         } else {
-            $firstTaken = $filesystem->fileExists($firstCandidate) || $filesystem->directoryExists($firstCandidate);
+            $firstS3Head = !$isLocalFilesystem ? $this->storageFactory?->headS3Object($volume, $firstCandidate, $filesystem) : null;
+            if ($firstS3Head !== null) {
+                $firstTaken = $firstS3Head['exists'] || $filesystem->directoryExists($firstCandidate);
+            } else {
+                $firstTaken = $filesystem->fileExists($firstCandidate) || $filesystem->directoryExists($firstCandidate);
+            }
         }
         if (!$firstTaken) {
             return $firstCandidate;
@@ -626,7 +676,10 @@ final readonly class ImageEditorController
 
         // On network/cloud volumes, snapshot up to 5,000 entries once instead of firing up to 200 sequential HEAD probes.
         $existingEntries = $isLocalFilesystem ? null : $this->snapshotExistingPaths($filesystem, $dir, 5000);
-        $pathTaken = static function (string $candidate) use ($filesystem, $existingEntries): bool {
+        $pathTaken = static function (string $candidate) use ($filesystem, $existingEntries, $reservedLowerPaths): bool {
+            if (isset($reservedLowerPaths[mb_strtolower($candidate, 'UTF-8')])) {
+                return true;
+            }
             if ($existingEntries !== null) {
                 return isset($existingEntries[$candidate]);
             }
@@ -701,18 +754,18 @@ final readonly class ImageEditorController
 
     private function isPostMaxSizeExceeded(Request $request): bool
     {
-        $contentLength = (int) $request->headers->get('Content-Length', '0');
+        $rawLength = trim((string) $request->headers->get('Content-Length', ''));
+        if ($rawLength === '' || !ctype_digit($rawLength)) {
+            return false;
+        }
+        $digits = ltrim($rawLength, '0');
+        $contentLength = $digits === '' ? 0 : (strlen($digits) > 18 ? PHP_INT_MAX : (int) $digits);
         if ($contentLength <= 0 || $request->request->count() > 0 || $request->files->count() > 0) {
             return false;
         }
 
-        $postMaxBytes = $this->parseByteSize((string) ini_get('post_max_size'));
+        $postMaxBytes = ByteSizeParser::parse((string) ini_get('post_max_size'));
 
         return $postMaxBytes > 0 && $contentLength > $postMaxBytes;
-    }
-
-    private function parseByteSize(string $size): int
-    {
-        return ByteSizeParser::parse($size);
     }
 }

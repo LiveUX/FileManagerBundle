@@ -16,10 +16,12 @@ use Doctrine\DBAL\Schema\Table;
 use Doctrine\Persistence\ManagerRegistry;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use Psr\Container\ContainerInterface;
 use RuntimeException;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
+use WeakMap;
 
 /**
  * Zero-ORM-mapping Doctrine DBAL metadata storage for multi-server / Docker / Kubernetes deployments.
@@ -48,6 +50,11 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
     private bool $tableVerified = false;
     private readonly string $tableName;
+
+    /**
+     * @var WeakMap<Connection, bool>|null
+     */
+    private ?WeakMap $legacyMysqlSyntaxCache = null;
 
     public function __construct(
         private readonly ?object $doctrineOrConnection,
@@ -81,7 +88,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
 
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         try {
             $rawPayload = $conn->fetchOne(
                 sprintf('SELECT payload FROM %s WHERE key_hash = :hash', $quotedTable),
@@ -139,7 +146,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
 
         foreach (array_chunk($missingByHash, 400, true) as $chunk) {
             $hashes = array_keys($chunk);
@@ -216,7 +223,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         [$prefixClause, $prefixParams] = $this->buildPrefixWhere($conn, $canonicalPrefix);
         try {
             $rows = $conn->fetchAllAssociative(
@@ -262,7 +269,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
 
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         try {
             $rows = $conn->fetchAllAssociative(sprintf('SELECT canonical_key, payload FROM %s', $quotedTable));
             $this->tableVerified = true;
@@ -303,7 +310,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         if ($metadata->isEmpty()) {
             $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($keyHash): void {
-                $c->delete($this->tableName, ['key_hash' => $keyHash]);
+                $c->delete($c->quoteSingleIdentifier($this->tableName), ['key_hash' => $keyHash]);
             });
             if (count($this->itemCache) >= self::MAX_ITEM_CACHE_ENTRIES) {
                 $this->itemCache = array_slice($this->itemCache, -self::ITEM_CACHE_TRIM_KEEP, null, true);
@@ -318,11 +325,11 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $json = json_encode($metadata->toArray(), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         if (!is_string($json)) {
-            return;
+            throw new RuntimeException('Failed to encode metadata JSON payload.');
         }
 
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($quotedTable, $keyHash, $canonicalKey, $json, $now): void {
             $this->upsertRow($c, $quotedTable, $keyHash, $canonicalKey, $json, $now);
         });
@@ -349,7 +356,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
         $normalized = [];
         foreach ($entries as $rawKey => $meta) {
@@ -367,7 +374,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             }
             $json = json_encode($meta->toArray(), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
             if (!is_string($json)) {
-                continue;
+                throw new RuntimeException('Failed to encode metadata JSON payload.');
             }
             $rowsToUpsert[] = [
                 'key_hash' => $keyHash,
@@ -429,6 +436,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
      */
     private function upsertRowsBatch(Connection $conn, string $quotedTable, array $rows): void
     {
+        if ($rows === []) {
+            return;
+        }
         if (count($rows) === 1) {
             $row = $rows[0];
             $this->upsertRow($conn, $quotedTable, $row['key_hash'], $row['canonical_key'], $row['payload'], $row['updated_at']);
@@ -448,7 +458,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             return;
         }
 
-        $useLegacyMysqlValues = $isMysql && self::usesLegacyMysqlValuesSyntax($platform);
+        $useLegacyMysqlValues = $isMysql && $this->usesLegacyMysqlValuesSyntax($conn, $platform);
         $conflictClause = $isPgOrSqlite
             ? 'ON CONFLICT (key_hash) DO UPDATE SET canonical_key = EXCLUDED.canonical_key, payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at'
             : ($useLegacyMysqlValues
@@ -504,7 +514,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         if ($platform instanceof AbstractMySQLPlatform) {
-            $useLegacyMysqlValues = self::usesLegacyMysqlValuesSyntax($platform);
+            $useLegacyMysqlValues = $this->usesLegacyMysqlValuesSyntax($conn, $platform);
             $sql = $useLegacyMysqlValues
                 ? 'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)'
                 : 'INSERT INTO %s (key_hash, canonical_key, payload, updated_at) VALUES (:hash, :canonical_key, :payload, :updated_at) AS new_row ON DUPLICATE KEY UPDATE canonical_key = new_row.canonical_key, payload = new_row.payload, updated_at = new_row.updated_at';
@@ -528,7 +538,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         if ($exists !== false) {
             $conn->update(
-                $this->tableName,
+                $quotedTable,
                 [
                     'canonical_key' => $canonicalKey,
                     'payload' => $json,
@@ -541,7 +551,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         try {
-            $conn->insert($this->tableName, [
+            $conn->insert($quotedTable, [
                 'key_hash' => $keyHash,
                 'canonical_key' => $canonicalKey,
                 'payload' => $json,
@@ -552,7 +562,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 throw $e;
             }
             $conn->update(
-                $this->tableName,
+                $quotedTable,
                 [
                     'canonical_key' => $canonicalKey,
                     'payload' => $json,
@@ -597,7 +607,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
 
         $singleExactDelete = $targets === [] && count($exactTargets) <= 400;
 
@@ -742,7 +752,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $prefixQueries = [];
@@ -877,7 +887,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
@@ -953,6 +963,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
     {
         $this->memoryCache = null;
         $this->itemCache = [];
+        $this->legacyMysqlSyntaxCache = null;
     }
 
     public function getTableName(): string
@@ -1181,7 +1192,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             $table->addColumn('key_hash', 'string', ['length' => 64, 'fixed' => true]);
             $table->addColumn('canonical_key', 'string', ['length' => 4096]);
             $table->addColumn('payload', 'text');
-            $table->addColumn('updated_at', 'datetime');
+            $table->addColumn('updated_at', 'datetime_immutable');
             $table->setPrimaryKey(['key_hash']);
             $indexName = 'idx_' . substr($this->tableName, 0, 40) . '_ckey';
             $isPostgres = $conn->getDatabasePlatform() instanceof PostgreSQLPlatform;
@@ -1207,8 +1218,8 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                     function () use ($conn, $indexName): void {
                         $conn->executeStatement(sprintf(
                             'CREATE INDEX IF NOT EXISTS %s ON %s (LEFT(canonical_key, 191) text_pattern_ops)',
-                            $conn->quoteIdentifier($indexName),
-                            $conn->quoteIdentifier($this->tableName),
+                            $conn->quoteSingleIdentifier($indexName),
+                            $conn->quoteSingleIdentifier($this->tableName),
                         ));
                     },
                     ignoreAllErrors: true,
@@ -1279,7 +1290,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             return;
         }
 
-        $quotedTable = $conn->quoteIdentifier($this->tableName);
+        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
         foreach (array_chunk($unique, 400) as $chunk) {
             $placeholders = implode(', ', array_fill(0, count($chunk), '?'));
             $conn->executeStatement(
@@ -1289,11 +1300,85 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
     }
 
-    private static function usesLegacyMysqlValuesSyntax(AbstractMySQLPlatform $platform): bool
+    private function usesLegacyMysqlValuesSyntax(Connection $conn, AbstractMySQLPlatform $platform): bool
     {
         $class = strtolower($platform::class);
+        if (
+            $class === 'doctrine\\dbal\\platforms\\mysqlplatform'
+            || str_contains($class, 'mariadb')
+            || str_contains($class, 'mysql57')
+        ) {
+            return true;
+        }
+        if (str_contains($class, 'mysql84')) {
+            return false;
+        }
 
-        return str_contains($class, 'mariadb') || str_contains($class, 'mysql57');
+        $this->legacyMysqlSyntaxCache ??= new WeakMap();
+        if (isset($this->legacyMysqlSyntaxCache[$conn])) {
+            return $this->legacyMysqlSyntaxCache[$conn];
+        }
+
+        $serverVersion = self::readConnectionServerVersion($conn);
+        $isLegacy = $serverVersion !== '' && self::isLegacyMysqlServerVersion($serverVersion);
+        $this->legacyMysqlSyntaxCache[$conn] = $isLegacy;
+
+        return $isLegacy;
+    }
+
+    /**
+     * MySQL `< 8.0.19` and all MariaDB releases do not support `INSERT ... AS new_row ON DUPLICATE KEY UPDATE`
+     * row-alias syntax and require `VALUES(col)`.
+     */
+    public static function isLegacyMysqlServerVersion(string $serverVersion): bool
+    {
+        $trimmed = trim($serverVersion);
+        if ($trimmed === '') {
+            return false;
+        }
+        if (stripos($trimmed, 'mariadb') !== false) {
+            return true;
+        }
+        if (preg_match('/(\d+\.\d+\.\d+)/', $trimmed, $m) === 1) {
+            return version_compare($m[1], '8.0.19', '<');
+        }
+
+        return false;
+    }
+
+    private static function readConnectionServerVersion(object $conn): string
+    {
+        if ($conn instanceof Connection) {
+            try {
+                $params = $conn->getParams();
+                if (is_string($params['serverVersion'] ?? null) && trim($params['serverVersion']) !== '') {
+                    return trim($params['serverVersion']);
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        if (is_callable([$conn, 'getServerVersion'])) {
+            try {
+                $ver = $conn->getServerVersion();
+                if (is_string($ver) && trim($ver) !== '') {
+                    return trim($ver);
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        if ($conn instanceof Connection) {
+            try {
+                $ver = $conn->fetchOne('SELECT VERSION()');
+                if (is_string($ver) && trim($ver) !== '') {
+                    return trim($ver);
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -1342,7 +1427,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
     private static function buildChildPrefix(string $canonicalPrefix): string
     {
-        return str_ends_with($canonicalPrefix, '::') ? $canonicalPrefix : $canonicalPrefix . '/';
+        return PathNormalizer::buildCanonicalChildPrefix($canonicalPrefix);
     }
 
     private static function hashKey(string $canonicalKey): string

@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Klasör bırakma başına maksimum %max% dosya sınırına ulaşıldı; fazla dosyalar atlandı."
     invalid_path: "Geçersiz dosya veya klasör yolu."
     invalid_target_directory: "Geçersiz hedef dizin: üst yolda zaten bir dosya mevcut."
+    file_exists: "Hedef dosya zaten mevcut ve üzerine yazılamaz."
+    operation_failed: "İstenen dosya işlemi tamamlanamadı."

@@ -189,6 +189,44 @@ final class TranslationParityTest extends TestCase
         );
     }
 
+    public function testEveryBackendPhpTranslationKeyExistsInReferenceCatalog(): void
+    {
+        $enFile = $this->bundleRoot . DIRECTORY_SEPARATOR . 'translations' . DIRECTORY_SEPARATOR . 'LiveUXFileManagerBundle.en.yaml';
+        $parsed = Yaml::parseFile($enFile);
+        self::assertIsArray($parsed);
+        $enKeys = array_flip($this->flattenKeys($parsed));
+
+        $srcDir = $this->bundleRoot . DIRECTORY_SEPARATOR . 'src';
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($srcDir, FilesystemIterator::SKIP_DOTS));
+        $missing = [];
+        $checked = 0;
+
+        /** @var SplFileInfo $file */
+        foreach ($it as $file) {
+            if ($file->getExtension() !== 'php') {
+                continue;
+            }
+            $content = (string) file_get_contents($file->getPathname());
+            preg_match_all("/'((?:errors|messages)\\.[a-z0-9_]+)'/", $content, $matches);
+            foreach ($matches[1] as $key) {
+                if (str_ends_with($key, '_')) {
+                    continue;
+                }
+                ++$checked;
+                if (!isset($enKeys[$key])) {
+                    $missing[] = basename($file->getPathname()) . ':' . $key;
+                }
+            }
+        }
+
+        self::assertGreaterThan(80, $checked);
+        self::assertSame(
+            [],
+            array_values(array_unique($missing)),
+            sprintf('Backend PHP files reference undefined translation key(s): %s', implode(', ', array_unique($missing))),
+        );
+    }
+
     public function testAllBundleSourceFilesDeclareStrictTypes(): void
     {
         $srcDir = $this->bundleRoot . DIRECTORY_SEPARATOR . 'src';

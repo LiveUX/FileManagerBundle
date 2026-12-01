@@ -50,7 +50,16 @@ final readonly class PresignedUploadController
             $filename = $this->requireString($payload, 'filename', '');
             $mime = is_string($payload['mime'] ?? null) && $payload['mime'] !== '' ? $payload['mime'] : null;
             $rawSize = $payload['size'] ?? null;
-            $fileSize = is_int($rawSize) ? $rawSize : (is_string($rawSize) && ctype_digit($rawSize) ? (int) $rawSize : 0);
+            $fileSize = 0;
+            if (is_int($rawSize)) {
+                $fileSize = $rawSize;
+            } elseif (is_string($rawSize)) {
+                $trimmedSize = trim($rawSize);
+                if ($trimmedSize !== '' && ctype_digit($trimmedSize)) {
+                    $digits = ltrim($trimmedSize, '0');
+                    $fileSize = $digits === '' ? 0 : (strlen($digits) > 18 ? PHP_INT_MAX : (int) $digits);
+                }
+            }
 
             $result = $this->presignedUploadService->initiate(
                 profile: $profile,
@@ -146,12 +155,17 @@ final readonly class PresignedUploadController
      */
     private function decodeJsonBody(Request $request): array
     {
+        $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
+        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_JSON_BODY_BYTES)) {
+            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        }
+
         $rawBody = $request->getContent();
         if (strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
             throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
         }
 
-        $decoded = json_decode($rawBody, true);
+        $decoded = json_decode($rawBody, true, 16);
         if (!is_array($decoded)) {
             throw new FileManagerException('Invalid JSON request payload.', 'errors.invalid_json');
         }

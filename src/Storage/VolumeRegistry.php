@@ -44,6 +44,11 @@ final class VolumeRegistry implements ResetInterface
         $this->dynamicVolumeMemo = new WeakMap();
     }
 
+    public function getDynamicScopeKey(): string
+    {
+        return $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+    }
+
     /**
      * Resolves dynamic tokens on an already-fetched raw volume (from `getRawVolumeForProfile()`)
      * so callers needing both raw and resolved definitions avoid a second profile/config lookup.

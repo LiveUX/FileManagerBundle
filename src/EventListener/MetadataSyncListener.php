@@ -334,8 +334,10 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         ];
         $shouldDefer = $this->deferEnrichment
             || ($this->requestStack !== null && $this->requestStack->getMainRequest() !== null);
-        if ($shouldDefer && count($this->pendingEnrichments) < self::MAX_DEFERRED_ENRICHMENTS) {
-            $this->pendingEnrichments[] = $job;
+        if ($shouldDefer) {
+            if (count($this->pendingEnrichments) < self::MAX_DEFERRED_ENRICHMENTS) {
+                $this->pendingEnrichments[] = $job;
+            }
 
             return;
         }
@@ -491,7 +493,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
         $storage = $this->getMetadataStorage();
         $meta = $storage->get($event->canonicalPath);
-        if ($meta->isEmpty()) {
+        if ($meta->isEmpty() && $storage->get($event->clonedCanonicalPath)->isEmpty()) {
             return;
         }
         $storage->save($event->clonedCanonicalPath, $meta);
@@ -520,6 +522,8 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         try {
+            $this->purgeStaleTargetPrefixMetadata($storage, $targetCanonicalPrefix);
+
             $sourceEntries = method_exists($storage, 'getByPrefix')
                 ? $storage->getByPrefix($sourceCanonicalPrefix)
                 : $storage->all();
@@ -577,6 +581,40 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
             }
         } catch (Throwable) {
             // Best-effort sync must never leak voter-denied child metadata on storage errors.
+        }
+    }
+
+    private function purgeStaleTargetPrefixMetadata(FolderMetadataStorageInterface $storage, string $targetCanonicalPrefix): void
+    {
+        $targetSlashPrefix = str_ends_with($targetCanonicalPrefix, '::')
+            ? $targetCanonicalPrefix
+            : $targetCanonicalPrefix . '/';
+
+        $existingEntries = method_exists($storage, 'getByPrefix')
+            ? $storage->getByPrefix($targetCanonicalPrefix)
+            : $storage->all();
+
+        $staleKeys = [];
+        foreach ($existingEntries as $canonicalKey => $_meta) {
+            if ($canonicalKey === $targetCanonicalPrefix || str_starts_with($canonicalKey, $targetSlashPrefix)) {
+                $staleKeys[] = $canonicalKey;
+            }
+        }
+        if ($staleKeys === []) {
+            return;
+        }
+
+        if (method_exists($storage, 'deleteMany')) {
+            $storage->deleteMany([$targetCanonicalPrefix]);
+
+            return;
+        }
+
+        $storage->delete($targetCanonicalPrefix);
+        foreach ($staleKeys as $staleKey) {
+            if ($staleKey !== $targetCanonicalPrefix) {
+                $storage->delete($staleKey);
+            }
         }
     }
 

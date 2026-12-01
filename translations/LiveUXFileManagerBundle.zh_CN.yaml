@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "单次拖放文件夹已达到最多 %max% 个文件的上限，其余文件已跳过。"
     invalid_path: "无效的文件或文件夹路径。"
     invalid_target_directory: "无效的目标目录：父路径中已存在同名文件。"
+    file_exists: "目标文件已存在且无法覆盖。"
+    operation_failed: "无法完成所请求的文件操作。"

@@ -336,7 +336,7 @@ final class EleventhPassGlobalSecurityAuditTest extends TestCase
             'private_docs' => $voterProfile,
         ]);
 
-        // Even when voter denies direct browser authorization, explicit picker DOM marker still triggers injection on private HTML
+        // When voter denies VIEW across all profiles, picker DOM markup MUST NOT bypass authorization
         $auth = $this->createStub(AuthorizationCheckerInterface::class);
         $auth->method('isGranted')->willReturn(false);
 
@@ -357,14 +357,25 @@ final class EleventhPassGlobalSecurityAuditTest extends TestCase
         $subscriber->onKernelResponse($event);
         self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $publicResponse->getContent());
 
-        // Non-public HTML page WITH picker marker receives injection
+        // Non-public HTML page WITH picker marker must still enforce VIEW authorization (denied when voter denies all profiles)
+        $deniedPrivateResponse = new Response(
+            '<html><body><div data-controller="liveux--file-manager-bundle--picker"></div></body></html>',
+            200,
+            ['Content-Type' => 'text/html; charset=UTF-8', 'Cache-Control' => 'private, no-store'],
+        );
+        $subscriber->onKernelResponse(new ResponseEvent($kernel, Request::create('/'), HttpKernelInterface::MAIN_REQUEST, $deniedPrivateResponse));
+        self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $deniedPrivateResponse->getContent());
+
+        // Non-public HTML page WITH picker marker receives injection when user is authorized for VIEW
+        $allowAuth = $this->createStub(AuthorizationCheckerInterface::class);
+        $allowAuth->method('isGranted')->willReturn(true);
+        $allowedSubscriber = new AutoInjectDialogHostSubscriber($twig, true, 'public_default', 1050, $configProvider, $allowAuth);
         $privateResponse = new Response(
             '<html><body><div data-controller="liveux--file-manager-bundle--picker"></div></body></html>',
             200,
             ['Content-Type' => 'text/html; charset=UTF-8', 'Cache-Control' => 'private, no-store'],
         );
-        $privateEvent = new ResponseEvent($kernel, Request::create('/'), HttpKernelInterface::MAIN_REQUEST, $privateResponse);
-        $subscriber->onKernelResponse($privateEvent);
+        $allowedSubscriber->onKernelResponse(new ResponseEvent($kernel, Request::create('/'), HttpKernelInterface::MAIN_REQUEST, $privateResponse));
         self::assertStringContainsString('liveux--file-manager-bundle--dialog', (string) $privateResponse->getContent());
     }
 

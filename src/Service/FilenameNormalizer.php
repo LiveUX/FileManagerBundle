@@ -10,6 +10,7 @@ use LiveUX\FileManagerBundle\Exception\UploadValidationException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Util\UnicodeHelper;
+use Symfony\Component\Mime\MimeTypes;
 use Symfony\Component\String\Slugger\AsciiSlugger;
 use Throwable;
 
@@ -63,6 +64,18 @@ final class FilenameNormalizer
 
         if (!$allowExtChange && $currentExt === '' && $newExt !== '') {
             throw new UploadValidationException(sprintf('Adding file extension ".%s" during rename is not allowed.', $newExt), 'errors.extension_change_forbidden', ['%from%' => '', '%to%' => $newExt]);
+        }
+        if (
+            !$allowExtChange
+            && $currentExt === ''
+            && $newExt === ''
+            && str_starts_with($nfcNew, '.')
+            && !str_starts_with(PathNormalizer::basenameUtf8(UnicodeHelper::toNfc($currentFilename)), '.')
+        ) {
+            $dotExt = ltrim(substr($nfcNew, 1), '.');
+            if ($dotExt !== '' && !str_contains($dotExt, '.') && (FileSecurityGuard::isSvgFilename($nfcNew) || MimeTypes::getDefault()->getMimeTypes(strtolower($dotExt)) !== [])) {
+                throw new UploadValidationException(sprintf('Adding file extension ".%s" during rename is not allowed.', $dotExt), 'errors.extension_change_forbidden', ['%from%' => '', '%to%' => $dotExt]);
+            }
         }
         if (!$allowExtChange && $currentExt !== '' && $newExt !== $currentExt) {
             if ($newExt !== '') {
@@ -121,7 +134,7 @@ final class FilenameNormalizer
             return true;
         }
 
-        return \Symfony\Component\Mime\MimeTypes::getDefault()->getMimeTypes(strtolower($candidateExt)) === [];
+        return MimeTypes::getDefault()->getMimeTypes(strtolower($candidateExt)) === [];
     }
 
     /**

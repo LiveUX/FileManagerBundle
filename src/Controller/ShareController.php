@@ -21,6 +21,7 @@ use LiveUX\FileManagerBundle\Service\ShareLinkService;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\HttpByteRangeParser;
 use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
@@ -86,6 +87,8 @@ final readonly class ShareController
             || is_array($q['v'] ?? null)
             || is_array($q['u'] ?? null)
             || is_array($q['d'] ?? null)
+            || is_array($q['_expiration'] ?? null)
+            || is_array($q['_hash'] ?? null)
         ) {
             throw new BadRequestHttpException('Invalid query parameter.');
         }
@@ -192,7 +195,7 @@ final readonly class ShareController
 
         $q = $request->query->all();
         $signedUser = $q['u'] ?? null;
-        if (!is_string($signedUser) || trim($signedUser) === '' || preg_match('/^[a-zA-Z0-9_-]{1,128}$/', $signedUser) !== 1) {
+        if (!is_string($signedUser) || trim($signedUser) === '' || preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $signedUser) !== 1) {
             throw new AccessDeniedException('Invalid or missing tenant scope in share link.', 'errors.share_link_invalid');
         }
 
@@ -308,6 +311,7 @@ final readonly class ShareController
         $forceAttachment = in_array($lowerMime, self::ACTIVE_MIME_TYPES, true)
             || $ext === 'svg'
             || $ext === 'svgz'
+            || FileSecurityGuard::isSvgFilename($filename)
             || str_contains($lowerMime, 'svg')
             || str_contains($lowerMime, 'xml')
             || str_contains($lowerMime, 'html')
@@ -324,7 +328,10 @@ final readonly class ShareController
         $safeContentType = $lowerMime === 'text/plain' ? 'text/plain; charset=UTF-8' : $lowerMime;
         $contentDisposition = HeaderUtils::makeDisposition($disposition, $filename, $asciiFallback);
 
-        if (!$forceAttachment) {
+        $isGet = $request->isMethod('GET');
+        if ($isGet && !$forceAttachment) {
+            $rawExp = $request->query->all()['_expiration'] ?? null;
+            $shareExpiresAt = is_string($rawExp) && ctype_digit($rawExp) ? (int) $rawExp : null;
             $presignedRedirect = $this->tryBuildPresignedRedirect(
                 $profile,
                 $resolvedVolume,
@@ -333,6 +340,7 @@ final readonly class ShareController
                 $disposition,
                 $contentDisposition,
                 $safeContentType,
+                $shareExpiresAt,
             );
             if ($presignedRedirect !== null) {
                 return $presignedRedirect;
@@ -344,8 +352,9 @@ final readonly class ShareController
             && $resolvedVolume->driver === 'AwsS3'
             && $this->storageFactory !== null
             && $this->storageFactory->canRunS3CommandPool($resolvedVolume, $getFilesystem());
-        $allowRange = $isLocal || $canS3Range;
-        $hasRangeHeader = $request->headers->has('Range');
+        $supportsRange = $isLocal || $canS3Range;
+        $allowRange = $isGet && $supportsRange;
+        $hasRangeHeader = $isGet && $request->headers->has('Range');
         $localFile = $isLocal
             ? ($resolvedLocalFile ?? $this->resolveSafeLocalFilePath($resolvedVolume, $getFilesystem(), $cleanPath))
             : null;
@@ -353,11 +362,12 @@ final readonly class ShareController
         $remoteMtime = ($s3Head !== null && $s3Head['lastModified'] > 0) ? $s3Head['lastModified'] : null;
         $ignoreRange = $hasRangeHeader && !$this->matchesShareIfRange($request, $localMtime ?? $remoteMtime);
         $invalidLocalRange = false;
+        $parsedLocalRange = null;
         if ($localFile !== null && $hasRangeHeader && !$ignoreRange && $fileSize > 0) {
             $rangeHeader = $request->headers->get('Range');
             if (is_string($rangeHeader) && $rangeHeader !== '') {
-                $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
-                if ($parsedRange['status'] === 'invalid') {
+                $parsedLocalRange = HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
+                if ($parsedLocalRange['status'] === 'invalid') {
                     $invalidLocalRange = true;
                 }
             }
@@ -388,7 +398,7 @@ final readonly class ShareController
 
         $response->headers->set('Content-Type', $safeContentType);
         $response->headers->set('Content-Disposition', $contentDisposition);
-        if ($allowRange && $fileSize > 0) {
+        if ($supportsRange && $fileSize > 0) {
             $response->headers->set('Accept-Ranges', 'bytes');
         } else {
             $response->headers->set('Accept-Ranges', 'none');
@@ -401,8 +411,15 @@ final readonly class ShareController
                 : "default-src 'none'; sandbox",
         );
 
-        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreRange) {
-            $response->prepare($request);
+        if ($response instanceof BinaryFileResponse && $hasRangeHeader) {
+            if ($fileSize > 0 && !$ignoreRange && $parsedLocalRange !== null && $parsedLocalRange['status'] === 'ok') {
+                $request->headers->set('Range', sprintf('bytes=%d-%d', $parsedLocalRange['start'], $parsedLocalRange['end']));
+                $request->headers->remove('If-Range');
+                $response->prepare($request);
+            } else {
+                $request->headers->remove('Range');
+                $request->headers->remove('If-Range');
+            }
         }
 
         return $response;
@@ -410,9 +427,13 @@ final readonly class ShareController
 
     private function matchesShareIfRange(Request $request, ?int $mtime): bool
     {
-        $ifRange = $request->headers->get('If-Range');
-        if (!is_string($ifRange) || trim($ifRange) === '') {
+        if (!$request->headers->has('If-Range')) {
             return true;
+        }
+
+        $ifRange = $request->headers->get('If-Range');
+        if ($ifRange === null || trim($ifRange) === '') {
+            return false;
         }
 
         $trimmed = trim($ifRange);
@@ -422,7 +443,7 @@ final readonly class ShareController
 
         $ifRangeTs = strtotime($trimmed);
 
-        return $ifRangeTs !== false && $mtime <= $ifRangeTs;
+        return $ifRangeTs !== false && $mtime === $ifRangeTs;
     }
 
     private function resolveSafeLocalFilePath(VolumeConfig $volume, FilesystemOperator $filesystem, string $cleanPath): ?string
@@ -438,6 +459,7 @@ final readonly class ShareController
         string $disposition,
         string $contentDisposition,
         string $contentType,
+        ?int $shareExpiresAt = null,
     ): ?RedirectResponse {
         $cfg = $profile->directDownload;
         if (($cfg['enabled'] ?? false) !== true || $volume->driver !== 'AwsS3' || $this->storageFactory === null) {
@@ -454,6 +476,14 @@ final readonly class ShareController
         }
 
         $ttl = is_int($cfg['expires'] ?? null) ? $cfg['expires'] : 300;
+        if ($shareExpiresAt !== null) {
+            $remaining = $shareExpiresAt - time();
+            // Never mint an S3 presigned URL (minimum 60s) that outlives the signed share link's expiration.
+            if ($remaining < 60) {
+                return null;
+            }
+            $ttl = min($ttl, $remaining);
+        }
         try {
             $url = $this->storageFactory->createPresignedGetUrl($volume, $cleanPath, $ttl, $contentDisposition, $contentType);
         } catch (Throwable) {
@@ -480,7 +510,7 @@ final readonly class ShareController
     ): StreamedResponse {
         $rangeHeader = $request->headers->get('Range');
         if ($allowRange && $fileSize > 0 && is_string($rangeHeader) && $rangeHeader !== '') {
-            $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
+            $parsedRange = HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
             if ($parsedRange['status'] === 'invalid') {
                 $invalid = new StreamedResponse(static function (): void {});
                 $invalid->setStatusCode(Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE);
@@ -515,7 +545,7 @@ final readonly class ShareController
                         return;
                     }
                     try {
-                        \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::echoStreamRange($stream, $start, $length);
+                        HttpByteRangeParser::echoStreamRange($stream, $start, $length);
                     } finally {
                         if (is_resource($stream)) {
                             fclose($stream);

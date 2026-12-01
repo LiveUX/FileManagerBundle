@@ -72,7 +72,7 @@ final readonly class RemoteUrlImporter
         $effectiveLimit = ($resolvedVolume !== null && $resolvedVolume->uploadMaxSize !== null && trim($resolvedVolume->uploadMaxSize) !== '')
             ? trim($resolvedVolume->uploadMaxSize)
             : $profile->uploadMaxSize;
-        $maxBytes = $this->parseByteSize($effectiveLimit);
+        $maxBytes = ByteSizeParser::parse($effectiveLimit);
         $tempFile = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_url_');
         if ($tempFile === false) {
             throw new UploadValidationException('Unable to allocate temporary file.', 'errors.temp_file_failed');
@@ -468,7 +468,6 @@ final readonly class RemoteUrlImporter
         $headerBytes = 0;
         $totalBytes = 0;
         $sizeExceeded = false;
-        $pinnedIp = $resolved['ips'][0];
         $resolveHost = trim($resolved['host'], '[]');
         $isIpLiteral = filter_var($resolveHost, FILTER_VALIDATE_IP) !== false;
 
@@ -476,20 +475,40 @@ final readonly class RemoteUrlImporter
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_CONNECTTIMEOUT => self::TIMEOUT_SECONDS,
             CURLOPT_TIMEOUT => self::TIMEOUT_SECONDS,
+            CURLOPT_LOW_SPEED_LIMIT => 1024,
+            CURLOPT_LOW_SPEED_TIME => 10,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_PROXY => '',
+            CURLOPT_NETRC => false,
             CURLOPT_USERAGENT => sprintf('LiveUX-FileManager/%s', FileManagerBundle::VERSION),
-            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
-            CURLOPT_HEADERFUNCTION => static function (mixed $curl, string $headerLine) use (&$headers, &$headerBytes): int {
+            CURLOPT_HEADERFUNCTION => static function (mixed $curl, string $headerLine) use (&$headers, &$headerBytes, &$sizeExceeded, $maxBytes): int {
                 $len = strlen($headerLine);
                 $headerBytes += $len;
-                if ($headerBytes > 65536 || count($headers) >= 200) {
+                if ($headerBytes > 65536) {
                     return 0;
                 }
                 $trimmed = trim($headerLine);
                 if ($trimmed !== '') {
+                    // Reset parsed header block when a new HTTP status line arrives so 1xx informational
+                    // responses (e.g. 100 Continue, 103 Early Hints) cannot shadow final response headers.
+                    if (preg_match('/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i', $trimmed) === 1) {
+                        $headers = [$trimmed];
+
+                        return $len;
+                    }
+                    if (count($headers) >= 200) {
+                        return 0;
+                    }
                     $headers[] = $trimmed;
+                    if (stripos($trimmed, 'content-length:') === 0) {
+                        $clValue = trim(substr($trimmed, 15));
+                        if (ctype_digit($clValue) && (strlen($clValue) > 18 || (int) $clValue > $maxBytes)) {
+                            $sizeExceeded = true;
+
+                            return 0;
+                        }
+                    }
                 }
 
                 return $len;
@@ -509,8 +528,18 @@ final readonly class RemoteUrlImporter
             },
         ];
 
+        if (defined('CURLOPT_PROTOCOLS_STR')) {
+            $curlOptions[CURLOPT_PROTOCOLS_STR] = 'http,https';
+        } else {
+            $curlOptions[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+        }
+
         if (!$isIpLiteral) {
-            $resolveEntry = sprintf('%s:%d:%s', $resolveHost, $resolved['port'], str_contains($pinnedIp, ':') ? '[' . $pinnedIp . ']' : $pinnedIp);
+            $formattedIps = array_map(
+                static fn (string $ip): string => str_contains($ip, ':') ? '[' . $ip . ']' : $ip,
+                $resolved['ips'],
+            );
+            $resolveEntry = sprintf('%s:%d:%s', $resolveHost, $resolved['port'], implode(',', $formattedIps));
             $curlOptions[CURLOPT_RESOLVE] = [$resolveEntry];
         }
 
@@ -520,7 +549,7 @@ final readonly class RemoteUrlImporter
             $ok = curl_exec($ch);
             $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         } finally {
-            curl_close($ch);
+            unset($ch);
             fclose($out);
         }
 
@@ -733,10 +762,5 @@ final readonly class RemoteUrlImporter
         $stem = PathNormalizer::stemUtf8($basename);
 
         return ($stem !== '' ? $stem : 'image') . '.' . $rasterMap[$cleanMime][0];
-    }
-
-    private function parseByteSize(string $size): int
-    {
-        return ByteSizeParser::parse($size);
     }
 }

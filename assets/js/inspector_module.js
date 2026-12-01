@@ -136,7 +136,7 @@ export function renderInspectorPanel(ctrl, selectedPaths, activeItem) {
     ctrl.registerUiIconFallbacks?.(UI_ICON_FALLBACK_PATHS);
 
     const closeBtn = ctrl.inspectorModeValue === 'on_select'
-        ? `<button type="button" class="liveux-fm-btn liveux-fm-btn-ghost" title="${ctrl.escapeAttr(ctrl.t('actions.close'))}" data-insp-close style="line-height:1;">✕</button>`
+        ? `<button type="button" class="liveux-fm-btn liveux-fm-btn-ghost" title="${ctrl.escapeAttr(ctrl.t('actions.close'))}" aria-label="${ctrl.escapeAttr(ctrl.t('actions.close'))}" data-insp-close style="line-height:1;">✕</button>`
         : '';
 
     if (selectedPaths.length > 1) {
@@ -211,17 +211,12 @@ function renderFolderInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, di
             `;
 }
 
-function clampUnit(val) {
-    const n = Number(val);
-    return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.5;
-}
-
 function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirPath) {
     const previewKind = ctrl.getPreviewKind(activeItem);
     const fileMeta = activeItem.meta || null;
     const rawFocal = fileMeta?.focalPoint || null;
     const focal = (rawFocal && Number.isFinite(Number(rawFocal.x)) && Number.isFinite(Number(rawFocal.y)))
-        ? { x: clampUnit(rawFocal.x), y: clampUnit(rawFocal.y) }
+        ? { x: ctrl.clampUnit(rawFocal.x), y: ctrl.clampUnit(rawFocal.y) }
         : null;
     const focalPctX = focal ? ctrl.formatNumber(Math.round(focal.x * 100)) : '';
     const focalPctY = focal ? ctrl.formatNumber(Math.round(focal.y * 100)) : '';
@@ -231,7 +226,7 @@ function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirP
     const thumbsEnabled = ctrl.thumbnailsEnabledValue !== false;
     let stage = `<div class="liveux-fm-stage" ${previewKind ? 'style="cursor:pointer;" data-inspector-preview' : ''}>${ctrl.renderFileTypeSvg(activeItem.extension)}</div>`;
     if (activeItem.isImage && thumbsEnabled && ctrl.isSafeUrl(activeItem.thumbUrl)) {
-        stage = `<div class="liveux-fm-stage ${ctrl.supportsAlpha(activeItem.extension) ? 'is-checker' : ''}" data-fit="contain" style="cursor:zoom-in;position:relative;" data-inspector-preview><img src="${ctrl.escapeAttr(activeItem.thumbUrl)}" alt="${ctrl.escapeAttr(fileMeta?.alt || activeItem.name)}" decoding="async">${focalDotHtml}</div>`;
+        stage = `<div class="liveux-fm-stage ${ctrl.supportsAlpha(activeItem.extension) ? 'is-checker' : ''}" data-fit="contain" style="cursor:zoom-in;position:relative;" data-inspector-preview><span class="liveux-fm-stage-img-wrap"><img src="${ctrl.escapeAttr(activeItem.thumbUrl)}" alt="${ctrl.escapeAttr(fileMeta?.alt || activeItem.name)}" decoding="async">${focalDotHtml}</span></div>`;
     } else if (previewKind === 'video' && ctrl.isSafeHttpOrPathUrl(activeItem.url)) {
         const safeVideoUrl = ctrl.escapeAttr(activeItem.url);
         stage = `<div class="liveux-fm-stage is-media">
@@ -285,11 +280,9 @@ function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirP
         : '';
     const cachedDimText = (dimKey && ctrl.imageDimsCache?.has(dimKey)) ? ctrl.imageDimsCache.get(dimKey) : null;
     const isTooLargeToProbe = typeof activeItem.size === 'number' && activeItem.size > MAX_IMAGE_PROBE_BYTES;
-    const isConstrainedNetwork = typeof navigator !== 'undefined'
-        && (navigator.connection?.saveData === true
-            || navigator.connection?.effectiveType === '2g'
-            || navigator.connection?.effectiveType === 'slow-2g');
-    const showDimsRow = Boolean(activeItem.isImage && (cachedDimText !== null || (thumbsEnabled && !isTooLargeToProbe && !isConstrainedNetwork)));
+    const isConstrainedNetwork = Boolean(ctrl.isConstrainedNetwork?.());
+    const probeSrc = activeItem.isImage ? (ctrl.resolveInlineImageUrl?.(activeItem) || '') : '';
+    const showDimsRow = Boolean(activeItem.isImage && (cachedDimText !== null || (thumbsEnabled && probeSrc && !isTooLargeToProbe && !isConstrainedNetwork)));
 
     ctrl.inspectorTarget.innerHTML = `
             <div class="liveux-fm-row-between">
@@ -329,13 +322,7 @@ function scheduleImageDimensionProbe(ctrl, activeItem, dimKey) {
     ) {
         return;
     }
-    if (
-        typeof navigator !== 'undefined'
-        && (navigator.connection?.saveData === true
-            || navigator.connection?.effectiveType === '2g'
-            || navigator.connection?.effectiveType === 'slow-2g')
-        && !hasCachedDim
-    ) {
+    if (Boolean(ctrl.isConstrainedNetwork?.()) && !hasCachedDim) {
         return;
     }
     const probeSrc = ctrl.resolveInlineImageUrl(activeItem);

@@ -57,7 +57,9 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
             if (!isCopy) {
                 ctrl.clipboard = null;
             }
-            ctrl.clearSelection();
+            if (!ctrl.isDisconnected) {
+                ctrl.clearSelection();
+            }
             const needsTree = involvesFolder || caps.showFolderItemCount === true;
             if (!involvesFolder && typeof ctrl.invalidateScope === 'function') {
                 const srcDirs = isCopy
@@ -80,7 +82,9 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
         }
     } finally {
         ctrl.isPasting = false;
-        ctrl.syncClipboardUi();
+        if (!ctrl.isDisconnected) {
+            ctrl.syncClipboardUi();
+        }
     }
 }
 
@@ -91,7 +95,7 @@ export async function downloadZip(ctrl) {
         return;
     }
     ctrl.zipDownloading = true;
-    ctrl.setLoading(true);
+    ctrl.setLoading(true, 'zip');
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     ctrl.zipAbortController = controller;
     try {
@@ -121,11 +125,16 @@ export async function downloadZip(ctrl) {
             return;
         }
         const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = `files-${Date.now()}.zip`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+        try {
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = `files-${Date.now()}.zip`;
+            a.click();
+        } finally {
+            setTimeout(() => {
+                try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+            }, 30000);
+        }
     } catch (err) {
         if (err?.name !== 'AbortError' && !ctrl.isDisconnected) {
             ctrl.showStatus(ctrl.t('errors.network'), 'danger');
@@ -136,7 +145,7 @@ export async function downloadZip(ctrl) {
         }
         ctrl.zipDownloading = false;
         if (!ctrl.isDisconnected) {
-            ctrl.setLoading(false);
+            ctrl.setLoading(false, 'zip');
         }
     }
 }
@@ -397,14 +406,21 @@ export function renderClipboardBar(ctrl) {
     if (ctrl.hasClipboardPasteBtnTarget) {
         const curDir = ctrl.pathValue || '';
         const sameVol = ctrl.clipboard.volume === ctrl.volumeValue;
-        const sameDirForAllCut = isCut
-            && sameVol
-            && ctrl.clipboard.paths.every((p) => {
+        const hasValidTarget = ctrl.clipboard.paths.some((p) => {
+            if (!sameVol) {
+                return true;
+            }
+            if (p === curDir || curDir.startsWith(`${p}/`)) {
+                return false;
+            }
+            if (isCut) {
                 const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
-                return parent === curDir;
-            });
-        const allIntoSelf = sameVol
-            && ctrl.clipboard.paths.every((p) => p === curDir || curDir.startsWith(`${p}/`));
-        ctrl.clipboardPasteBtnTarget.disabled = sameDirForAllCut || allIntoSelf;
+                if (parent === curDir) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        ctrl.clipboardPasteBtnTarget.disabled = Boolean(ctrl.isPasting) || !hasValidTarget;
     }
 }

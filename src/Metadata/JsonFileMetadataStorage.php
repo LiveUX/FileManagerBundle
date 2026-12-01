@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Metadata;
 
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use Normalizer;
 use RuntimeException;
 use Symfony\Contracts\Service\ResetInterface;
@@ -483,7 +484,15 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     private function hasNoPersistedMetadataFiles(): bool
     {
-        return !is_file($this->filePath) && !is_file($this->filePath . '.lock');
+        if (!is_file($this->filePath) && !is_file($this->filePath . '.lock')) {
+            $this->rawCache = [];
+            $this->hydratedCache = [];
+            $this->allHydrated = false;
+
+            return true;
+        }
+
+        return false;
     }
 
     /**
@@ -535,6 +544,6 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     private static function buildChildPrefix(string $canonicalPrefix): string
     {
-        return str_ends_with($canonicalPrefix, '::') ? $canonicalPrefix : $canonicalPrefix . '/';
+        return PathNormalizer::buildCanonicalChildPrefix($canonicalPrefix);
     }
 }

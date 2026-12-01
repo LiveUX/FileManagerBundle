@@ -8,6 +8,7 @@ use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
 use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\TrashManager;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -139,7 +140,7 @@ final class TrashPurgeCommand extends Command
                     : $wrappedPurge();
             }
         } catch (FileManagerException|FilesystemException $e) {
-            $io->error($e->getMessage());
+            $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
             return Command::FAILURE;
         }
@@ -185,6 +186,6 @@ final class TrashPurgeCommand extends Command
         $resolved = is_string($real) ? $real : $rawPath;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
     }
 }

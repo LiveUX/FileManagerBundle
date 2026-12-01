@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Máximo de %max% arquivos ao soltar uma pasta atingido; arquivos extras foram ignorados."
     invalid_path: "Caminho de arquivo ou pasta inválido."
     invalid_target_directory: "Diretório de destino inválido: já existe um arquivo no caminho pai."
+    file_exists: "O arquivo de destino já existe e não pode ser sobrescrito."
+    operation_failed: "Não foi possível concluir a operação de arquivo solicitada."

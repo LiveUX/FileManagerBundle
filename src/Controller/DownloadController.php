@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Controller;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\SymbolicLinkEncountered;
@@ -21,6 +22,7 @@ use LiveUX\FileManagerBundle\Service\ShareLinkService;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\HttpByteRangeParser;
 use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
 use RuntimeException;
 use Symfony\Bundle\SecurityBundle\Security;
@@ -209,7 +211,7 @@ final readonly class DownloadController
         }
         $lowerMime = trim(explode(';', strtolower($effectiveMime), 2)[0]);
         $ext = PathNormalizer::extensionUtf8($filename);
-        $forceAttachment = $this->isActiveDocument($lowerMime, $ext);
+        $forceAttachment = $this->isActiveDocument($lowerMime, $ext, $filename);
         $previewDisabledByConfig = ($lowerMime === 'application/pdf' && ($profile->ui['allow_pdf_preview'] ?? true) === false)
             || (str_starts_with($lowerMime, 'video/') && ($profile->ui['allow_video_preview'] ?? true) === false);
         $isPreviewableInline = !$forceAttachment && $this->isInlinePreviewableMime($lowerMime);
@@ -229,7 +231,8 @@ final readonly class DownloadController
         $safeContentType = $lowerMime === 'text/plain' ? 'text/plain; charset=UTF-8' : $lowerMime;
         $contentDisposition = HeaderUtils::makeDisposition($disposition, $filename, $asciiFallback);
 
-        $presignedRedirect = (!$forceProxy && !$forceAttachment)
+        $isGet = $request->isMethod('GET');
+        $presignedRedirect = ($isGet && !$forceProxy && !$forceAttachment)
             ? $this->tryBuildPresignedRedirect(
                 $profile,
                 $volume,
@@ -249,8 +252,9 @@ final readonly class DownloadController
             && $volume->driver === 'AwsS3'
             && $this->storageFactory !== null
             && $this->storageFactory->canRunS3CommandPool($volume, $getFilesystem());
-        $allowRange = $isLocal || $canS3Range;
-        $hasRangeHeader = $request->headers->has('Range');
+        $supportsRange = $isLocal || $canS3Range;
+        $allowRange = $isGet && $supportsRange;
+        $hasRangeHeader = $isGet && $request->headers->has('Range');
         $localFile = $isLocal
             ? ($resolvedLocalFile ?? $this->resolveSafeLocalFilePath($volume, $getFilesystem(), $cleanPath))
             : null;
@@ -277,13 +281,34 @@ final readonly class DownloadController
         }
 
         $remoteMtime = ($s3Head !== null && $s3Head['lastModified'] > 0) ? $s3Head['lastModified'] : null;
-        $ignoreRange = $hasRangeHeader && !$this->matchesIfRange($request, $etag, $localMtime ?? $remoteMtime);
+        $effectiveMtime = $localMtime ?? $remoteMtime;
+
+        // Per RFC 9110 §13.2.2, evaluate conditional GET/HEAD validators (If-None-Match / If-Modified-Since)
+        // BEFORE Range for both local and remote files so conditional requests with Range return 304 (never 416/206).
+        if (!$isNoStore && ($etag !== null || $effectiveMtime !== null)) {
+            $notModifiedProbe = new Response('', Response::HTTP_OK);
+            if ($etag !== null) {
+                $notModifiedProbe->setEtag($etag);
+            }
+            if ($effectiveMtime !== null) {
+                $notModifiedProbe->setLastModified((new DateTimeImmutable())->setTimestamp($effectiveMtime));
+            }
+            if ($notModifiedProbe->isNotModified($request)) {
+                $this->applyCommonSecurityAndCacheHeaders($notModifiedProbe, $isPrivateContext, $isNoStore);
+                $notModifiedProbe->headers->set('Content-Security-Policy', "default-src 'none'");
+
+                return $notModifiedProbe;
+            }
+        }
+
+        $ignoreRange = $hasRangeHeader && !$this->matchesIfRange($request, $etag, $effectiveMtime);
         $invalidLocalRange = false;
+        $parsedLocalRange = null;
         if ($localFile !== null && $hasRangeHeader && !$ignoreRange && $fileSize > 0) {
             $rangeHeader = $request->headers->get('Range');
             if (is_string($rangeHeader) && $rangeHeader !== '') {
-                $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
-                if ($parsedRange['status'] === 'invalid') {
+                $parsedLocalRange = HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
+                if ($parsedLocalRange['status'] === 'invalid') {
                     $invalidLocalRange = true;
                 }
             }
@@ -301,15 +326,7 @@ final readonly class DownloadController
                 ? new BinaryFileResponse($localFile, Response::HTTP_OK, [], false, null, false, true)
                 : $this->buildStreamResponse($request, $getFilesystem(), $volume, $cleanPath, $fileSize, $allowRange && !$ignoreRange, $canS3Range);
         }
-        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
-        $response->headers->set('X-Content-Type-Options', 'nosniff');
-        $response->headers->set('Referrer-Policy', 'no-referrer');
-        if ($isPrivateContext) {
-            $response->headers->set('Cache-Control', $isNoStore ? 'private, no-store, max-age=0' : 'private, no-cache, must-revalidate');
-            $response->headers->set('Vary', 'Cookie, Authorization');
-        } else {
-            $response->headers->set('Cache-Control', 'public, max-age=3600, must-revalidate');
-        }
+        $this->applyCommonSecurityAndCacheHeaders($response, $isPrivateContext, $isNoStore);
 
         if ($response->getStatusCode() === Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE) {
             $response->headers->set('Content-Security-Policy', "default-src 'none'");
@@ -319,7 +336,7 @@ final readonly class DownloadController
 
         $response->headers->set('Content-Type', $safeContentType);
         $response->headers->set('Content-Disposition', $contentDisposition);
-        $response->headers->set('Accept-Ranges', ($allowRange && $fileSize > 0) ? 'bytes' : 'none');
+        $response->headers->set('Accept-Ranges', ($supportsRange && $fileSize > 0) ? 'bytes' : 'none');
 
         $isInlinePdf = $disposition === HeaderUtils::DISPOSITION_INLINE && $lowerMime === 'application/pdf';
         $response->headers->set(
@@ -329,15 +346,24 @@ final readonly class DownloadController
                 : "default-src 'none'; sandbox",
         );
 
-        if (!$isNoStore && $etag !== null) {
-            $response->setEtag($etag);
-            if ($response->getStatusCode() === Response::HTTP_OK && $response->isNotModified($request)) {
-                return $response;
+        if (!$isNoStore) {
+            if ($etag !== null) {
+                $response->setEtag($etag);
+            }
+            if ($effectiveMtime !== null && !$response->headers->has('Last-Modified')) {
+                $response->setLastModified((new DateTimeImmutable())->setTimestamp($effectiveMtime));
             }
         }
 
-        if ($response instanceof BinaryFileResponse && $hasRangeHeader && $fileSize > 0 && !$ignoreRange) {
-            $response->prepare($request);
+        if ($response instanceof BinaryFileResponse && $hasRangeHeader) {
+            if ($fileSize > 0 && !$ignoreRange && $parsedLocalRange !== null && $parsedLocalRange['status'] === 'ok') {
+                $request->headers->set('Range', sprintf('bytes=%d-%d', $parsedLocalRange['start'], $parsedLocalRange['end']));
+                $request->headers->remove('If-Range');
+                $response->prepare($request);
+            } else {
+                $request->headers->remove('Range');
+                $request->headers->remove('If-Range');
+            }
         }
 
         return $response;
@@ -345,9 +371,13 @@ final readonly class DownloadController
 
     private function matchesIfRange(Request $request, ?string $etag, ?int $mtime): bool
     {
-        $ifRange = $request->headers->get('If-Range');
-        if (!is_string($ifRange) || trim($ifRange) === '') {
+        if (!$request->headers->has('If-Range')) {
             return true;
+        }
+
+        $ifRange = $request->headers->get('If-Range');
+        if ($ifRange === null || trim($ifRange) === '') {
+            return false;
         }
 
         $trimmed = trim($ifRange);
@@ -361,7 +391,7 @@ final readonly class DownloadController
 
         $ifRangeTs = strtotime($trimmed);
 
-        return $ifRangeTs !== false && $mtime <= $ifRangeTs;
+        return $ifRangeTs !== false && $mtime === $ifRangeTs;
     }
 
     private function resolveSafeLocalFilePath(VolumeConfig $volume, FilesystemOperator $filesystem, string $cleanPath): ?string
@@ -407,11 +437,25 @@ final readonly class DownloadController
         return $redirect;
     }
 
-    private function isActiveDocument(string $lowerMime, string $ext): bool
+    private function applyCommonSecurityAndCacheHeaders(Response $response, bool $isPrivateContext, bool $isNoStore): void
+    {
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
+        $response->headers->set('X-Content-Type-Options', 'nosniff');
+        $response->headers->set('Referrer-Policy', 'no-referrer');
+        if ($isPrivateContext) {
+            $response->headers->set('Cache-Control', $isNoStore ? 'private, no-store, max-age=0' : 'private, no-cache, must-revalidate');
+            $response->headers->set('Vary', 'Cookie, Authorization');
+        } else {
+            $response->headers->set('Cache-Control', 'public, max-age=3600, must-revalidate');
+        }
+    }
+
+    private function isActiveDocument(string $lowerMime, string $ext, string $filename = ''): bool
     {
         return in_array($lowerMime, self::ACTIVE_MIME_TYPES, true)
             || $ext === 'svg'
             || $ext === 'svgz'
+            || ($filename !== '' && FileSecurityGuard::isSvgFilename($filename))
             || str_contains($lowerMime, 'svg')
             || str_contains($lowerMime, 'xml')
             || str_contains($lowerMime, 'html')
@@ -442,7 +486,7 @@ final readonly class DownloadController
     ): Response {
         $rangeHeader = $allowRange ? $request->headers->get('Range') : null;
         if ($fileSize > 0 && is_string($rangeHeader) && $rangeHeader !== '') {
-            $parsedRange = \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
+            $parsedRange = HttpByteRangeParser::parseSingleByteRange($rangeHeader, $fileSize);
             if ($parsedRange['status'] === 'invalid') {
                 $invalid = new Response('', Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE);
                 $invalid->headers->set('Content-Range', sprintf('bytes */%d', $fileSize));
@@ -476,7 +520,7 @@ final readonly class DownloadController
                         return;
                     }
                     try {
-                        \LiveUX\FileManagerBundle\Util\HttpByteRangeParser::echoStreamRange($stream, $start, $length);
+                        HttpByteRangeParser::echoStreamRange($stream, $start, $length);
                     } finally {
                         if (is_resource($stream)) {
                             fclose($stream);

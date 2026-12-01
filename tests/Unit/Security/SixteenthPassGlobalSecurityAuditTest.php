@@ -277,13 +277,16 @@ final class SixteenthPassGlobalSecurityAuditTest extends TestCase
         self::assertSame('locked-ok', $result);
         self::assertSame(700, $quota->getUsedBytes($profileOverwrite, 'local'));
 
+        $allowAll = $this->createStub(AuthorizationCheckerInterface::class);
+        $allowAll->method('isGranted')->willReturn(true);
+
         $uploadManager = new UploadManager(
             $registry,
             new PathNormalizer(),
             new FilenameNormalizer(),
             new EventDispatcher(),
             new SvgSanitizer(),
-            null,
+            $allowAll,
             new FileSecurityGuard(),
             new ImageOptimizer(),
             $quota,

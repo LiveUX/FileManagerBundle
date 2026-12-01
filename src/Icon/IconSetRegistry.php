@@ -389,6 +389,10 @@ final class IconSetRegistry implements ResetInterface
         }
         $setDir = $this->bundleIconsDir . DIRECTORY_SEPARATOR . $builtinSet;
         if ($group === 'icons') {
+            if (!in_array($key, self::FILE_ICON_KEYS, true)) {
+                return '';
+            }
+
             return $this->readSvg($setDir, $this->bundleIconsDir . DIRECTORY_SEPARATOR . 'classic', $key, false);
         }
 
@@ -421,6 +425,11 @@ final class IconSetRegistry implements ResetInterface
 
     private function readBuiltinSingleSharedIcon(string $bucketKey, string $fallbackDirName, string $key): string
     {
+        $allowedKeys = $bucketKey === 'badges' ? self::BADGE_ICON_KEYS : self::UI_ICON_KEYS;
+        if (!in_array($key, $allowedKeys, true)) {
+            return '';
+        }
+
         if (isset($this->builtinSingleIconCache[$bucketKey][$key])) {
             return $this->builtinSingleIconCache[$bucketKey][$key];
         }

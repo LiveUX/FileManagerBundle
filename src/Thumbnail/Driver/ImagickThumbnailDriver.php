@@ -150,13 +150,16 @@ final class ImagickThumbnailDriver implements ThumbnailDriverInterface
         $safeH = max(1, $height);
         $tmpFile = null;
         $imagick = null;
+        $previousLimits = [];
 
         try {
             $imagick = new Imagick();
-            $this->applyResourceLimits($imagick);
+            $previousLimits = $this->applyResourceLimits($imagick);
             // Enable libjpeg DCT shrink-on-load after true dimensions were already verified above.
+            // Use a square max-axis bound so EXIF 90/270-degree rotated JPEGs never undershoot the target axis.
             if ($coder === 'jpeg') {
-                $imagick->setOption('jpeg:size', ($safeW * 2) . 'x' . ($safeH * 2));
+                $hintBound = max($safeW, $safeH) * 2;
+                $imagick->setOption('jpeg:size', $hintBound . 'x' . $hintBound);
             }
             // Force raster coder and decode ONLY frame [0] so delegate/MVG/PDF payloads and multi-frame bombs cannot bypass raster guard.
             $imagick->readImage($coder . ':' . $safeInputPath . '[0]');
@@ -164,13 +167,29 @@ final class ImagickThumbnailDriver implements ThumbnailDriverInterface
                 return false;
             }
 
+            $iccProfile = $this->normalizeColorAndExtractIcc($imagick);
             $imagick->autoOrient();
             $imagick->stripImage();
+            if ($iccProfile !== null) {
+                try {
+                    $imagick->profileImage('icc', $iccProfile);
+                } catch (Throwable) {
+                    // Best-effort ICC profile preservation.
+                }
+            }
 
             if ($fit === 'cover') {
                 $imagick->cropThumbnailImage($safeW, $safeH);
             } elseif ($imagick->getImageWidth() > $safeW || $imagick->getImageHeight() > $safeH) {
                 $imagick->thumbnailImage($safeW, $safeH, true);
+            }
+
+            if ($iccProfile !== null) {
+                try {
+                    $imagick->profileImage('icc', $iccProfile);
+                } catch (Throwable) {
+                    // thumbnailImage() strips profiles; restore ICC for accurate Display P3 / AdobeRGB thumbnails.
+                }
             }
 
             $effectiveFormat = ($format === 'webp' && !$this->supportsWebp()) ? 'jpeg' : $format;
@@ -220,8 +239,32 @@ final class ImagickThumbnailDriver implements ThumbnailDriverInterface
             return false;
         } finally {
             if ($imagick instanceof Imagick) {
+                $this->restoreResourceLimits($imagick, $previousLimits);
                 $imagick->clear();
             }
+        }
+    }
+
+    private function normalizeColorAndExtractIcc(Imagick $imagick): ?string
+    {
+        if (defined('Imagick::COLORSPACE_CMYK') && defined('Imagick::COLORSPACE_SRGB')) {
+            try {
+                if ($imagick->getImageColorspace() === Imagick::COLORSPACE_CMYK) {
+                    $imagick->transformImageColorspace(Imagick::COLORSPACE_SRGB);
+
+                    return null;
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        try {
+            $profiles = $imagick->getImageProfiles('icc', true);
+            $icc = $profiles['icc'] ?? null;
+
+            return is_string($icc) && $icc !== '' && strlen($icc) <= 65_536 ? $icc : null;
+        } catch (Throwable) {
+            return null;
         }
     }
 
@@ -241,29 +284,63 @@ final class ImagickThumbnailDriver implements ThumbnailDriverInterface
         };
     }
 
-    private function applyResourceLimits(Imagick $imagick): void
+    /**
+     * Applies per-operation MagickCore limits (never loosening stricter host limits) and returns
+     * previous process-global values so `finally` restores them cleanly on shared PHP workers.
+     *
+     * @return array<int, int>
+     */
+    private function applyResourceLimits(Imagick $imagick): array
     {
+        $targets = [];
         if (defined('Imagick::RESOURCETYPE_MEMORY')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_MEMORY, 134_217_728);
+            $targets[Imagick::RESOURCETYPE_MEMORY] = 268_435_456; // 256 MiB
         }
         if (defined('Imagick::RESOURCETYPE_MAP')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_MAP, 268_435_456);
+            $targets[Imagick::RESOURCETYPE_MAP] = 536_870_912; // 512 MiB
         }
         if (defined('Imagick::RESOURCETYPE_AREA')) {
-            // RESOURCETYPE_AREA is measured in bytes (width * height * bytes_per_pixel), not raw pixel count.
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_AREA, 134_217_728);
+            // Q16 RGBA pixel cache for 40 MP = ~320 MiB (bytes = width * height * 8).
+            $targets[Imagick::RESOURCETYPE_AREA] = 335_544_320;
         }
         if (defined('Imagick::RESOURCETYPE_WIDTH')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_WIDTH, self::MAX_DIMENSION);
+            $targets[Imagick::RESOURCETYPE_WIDTH] = self::MAX_DIMENSION;
         }
         if (defined('Imagick::RESOURCETYPE_HEIGHT')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_HEIGHT, self::MAX_DIMENSION);
+            $targets[Imagick::RESOURCETYPE_HEIGHT] = self::MAX_DIMENSION;
         }
         if (defined('Imagick::RESOURCETYPE_DISK')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_DISK, 268_435_456);
+            $targets[Imagick::RESOURCETYPE_DISK] = 536_870_912; // 512 MiB
         }
         if (defined('Imagick::RESOURCETYPE_TIME')) {
-            $imagick->setResourceLimit(Imagick::RESOURCETYPE_TIME, 15);
+            $targets[Imagick::RESOURCETYPE_TIME] = 15;
+        }
+
+        $previous = [];
+        foreach ($targets as $type => $limit) {
+            try {
+                $current = $imagick->getResourceLimit($type);
+                $previous[$type] = $current;
+                if ($current <= 0 || $current > $limit) {
+                    $imagick->setResourceLimit($type, $limit);
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        return $previous;
+    }
+
+    /**
+     * @param array<int, int> $previous
+     */
+    private function restoreResourceLimits(Imagick $imagick, array $previous): void
+    {
+        foreach ($previous as $type => $value) {
+            try {
+                $imagick->setResourceLimit($type, $value);
+            } catch (Throwable) {
+            }
         }
     }
 

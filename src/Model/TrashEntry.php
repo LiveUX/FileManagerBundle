@@ -15,6 +15,7 @@ final readonly class TrashEntry
         public int $size,
         public int $deletedAt,
         public ?string $deletedBy = null,
+        public bool $isOrphan = false,
     ) {
     }
 

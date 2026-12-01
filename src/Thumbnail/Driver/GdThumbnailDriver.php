@@ -6,6 +6,7 @@ namespace LiveUX\FileManagerBundle\Thumbnail\Driver;
 
 use GdImage;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailDriverInterface;
+use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 
 final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
 {
@@ -31,7 +32,7 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
 
     public function supportsWebp(): bool
     {
-        return function_exists('imagewebp');
+        return function_exists('imagewebp') && ((imagetypes() & \IMG_WEBP) !== 0);
     }
 
     public function generate(
@@ -131,7 +132,7 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         $targetW = max(1, $swapDims ? $height : $width);
         $targetH = max(1, $swapDims ? $width : $height);
         $canvas = $this->resizeImage($source, $srcW, $srcH, $targetW, $targetH, $fit, $flattenWhite);
-        imagedestroy($source);
+        unset($source);
 
         if ($canvas === null) {
             return false;
@@ -143,7 +144,7 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         }
 
         $saved = $this->saveCanvas($canvas, $targetFilePath, $effectiveFormat, $quality);
-        imagedestroy($canvas);
+        unset($canvas);
 
         return $saved;
     }
@@ -268,7 +269,7 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
 
     private function hasEnoughMemoryForPixels(int $width, int $height): bool
     {
-        $limit = $this->parseIniBytes((string) ini_get('memory_limit'));
+        $limit = ByteSizeParser::parse((string) ini_get('memory_limit'));
         if ($limit <= 0) {
             return true;
         }
@@ -278,24 +279,6 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         $available = $limit - memory_get_usage(true);
 
         return $available >= $estimatedBytes;
-    }
-
-    private function parseIniBytes(string $raw): int
-    {
-        $trimmed = trim($raw);
-        if ($trimmed === '' || $trimmed === '-1') {
-            return -1;
-        }
-
-        $unit = strtolower(substr($trimmed, -1));
-        $num = (int) $trimmed;
-
-        return match ($unit) {
-            'g' => $num * 1073741824,
-            'm' => $num * 1048576,
-            'k' => $num * 1024,
-            default => $num,
-        };
     }
 
     private function readExifOrientationFromBinary(string $sourceBinary): int
@@ -346,8 +329,6 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
 
         $rotated = @imagerotate($image, $angle, 0);
         if ($rotated instanceof GdImage) {
-            imagedestroy($image);
-
             return $rotated;
         }
 

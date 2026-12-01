@@ -46,23 +46,52 @@ final readonly class SvgSanitizer
     ];
 
     private const array URL_PRESENTATION_ATTRIBUTES = [
-        'filter', 'fill', 'stroke', 'clip-path', 'mask', 'cursor',
-        'marker', 'marker-start', 'marker-mid', 'marker-end', 'background',
+        'filter', 'fill', 'stroke', 'clip-path', 'mask', 'mask-image', 'cursor',
+        'marker', 'marker-start', 'marker-mid', 'marker-end',
+        'background', 'background-image', 'offset-path',
+        'shape-inside', 'shape-outside', 'border-image', 'border-image-source',
+        'list-style-image', 'content', 'color-profile',
     ];
+
+    /**
+     * Fast pre-parse guard rejecting NUL bytes, non-UTF-8 byte sequences, non-UTF-8 XML encoding
+     * declarations (such as `encoding="UTF-7"` which libxml transcodes before DOM doctype checks),
+     * UTF-7 `+ADw-` shift prologs, and raw `<!DOCTYPE` / `<!ENTITY` declarations.
+     */
+    public static function hasUnsafeRawXmlPrologOrDoctype(string $svgContent): bool
+    {
+        if (
+            str_contains($svgContent, "\0")
+            || !mb_check_encoding($svgContent, 'UTF-8')
+            || ($svgContent === "\xEF\xBB\xBF")
+        ) {
+            return true;
+        }
+
+        $head = substr($svgContent, 0, 4096);
+        if (
+            preg_match('/<\?xml\b[^>]*\bencoding\s*=\s*(?:(["\'])([^"\']*)\1|([^\s?>]+))/i', $head, $encMatch) === 1
+        ) {
+            $declared = strtolower(trim($encMatch[2] !== '' ? $encMatch[2] : ($encMatch[3] ?? '')));
+            if (!in_array($declared, ['utf-8', 'utf8'], true)) {
+                return true;
+            }
+        }
+
+        if (preg_match('/^\s*(?:\xEF\xBB\xBF)?(?:\+v[89+\/]|<\?xml\b[^>]*\?>\s*\+ADw-|\+ADw-)/i', $head) === 1) {
+            return true;
+        }
+
+        return preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $svgContent) === 1;
+    }
 
     public function sanitize(string $svgContent): string
     {
         if (
             trim($svgContent) === ''
             || strlen($svgContent) > self::MAX_SVG_BYTES
-            || str_contains($svgContent, "\0")
-            || !mb_check_encoding($svgContent, 'UTF-8')
+            || self::hasUnsafeRawXmlPrologOrDoctype($svgContent)
         ) {
-            return '';
-        }
-
-        // Reject DOCTYPE and ENTITY declarations outright to eliminate XXE and Billion-Laughs DoS.
-        if (preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $svgContent) === 1) {
             return '';
         }
 
@@ -76,7 +105,11 @@ final readonly class SvgSanitizer
             return '';
         }
 
-        if (strtolower($dom->documentElement->localName ?? '') !== 'svg' || !$this->isAllowedSvgNamespace($dom->documentElement)) {
+        if (
+            strtolower($dom->documentElement->localName ?? '') !== 'svg'
+            || ($dom->documentElement->prefix ?? '') !== ''
+            || !$this->isAllowedSvgNamespace($dom->documentElement)
+        ) {
             return '';
         }
 
@@ -245,17 +278,13 @@ final readonly class SvgSanitizer
     private const array FRAGMENT_URI_ELEMENTS = [
         'use',
         'image',
-        'feimage',
         'textpath',
-        'mpath',
         'lineargradient',
         'radialgradient',
         'pattern',
         'filter',
         'clippath',
         'mask',
-        'cursor',
-        'tref',
     ];
 
     private function stripCssCommentsPreservingStrings(string $css): ?string
@@ -530,7 +559,7 @@ final readonly class SvgSanitizer
     {
         $targets = [];
         foreach (['href', 'xlink:href'] as $attrName) {
-            $raw = trim($useEl->getAttribute($attrName));
+            $raw = preg_replace('/[\x00-\x20]+/', '', $useEl->getAttribute($attrName)) ?? trim($useEl->getAttribute($attrName));
             if (str_starts_with($raw, '#') && strlen($raw) > 1) {
                 $id = substr($raw, 1);
                 if (!in_array($id, $targets, true)) {
@@ -541,7 +570,8 @@ final readonly class SvgSanitizer
 
         foreach ($useEl->attributes as $attr) {
             if ($attr instanceof DOMAttr && strtolower($attr->localName ?? '') === 'href') {
-                $raw = trim($attr->nodeValue ?? '');
+                $attrVal = $attr->nodeValue ?? '';
+                $raw = preg_replace('/[\x00-\x20]+/', '', $attrVal) ?? trim($attrVal);
                 if (str_starts_with($raw, '#') && strlen($raw) > 1) {
                     $id = substr($raw, 1);
                     if (!in_array($id, $targets, true)) {
@@ -673,9 +703,15 @@ final readonly class SvgSanitizer
         $isUrlPresentation = in_array($localName, self::URL_PRESENTATION_ATTRIBUTES, true);
         $isUriAttr = in_array($nodeName, self::URI_ATTRIBUTES, true) || in_array($localName, self::URI_ATTRIBUTES, true);
 
+        $hasCssFuncToken = !$isUriAttr && (
+            str_contains($value, '(')
+            || str_contains($value, '\\')
+            || str_contains($value, '@')
+        );
+
         // Fast-path for non-URI, non-style/presentation attributes (e.g. multi-KB SVG `d="..."` paths):
-        // scheme payloads (`javascript:`, `vbscript:`, `data:`) all require `:`.
-        if (!$isStyle && !$isUrlPresentation && !$isUriAttr && !str_contains($value, ':')) {
+        // scheme payloads (`javascript:`, `vbscript:`, `data:`) require `:`, and CSS url()/expression()/@import require `(`, `\`, or `@`.
+        if (!$isStyle && !$isUrlPresentation && !$isUriAttr && !$hasCssFuncToken && !str_contains($value, ':')) {
             return false;
         }
 
@@ -690,11 +726,7 @@ final readonly class SvgSanitizer
             return true;
         }
 
-        if ($isStyle && $this->hasDangerousCss($value)) {
-            return true;
-        }
-
-        if ($isUrlPresentation && $this->hasDangerousCss($value)) {
+        if (($isStyle || $isUrlPresentation || $hasCssFuncToken) && $this->hasDangerousCss($value)) {
             return true;
         }
 
@@ -703,11 +735,12 @@ final readonly class SvgSanitizer
                 return false;
             }
 
-            // Strict element-scoped allowlist: local SVG fragment references only on referencing elements,
+            // Strict element-scoped allowlist: local SVG fragment references only on referencing elements
+            // (validated against raw trimmed value so XML char-ref tabs/newlines like `#l&#10;0` are stripped),
             // and raster base64 data URIs strictly on <image> elements (never on <a> or arbitrary nodes).
             if (str_starts_with($normalized, '#')) {
                 return !in_array($elementLocalName, self::FRAGMENT_URI_ELEMENTS, true)
-                    || preg_match('/^#[a-z0-9_.:-]+$/i', $normalized) !== 1;
+                    || preg_match('/^#[a-z0-9_.:-]+$/iD', trim($value)) !== 1;
             }
 
             if (

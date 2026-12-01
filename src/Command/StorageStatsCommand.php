@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Command;
 use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\StorageQuotaChecker;
 use LiveUX\FileManagerBundle\Service\TrashManager;
@@ -77,10 +78,8 @@ final class StorageStatsCommand extends Command
                     }
                     $thumbFiles = 0;
                     $thumbBytes = 0;
-                    $storage = $this->scanner->scanStorageSummary(
-                        $profile,
-                        $volume,
-                        function (array $img) use ($profile, &$thumbFiles, &$thumbBytes): void {
+                    $thumbCallback = $profile->isThumbnailEnabled()
+                        ? function (array $img) use ($profile, &$thumbFiles, &$thumbBytes): void {
                             foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
                                 if (is_file($cachedPath)) {
                                     ++$thumbFiles;
@@ -88,11 +87,18 @@ final class StorageStatsCommand extends Command
                                     break;
                                 }
                             }
-                        },
+                        }
+                    : null;
+                    $storage = $this->scanner->scanStorageSummary(
+                        $profile,
+                        $volume,
+                        $thumbCallback,
                         FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS,
                     );
                     $thumbStats = ['files' => $thumbFiles, 'bytes' => $thumbBytes];
-                    $trashEntries = $this->trashManager->listTrash($profile, $volume->name);
+                    $trashEntries = $this->trashManager->isEnabled($profile)
+                        ? $this->trashManager->listTrash($profile, $volume->name)
+                        : [];
                     $trashBytes = 0;
                     foreach ($trashEntries as $entry) {
                         $trashBytes += $entry->size;
@@ -137,10 +143,11 @@ final class StorageStatsCommand extends Command
                 }
             }
         } catch (FileManagerException|FilesystemException $e) {
+            $safeMessage = (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage());
             if ($asJson) {
-                $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+                $output->writeln(json_encode(['error' => $safeMessage], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
             } else {
-                $io->error($e->getMessage());
+                $io->error($safeMessage);
             }
 
             return Command::FAILURE;

@@ -88,8 +88,9 @@ final class CacheClearCommand extends Command
                     $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeFilter);
                     if ($hasPathOption) {
                         $cleanPath = $this->pathNormalizer->normalize($subPath);
-                        $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
-                        $this->cacheManager->invalidateDirectory($canonical);
+                        $keysToInvalidate = [
+                            $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath),
+                        ];
                         foreach ([
                             DirectoryLister::TREE_CACHE_KEY,
                             DirectoryLister::DEEP_INDEX_CACHE_KEY,
@@ -98,10 +99,9 @@ final class CacheClearCommand extends Command
                             '__sha256__',
                             '__sha256_hashes__',
                         ] as $volumeMetaKey) {
-                            $this->cacheManager->invalidateDirectory(
-                                $this->pathNormalizer->buildCanonicalKey($volume, $volumeMetaKey, $profile->basePath),
-                            );
+                            $keysToInvalidate[] = $this->pathNormalizer->buildCanonicalKey($volume, $volumeMetaKey, $profile->basePath);
                         }
+                        $this->cacheManager->invalidateBatch($keysToInvalidate);
                         $io->success(sprintf('FileManager directory cache cleared for "%s" (%s:/%s).', $profileName, $volume->name, $cleanPath));
 
                         return Command::SUCCESS;

@@ -204,7 +204,7 @@ final readonly class ShareLinkService
             throw new AccessDeniedException('Invalid share link signature.', 'errors.share_link_invalid');
         }
 
-        $rawExpiration = $request->query->get('_expiration');
+        $rawExpiration = $request->query->all()['_expiration'] ?? null;
         if (!is_string($rawExpiration) || !ctype_digit($rawExpiration) || (int) $rawExpiration < time()) {
             throw new FileManagerException('This share link has expired.', 'errors.share_link_expired', [], 410);
         }

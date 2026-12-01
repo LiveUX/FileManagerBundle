@@ -60,26 +60,6 @@ final readonly class AssetEnrichmentResult
 
     private static function sanitizeText(?string $value, int $maxLen): ?string
     {
-        if ($value === null) {
-            return null;
-        }
-
-        $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc(mb_scrub($value, 'UTF-8'));
-        $clean = preg_replace('/[\p{Cc}\p{Zl}\p{Zp}\x{061C}\x{200B}\x{200E}\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FEFF}\x{FFF9}-\x{FFFB}\x{E0000}-\x{E007F}]+/u', '', $nfc) ?? '';
-        $clean = preg_replace('/^[\s\p{Z}\x{200C}\x{200D}]+|[\s\p{Z}\x{200C}\x{200D}]+$/u', '', $clean) ?? '';
-        if ($clean === '') {
-            return null;
-        }
-
-        if (function_exists('grapheme_substr')) {
-            $sub = grapheme_substr($clean, 0, $maxLen);
-            $clean = is_string($sub) ? $sub : mb_substr($clean, 0, $maxLen, 'UTF-8');
-        } else {
-            $clean = mb_substr($clean, 0, $maxLen, 'UTF-8');
-        }
-
-        $clean = preg_replace('/^[\s\p{Z}\x{200C}\x{200D}]+|[\s\p{Z}\x{200C}\x{200D}]+$/u', '', $clean) ?? '';
-
-        return $clean !== '' ? $clean : null;
+        return FolderMetadata::sanitizeText($value, $maxLen);
     }
 }

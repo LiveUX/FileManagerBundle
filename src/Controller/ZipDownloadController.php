@@ -52,6 +52,16 @@ final readonly class ZipDownloadController
 
     public function __invoke(Request $request): Response
     {
+        $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
+        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_JSON_BODY_BYTES)) {
+            $locale = $this->messageTranslator->resolveLocale($request);
+
+            return $this->privateJsonResponse([
+                'ok' => false,
+                'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+            ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
+        }
+
         $rawBody = $request->getContent();
         if (strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
             $locale = $this->messageTranslator->resolveLocale($request);
@@ -62,7 +72,7 @@ final readonly class ZipDownloadController
             ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
-        $payload = json_decode($rawBody, true);
+        $payload = json_decode($rawBody, true, 16);
         if (!is_array($payload)) {
             $locale = $this->messageTranslator->resolveLocale($request);
 

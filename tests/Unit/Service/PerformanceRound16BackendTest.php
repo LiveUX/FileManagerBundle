@@ -225,10 +225,11 @@ final class PerformanceRound16BackendTest extends TestCase
         self::assertFalse($c2->getDefinition(ThumbnailCleanupListener::class)->hasTag('kernel.event_subscriber'));
         self::assertFalse($c2->getDefinition(CacheInvalidationListener::class)->hasTag('kernel.event_subscriber'));
 
-        // Case 3: Per-profile overrides re-enable auto-enrich, thumbnails, and cache -> all kept!
+        // Case 3: Per-profile overrides re-enable auto-enrich (when metadata is active), thumbnails, and cache -> all kept!
         $c3 = $this->createStaticYamlContainer(
             defaults: [
-                'metadata' => ['enabled' => false, 'driver' => 'none'],
+                'metadata' => ['enabled' => true, 'driver' => 'json_file'],
+                'ai' => ['enabled' => false, 'auto_enrich_on_upload' => false],
                 'cache' => ['enabled' => false],
             ],
             profiles: [
@@ -244,6 +245,22 @@ final class PerformanceRound16BackendTest extends TestCase
         self::assertTrue($c3->getDefinition(MetadataSyncListener::class)->hasTag('kernel.event_subscriber'));
         self::assertTrue($c3->getDefinition(ThumbnailCleanupListener::class)->hasTag('kernel.event_subscriber'));
         self::assertTrue($c3->getDefinition(CacheInvalidationListener::class)->hasTag('kernel.event_subscriber'));
+
+        // Case 3b: When metadata.driver is 'none', auto-enrich cannot persist -> both metadata & terminate listeners are pruned!
+        $c3b = $this->createStaticYamlContainer(
+            defaults: [
+                'metadata' => ['enabled' => true, 'driver' => 'none'],
+                'cache' => ['enabled' => false],
+            ],
+            profiles: [
+                'p1' => [
+                    'ai' => ['enabled' => true, 'auto_enrich_on_upload' => true],
+                ],
+            ],
+        );
+        $pass->process($c3b);
+        self::assertFalse($c3b->getDefinition(DeferredEnrichmentTerminateListener::class)->hasTag('kernel.event_subscriber'));
+        self::assertFalse($c3b->getDefinition(MetadataSyncListener::class)->hasTag('kernel.event_subscriber'));
 
         // Case 4: Custom ConfigProviderInterface registered -> NOTHING pruned (fail-safe)
         $c4 = $this->createStaticYamlContainer(

@@ -22,7 +22,7 @@ export async function fetchTrash(ctrl, prefetched = null) {
         controller = new AbortController();
         ctrl.trashAbortController = controller;
     }
-    ctrl.setLoading(true);
+    ctrl.setLoading(true, 'trash');
     try {
         let res;
         if (usePrefetched) {
@@ -52,13 +52,15 @@ export async function fetchTrash(ctrl, prefetched = null) {
             ctrl.renderQuota(data.quota);
         }
     } catch (err) {
-        if (err?.name !== 'AbortError' && ctrl.trashAbortController === controller) {
+        if (err?.name !== 'AbortError' && !ctrl.isDisconnected && ctrl.trashMode && ctrl.trashAbortController === controller) {
             ctrl.showStatus(ctrl.t('errors.network'), 'danger');
         }
     } finally {
         if (ctrl.trashAbortController === controller) {
             ctrl.trashAbortController = null;
-            ctrl.setLoading(false);
+            if (!ctrl.isDisconnected) {
+                ctrl.setLoading(false, 'trash');
+            }
         }
     }
 }
@@ -256,6 +258,9 @@ export async function enterTrashMode(ctrl, prefetched = null) {
     if (ctrl.abortController) {
         ctrl.abortController.abort();
         ctrl.abortController = null;
+        if (!ctrl.isDisconnected) {
+            ctrl.setLoading?.(false, 'dir');
+        }
     }
     ctrl.navToken = (ctrl.navToken || 0) + 1;
     ctrl.dirRequestToken = (ctrl.dirRequestToken || 0) + 1;
@@ -283,6 +288,9 @@ export async function exitTrashAndRestoreView(ctrl) {
     if (ctrl.trashAbortController) {
         ctrl.trashAbortController.abort();
         ctrl.trashAbortController = null;
+        if (!ctrl.isDisconnected) {
+            ctrl.setLoading?.(false, 'trash');
+        }
     }
     const key = ctrl.cacheKey(ctrl.volumeValue, ctrl.pathValue);
     const dirMissed = Boolean(ctrl.dirCache && !ctrl.dirCache.has(key) && ctrl.listUrlValue);

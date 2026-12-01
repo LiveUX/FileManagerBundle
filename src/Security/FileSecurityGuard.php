@@ -36,6 +36,8 @@ final class FileSecurityGuard implements ResetInterface
         'html', 'htm', 'xhtml', 'xhtm', 'jhtml', 'mhtml', 'mht', 'wml', 'svgz', 'svg2', 'ini', 'env',
         'php2', 'php6', 'phtm', 'phpt', 'inc', 'xht', 'shtm', 'stm', 'hta', 'jar', 'swf', 'wasm', 'xsl', 'xslt',
         'xml', 'rdf', 'js', 'mjs', 'cjs',
+        'pif', 'lnk', 'url', 'scf', 'wsf', 'wsh', 'jse', 'reg', 'cpl', 'war', 'ear', 'cfm', 'cfc',
+        'mml', 'mathml', 'atom', 'rss', 'xul', 'xbl', 'owl', 'smil', 'smi', 'xspf', 'vxml', 'x3d', 'csh', 'tcl',
     ];
 
     private const array BLOCKED_EXTENSIONS_MAP = [
@@ -51,6 +53,11 @@ final class FileSecurityGuard implements ResetInterface
         'phpt' => true, 'inc' => true, 'xht' => true, 'shtm' => true, 'stm' => true, 'hta' => true,
         'jar' => true, 'swf' => true, 'wasm' => true, 'xsl' => true, 'xslt' => true, 'xml' => true,
         'rdf' => true, 'js' => true, 'mjs' => true, 'cjs' => true,
+        'pif' => true, 'lnk' => true, 'url' => true, 'scf' => true, 'wsf' => true, 'wsh' => true,
+        'jse' => true, 'reg' => true, 'cpl' => true, 'war' => true, 'ear' => true, 'cfm' => true, 'cfc' => true,
+        'mml' => true, 'mathml' => true, 'atom' => true, 'rss' => true, 'xul' => true, 'xbl' => true,
+        'owl' => true, 'smil' => true, 'smi' => true, 'xspf' => true, 'vxml' => true, 'x3d' => true,
+        'csh' => true, 'tcl' => true,
     ];
 
     public const array BLOCKED_ACTIVE_MIMES = [
@@ -327,9 +334,62 @@ final class FileSecurityGuard implements ResetInterface
             throw new UploadValidationException(sprintf('File extension ".%s" is blocked for security reasons.', $ext), 'errors.blocked_extension', ['%ext%' => $ext]);
         }
 
+        $leadingDotBlockedExt = self::findLeadingDotBlockedExtension($baseLower);
+        if ($leadingDotBlockedExt !== null) {
+            throw new UploadValidationException(sprintf('File extension ".%s" is blocked for security reasons.', $leadingDotBlockedExt), 'errors.blocked_extension', ['%ext%' => $leadingDotBlockedExt]);
+        }
+
         if (preg_match(self::getDoubleExtensionPattern(), $baseLower) === 1) {
             throw new UploadValidationException('Double executable extensions are blocked for security reasons.', 'errors.double_extension');
         }
+    }
+
+    /**
+     * Returns true for SVG/SVGZ filenames including extensionless leading-dot variants (`.svg`, `.svgz`, `..svg`).
+     */
+    public static function isSvgFilename(string $filename): bool
+    {
+        $ext = PathNormalizer::extensionUtf8($filename);
+        if ($ext === 'svg' || $ext === 'svgz') {
+            return true;
+        }
+
+        $baseLower = strtolower(PathNormalizer::basenameUtf8($filename));
+        if ($baseLower !== '' && $baseLower[0] === '.') {
+            $dotExt = ltrim(substr($baseLower, 1), '.');
+
+            return $dotExt === 'svg' || $dotExt === 'svgz';
+        }
+
+        return false;
+    }
+
+    public static function hasDoubleActiveExtension(string $filename): bool
+    {
+        $baseLower = strtolower(PathNormalizer::basenameUtf8($filename));
+
+        return $baseLower !== '' && preg_match(self::getDoubleExtensionPattern(), $baseLower) === 1;
+    }
+
+    public static function isBlockedFilenameSegment(string $segmentLower): bool
+    {
+        return isset(self::BLOCKED_FILENAMES_MAP[$segmentLower])
+            || str_starts_with($segmentLower, '.ht')
+            || str_starts_with($segmentLower, '.env.');
+    }
+
+    public static function findLeadingDotBlockedExtension(string $baseLower): ?string
+    {
+        if ($baseLower === '' || $baseLower[0] !== '.') {
+            return null;
+        }
+
+        $dotExt = ltrim(substr($baseLower, 1), '.');
+        if ($dotExt !== '' && !str_contains($dotExt, '.') && isset(self::BLOCKED_EXTENSIONS_MAP[$dotExt])) {
+            return $dotExt;
+        }
+
+        return null;
     }
 
     private static function getDoubleExtensionPattern(): string
@@ -354,6 +414,9 @@ final class FileSecurityGuard implements ResetInterface
     {
         $mime = strtolower(trim(explode(';', $detectedMime, 2)[0]));
         $ext = PathNormalizer::extensionUtf8($filename);
+        if ($ext === '' && self::isSvgFilename($filename)) {
+            $ext = 'svg';
+        }
 
         if ($ext === 'svg') {
             if (!in_array($mime, ['image/svg+xml', 'text/xml', 'application/xml', 'text/plain'], true)) {
@@ -367,11 +430,12 @@ final class FileSecurityGuard implements ResetInterface
             throw new UploadValidationException(sprintf('SVG content cannot be uploaded with ".%s" extension.', $ext), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
         }
 
-        if (isset(self::BLOCKED_ACTIVE_MIME_MAP[$mime])) {
+        if (isset(self::BLOCKED_ACTIVE_MIME_MAP[$mime]) || str_ends_with($mime, '+xml')) {
             throw new UploadValidationException(sprintf('MIME type "%s" is denied by security policy.', $mime), 'errors.upload_mime_denied', ['%mime%' => $mime]);
         }
 
         if ($mime === '' || $mime === 'application/octet-stream') {
+            $this->assertExtensionNotActiveMime($ext);
             if ($mime === 'application/octet-stream' && isset(self::STRICT_BINARY_EXTENSION_MAP[$ext])) {
                 throw new UploadValidationException(sprintf('File extension ".%s" does not match detected content type "%s".', $ext, $mime), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
             }
@@ -380,6 +444,7 @@ final class FileSecurityGuard implements ResetInterface
         }
 
         if ($mime === 'text/plain') {
+            $this->assertExtensionNotActiveMime($ext);
             if (isset(self::STRICT_BINARY_EXTENSION_MAP[$ext])) {
                 throw new UploadValidationException(sprintf('File extension ".%s" does not match detected content type "%s".', $ext, $mime), 'errors.extension_mime_mismatch', ['%ext%' => $ext, '%mime%' => $mime]);
             }
@@ -398,6 +463,20 @@ final class FileSecurityGuard implements ResetInterface
 
         if ($expectedExts !== [] && ($ext === '' || !in_array($ext, $expectedExts, true))) {
             throw new UploadValidationException(sprintf('File extension ".%s" does not match detected content type "%s".', $ext, $mime), 'errors.extension_mime_mismatch', ['%ext%' => $ext !== '' ? $ext : '(none)', '%mime%' => $mime]);
+        }
+    }
+
+    private function assertExtensionNotActiveMime(string $ext): void
+    {
+        if ($ext === '') {
+            return;
+        }
+
+        foreach (MimeTypes::getDefault()->getMimeTypes($ext) as $mappedMime) {
+            $cleanMapped = strtolower(trim(explode(';', $mappedMime, 2)[0]));
+            if (isset(self::BLOCKED_ACTIVE_MIME_MAP[$cleanMapped]) || str_ends_with($cleanMapped, '+xml')) {
+                throw new UploadValidationException(sprintf('MIME type "%s" is denied by security policy.', $cleanMapped), 'errors.upload_mime_denied', ['%mime%' => $cleanMapped]);
+            }
         }
     }
 
@@ -557,57 +636,21 @@ final class FileSecurityGuard implements ResetInterface
 
     private function assertSegmentAccessible(string $segment, ProfileConfig $profile, ?bool $knownAscii = null): void
     {
-        $isAscii = $knownAscii ?? UnicodeHelper::isPrintableAscii($segment);
-        if ($isAscii) {
-            $hasSpace = str_contains($segment, ' ');
-            $skeletonSeg = $hasSpace ? str_replace(' ', '', $segment) : $segment;
-            if (
-                $profile->ignoreDotFiles
-                && ($segment[0] === '.' || ($skeletonSeg !== '' && $skeletonSeg[0] === '.'))
-            ) {
-                throw new InvalidPathException('Direct access to hidden dot-files or dot-folders is forbidden.', 'errors.hidden_access_forbidden');
-            }
-            foreach ($profile->excludePatterns as $pattern) {
-                if (@preg_match($pattern, $segment) !== 0) {
-                    throw new InvalidPathException('Access to excluded path is forbidden.', 'errors.excluded_access_forbidden');
-                }
-                if ($hasSpace && $skeletonSeg !== $segment && @preg_match($pattern, $skeletonSeg) !== 0) {
-                    throw new InvalidPathException('Access to excluded path is forbidden.', 'errors.excluded_access_forbidden');
-                }
-            }
-
-            return;
-        }
-
-        $nfcSegment = UnicodeHelper::toNfc($segment);
-        $nfkcSegment = UnicodeHelper::toNfkc($segment);
-        $foldedSeg = UnicodeHelper::foldDotEquivalents($nfkcSegment);
-        $skeletonSeg = UnicodeHelper::visibleSkeleton($foldedSeg);
-
-        if (
-            $profile->ignoreDotFiles
-            && (
-                str_starts_with($segment, '.')
-                || str_starts_with($nfkcSegment, '.')
-                || str_starts_with($foldedSeg, '.')
-                || str_starts_with($skeletonSeg, '.')
-            )
-        ) {
-            throw new InvalidPathException('Direct access to hidden dot-files or dot-folders is forbidden.', 'errors.hidden_access_forbidden');
-        }
-
-        foreach ($profile->excludePatterns as $pattern) {
-            // Fail closed on raw, NFC, NFKC, and visible-skeleton forms so macOS NFD / HFS+ zero-width fillers cannot bypass exclude_patterns.
-            $variants = array_unique([$segment, $nfcSegment, $nfkcSegment, $skeletonSeg]);
-            foreach ($variants as $variant) {
-                if (@preg_match($pattern, $variant) !== 0) {
-                    throw new InvalidPathException('Access to excluded path is forbidden.', 'errors.excluded_access_forbidden');
-                }
-            }
+        $violation = $this->findSegmentViolation($segment, $profile, $knownAscii);
+        if ($violation !== null) {
+            throw new InvalidPathException($violation['message'], $violation['key']);
         }
     }
 
     private function isSegmentAccessible(string $segment, ProfileConfig $profile, ?bool $knownAscii = null): bool
+    {
+        return $this->findSegmentViolation($segment, $profile, $knownAscii) === null;
+    }
+
+    /**
+     * @return array{message: string, key: string}|null
+     */
+    private function findSegmentViolation(string $segment, ProfileConfig $profile, ?bool $knownAscii = null): ?array
     {
         $isAscii = $knownAscii ?? UnicodeHelper::isPrintableAscii($segment);
         if ($isAscii) {
@@ -617,18 +660,18 @@ final class FileSecurityGuard implements ResetInterface
                 $profile->ignoreDotFiles
                 && ($segment[0] === '.' || ($skeletonSeg !== '' && $skeletonSeg[0] === '.'))
             ) {
-                return false;
+                return ['message' => 'Direct access to hidden dot-files or dot-folders is forbidden.', 'key' => 'errors.hidden_access_forbidden'];
             }
             foreach ($profile->excludePatterns as $pattern) {
                 if (@preg_match($pattern, $segment) !== 0) {
-                    return false;
+                    return ['message' => 'Access to excluded path is forbidden.', 'key' => 'errors.excluded_access_forbidden'];
                 }
                 if ($hasSpace && $skeletonSeg !== $segment && @preg_match($pattern, $skeletonSeg) !== 0) {
-                    return false;
+                    return ['message' => 'Access to excluded path is forbidden.', 'key' => 'errors.excluded_access_forbidden'];
                 }
             }
 
-            return true;
+            return null;
         }
 
         $nfcSegment = UnicodeHelper::toNfc($segment);
@@ -645,19 +688,20 @@ final class FileSecurityGuard implements ResetInterface
                 || str_starts_with($skeletonSeg, '.')
             )
         ) {
-            return false;
+            return ['message' => 'Direct access to hidden dot-files or dot-folders is forbidden.', 'key' => 'errors.hidden_access_forbidden'];
         }
 
         foreach ($profile->excludePatterns as $pattern) {
+            // Fail closed on raw, NFC, NFKC, and visible-skeleton forms so macOS NFD / HFS+ zero-width fillers cannot bypass exclude_patterns.
             $variants = array_unique([$segment, $nfcSegment, $nfkcSegment, $skeletonSeg]);
             foreach ($variants as $variant) {
                 if (@preg_match($pattern, $variant) !== 0) {
-                    return false;
+                    return ['message' => 'Access to excluded path is forbidden.', 'key' => 'errors.excluded_access_forbidden'];
                 }
             }
         }
 
-        return true;
+        return null;
     }
 
     /**
@@ -673,20 +717,20 @@ final class FileSecurityGuard implements ResetInterface
         if (!is_string($head) || $head === '') {
             return false;
         }
+        $bomOffset = 0;
         if (str_starts_with($head, "\xEF\xBB\xBF")) {
             $head = substr($head, 3);
+            $bomOffset = 3;
         }
 
         $offset = 0;
         $len = strlen($head);
-        $sawXmlPrologue = false;
         while ($offset < $len) {
             $offset += strspn($head, " \t\r\n\f", $offset);
             if ($offset >= $len) {
-                return $sawXmlPrologue && $len >= 262_141;
+                return $len >= 262_141;
             }
             if (substr_compare($head, '<!--', $offset, 4) === 0) {
-                $sawXmlPrologue = true;
                 $end = strpos($head, '-->', $offset + 4);
                 if ($end === false) {
                     return $len >= 262_141;
@@ -695,7 +739,6 @@ final class FileSecurityGuard implements ResetInterface
                 continue;
             }
             if (substr_compare($head, '<?', $offset, 2) === 0) {
-                $sawXmlPrologue = true;
                 $end = strpos($head, '?>', $offset + 2);
                 if ($end === false) {
                     return $len >= 262_141;
@@ -704,7 +747,6 @@ final class FileSecurityGuard implements ResetInterface
                 continue;
             }
             if (substr_compare($head, '<!DOCTYPE', $offset, 9, true) === 0) {
-                $sawXmlPrologue = true;
                 $doctypeEnd = self::findDoctypeEndOffset($head, $offset + 9, $len);
                 if ($doctypeEnd === null) {
                     return true;
@@ -715,7 +757,16 @@ final class FileSecurityGuard implements ResetInterface
             break;
         }
 
-        return preg_match('/^<(?:[a-zA-Z_][a-zA-Z0-9._-]*:)?svg(?:\s|>|\/)/i', substr($head, $offset, 64)) === 1;
+        $tail = substr($head, $offset, 64);
+        if ($len >= 262_141 && ($len - $offset) < 64 && str_starts_with($tail, '<')) {
+            $extended = @file_get_contents($localTempPath, false, null, $bomOffset + $offset, 64);
+            if (!is_string($extended) || $extended === '') {
+                return true;
+            }
+            $tail = $extended;
+        }
+
+        return preg_match('/^<(?:[a-zA-Z_][a-zA-Z0-9._-]*:)?svg(?:\s|>|\/)/i', $tail) === 1;
     }
 
     /**

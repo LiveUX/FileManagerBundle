@@ -115,7 +115,8 @@ return static function (ContainerConfigurator $container): void {
 
     $services->alias(ConfigProviderInterface::class, ChainConfigProvider::class);
 
-    $services->set(FlysystemStorageFactory::class);
+    $services->set(FlysystemStorageFactory::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     $services->alias(StorageFactoryInterface::class, FlysystemStorageFactory::class);
     $services->set(VolumeRegistry::class)
@@ -126,12 +127,14 @@ return static function (ContainerConfigurator $container): void {
         ->args([
             '$bundleIconsDir' => \dirname(__DIR__) . '/resources/icons',
             '$cachePool' => service('cache.app')->nullOnInvalid(),
-        ]);
+        ])
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     $services->set(JsonFileMetadataStorage::class)
         ->args([
             '$filePath' => param('liveux_file_manager.metadata_file'),
-        ]);
+        ])
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     $services->set(NullMetadataStorage::class);
     $services->alias(FolderMetadataStorageInterface::class, JsonFileMetadataStorage::class);
@@ -141,15 +144,19 @@ return static function (ContainerConfigurator $container): void {
         ->args([
             '$cachePool' => service('cache.app')->nullOnInvalid(),
             '$tagAwareCache' => service('cache.app.taggable')->nullOnInvalid(),
-        ]);
+        ])
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     $services->set(DirectoryLister::class)
-        ->arg('$hasExternalVoters', true);
+        ->arg('$hasExternalVoters', true)
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(FileOperationsService::class)
         ->arg('$thumbnailManager', null);
     $services->set(ImageOptimizer::class);
-    $services->set(StorageQuotaChecker::class);
-    $services->set(DuplicateDetector::class);
+    $services->set(StorageQuotaChecker::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
+    $services->set(DuplicateDetector::class)
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(ProfileFileScanner::class);
     $services->set(UploadManager::class);
     $services->set(PresignedUploadService::class)
@@ -160,8 +167,8 @@ return static function (ContainerConfigurator $container): void {
     $services->set(TrashManager::class)
         ->args([
             '$localMetaFallbackFile' => param('liveux_file_manager.metadata_file'),
-            '$quotaChecker' => null,
-        ]);
+        ])
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(ZipArchiveService::class);
     $services->set(ShareLinkService::class)
         ->args([
@@ -298,7 +305,8 @@ return static function (ContainerConfigurator $container): void {
     $services->set(GdThumbnailDriver::class);
     $services->set(ImagickThumbnailDriver::class);
     $services->set(ThumbnailManager::class)
-        ->arg('$cacheSecret', param('kernel.secret'));
+        ->arg('$cacheSecret', param('kernel.secret'))
+        ->tag('kernel.reset', ['method' => 'reset']);
 
     // Security & Event Listeners
     $services->set(FileManagerVoter::class)->tag('security.voter');

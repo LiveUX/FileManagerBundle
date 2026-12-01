@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Osiągnięto maksymalny limit %max% plików na upuszczony folder; nadmiarowe pliki zostały pominięte."
     invalid_path: "Nieprawidłowa ścieżka pliku lub folderu."
     invalid_target_directory: "Nieprawidłowy katalog docelowy: w ścieżce nadrzędnej istnieje już plik."
+    file_exists: "Plik docelowy już istnieje i nie może zostać nadpisany."
+    operation_failed: "Nie udało się wykonać żądanej operacji na pliku."

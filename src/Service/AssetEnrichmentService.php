@@ -60,7 +60,9 @@ final readonly class AssetEnrichmentService
 
     public function isAvailableForProfile(ProfileConfig $profile): bool
     {
-        return $this->hasActiveEnricher() && (($profile->ai['enabled'] ?? false) === true);
+        return $this->hasActiveEnricher()
+            && $profile->isMetadataEnabled()
+            && (($profile->ai['enabled'] ?? false) === true);
     }
 
     public function supportsMime(string $mimeType): bool
@@ -82,23 +84,34 @@ final readonly class AssetEnrichmentService
     ): AssetEnrichmentResult {
         [$cleanPath, $volume] = $this->resolveAndValidateEnrichmentTarget($profile, $path, $volumeName, $skipVoter, $resolvedVolume);
 
+        return $this->suggestMetadataForResolvedTarget($profile, $cleanPath, $volume, $localeOverride, $localTempPath, $resolvedVolume);
+    }
+
+    private function suggestMetadataForResolvedTarget(
+        ProfileConfig $profile,
+        string $cleanPath,
+        VolumeConfig $volume,
+        ?string $localeOverride = null,
+        ?string $localTempPath = null,
+        ?VolumeConfig $resolvedVolume = null,
+    ): AssetEnrichmentResult {
         $filesystem = $resolvedVolume !== null
             ? $this->volumeRegistry->getStorageFactory()->create($resolvedVolume)
             : $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $knownSize = null;
-        if (!$volume->isLocalFilesystem() && $this->storageFactory !== null) {
+        if ($localTempPath !== null && is_file($localTempPath) && is_readable($localTempPath)) {
+            $localSize = @filesize($localTempPath);
+            if (is_int($localSize) && $localSize > 0) {
+                $knownSize = $localSize;
+            }
+        }
+        if ($knownSize === null && !$volume->isLocalFilesystem() && $this->storageFactory !== null) {
             $s3Head = $this->storageFactory->headS3Object($volume, $cleanPath, $filesystem);
             if ($s3Head !== null) {
                 if (!$s3Head['exists']) {
                     throw new FileManagerException('File not found.', 'errors.file_not_found');
                 }
                 $knownSize = $s3Head['size'];
-            }
-        }
-        if ($knownSize === null && $localTempPath !== null && is_file($localTempPath) && is_readable($localTempPath)) {
-            $localSize = @filesize($localTempPath);
-            if (is_int($localSize) && $localSize > 0) {
-                $knownSize = $localSize;
             }
         }
         if ($knownSize === null) {
@@ -126,7 +139,7 @@ final readonly class AssetEnrichmentService
         ?string $localTempPath = null,
         ?VolumeConfig $resolvedVolume = null,
     ): AssetEnrichmentResult {
-        if (($profile->metadata['enabled'] ?? true) !== true) {
+        if (!$profile->isMetadataEnabled()) {
             throw new AccessDeniedException('Metadata editing is disabled for this profile.', 'errors.access_denied');
         }
 
@@ -147,7 +160,7 @@ final readonly class AssetEnrichmentService
             return new AssetEnrichmentResult();
         }
 
-        $suggestion = $this->suggestMetadata($profile, $cleanPath, $volume->name, $localeOverride, $skipVoter, $localTempPath, $resolvedVolume);
+        $suggestion = $this->suggestMetadataForResolvedTarget($profile, $cleanPath, $volume, $localeOverride, $localTempPath, $resolvedVolume);
         if ($suggestion->isEmpty()) {
             return $suggestion;
         }
@@ -354,7 +367,7 @@ final readonly class AssetEnrichmentService
 
     private function assertEnrichGranted(ProfileConfig $profile, string $cleanPath, ?string $volumeName): void
     {
-        if (($profile->metadata['enabled'] ?? true) !== true) {
+        if (!$profile->isMetadataEnabled()) {
             throw new AccessDeniedException('Metadata editing is disabled for this profile.', 'errors.access_denied');
         }
 

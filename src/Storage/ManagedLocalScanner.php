@@ -246,7 +246,10 @@ final class ManagedLocalScanner
         // Reject NTFS directory junctions on Windows where lstat() reports S_IFDIR but realpath() redirects.
         if (\PHP_OS_FAMILY === 'Windows') {
             $real = @realpath($childAbs);
-            if (!is_string($real) || mb_strtolower($real, 'UTF-8') !== mb_strtolower($childAbs, 'UTF-8')) {
+            if (
+                !is_string($real)
+                || mb_strtolower(str_replace('/', '\\', $real), 'UTF-8') !== mb_strtolower(str_replace('/', '\\', $childAbs), 'UTF-8')
+            ) {
                 return null;
             }
         }

@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "Maximaal %max% bestanden per map-drop bereikt; extra bestanden zijn overgeslagen."
     invalid_path: "Ongeldig bestands- of mappad."
     invalid_target_directory: "Ongeldige doelmap: er bestaat al een bestand op het bovenliggende pad."
+    file_exists: "Het doelbestand bestaat al en kan niet worden overschreven."
+    operation_failed: "De gevraagde bestandsbewerking kon niet worden voltooid."

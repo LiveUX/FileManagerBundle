@@ -221,7 +221,7 @@ final class DirectoryCacheTtlTest extends TestCase
         // Canonical keys for root must NOT have a trailing slash mismatch!
         self::assertSame('s3::baski', $normalizer->buildCanonicalKey($s3Vol, ''));
         self::assertSame('s3::baski/fatura.pdf', $normalizer->buildCanonicalKey($s3Vol, 'fatura.pdf'));
-        self::assertSame('flysystemservice::sftp_vol', $normalizer->buildCanonicalKey($sftpVol, ''));
+        self::assertSame('flysystemservice::' . substr(hash('sha256', 'app.sftp'), 0, 12) . ':sftp_vol', $normalizer->buildCanonicalKey($sftpVol, ''));
 
         $files = [new FileAttributes('fatura.pdf', 1024), new FileAttributes('katalog.pdf', 2048)];
         $fs = $this->createStub(FilesystemOperator::class);

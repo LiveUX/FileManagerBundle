@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\AssetEnrichmentService;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -101,8 +103,8 @@ final class EnrichMetadataCommand extends Command
         $matchedVolumes = 0;
 
         foreach ($profiles as $profile) {
-            if (($profile->metadata['enabled'] ?? true) !== true) {
-                $io->note(sprintf('Skipping profile "%s" (metadata.enabled is false).', $profile->name));
+            if (!$profile->isMetadataEnabled()) {
+                $io->note(sprintf('Skipping profile "%s" (metadata is disabled).', $profile->name));
                 continue;
             }
             if (!$this->enrichmentService->isAvailableForProfile($profile)) {
@@ -133,8 +135,8 @@ final class EnrichMetadataCommand extends Command
                 }
                 try {
                     $stats = $this->processVolume($io, $profile, $volume, $subPath, $localeOverride, $force, $dryRun, $limit, $processedGlobal);
-                } catch (FileManagerException $e) {
-                    $io->error($e->getMessage());
+                } catch (FileManagerException|FilesystemException $e) {
+                    $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
                     return Command::FAILURE;
                 }
@@ -280,7 +282,7 @@ final class EnrichMetadataCommand extends Command
                 }
             } catch (Throwable $e) {
                 ++$stats['errors'];
-                $io->warning(sprintf('Failed "%s": %s', $item['path'], $e->getMessage()));
+                $io->warning(sprintf('Failed "%s": %s', $item['path'], (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage())));
             }
         }
     }

@@ -53,6 +53,21 @@ export async function openFileManagerForCKEditor5(editor, options = {}) {
 
     if (linkFiles.length > 0) {
         editor.model.change((writer) => {
+            // When insertImage leaves a NodeSelection on the newly inserted image widget, advance
+            // selection past the image so subsequent link insertion does not overwrite it.
+            if (imageUrls.length > 0) {
+                const selectedEl = editor.model.document?.selection?.getSelectedElement?.();
+                if (selectedEl && typeof writer.createPositionAfter === 'function' && typeof writer.setSelection === 'function') {
+                    const posAfter = writer.createPositionAfter(selectedEl);
+                    if (posAfter?.parent && editor.model.schema?.checkChild?.(posAfter.parent, '$text')) {
+                        writer.setSelection(posAfter);
+                    } else if (typeof writer.createElement === 'function' && typeof writer.insert === 'function') {
+                        const p = writer.createElement('paragraph');
+                        writer.insert(p, posAfter);
+                        writer.setSelection(p, 0);
+                    }
+                }
+            }
             linkFiles.forEach(({ url, name }, idx) => {
                 const textNode = writer.createText(name, { linkHref: url });
                 editor.model.insertContent(textNode, editor.model.document.selection);

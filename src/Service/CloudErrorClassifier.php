@@ -384,15 +384,32 @@ final readonly class CloudErrorClassifier
     public function sanitizeDiagnosticText(string $raw): string
     {
         $clean = preg_replace(
-            '/(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|Signature|secret|password|token|key)=([^&\s"\'<>]+)/i',
-            '$1=[REDACTED]',
+            '/([a-z][a-z0-9+.-]*:\/\/)([^@\/\s]+@)/i',
+            '$1[REDACTED]@',
             $raw,
         ) ?? $raw;
+        $clean = preg_replace(
+            '/(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|Signature|sig|secret|password|token|key)=([^&\s"\'<>]+)/i',
+            '$1=[REDACTED]',
+            $clean,
+        ) ?? $clean;
+        $clean = preg_replace(
+            '/\b(Proxy-Authorization|X-Amz-Security-Token|X-Api-Key)\s*:\s*[^\r\n]+/i',
+            '$1: [REDACTED]',
+            $clean,
+        ) ?? $clean;
         $clean = preg_replace('/(Authorization:\s*)([^\r\n]+)/i', '$1[REDACTED]', $clean) ?? $clean;
+        $clean = preg_replace(
+            '/"([a-z0-9_.-]*(?:secret|password|token|private_key|access_key|api_key)[a-z0-9_.-]*)"\s*:\s*"[^"]*"/i',
+            '"$1":"[REDACTED]"',
+            $clean,
+        ) ?? $clean;
+        $clean = preg_replace('/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/', '[REDACTED]', $clean) ?? $clean;
         $clean = preg_replace('/\s+/', ' ', trim($clean)) ?? trim($clean);
+        $clean = mb_scrub($clean, 'UTF-8');
 
         if (strlen($clean) > self::MAX_DEBUG_HINT_LENGTH) {
-            return substr($clean, 0, self::MAX_DEBUG_HINT_LENGTH - 3) . '...';
+            return mb_strcut($clean, 0, self::MAX_DEBUG_HINT_LENGTH - 3, 'UTF-8') . '...';
         }
 
         return $clean;

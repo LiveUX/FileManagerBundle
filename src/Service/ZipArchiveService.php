@@ -833,8 +833,9 @@ final readonly class ZipArchiveService
                         }
                         [$destPath, $isOverwriting, $preKnownExistingSize] = $this->resolveExtractFileCollision($filesystem, $rawDestPath, $profile->overwritePolicy, $destSnapshot);
                         $this->fileSecurityGuard->assertAccessiblePath($destPath, $profile);
+                        $this->assertExtractGranted($profile, $destPath, $volume->name);
+                        $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $destPath, $volume->name);
                         if ($isOverwriting) {
-                            $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $destPath, $volume->name);
                             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $destPath, $volume->name);
                             $this->usageGuard?->assertAllowed($profile, $volume, $destPath, false, 'overwrite');
                         }
@@ -858,8 +859,9 @@ final readonly class ZipArchiveService
                             if ($postOptDestPath !== $preOptDestPath) {
                                 [$destPath, $isOverwriting, $preKnownExistingSize] = $this->resolveExtractFileCollision($filesystem, $postOptDestPath, $profile->overwritePolicy, $destSnapshot);
                                 $this->fileSecurityGuard->assertAccessiblePath($destPath, $profile);
+                                $this->assertExtractGranted($profile, $destPath, $volume->name);
+                                $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $destPath, $volume->name);
                                 if ($isOverwriting) {
-                                    $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $destPath, $volume->name);
                                     $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $destPath, $volume->name);
                                     $this->usageGuard?->assertAllowed($profile, $volume, $destPath, false, 'overwrite');
                                 }
@@ -970,8 +972,10 @@ final readonly class ZipArchiveService
                 }
             };
 
+            // Always use volume-wide lock (null scope) because archives can extract into arbitrary nested subdirectories
+            // and enforce volume-wide duplicate_detection.policy=reject against concurrent uploads.
             return $this->quotaChecker !== null
-                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock, true, $destBase)
+                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock, true, null)
                 : $extractUnderLock();
         } finally {
             $zip->close();
@@ -1077,7 +1081,11 @@ final readonly class ZipArchiveService
 
         $dir = PathNormalizer::dirnameUtf8($candidate);
         $ext = PathNormalizer::extensionUtf8($filename);
-        $maxBaseBytes = max(1, min(200, 255 - ($ext !== '' ? strlen($ext) + 1 : 0) - 9));
+        $extTailBytes = $ext !== '' ? strlen($ext) + 1 : 0;
+        if ($extTailBytes >= 246) {
+            throw new UploadValidationException(sprintf('Filename "%s" is too long to rename safely.', $filename), 'errors.upload_failed');
+        }
+        $maxBaseBytes = max(1, min(200, 255 - $extTailBytes - 9));
         $base = UnicodeHelper::truncateStemBytes(PathNormalizer::stemUtf8($filename), $maxBaseBytes);
         if ($base === '') {
             $base = substr('file', 0, $maxBaseBytes);
@@ -1088,8 +1096,10 @@ final readonly class ZipArchiveService
             ? (array_key_exists($path, $destSnapshot['files']) || isset($destSnapshot['dirs'][$path]))
             : ($filesystem->fileExists($path) || $filesystem->directoryExists($path));
 
+        $finalName = '';
         do {
             $nextName = $ext !== '' ? sprintf('%s-%d.%s', $base, $counter, $ext) : sprintf('%s-%d', $base, $counter);
+            $finalName = $nextName;
             $next = $this->pathNormalizer->join($dir, $nextName);
             ++$counter;
         } while ($counter <= 100 && $existsCheck($next));
@@ -1097,8 +1107,11 @@ final readonly class ZipArchiveService
         if ($existsCheck($next)) {
             $suffix = bin2hex(random_bytes(4));
             $fallbackName = $ext !== '' ? sprintf('%s-%s.%s', $base, $suffix, $ext) : sprintf('%s-%s', $base, $suffix);
+            $finalName = $fallbackName;
             $next = $this->pathNormalizer->join($dir, $fallbackName);
         }
+
+        $this->fileSecurityGuard->assertSafeFilename($finalName);
 
         return [$next, false, null];
     }
@@ -1331,7 +1344,8 @@ final readonly class ZipArchiveService
             $unixMode = ($attr >> 16) & 0xF000;
             // 3 = UNIX, 19 = macOS / Darwin (PKWARE APPNOTE)
             $isUnixLike = $opsys === ZipArchive::OPSYS_UNIX || $opsys === 19;
-            if ($isUnixLike && $unixMode === 0xA000) {
+            // Allow unset (0), regular files (0x8000), and directories (0x4000); block symlinks (0xA000), FIFOs, devices, and sockets.
+            if ($isUnixLike && $unixMode !== 0 && $unixMode !== 0x8000 && $unixMode !== 0x4000) {
                 throw new UploadValidationException('Symbolic links inside ZIP archives are blocked for security reasons.', 'errors.zip_symlink_blocked');
             }
         }
@@ -1469,9 +1483,10 @@ final readonly class ZipArchiveService
         }
 
         $normalizedMime = strtolower(trim(explode(';', $detected, 2)[0]));
+        $isSvgEntry = $ext === 'svg' || FileSecurityGuard::isSvgFilename($filename);
         if (
             $normalizedMime === 'image/svg'
-            || ($ext === 'svg' && in_array($normalizedMime, ['text/plain', 'text/xml', 'application/xml', 'application/octet-stream'], true))
+            || ($isSvgEntry && in_array($normalizedMime, ['text/plain', 'text/xml', 'application/xml', 'application/octet-stream'], true))
         ) {
             $normalizedMime = 'image/svg+xml';
         } elseif (in_array($normalizedMime, ['text/plain', 'text/xml', 'application/xml'], true) && FileSecurityGuard::looksLikeSvgDocument($entryTemp)) {
@@ -1487,8 +1502,7 @@ final readonly class ZipArchiveService
             throw new UploadValidationException(sprintf('MIME type "%s" inside archive is not allowed.', $normalizedMime), 'errors.upload_mime_not_allowed', ['%mime%' => $normalizedMime]);
         }
 
-        $ext = PathNormalizer::extensionUtf8($filename);
-        if ($ext === 'svg' || $normalizedMime === 'image/svg+xml') {
+        if ($isSvgEntry || $normalizedMime === 'image/svg+xml') {
             clearstatcache(true, $entryTemp);
             $svgSize = @filesize($entryTemp);
             if ($svgSize === false || $svgSize > SvgSanitizer::MAX_SVG_BYTES) {
@@ -1508,7 +1522,7 @@ final readonly class ZipArchiveService
                     throw new UploadValidationException('Unable to persist sanitized SVG entry.', 'errors.upload_failed');
                 }
                 clearstatcache(true, $entryTemp);
-            } elseif (str_contains($rawSvg, "\0") || !mb_check_encoding($rawSvg, 'UTF-8') || preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $rawSvg) === 1) {
+            } elseif (SvgSanitizer::hasUnsafeRawXmlPrologOrDoctype($rawSvg)) {
                 throw new UploadValidationException('Invalid or unsafe SVG inside ZIP archive rejected.', 'errors.svg_invalid');
             }
         } else {

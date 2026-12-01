@@ -30,7 +30,11 @@ export function navigateSelectionByArrow(ctrl, arrowKey) {
         )
         : [];
 
-    if (idx < 0) {
+    if (effectiveArrow === 'Home') {
+        idx = 0;
+    } else if (effectiveArrow === 'End') {
+        idx = paths.length - 1;
+    } else if (idx < 0) {
         idx = (effectiveArrow === 'ArrowLeft' || effectiveArrow === 'ArrowUp') ? paths.length - 1 : 0;
     } else if (effectiveArrow === 'ArrowRight') {
         idx = Math.min(paths.length - 1, idx + 1);
@@ -54,6 +58,13 @@ export function navigateSelectionByArrow(ctrl, arrowKey) {
     }
     ctrl.lastSelectedPath = nextPath;
     ctrl.syncSelectionUi();
+
+    if (typeof document !== 'undefined' && document.activeElement && ctrl.element?.contains?.(document.activeElement)) {
+        const activeTag = (document.activeElement.tagName || '').toUpperCase();
+        if (/^(BUTTON|A|SUMMARY)$/.test(activeTag)) {
+            ctrl.restoreRootFocus?.();
+        }
+    }
 
     const targetEl = ctrl._cardDomByPath?.get?.(nextPath)?.card
         || cards.find((el) => el.dataset?.path === nextPath)
@@ -101,7 +112,13 @@ function resolveVerticalArrowIndex(ctrl, cards, paths, idx, arrowKey) {
     if (curGeo) {
         const rowTol = Math.max(6, (curGeo.rect.height || 24) * 0.35);
         const dir = arrowKey === 'ArrowDown' ? 1 : -1;
-        const maxScan = 32;
+        const containerW = ctrl.hasContentAreaTarget && typeof ctrl.contentAreaTarget?.getBoundingClientRect === 'function'
+            ? (ctrl.contentAreaTarget.getBoundingClientRect()?.width || 0)
+            : 0;
+        const estCols = containerW > 0 && curGeo.rect.width > 0
+            ? Math.ceil(containerW / Math.max(40, curGeo.rect.width))
+            : 12;
+        const maxScan = Math.max(48, estCols * 3);
         let scan = curCardIdx + dir;
         let targetRowAnchor = null;
         const targetRowCards = [];
@@ -272,7 +289,46 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
     }
 
     if (ctrl.isContextMenuOpen() && ctrl.hasContextMenuTarget) {
-        const menuItems = Array.from(ctrl.contextMenuTarget.querySelectorAll('button:not([disabled]), a[href]'));
+        const isRtl = Boolean(ctrl.isRtl?.());
+        const openSubKey = isRtl ? 'ArrowLeft' : 'ArrowRight';
+        const closeSubKey = isRtl ? 'ArrowRight' : 'ArrowLeft';
+        if (event.key === openSubKey || event.key === closeSubKey) {
+            const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+            if (event.key === openSubKey) {
+                const subWrap = activeEl?.closest?.('.liveux-fm-ctx-sub');
+                const trigger = subWrap?.querySelector?.(':scope > .liveux-fm-ctx-item, :scope > button[aria-haspopup="menu"]');
+                if (subWrap && trigger && activeEl === trigger) {
+                    event.preventDefault();
+                    ctrl.contextMenuTarget.querySelectorAll('.liveux-fm-ctx-sub.is-open').forEach((other) => {
+                        if (other !== subWrap) {
+                            other.classList.remove('is-open');
+                            other.querySelector(':scope > [aria-expanded]')?.setAttribute('aria-expanded', 'false');
+                        }
+                    });
+                    subWrap.classList.add('is-open');
+                    trigger.setAttribute('aria-expanded', 'true');
+                    const firstSubItem = subWrap.querySelector('.liveux-fm-ctx-submenu button:not([disabled]), .liveux-fm-ctx-submenu a[href]');
+                    firstSubItem?.focus?.();
+                    return;
+                }
+            } else {
+                const subMenu = activeEl?.closest?.('.liveux-fm-ctx-submenu');
+                const subWrap = subMenu?.parentElement;
+                if (subWrap?.classList?.contains('liveux-fm-ctx-sub')) {
+                    event.preventDefault();
+                    subWrap.classList.remove('is-open');
+                    const trigger = subWrap.querySelector(':scope > .liveux-fm-ctx-item, :scope > button[aria-haspopup="menu"]');
+                    trigger?.setAttribute?.('aria-expanded', 'false');
+                    trigger?.focus?.();
+                    return;
+                }
+            }
+        }
+        const menuItems = Array.from(ctrl.contextMenuTarget.querySelectorAll('button:not([disabled]), a[href]'))
+            .filter((el) => {
+                const sub = el.closest?.('.liveux-fm-ctx-submenu');
+                return !sub || Boolean(sub.parentElement?.classList?.contains('is-open'));
+            });
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
             event.preventDefault();
             if (menuItems.length > 0) {
@@ -415,7 +471,7 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         event.preventDefault();
         ctrl.searchInputTarget.focus();
         ctrl.searchInputTarget.select?.();
-    } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
+    } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
         // Tree rows own their own arrow navigation (WAI-ARIA tree pattern); never move grid selection from there.
         if (event.target?.closest?.('[role="tree"]')) {
             return;

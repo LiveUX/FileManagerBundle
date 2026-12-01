@@ -90,6 +90,18 @@ final readonly class ProfileConfig
         return ($this->security['voter_enabled'] ?? true) === true;
     }
 
+    public function isMetadataEnabled(): bool
+    {
+        return ($this->metadata['enabled'] ?? true) === true
+            && ($this->metadata['driver'] ?? 'json_file') !== 'none';
+    }
+
+    public function isThumbnailEnabled(): bool
+    {
+        return ($this->thumbnail['enabled'] ?? true) === true
+            && ($this->thumbnail['driver'] ?? 'auto') !== 'none';
+    }
+
     /**
      * Returns a copy of this profile with overridden image_optimization settings without dropping any field.
      *

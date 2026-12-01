@@ -65,8 +65,7 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
     {
         $this->resolvedAuthorizer?->reset();
         $this->hasVoterProtectedProfileCache = null;
-        // Retain bounded $renderedHostCache across FrankenPHP/RoadRunner worker requests because entries are
-        // keyed by baseUrl|profile|locale|zIndex|passive and contain no user-specific data.
+        $this->renderedHostCache = [];
         $this->lastMaskedHtmlHash = null;
         $this->lastMaskedHtmlRaw = null;
         $this->lastMaskedHtmlAttrs = null;
@@ -97,13 +96,13 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
 
         try {
             $resolvedProfile = $this->resolveProfileName();
-            $hasPicker = $resolvedProfile !== null && $this->hasActivePickerMarkup($content);
             $authorizedProfile = $resolvedProfile !== null
-                ? ($hasPicker ? $resolvedProfile : $this->resolveAuthorizedProfileName($resolvedProfile, ''))
+                ? $this->resolveAuthorizedProfileName($resolvedProfile)
                 : null;
             if ($authorizedProfile === null) {
                 return;
             }
+            $hasPicker = $this->hasActivePickerMarkup($content);
 
             $bodyPos = $this->findLastTopLevelBodyCloseOffset($content);
             if ($bodyPos === null) {
@@ -131,12 +130,8 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         }
     }
 
-    private function resolveAuthorizedProfileName(string $profileName, string $htmlContent = ''): ?string
+    private function resolveAuthorizedProfileName(string $profileName): ?string
     {
-        if ($htmlContent !== '' && $this->hasActivePickerMarkup($htmlContent)) {
-            return $profileName;
-        }
-
         $configProvider = $this->getConfigProvider();
         if ($configProvider === null) {
             return $profileName;
@@ -332,7 +327,8 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
             }
         }
 
-        if (stripos($prefix, '<template') !== false) {
+        $firstTemplate = stripos($prefix, '<template');
+        if ($firstTemplate !== false && !$this->hasBalancedTemplates($prefix, $firstTemplate)) {
             return false;
         }
 
@@ -341,6 +337,35 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         // containing `data-action="click->controller#action"`, while `isOffsetOutsideUnclosedTag()`
         // uses quote-aware `findOpeningTagClose()` to verify tag boundaries accurately.
         return preg_match('/<[a-zA-Z](?:[^<>"\']++|"[^"<]*"|\'[^\'<]*\')*+(?:"[^"<]*<|\'[^\'<]*<)/', $prefix) !== 1;
+    }
+
+    private function hasBalancedTemplates(string $prefix, int $firstTemplate): bool
+    {
+        // Comments, CDATA, or raw-text/RCDATA elements inside or after `<template>` may contain
+        // literal `</template>` text (e.g. `<script>const x = "</template>";</script>`), so fall
+        // back to the full HTML tokenizer when any of them appear from the first `<template>` onward.
+        if (preg_match('/<!--|<!\[CDATA\[|<(?:script|style|textarea|title|xmp|noscript|iframe|noembed|noframes)(?=[\t\n\f\r \/>])/i', $prefix, $ignored, 0, $firstTemplate) === 1) {
+            return false;
+        }
+
+        $count = preg_match_all('/<(\/?)template(?=[\t\n\f\r \/>])/i', $prefix, $matches, 0, $firstTemplate);
+        if ($count === false || $count === 0) {
+            return true;
+        }
+
+        $depth = 0;
+        foreach ($matches[1] as $slash) {
+            if ($slash === '') {
+                ++$depth;
+            } else {
+                --$depth;
+                if ($depth < 0) {
+                    return false;
+                }
+            }
+        }
+
+        return $depth === 0;
     }
 
     private function hasClosedRawTextTagAfter(string $prefix, string $tag, int $afterPos): bool
@@ -977,6 +1002,10 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         }
 
         $cacheKey = $request->getBaseUrl() . '|' . $request->getLocale() . '|' . $profileName . '|' . $locale . '|' . $zIndex . '|' . ($passive ? '1' : '0');
+        $isDefaultOrigin = $request->getScheme() === 'http' && $request->getHost() === 'localhost' && $request->getPort() === 80;
+        if (!$isDefaultOrigin) {
+            $cacheKey .= '|' . $request->getSchemeAndHttpHost();
+        }
         if (isset($this->renderedHostCache[$cacheKey])) {
             return $this->renderedHostCache[$cacheKey];
         }

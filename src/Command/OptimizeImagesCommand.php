@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
+use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\ImageOptimizer;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
@@ -33,7 +36,7 @@ final class OptimizeImagesCommand extends Command
     private const int MAX_SOURCE_BYTES = 26_214_400; // 25 MB safety cap
     private const array OPTIMIZABLE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'];
 
-    private ?\LiveUX\FileManagerBundle\Security\FileSecurityGuard $securityGuardInstance = null;
+    private readonly FileSecurityGuard $securityGuard;
 
     public function __construct(
         private readonly VolumeRegistry $volumeRegistry,
@@ -45,7 +48,7 @@ final class OptimizeImagesCommand extends Command
         private readonly PathNormalizer $pathNormalizer = new PathNormalizer(),
     ) {
         parent::__construct();
-        $this->securityGuardInstance = new \LiveUX\FileManagerBundle\Security\FileSecurityGuard();
+        $this->securityGuard = new FileSecurityGuard();
     }
 
     protected function configure(): void
@@ -152,8 +155,8 @@ final class OptimizeImagesCommand extends Command
                         $limit,
                         $processedGlobal,
                     );
-                } catch (FileManagerException $e) {
-                    $io->error($e->getMessage());
+                } catch (FileManagerException|FilesystemException $e) {
+                    $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
                     return Command::FAILURE;
                 }
@@ -397,6 +400,7 @@ final class OptimizeImagesCommand extends Command
 
                 $plannedTargets[$prepared['targetPath']] = true;
                 if ($dryRun) {
+                    $writtenPaths[$prepared['targetPath']] = true;
                     ++$processedGlobal;
                     ++$stats['optimized'];
                     $stats['savedBytes'] += $prepared['savedBytes'];
@@ -579,7 +583,7 @@ final class OptimizeImagesCommand extends Command
                 is_array($origInfo) ? $origInfo : null,
             );
 
-            if (!$result['optimized']) {
+            if (!$result['optimized'] && ($result['metadataStripped'] ?? false) !== true) {
                 return null;
             }
 
@@ -605,7 +609,7 @@ final class OptimizeImagesCommand extends Command
             $dir = PathNormalizer::dirnameUtf8($img['path']);
             $targetPath = $dir === '' ? $result['filename'] : $dir . '/' . $result['filename'];
 
-            $securityGuard = $this->securityGuardInstance ?? new \LiveUX\FileManagerBundle\Security\FileSecurityGuard();
+            $securityGuard = $this->securityGuard;
             $securityGuard->assertSafeFilename($result['filename']);
             if ($renamed && $targetPath !== $img['path']) {
                 if (isset($plannedTargets[$targetPath]) || isset($writtenPaths[$targetPath])) {
@@ -679,12 +683,14 @@ final class OptimizeImagesCommand extends Command
                 return null;
             }
 
-            $prepared = $this->prepareOptimizedTempFile($filesystem, $originalProfile, $effectiveProfile, $img, $tempFile, $originalSize, $allowRename);
+            $prepared = $this->prepareOptimizedTempFile($filesystem, $originalProfile, $effectiveProfile, $img, $tempFile, $originalSize, $allowRename, [], $writtenPaths);
             if ($prepared === null) {
                 return null;
             }
 
-            if (!$dryRun) {
+            if ($dryRun) {
+                $writtenPaths[$prepared['targetPath']] = true;
+            } else {
                 $outStream = fopen($prepared['resultPath'], 'rb');
                 if ($outStream === false) {
                     return null;
@@ -771,11 +777,7 @@ final class OptimizeImagesCommand extends Command
                 if (!$rawVol->isLocalFilesystem() || !is_string($rawVol->path) || !str_contains($rawVol->path, '{')) {
                     continue;
                 }
-                $staticPrefix = $this->normalizeComparablePath(explode('{', $rawVol->path, 2)[0]);
-                if (
-                    $staticPrefix !== ''
-                    && ($staticPrefix === $mutatedNorm || str_starts_with($staticPrefix, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $staticPrefix . '/'))
-                ) {
+                if ($this->localDynamicTemplateOverlaps($rawVol->path, $mutatedNorm)) {
                     $this->cacheManager->invalidateProfile($otherProfile->name);
 
                     return;
@@ -802,13 +804,15 @@ final class OptimizeImagesCommand extends Command
                 if ($candBucket !== $mutBucket || $candEp !== $mutEp || !str_contains($rawPref, '{')) {
                     continue;
                 }
-                $staticPref = trim(explode('{', $rawPref, 2)[0], '/');
+                $rawBeforeToken = explode('{', $rawPref, 2)[0];
+                $endsWithSlash = str_ends_with($rawBeforeToken, '/');
+                $staticPref = trim($rawBeforeToken, '/');
                 if (
                     $mutPref === ''
                     || $staticPref === ''
                     || $staticPref === $mutPref
                     || str_starts_with($staticPref, $mutPref . '/')
-                    || str_starts_with($mutPref, $staticPref . '/')
+                    || ($endsWithSlash ? str_starts_with($mutPref, $staticPref . '/') : str_starts_with($mutPref, $staticPref))
                 ) {
                     $this->cacheManager->invalidateProfile($otherProfile->name);
 
@@ -816,6 +820,30 @@ final class OptimizeImagesCommand extends Command
                 }
             }
         }
+    }
+
+    private function localDynamicTemplateOverlaps(string $rawTemplatePath, string $mutatedNorm): bool
+    {
+        $rawBeforeToken = explode('{', $rawTemplatePath, 2)[0];
+        $endsWithSep = str_ends_with($rawBeforeToken, '/') || str_ends_with($rawBeforeToken, '\\');
+        if ($endsWithSep) {
+            $normPrefix = $this->normalizeComparablePath($rawBeforeToken);
+
+            return $normPrefix !== ''
+                && ($normPrefix === $mutatedNorm || str_starts_with($normPrefix, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normPrefix . '/'));
+        }
+
+        $slashed = str_replace('\\', '/', $rawBeforeToken);
+        $lastSlash = strrpos($slashed, '/');
+        $dirPart = $lastSlash !== false ? substr($slashed, 0, $lastSlash) : '';
+        $leafPrefix = $lastSlash !== false ? substr($slashed, $lastSlash + 1) : $slashed;
+        if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
+            $leafPrefix = mb_strtolower($leafPrefix, 'UTF-8');
+        }
+        $normDir = $dirPart !== '' ? $this->normalizeComparablePath($dirPart) : '';
+
+        return $normDir !== ''
+            && ($normDir === $mutatedNorm || str_starts_with($normDir, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normDir . '/' . $leafPrefix));
     }
 
     private function buildPhysicalVolumeDedupKey(VolumeConfig $volume): string
@@ -859,16 +887,43 @@ final class OptimizeImagesCommand extends Command
                 || str_starts_with($prefA, $prefB . '/');
         }
 
+        if (strtolower($a->driver) === 'flysystemservice' && strtolower($b->driver) === 'flysystemservice') {
+            $serviceA = trim((string) ($a->driverOptions['service'] ?? ''));
+            $serviceB = trim((string) ($b->driverOptions['service'] ?? ''));
+
+            return $serviceA !== '' && $serviceA === $serviceB;
+        }
+
         return false;
     }
 
     private function normalizeComparablePath(string $path): string
     {
         $real = @realpath($path);
-        $resolved = is_string($real) ? $real : $path;
+        if (is_string($real)) {
+            $resolved = $real;
+        } else {
+            $forwardRaw = rtrim(str_replace('\\', '/', $path), '/');
+            $resolved = $forwardRaw;
+            $cursor = $forwardRaw;
+            $tail = [];
+            while ($cursor !== '') {
+                $parent = dirname($cursor);
+                if ($parent === $cursor) {
+                    break;
+                }
+                $tail[] = basename($cursor);
+                $cursor = $parent;
+                $parentReal = @realpath($cursor);
+                if (is_string($parentReal)) {
+                    $resolved = rtrim(str_replace('\\', '/', $parentReal), '/') . '/' . implode('/', array_reverse($tail));
+                    break;
+                }
+            }
+        }
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
     }
 
     private function copyBoundedStreamToTemp(

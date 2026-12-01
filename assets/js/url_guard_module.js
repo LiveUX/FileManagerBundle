@@ -212,7 +212,7 @@ export function isSafeSameOriginPath(url) {
     if (!s || ENCODED_CONTROL_URL_RE.test(s)) {
         return false;
     }
-    if (!SAFE_ROOT_URL_RE.test(s)) {
+    if (!SAFE_ROOT_URL_RE.test(s) || hasDangerousUrlSegments(s)) {
         return false;
     }
     if (!s.includes('%')) {

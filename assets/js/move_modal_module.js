@@ -131,7 +131,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             const open = pickerExpanded.has(f.path);
             const active = selectedTarget === f.path;
             const chevron = hasKids
-                ? `<button type="button" class="liveux-fm-tree-chevron" aria-expanded="${open ? 'true' : 'false'}" aria-label="${ctrl.escapeAttr(f.name)}" data-mp-toggle="${ctrl.escapeAttr(f.path)}">${open ? '▾' : '▸'}</button>`
+                ? `<button type="button" tabindex="-1" class="liveux-fm-tree-chevron" aria-expanded="${open ? 'true' : 'false'}" aria-label="${ctrl.escapeAttr(f.name)}" data-mp-toggle="${ctrl.escapeAttr(f.path)}">${open ? '▾' : '▸'}</button>`
                 : '<span style="width:16px;display:inline-block;flex-shrink:0;"></span>';
 
             return `<li role="none">
@@ -146,6 +146,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
     };
 
     const renderPickerTree = () => {
+        if (!treeBox) {
+            return;
+        }
         const q = ctrl.foldSearch(pickerSearch.trim());
         let byParent;
         let truncatedExtra = 0;
@@ -257,10 +260,18 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             selectRowElement(row);
             return;
         }
-        if (/^Arrow(Up|Down|Left|Right)$/.test(e.key || '') && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        if ((/^Arrow(Up|Down|Left|Right)$/.test(e.key || '') || e.key === 'Home' || e.key === 'End') && !e.altKey && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
-            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Home' || e.key === 'End') {
                 const rows = Array.from(treeBox.querySelectorAll?.('[role="treeitem"]') || []);
+                if (e.key === 'Home') {
+                    rows[0]?.focus?.();
+                    return;
+                }
+                if (e.key === 'End') {
+                    rows[rows.length - 1]?.focus?.();
+                    return;
+                }
                 const idx = rows.indexOf(row);
                 rows[idx + (e.key === 'ArrowDown' ? 1 : -1)]?.focus?.();
                 return;
@@ -410,7 +421,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             if (mode !== 'copy') {
                 ctrl.pruneClipboardPaths(paths, sourceVolume);
             }
-            ctrl.clearSelection();
+            if (!ctrl.isDisconnected) {
+                ctrl.clearSelection();
+            }
             const capsNow = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
             const needsTree = Boolean(isFolder) || capsNow.showFolderItemCount === true;
             if (!isFolder && typeof ctrl.invalidateScope === 'function') {
@@ -423,6 +436,8 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             }
             if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
+            } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === sourceVolume && needsTree) {
+                await ctrl.refreshFullTree(true);
             }
         }
     });

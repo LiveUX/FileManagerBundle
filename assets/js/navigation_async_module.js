@@ -52,7 +52,7 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
         if (preMintedToken === null) {
             ctrl.dirRequestToken = (ctrl.dirRequestToken || 0) + 1;
         }
-        ctrl.setLoading?.(false);
+        ctrl.setLoading?.(false, 'dir');
         const cachedPage = ctrl._serverPageCache.get(pageCacheKey);
         ctrl.setDirCache(cachedPage.activeKey, cachedPage.items);
         ctrl.dirEtags?.delete?.(cachedPage.activeKey);
@@ -69,7 +69,7 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
     const controller = new AbortController();
     ctrl.abortController = controller;
     const requestToken = preMintedToken !== null ? preMintedToken : ++ctrl.dirRequestToken;
-    ctrl.setLoading(true);
+    ctrl.setLoading(true, 'dir');
     try {
         const reqHeaders = { 'X-Requested-With': 'XMLHttpRequest' };
         const cachedPageEtag = ctrl._serverPageCache?.has(pageCacheKey)
@@ -142,7 +142,9 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
     } finally {
         if (ctrl.abortController === controller) {
             ctrl.abortController = null;
-            ctrl.setLoading(false);
+            if (!ctrl.isDisconnected) {
+                ctrl.setLoading(false, 'dir');
+            }
         }
     }
 }
@@ -170,7 +172,7 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
             ctrl.searchAbortController = null;
         }
         ctrl.searchRequestToken = (ctrl.searchRequestToken || 0) + 1;
-        ctrl.setLoading?.(false);
+        ctrl.setLoading?.(false, 'search');
         const cachedItems = ctrl._recursiveSearchCache.get(recCacheKey);
         ctrl._recursiveSearchCache.delete(recCacheKey);
         ctrl._recursiveSearchCache.set(recCacheKey, cachedItems);
@@ -186,7 +188,7 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
     ctrl.searchAbortController = controller;
     ctrl.searchRequestToken = (ctrl.searchRequestToken || 0) + 1;
     const searchToken = ctrl.searchRequestToken;
-    ctrl.setLoading(true);
+    ctrl.setLoading(true, 'search');
 
     const params = new URLSearchParams({
         profile: ctrl.profileValue,
@@ -237,7 +239,7 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
         if (ctrl.searchAbortController === controller) {
             ctrl.searchAbortController = null;
             if (!ctrl.isDisconnected) {
-                ctrl.setLoading(false);
+                ctrl.setLoading(false, 'search');
             }
         }
     }
@@ -301,6 +303,9 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
         if (ctrl.trashAbortController) {
             ctrl.trashAbortController.abort();
             ctrl.trashAbortController = null;
+            if (!ctrl.isDisconnected) {
+                ctrl.setLoading?.(false, 'trash');
+            }
         }
         ctrl.syncTrashUi();
     }
@@ -361,19 +366,27 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
     }
 
     let expectedPath = ctrl.pathValue;
+    let hasExplicitDetailPath = false;
     if (typeof detail.path === 'string' && detail.path !== '') {
         expectedPath = detail.path;
+        hasExplicitDetailPath = true;
     } else if (ctrl.initialPath) {
         expectedPath = ctrl.initialPath;
     } else if (expectedVolume !== ctrl.volumeValue) {
         expectedPath = ctrl.rememberLastDirValue ? getSavedDirForVolume(ctrl, expectedVolume) : '';
     } else if (!ctrl.rememberLastDirValue) {
         expectedPath = '';
+    } else {
+        expectedPath = getSavedDirForVolume(ctrl, expectedVolume);
     }
 
     if (expectedVolume !== ctrl.volumeValue || expectedPath !== ctrl.pathValue) {
-        await ctrl.navigateTo(expectedPath, expectedVolume, false, { silent: true, allowFallback: true });
+        await ctrl.navigateTo(expectedPath, expectedVolume, false, { silent: true, allowFallback: true, persistLocation: !hasExplicitDetailPath });
         return;
+    }
+
+    if (hadSearch || hadTypeChange) {
+        ctrl.pageValue = 1;
     }
 
     if (wasTrash) {
@@ -389,7 +402,6 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
     }
 
     if (hadSearch || hadTypeChange) {
-        ctrl.pageValue = 1;
         if (ctrl.isServerPaginatedDirectory?.()) {
             await ctrl.fetchServerPage(1);
             return;
@@ -442,32 +454,13 @@ export async function restoreLastVisitedLocation(ctrl, deferredInitialRender = f
         ctrl.applyClientView();
     };
     try {
-        const savedVol = (localStorage.getItem(`liveux_fm_last_vol:${ctrl.profileValue}`) || '').trim();
-        const available = ctrl.getAvailableVolumeNames();
-
-        // When an explicit volume was requested on open (e.g. Picker field pinned to a volume),
-        // never switch away from ctrl.volumeValue to another savedVol.
-        let targetVol = ctrl.volumeValue;
-        if (!ctrl.explicitVolumeRequested && savedVol) {
-            if (!available.has(savedVol)) {
-                ctrl.clearLastLocation(savedVol);
-                renderFallbackRoot();
-                return;
-            }
-            targetVol = savedVol;
-        }
-
-        const rawScopedDir = localStorage.getItem(`liveux_fm_last_dir:${ctrl.profileValue}:${targetVol || ''}`);
-        const rawLegacyDir = (!savedVol || savedVol === targetVol)
-            ? localStorage.getItem(`liveux_fm_last_dir:${ctrl.profileValue}`)
-            : null;
-        const savedDir = String(rawScopedDir !== null ? rawScopedDir : (rawLegacyDir || '')).trim();
-
-        if (savedDir.includes('..')) {
-            ctrl.clearLastLocation(targetVol);
+        const probe = typeof ctrl.probeSavedLocation === 'function' ? ctrl.probeSavedLocation(true) : null;
+        if (!probe || !probe.hasRestorable) {
             renderFallbackRoot();
             return;
         }
+        const targetVol = probe.targetVol;
+        const savedDir = probe.savedDir;
 
         const expectedProfile = ctrl.profileValue;
         if (targetVol !== ctrl.volumeValue) {
@@ -558,6 +551,9 @@ export function cancelTrashState(ctrl) {
             ctrl.trashAbortController.abort();
         } catch (_) { }
         ctrl.trashAbortController = null;
+        if (!ctrl.isDisconnected) {
+            ctrl.setLoading?.(false, 'trash');
+        }
     }
     ctrl.trashMode = false;
     ctrl.syncTrashUi();
@@ -766,6 +762,8 @@ export function onNativeFullscreenChange(ctrl) {
         && (document.fullscreenElement === ctrl.element || ctrl.element.contains?.(document.fullscreenElement)),
     );
     if (!nativeActive && ctrl.usingNativeFullscreen) {
+        ctrl._pendingFullscreen = false;
+        ctrl._fsToken = (ctrl._fsToken || 0) + 1;
         ctrl.usingNativeFullscreen = false;
         ctrl._detachFullscreenListener();
         ctrl.isFullscreen = false;
@@ -802,7 +800,7 @@ export function toggleFullscreen(ctrl) {
         ctrl.syncFullscreenButton();
         return;
     }
-    if (nextFullscreen && hasFixedContainingBlockAncestor(ctrl.element) && typeof ctrl.element.requestFullscreen === 'function') {
+    if (nextFullscreen && !ctrl.usingNativeFullscreen && hasFixedContainingBlockAncestor(ctrl.element) && typeof ctrl.element.requestFullscreen === 'function') {
         // Trigger requestFullscreen synchronously inside the user gesture before awaiting async overlay CSS.
         ctrl.usingNativeFullscreen = true;
         if (!ctrl._fullscreenListenerAttached && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -1099,13 +1097,13 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
             ctrl.abortController.abort();
             ctrl.abortController = null;
         }
-        ctrl.setLoading(true);
+        ctrl.setLoading(true, 'dir');
         try {
             await ctrl._prefetchInFlight.get(key);
         } catch (_) {
         } finally {
             if (!ctrl.isDisconnected && ctrl.navToken === navToken) {
-                ctrl.setLoading(false);
+                ctrl.setLoading(false, 'dir');
             }
         }
         if (ctrl.isDisconnected || ctrl.navToken !== navToken) {
@@ -1146,7 +1144,7 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
         if (ctrl.abortController) {
             ctrl.abortController.abort();
             ctrl.abortController = null;
-            ctrl.setLoading(false);
+            ctrl.setLoading(false, 'dir');
         }
         ctrl.navRollbackBase = null;
         const appliedPrefetchFallback = Boolean(prefMeta?.fallbackApplied && options.allowFallback);
@@ -1166,7 +1164,9 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
         if (prefMeta?.quota) {
             ctrl.renderQuota(prefMeta.quota);
         }
-        ctrl.persistLastLocation(effectiveVol, effectivePath);
+        if (options.persistLocation !== false) {
+            ctrl.persistLastLocation(effectiveVol, effectivePath);
+        }
         ctrl.renderBreadcrumbs(prefMeta?.breadcrumbs || ctrl.buildBreadcrumbs(effectivePath));
         ctrl.updatePerfBadge(prefMeta ? prefMeta.fromCache : true, prefMeta ? prefMeta.durationMs : 0.1);
         ctrl.applyClientView();
@@ -1200,6 +1200,7 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
         Boolean(options.serverRefresh),
         Boolean(options.allowFallback),
         requestTreeInline,
+        options.persistLocation !== false,
     );
     if (!loaded) {
         if (loaded === null || ctrl.navToken !== navToken) {
@@ -1286,7 +1287,7 @@ export async function refreshDirectoryAndTree(ctrl, { serverRefresh = false, all
 }
 
 export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx) {
-    const { volume, path, silent, expectedCacheKey, activeType, activeSearch, sortBy, sortDir, perPage, requestToken } = ctx;
+    const { volume, path, silent, expectedCacheKey, activeType, activeSearch, sortBy, sortDir, perPage, requestToken, persistLocation = true } = ctx;
     try {
         const res = await fetchPromise;
         if (res.status === 304 && ctrl.dirCache.has(expectedCacheKey)) {
@@ -1295,7 +1296,9 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
             }
             ctrl.volumeValue = volume || ctrl.volumeValue;
             ctrl.pathValue = path || '';
-            ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
+            if (persistLocation !== false) {
+                ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
+            }
             ctrl.renderBreadcrumbs(ctrl.buildBreadcrumbs(ctrl.pathValue));
             ctrl.updatePerfBadge(true, 0.1);
             ctrl.applyClientView();
@@ -1327,7 +1330,9 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
             reconcileFallbackNavigationState(ctrl, ctrl.volumeValue, requestedPathBeforeFallback, ctrl.pathValue);
         }
 
-        ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
+        if (persistLocation !== false) {
+            ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
+        }
 
         if (data.quota) {
             ctrl.renderQuota(data.quota);
@@ -1358,7 +1363,9 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
     } finally {
         if (ctrl.abortController === controller) {
             ctrl.abortController = null;
-            ctrl.setLoading(false);
+            if (!ctrl.isDisconnected) {
+                ctrl.setLoading(false, 'dir');
+            }
         }
     }
 }

@@ -443,8 +443,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
     }
 
     /**
-     * @param array<string, ProfileConfig>                                                                       $triggerProfiles
-     * @param array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, hasSibling: bool}|null $precomputedFlags
+     * @param array<string, ProfileConfig>                                                                                              $triggerProfiles
+     * @param array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, folderItemCount: bool, hasSibling: bool}|null $precomputedFlags
      */
     private function invalidateTargetVolumeMetadata(
         VolumeConfig $targetVolume,
@@ -457,8 +457,10 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         $flags = $precomputedFlags ?? $this->resolveRootFeatureFlags($targetVolume, $basePath, $triggerProfiles);
         $targetTreeKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, DirectoryLister::TREE_CACHE_KEY, $basePath);
         $this->invalidateDirectoryKey($targetTreeKey);
-        $targetDeepKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, DirectoryLister::DEEP_INDEX_CACHE_KEY, $basePath);
-        $this->invalidateDirectoryKey($targetDeepKey);
+        if (!$targetVolume->isLocalFilesystem()) {
+            $targetDeepKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, DirectoryLister::DEEP_INDEX_CACHE_KEY, $basePath);
+            $this->invalidateDirectoryKey($targetDeepKey);
+        }
         if ($flags['quota']) {
             $quotaChecker = ($flags['hasQuotaLimit'] || $this->quotaChecker !== null) ? $this->getQuotaChecker() : null;
             $quotaAlreadyAdjusted = $quotaAlreadyAdjustedOverride
@@ -551,17 +553,30 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         $volume = $first->volume;
         $basePath = $first->profile->basePath;
 
-        $treeKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $basePath);
-        $this->invalidateDirectoryKey($treeKey);
-        $deepKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::DEEP_INDEX_CACHE_KEY, $basePath);
-        $this->invalidateDirectoryKey($deepKey);
-
         /** @var array<string, ProfileConfig> $triggerProfiles */
         $triggerProfiles = [];
+        $allFileOnlyRenames = true;
+        $anyTouchesFolder = false;
         foreach ($events as $event) {
             $triggerProfiles[$event->profile->name] = $event->profile;
+            if (!($event instanceof ItemRenamedEvent && !$event->isFolder)) {
+                $allFileOnlyRenames = false;
+            }
+            if ($this->eventTouchesFolder($event)) {
+                $anyTouchesFolder = true;
+            }
         }
         $flags = $this->resolveRootFeatureFlags($volume, $basePath, $triggerProfiles);
+
+        $skipTreeInvalidation = $allFileOnlyRenames || (!$anyTouchesFolder && !$flags['folderItemCount']);
+        if (!$skipTreeInvalidation) {
+            $treeKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $basePath);
+            $this->invalidateDirectoryKey($treeKey);
+        }
+        if (!$volume->isLocalFilesystem()) {
+            $deepKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::DEEP_INDEX_CACHE_KEY, $basePath);
+            $this->invalidateDirectoryKey($deepKey);
+        }
 
         $allQuotaAccounted = true;
         $anyIncrementalQuotaAdjusted = false;
@@ -573,11 +588,14 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         $duplicateDetector = $flags['duplicate'] ? $this->getDuplicateDetector() : null;
 
         foreach ($events as $event) {
+            $samePhysicalRoot = $event instanceof ItemMovedEvent
+                && $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath)
+                    === $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '', $event->profile->basePath);
             $isPureFolderCreate = $event instanceof FolderCreatedEvent && !$event->fromArchiveExtraction;
             $isZeroByteMutation = $isPureFolderCreate
                 || $event instanceof ItemRenamedEvent
-                || ($event instanceof ItemMovedEvent && !$event->isCopy && $event->volume->name === $event->targetVolume->name)
-                || ($event instanceof ItemMovedEvent && $event->isCopy && $event->volume->name !== $event->targetVolume->name);
+                || ($event instanceof ItemMovedEvent && !$event->isCopy && $samePhysicalRoot)
+                || ($event instanceof ItemMovedEvent && $event->isCopy && !$samePhysicalRoot);
 
             if ($flags['quota']) {
                 $eventQuotaAccounted = $isZeroByteMutation;
@@ -587,8 +605,10 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->canonicalPath) ?? false) || $eventQuotaAccounted;
                 } elseif ($event instanceof ItemClonedEvent) {
                     $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->clonedCanonicalPath) ?? false) || $eventQuotaAccounted;
-                } elseif ($event instanceof ItemMovedEvent && $event->isCopy && $event->volume->name === $event->targetVolume->name) {
+                } elseif ($event instanceof ItemMovedEvent && $event->isCopy && $samePhysicalRoot) {
                     $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->targetCanonicalPath) ?? false) || $eventQuotaAccounted;
+                } elseif ($event instanceof ItemMovedEvent && !$event->isCopy && !$samePhysicalRoot) {
+                    $eventQuotaAccounted = ($quotaChecker?->consumeAdjustedFlag($event->canonicalPath) ?? false) || $eventQuotaAccounted;
                 }
                 if (!$isZeroByteMutation && $eventQuotaAccounted) {
                     $anyIncrementalQuotaAdjusted = true;
@@ -598,7 +618,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 }
             }
 
-            if ($flags['quotaDetail'] && (!$isZeroByteMutation || $event instanceof ItemMovedEvent || $event instanceof ItemRenamedEvent)) {
+            if ($flags['quotaDetail'] && (!$isZeroByteMutation || $event instanceof FolderCreatedEvent || $event instanceof ItemMovedEvent || $event instanceof ItemRenamedEvent)) {
                 $needsQuotaDetail = true;
             }
 
@@ -647,12 +667,12 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
     }
 
     /**
-     * Resolves active cache feature flags (`quota`, `hasQuotaLimit`, `quotaDetail`, `duplicate`) and whether any
-     * cache-enabled sibling profile shares the exact same canonical root.
+     * Resolves active cache feature flags (`quota`, `hasQuotaLimit`, `quotaDetail`, `duplicate`, `folderItemCount`)
+     * and whether any cache-enabled sibling profile shares the exact same canonical root.
      *
      * @param array<string, ProfileConfig> $triggerProfiles
      *
-     * @return array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, hasSibling: bool}
+     * @return array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, folderItemCount: bool, hasSibling: bool}
      */
     private function resolveRootFeatureFlags(VolumeConfig $mutatedVolume, string $basePath, array $triggerProfiles): array
     {
@@ -660,6 +680,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         $hasQuotaLimit = false;
         $quotaDetail = false;
         $duplicate = false;
+        $folderItemCount = false;
         $hasSibling = false;
 
         foreach ($triggerProfiles as $profile) {
@@ -670,6 +691,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             $hasQuotaLimit = $hasQuotaLimit || $this->hasStorageQuotaLimit($profile);
             $quotaDetail = $quotaDetail || $this->isQuotaDetailEnabled($profile);
             $duplicate = $duplicate || $this->isDuplicateDetectionEnabled($profile);
+            $folderItemCount = $folderItemCount || $this->isFolderItemCountEnabled($profile);
         }
 
         if ($this->configProvider === null) {
@@ -678,6 +700,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 'hasQuotaLimit' => $hasQuotaLimit,
                 'quotaDetail' => $quotaDetail,
                 'duplicate' => $duplicate,
+                'folderItemCount' => $folderItemCount,
                 'hasSibling' => false,
             ];
         }
@@ -703,6 +726,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     $hasQuotaLimit = $hasQuotaLimit || $this->hasStorageQuotaLimit($profile);
                     $quotaDetail = $quotaDetail || $this->isQuotaDetailEnabled($profile);
                     $duplicate = $duplicate || $this->isDuplicateDetectionEnabled($profile);
+                    $folderItemCount = $folderItemCount || $this->isFolderItemCountEnabled($profile);
                     break;
                 }
             }
@@ -713,8 +737,35 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             'hasQuotaLimit' => $hasQuotaLimit,
             'quotaDetail' => $quotaDetail,
             'duplicate' => $duplicate,
+            'folderItemCount' => $folderItemCount,
             'hasSibling' => $hasSibling,
         ];
+    }
+
+    private function isFolderItemCountEnabled(ProfileConfig $profile): bool
+    {
+        return ($profile->ui['show_folder_item_count'] ?? true) === true;
+    }
+
+    private function eventTouchesFolder(AbstractFileManagerEvent $event): bool
+    {
+        if ($event instanceof FolderCreatedEvent || $event instanceof FolderDeletedEvent) {
+            return true;
+        }
+        if ($event instanceof FileUploadedEvent) {
+            return $event->fromArchiveExtraction;
+        }
+        if ($event instanceof FileDeletedEvent) {
+            return false;
+        }
+        if ($event instanceof ItemRenamedEvent || $event instanceof ItemMovedEvent || $event instanceof ItemClonedEvent) {
+            return $event->isFolder;
+        }
+        if ($event instanceof TrashRestoredEvent) {
+            return $event->isFolder !== false;
+        }
+
+        return true;
     }
 
     private function hasAnyCacheEnabledForEvent(AbstractFileManagerEvent $event): bool
@@ -782,7 +833,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
     }
 
     /**
-     * @param array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, hasSibling: bool}|null $flags
+     * @param array{quota: bool, hasQuotaLimit: bool, quotaDetail: bool, duplicate: bool, folderItemCount: bool, hasSibling: bool}|null $flags
      */
     private function invalidateOverlappingLocalRoots(
         VolumeConfig $volume,
@@ -810,7 +861,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         if ($this->configProvider !== null) {
-            $this->invalidateOverlappingConfiguredVolumes($volume, $basePath, $rootCanonical);
+            $this->invalidateOverlappingConfiguredVolumes($volume, $rootCanonical);
         }
     }
 
@@ -843,7 +894,6 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
     private function invalidateOverlappingConfiguredVolumes(
         VolumeConfig $mutatedVolume,
-        string $basePath,
         string $mutatedRootCanonical,
     ): void {
         if ($this->configProvider === null) {
@@ -871,7 +921,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 if ($candRoot === $mutatedRootCanonical) {
                     continue;
                 }
-                if ($this->canonicalRootsOverlap($mutatedRootCanonical, $candRoot) || $this->localPhysicalPathsOverlap($mutatedVolume, $candidate)) {
+                if ($this->canonicalRootsOverlap($mutatedRootCanonical, $candRoot) || $this->localPhysicalPathsOverlap($mutatedVolume, $candidate) || $this->flysystemServiceVolumesOverlap($mutatedVolume, $candidate)) {
                     if (!isset($overlapping[$candRoot])) {
                         $overlapping[$candRoot] = [
                             'volume' => $candidate,
@@ -887,15 +937,14 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     }
                 }
             }
-            $this->invalidateDynamicTenantTemplatesForProfile($profile, $mutatedVolume, $mutatedRootCanonical);
+            $this->invalidateDynamicTenantTemplatesForProfile($profile, $mutatedVolume);
         }
 
         foreach ($overlapping as $candRoot => $entry) {
             $this->invalidateScopedVolume($entry['volume'], $entry['basePath']);
-            $prefix = str_ends_with($candRoot, '::') ? $candRoot : $candRoot . '/';
+            $prefix = PathNormalizer::buildCanonicalChildPrefix($candRoot);
             $this->invalidateRootCachesByPrefix($prefix, $candRoot, $entry['quota'], $entry['quotaDetail'], $entry['duplicate']);
         }
-        unset($basePath);
     }
 
     private function localPhysicalPathsOverlap(VolumeConfig $a, VolumeConfig $b): bool
@@ -926,7 +975,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         $real = @realpath($path);
         $resolved = is_string($real) ? $real : $path;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
-        $normalized = DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
+        $normalized = (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
 
         if (count($this->normalizedPhysicalPathCache) >= 256) {
             $this->normalizedPhysicalPathCache = [];
@@ -943,7 +992,6 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
     private function invalidateDynamicTenantTemplatesForProfile(
         ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
-        string $mutatedRootCanonical,
     ): void {
         if ($this->configProvider === null) {
             return;
@@ -958,7 +1006,6 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         if (strtolower($mutatedVolume->driver) === 'awss3') {
             $this->invalidateS3DynamicTemplatesForProfile($profile, $mutatedVolume);
         }
-        unset($mutatedRootCanonical);
     }
 
     private function invalidateLocalDynamicTemplatesForProfile(
@@ -992,12 +1039,30 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 continue;
             }
             $staticPrefix = explode('{', $rawPath, 2)[0];
-            $normPrefix = $this->normalizePhysicalPath($staticPrefix);
-            if (
-                $normPrefix !== ''
-                && ($normPrefix === $mutatedNorm || str_starts_with($normPrefix, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normPrefix . '/'))
-            ) {
-                return true;
+            $endsWithSep = str_ends_with($staticPrefix, '/') || str_ends_with($staticPrefix, '\\');
+            if ($endsWithSep) {
+                $normPrefix = $this->normalizePhysicalPath($staticPrefix);
+                if (
+                    $normPrefix !== ''
+                    && ($normPrefix === $mutatedNorm || str_starts_with($normPrefix, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normPrefix . '/'))
+                ) {
+                    return true;
+                }
+            } else {
+                $slashed = str_replace('\\', '/', $staticPrefix);
+                $lastSlash = strrpos($slashed, '/');
+                $dirPart = $lastSlash !== false ? substr($slashed, 0, $lastSlash) : '';
+                $leafPrefix = $lastSlash !== false ? substr($slashed, $lastSlash + 1) : $slashed;
+                if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
+                    $leafPrefix = mb_strtolower($leafPrefix, 'UTF-8');
+                }
+                $normDir = $dirPart !== '' ? $this->normalizePhysicalPath($dirPart) : '';
+                if (
+                    $normDir !== ''
+                    && ($normDir === $mutatedNorm || str_starts_with($normDir, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normDir . '/' . $leafPrefix))
+                ) {
+                    return true;
+                }
             }
         }
 
@@ -1046,13 +1111,15 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             if ($candBucket !== $mutatedBucket || $candEndpoint !== $mutatedEndpoint || !str_contains($rawPrefix, '{')) {
                 continue;
             }
-            $staticPrefix = trim(explode('{', $rawPrefix, 2)[0], '/');
+            $rawBeforeToken = explode('{', $rawPrefix, 2)[0];
+            $endsWithSlash = str_ends_with($rawBeforeToken, '/');
+            $staticPrefix = trim($rawBeforeToken, '/');
             if (
                 $mutatedPrefix === ''
                 || $staticPrefix === ''
                 || $staticPrefix === $mutatedPrefix
                 || str_starts_with($staticPrefix, $mutatedPrefix . '/')
-                || str_starts_with($mutatedPrefix, $staticPrefix . '/')
+                || ($endsWithSlash ? str_starts_with($mutatedPrefix, $staticPrefix . '/') : str_starts_with($mutatedPrefix, $staticPrefix))
             ) {
                 return true;
             }
@@ -1130,6 +1197,18 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         return $restA === $restB
             || str_starts_with($restB, $restA . '/')
             || str_starts_with($restA, $restB . '/');
+    }
+
+    private function flysystemServiceVolumesOverlap(VolumeConfig $a, VolumeConfig $b): bool
+    {
+        if (strtolower($a->driver) !== 'flysystemservice' || strtolower($b->driver) !== 'flysystemservice') {
+            return false;
+        }
+
+        $serviceA = trim((string) ($a->driverOptions['service'] ?? ''));
+        $serviceB = trim((string) ($b->driverOptions['service'] ?? ''));
+
+        return $serviceA !== '' && $serviceA === $serviceB;
     }
 
     private function extractParentCanonical(string $canonicalPath): string

@@ -91,6 +91,8 @@ export function openRenameModal(ctrl, path, currentName) {
             }
             if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
+            } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === sourceVolume && needsTree) {
+                await ctrl.refreshFullTree(true);
             }
         }
     });
@@ -244,7 +246,9 @@ export async function openDeleteModal(ctrl, paths, label) {
     const executeDelete = async () => {
         if (await ctrl.callAction('delete', { paths, volume: sourceVolume })) {
             ctrl.pruneClipboardPaths(paths, sourceVolume);
-            ctrl.clearSelection();
+            if (!ctrl.isDisconnected) {
+                ctrl.clearSelection();
+            }
             const capsNow = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
             const needsTree = involvesFolder || capsNow.showFolderItemCount === true;
             const affectedParents = Array.from(new Set(paths.map((p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''))));
@@ -277,10 +281,12 @@ export async function openDeleteModal(ctrl, paths, label) {
     }
 
     let preloadedUsage = null;
+    let usagePreloaded = false;
     if (caps.confirmDelete === false && usageGuardEnabled) {
         const modalToken = ctrl._modalOpenToken;
         const startNav = ctrl.navToken;
         preloadedUsage = await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true });
+        usagePreloaded = true;
         if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav) {
             return;
         }
@@ -334,9 +340,9 @@ export async function openDeleteModal(ctrl, paths, label) {
         return;
     }
 
-    const usageSignal = preloadedUsage ? undefined : ctrl.createModalActionSignal();
-    const report = preloadedUsage ?? await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true, signal: usageSignal });
-    if (ctrl.isDisconnected || usageSignal?.aborted || !ctrl.modalBodyTarget.contains(usageSlot)) {
+    const usageSignal = usagePreloaded ? undefined : ctrl.createModalActionSignal();
+    const report = usagePreloaded ? preloadedUsage : await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true, signal: usageSignal });
+    if (ctrl.isDisconnected || usageSignal?.aborted || ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget?.contains(usageSlot)) {
         return;
     }
 

@@ -63,7 +63,7 @@ export async function openQuotaDetailsModal(ctrl) {
 
     const signal = ctrl.createModalActionSignal?.();
     const data = await ctrl.callActionJson('quotaDetails', {}, { silent: true, signal });
-    if (ctrl.isDisconnected || !ctrl.isModalOpen() || !loadingNode || !ctrl.modalBodyTarget.contains(loadingNode)) {
+    if (ctrl.isDisconnected || !ctrl.isModalOpen() || !loadingNode || ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget?.contains(loadingNode)) {
         return;
     }
 
@@ -262,8 +262,11 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
     const swatches = FOLDER_COLORS.map((c) => {
         const isActive = pickedColor.toLowerCase() === c.value.toLowerCase();
         const colorLabel = ctrl.t(`colors.${c.key}`);
+        const ariaLabel = ctrl.escapeAttr(`${colorLabel} (${c.value})`);
         return `<button type="button"
-            title="${ctrl.escapeAttr(`${colorLabel} (${c.value})`)}"
+            title="${ariaLabel}"
+            aria-label="${ariaLabel}"
+            aria-pressed="${isActive ? 'true' : 'false'}"
             data-pick-color="${c.value}"
             style="width:28px;height:28px;border-radius:999px;background:${c.value};border:2px solid ${isActive ? '#0f172a' : 'transparent'};box-shadow:${isActive ? '0 0 0 2px #ffffff inset' : '0 1px 2px rgba(0,0,0,0.12)'};cursor:pointer;display:inline-flex;align-items:center;justify-content:center;color:#ffffff;font-size:0.72rem;">
             ${isActive ? '✓' : ''}
@@ -274,14 +277,15 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
         ? `<div class="liveux-fm-folder-icon-section">
             <div class="liveux-fm-muted liveux-fm-text-sm" style="margin-bottom: 6px;">${ctrl.escapeHtml(ctrl.t('modals.folder_icon_label'))}</div>
             <div class="liveux-fm-icon-picker-grid" data-folder-icon-grid>
-                <button type="button" class="liveux-fm-icon-pick-btn ${pickedIcon === '' ? 'is-active' : ''}" data-pick-icon="" title="${ctrl.escapeAttr(ctrl.t('modals.folder_icon_none'))}">—</button>
+                <button type="button" class="liveux-fm-icon-pick-btn ${pickedIcon === '' ? 'is-active' : ''}" data-pick-icon="" title="${ctrl.escapeAttr(ctrl.t('modals.folder_icon_none'))}" aria-label="${ctrl.escapeAttr(ctrl.t('modals.folder_icon_none'))}" aria-pressed="${pickedIcon === '' ? 'true' : 'false'}">—</button>
                 ${badgeKeys.map((k) => {
             const customRaw = Object.prototype.hasOwnProperty.call(customBadges, k) ? customBadges[k] : '';
             const svg = customRaw ? ctrl.sanitizeInlineSvg(customRaw, 15) : renderBadgeSvg(k, 15);
             if (!svg) {
                 return '';
             }
-            return `<button type="button" class="liveux-fm-icon-pick-btn ${pickedIcon === k ? 'is-active' : ''}" data-pick-icon="${ctrl.escapeAttr(k)}" title="${ctrl.escapeAttr(k)}">${svg}</button>`;
+            const safeKey = ctrl.escapeAttr(k);
+            return `<button type="button" class="liveux-fm-icon-pick-btn ${pickedIcon === k ? 'is-active' : ''}" data-pick-icon="${safeKey}" title="${safeKey}" aria-label="${safeKey}" aria-pressed="${pickedIcon === k ? 'true' : 'false'}">${svg}</button>`;
         }).join('')}
             </div>
         </div>`
@@ -367,19 +371,23 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
             activeColorBtn.style.borderColor = 'transparent';
             activeColorBtn.style.boxShadow = '0 1px 2px rgba(0,0,0,0.12)';
             activeColorBtn.textContent = '';
+            activeColorBtn.setAttribute('aria-pressed', 'false');
         }
         if (nextColorBtn) {
             nextColorBtn.style.borderColor = '#0f172a';
             nextColorBtn.style.boxShadow = '0 0 0 2px #ffffff inset';
             nextColorBtn.textContent = '✓';
+            nextColorBtn.setAttribute('aria-pressed', 'true');
         }
         activeColorBtn = nextColorBtn;
         const nextIconBtn = iconByKey.get(pickedIcon) || null;
         if (activeIconBtn && activeIconBtn !== nextIconBtn) {
             activeIconBtn.classList.remove('is-active');
+            activeIconBtn.setAttribute('aria-pressed', 'false');
         }
         if (nextIconBtn) {
             nextIconBtn.classList.add('is-active');
+            nextIconBtn.setAttribute('aria-pressed', 'true');
         }
         activeIconBtn = nextIconBtn;
     };
@@ -527,15 +535,10 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
     });
 }
 
-function clampUnit(val) {
-    const n = Number(val);
-    return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.5;
-}
-
 export function openFileMetadataModal(ctrl, item) {
     const meta = item.meta || {};
     let focal = meta.focalPoint && Number.isFinite(Number(meta.focalPoint.x)) && Number.isFinite(Number(meta.focalPoint.y))
-        ? { x: clampUnit(meta.focalPoint.x), y: clampUnit(meta.focalPoint.y) }
+        ? { x: ctrl.clampUnit(meta.focalPoint.x), y: ctrl.clampUnit(meta.focalPoint.y) }
         : null;
     const tagsStr = Array.isArray(meta.tags) ? meta.tags.join(', ') : '';
     const rawPreview = ctrl.resolveInlineImageUrl(item);
@@ -761,7 +764,7 @@ export function openShareLinkModal(ctrl, item) {
 
             <div class="liveux-fm-hidden" data-share-result style="padding-top: 10px; border-top: 1px solid var(--liveux-fm-border);">
                 <div class="liveux-fm-row-sm" style="margin-bottom: 6px;">
-                    <input type="text" class="liveux-fm-input liveux-fm-mono liveux-fm-grow" readonly data-share-url-input>
+                    <input type="text" dir="ltr" class="liveux-fm-input liveux-fm-mono liveux-fm-grow" readonly aria-label="${ctrl.escapeAttr(ctrl.t('modals.share_title'))}" data-share-url-input>
                     <button type="button" class="liveux-fm-btn liveux-fm-btn-primary liveux-fm-shrink-0" data-share-copy>${ctrl.escapeHtml(ctrl.t('modals.share_copy'))}</button>
                 </div>
                 <div class="liveux-fm-muted liveux-fm-text-xs liveux-fm-mono" data-share-expiry></div>
@@ -827,6 +830,9 @@ export function openShareLinkModal(ctrl, item) {
             return;
         }
         const copied = await ctrl.copyTextToClipboard(val);
+        if (ctrl.isDisconnected) {
+            return;
+        }
         if (!copied) {
             ctrl.showStatus(ctrl.t('errors.action_failed'), 'danger');
             return;

@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Command;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ImageOptimizer;
 use LiveUX\FileManagerBundle\Service\ZipArchiveService;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
@@ -78,7 +79,7 @@ final class DoctorCommand extends Command
                 $volumes = $this->volumeRegistry->getVolumesForProfile($profile);
             } catch (Throwable $e) {
                 $hasErrors = true;
-                $rows[] = [$profileName, '-', '-', '-', 'ERROR', $e->getMessage()];
+                $rows[] = [$profileName, '-', '-', '-', 'ERROR', (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage())];
                 continue;
             }
             foreach ($volumes as $volume) {
@@ -225,7 +226,7 @@ final class DoctorCommand extends Command
             return 'Access denied (HTTP 403) — verify bucket permissions or S3 access key scope.';
         }
 
-        $short = trim((string) preg_replace('/\s+/u', ' ', $exception->getMessage()));
+        $short = (new CloudErrorClassifier())->sanitizeDiagnosticText($exception->getMessage());
 
         return mb_strlen($short, 'UTF-8') > 140 ? mb_substr($short, 0, 137, 'UTF-8') . '...' : $short;
     }

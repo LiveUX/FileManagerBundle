@@ -336,7 +336,8 @@ final readonly class ThumbnailController
                         if (is_string($fallbackFile) && is_file($fallbackFile)) {
                             $response = $this->serveValidatedOriginalFileFallback(
                                 $request,
-                                $filesystem ??= $getFilesystem(),
+                                $filesystem,
+                                $getFilesystem,
                                 $profile,
                                 $volume->name,
                                 $cleanPath,
@@ -396,7 +397,8 @@ final readonly class ThumbnailController
 
                     $response = $this->serveValidatedOriginalFileFallback(
                         $request,
-                        $filesystem ??= $getFilesystem(),
+                        $filesystem,
+                        $getFilesystem,
                         $profile,
                         $volume->name,
                         $cleanPath,
@@ -567,7 +569,7 @@ final readonly class ThumbnailController
             if ($sanitizeSvg) {
                 $clean = $this->svgSanitizer->sanitize($binary);
             } else {
-                $clean = (str_contains($binary, "\0") || !mb_check_encoding($binary, 'UTF-8') || preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $binary) === 1)
+                $clean = SvgSanitizer::hasUnsafeRawXmlPrologOrDoctype($binary)
                     ? ''
                     : $binary;
             }
@@ -663,9 +665,13 @@ final readonly class ThumbnailController
         }
     }
 
+    /**
+     * @param callable(): FilesystemOperator $getFilesystem
+     */
     private function serveValidatedOriginalFileFallback(
         Request $request,
-        FilesystemOperator $filesystem,
+        ?FilesystemOperator $filesystem,
+        callable $getFilesystem,
         ProfileConfig $profile,
         string $volumeName,
         string $cleanPath,
@@ -686,7 +692,7 @@ final readonly class ThumbnailController
             $detectedMime = strtolower(trim($info['mime']));
         } else {
             try {
-                $rawMime = $filesystem->mimeType($cleanPath);
+                $rawMime = ($filesystem ?? $getFilesystem())->mimeType($cleanPath);
                 $detectedMime = trim(explode(';', strtolower($rawMime), 2)[0]);
             } catch (Throwable) {
                 $detectedMime = '';

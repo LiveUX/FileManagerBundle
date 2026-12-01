@@ -128,6 +128,8 @@ final class PerformanceOptimizationRound2Test extends TestCase
 
         $session = $this->createMock(SessionInterface::class);
         $session->method('isStarted')->willReturn(true);
+        $session->method('getName')->willReturn('PHPSESSID');
+        $session->method('getId')->willReturn('sess-existing-1');
         $session->expects(self::once())
             ->method('save')
             ->willReturnCallback(static function () use (&$order): void {
@@ -135,6 +137,7 @@ final class PerformanceOptimizationRound2Test extends TestCase
             });
 
         $request = Request::create('/upload', 'POST');
+        $request->cookies->set('PHPSESSID', 'sess-existing-1');
         $request->setSession($session);
 
         SessionLockReleaser::release($request, $tokenStorage);
@@ -218,7 +221,7 @@ final class PerformanceOptimizationRound2Test extends TestCase
     public function testAutoInjectDialogHostCachesRenderedSnippetAcrossResponses(): void
     {
         $twig = $this->createMock(Environment::class);
-        $twig->expects(self::exactly(2))
+        $twig->expects(self::exactly(3))
             ->method('render')
             ->willReturn('<div data-controller="liveux--file-manager-bundle--dialog"></div>');
 
@@ -239,7 +242,7 @@ final class PerformanceOptimizationRound2Test extends TestCase
         self::assertStringContainsString('liveux--file-manager-bundle--dialog', (string) $r1->getContent());
         self::assertStringContainsString('liveux--file-manager-bundle--dialog', (string) $r2->getContent());
 
-        // Across worker reset(), same baseUrl/locale/profile reuses cached DialogHost HTML; a different locale renders fresh.
+        // Worker reset() clears renderedHostCache so per-request CSP nonces/tenant overrides never leak across requests.
         $subscriber->reset();
         $r3 = $dispatch();
         self::assertStringContainsString('liveux--file-manager-bundle--dialog', (string) $r3->getContent());
@@ -603,7 +606,7 @@ final class PerformanceOptimizationRound2Test extends TestCase
 
         // 4. AutoInjectDialogHostSubscriber emits passive=true on picker pages & ignores <textarea> picker markup
         $renderedCalls = [];
-        $twig = $this->createMock(Environment::class);
+        $twig = $this->createStub(Environment::class);
         $twig->method('render')->willReturnCallback(static function (string $tpl, array $ctx) use (&$renderedCalls): string {
             $renderedCalls[] = $ctx;
 
@@ -628,7 +631,7 @@ final class PerformanceOptimizationRound2Test extends TestCase
     {
         // 1. AutoInjectDialogHostSubscriber: >64B EasyAdmin <body> fast-path, unclosed attr/textarea safety & real picker attribute check
         $renderedCalls = [];
-        $twig = $this->createMock(Environment::class);
+        $twig = $this->createStub(Environment::class);
         $twig->method('render')->willReturnCallback(static function (string $tpl, array $ctx) use (&$renderedCalls): string {
             $renderedCalls[] = $ctx;
 
@@ -824,7 +827,7 @@ final class PerformanceOptimizationRound2Test extends TestCase
     {
         // 1. AutoInjectDialogHostSubscriber: apostrophe fast-path, quoted tag rejection, and <template><!-- </template> --> guard
         $renderedCalls = [];
-        $twig = $this->createMock(Environment::class);
+        $twig = $this->createStub(Environment::class);
         $twig->method('render')->willReturnCallback(static function (string $tpl, array $ctx) use (&$renderedCalls): string {
             $renderedCalls[] = $ctx;
 

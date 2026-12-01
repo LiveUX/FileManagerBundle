@@ -187,7 +187,11 @@ final class Configuration implements ConfigurationInterface
             ->arrayPrototype()
                 ->validate()
                     ->always(static function (array $v): array {
-                        $allowExtract = is_array($v['zip'] ?? null) && ($v['zip']['allow_extract'] ?? false) === true;
+                        $rawAllowExtract = is_array($v['zip'] ?? null) ? ($v['zip']['allow_extract'] ?? false) : false;
+                        if (is_string($rawAllowExtract) && self::isEnvPlaceholder($rawAllowExtract)) {
+                            return $v;
+                        }
+                        $allowExtract = $rawAllowExtract === true;
                         if (!is_array($v['permissions'] ?? null)) {
                             $v['permissions'] = [];
                         }

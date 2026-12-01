@@ -42,8 +42,12 @@ export default class extends Controller {
         }
         this.boundOpen = this.handleGlobalOpen.bind(this);
         this.boundSelected = this.handleSelected.bind(this);
+        this.boundBeforeCache = this.handleBeforeCache.bind(this);
         window.addEventListener('liveux:file-manager:open', this.boundOpen);
         this.element.addEventListener('liveux:file-manager:selected', this.boundSelected);
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('turbo:before-cache', this.boundBeforeCache);
+        }
         if (typeof CustomEvent === 'function' && typeof window.dispatchEvent === 'function') {
             window.dispatchEvent(new CustomEvent('liveux:file-manager:dialog-ready'));
         }
@@ -67,6 +71,50 @@ export default class extends Controller {
         }
         window.removeEventListener('liveux:file-manager:open', this.boundOpen);
         this.element.removeEventListener('liveux:file-manager:selected', this.boundSelected);
+        if (this.boundBeforeCache && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('turbo:before-cache', this.boundBeforeCache);
+        }
+    }
+
+    handleBeforeCache() {
+        this._openToken = (this._openToken || 0) + 1;
+        if (this.fetchController) {
+            try { this.fetchController.abort(); } catch (_) {}
+            this.fetchController = null;
+        }
+        if (this.pendingResolve) {
+            this.pendingResolve([]);
+            this.pendingResolve = null;
+        }
+        this.previousActiveElement = null;
+        this.loadedKey = null;
+        this.loadedShellKey = null;
+        if (this.hasDialogTarget !== false && this.dialogTarget) {
+            if (this.dialogTarget.open && typeof this.dialogTarget.close === 'function') {
+                try { this.dialogTarget.close(); } catch (_) {}
+            }
+            this.dialogTarget.removeAttribute?.('open');
+            this.dialogTarget.removeAttribute?.('data-fullscreen');
+            this.dialogTarget.removeAttribute?.('data-fm-color-scheme');
+        }
+        if (this.hasBodyTarget !== false && this.bodyTarget) {
+            if (typeof this.bodyTarget.replaceChildren === 'function') {
+                this.bodyTarget.replaceChildren();
+            } else {
+                this.bodyTarget.innerHTML = '';
+            }
+        }
+        this.syncScrollLock(false);
+    }
+
+    onDialogFocusIn(event) {
+        event?.stopPropagation?.();
+    }
+
+    onDialogKeydown(event) {
+        if (event?.key === 'Escape') {
+            event.stopPropagation?.();
+        }
     }
 
     isBrowserCssLoaded() {
@@ -190,6 +238,13 @@ export default class extends Controller {
         dialog.setAttribute('data-mobile-mode', explicitMobileMode || 'auto');
         this.applyDialogLocale(locale);
 
+        if (dialog.open && typeof dialog.matches === 'function') {
+            try {
+                if (!dialog.matches(':modal')) {
+                    dialog.close?.();
+                }
+            } catch (_) {}
+        }
         if (!dialog.open) {
             try {
                 dialog.showModal();

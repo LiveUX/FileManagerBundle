@@ -49,8 +49,22 @@ function rememberLightboxOpener(ctrl) {
     if (typeof document === 'undefined' || ctrl.isLightboxOpen?.()) {
         return;
     }
+    const isVisible = (el) => (typeof ctrl._isFocusTargetVisible === 'function'
+        ? ctrl._isFocusTargetVisible(el)
+        : Boolean(el && el.isConnected !== false && !el.hidden));
+    const ret = ctrl._ctxMenuReturnFocus;
+    const ctxRet = ret && (Date.now() - ret.at) < 10000 && isVisible(ret.el) ? ret.el : null;
+    ctrl._ctxMenuReturnFocus = null;
+
     const active = document.activeElement;
-    if (active && active !== document.body && !ctrl.lightboxTarget.contains?.(active)) {
+    const inCtx = Boolean(active && ctrl.hasContextMenuTarget && ctrl.contextMenuTarget.contains?.(active));
+    if (!active || active === document.body || inCtx) {
+        if (ctxRet && !ctrl.lightboxTarget.contains?.(ctxRet)) {
+            ctrl._lastFocusedBeforeLightbox = ctxRet;
+        }
+        return;
+    }
+    if (!ctrl.lightboxTarget.contains?.(active)) {
         ctrl._lastFocusedBeforeLightbox = active;
     }
 }
@@ -180,11 +194,7 @@ export async function renderLightboxCurrent(ctrl) {
         if (
             total > 1
             && typeof Image !== 'undefined'
-            && !(typeof navigator !== 'undefined' && (
-                navigator.connection?.saveData === true
-                || navigator.connection?.effectiveType === '2g'
-                || navigator.connection?.effectiveType === 'slow-2g'
-            ))
+            && !ctrl.isConstrainedNetwork?.()
         ) {
             const nextItem = ctrl.lightboxItems[(ctrl.lightboxIndex + 1) % total];
             if (nextItem && ctrl.getPreviewKind(nextItem) === 'image') {
@@ -263,6 +273,7 @@ export async function renderLightboxCurrent(ctrl) {
             const data = await res.json().catch(() => ({}));
             if (
                 ctrl.isDisconnected
+                || !ctrl.hasLightboxStageTarget
                 || controller?.signal?.aborted
                 || ctrl.lightboxAbortController !== controller
                 || !ctrl.isLightboxOpen()
@@ -291,7 +302,7 @@ export async function renderLightboxCurrent(ctrl) {
             if (err?.name === 'AbortError' || controller?.signal?.aborted || ctrl.lightboxAbortController !== controller) {
                 return;
             }
-            if (ctrl.isLightboxOpen() && !ctrl.isDisconnected) {
+            if (ctrl.isLightboxOpen() && !ctrl.isDisconnected && ctrl.hasLightboxStageTarget) {
                 ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.network'))}</div>`;
             }
         } finally {

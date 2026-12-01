@@ -404,7 +404,7 @@ final class ApiController implements ResetInterface
         $rawLocaleParam = $q['locale'] ?? '';
         $rawVersionParam = $q['v'] ?? '';
         if (is_array($rawLocaleParam) || is_array($rawVersionParam)) {
-            return new JsonResponse(['error' => 'Invalid query parameter.'], Response::HTTP_BAD_REQUEST);
+            return $this->privateJsonResponse(['error' => 'Invalid query parameter.'], Response::HTTP_BAD_REQUEST);
         }
 
         $rawLocale = is_scalar($rawLocaleParam) ? trim((string) $rawLocaleParam) : '';
@@ -500,14 +500,12 @@ final class ApiController implements ResetInterface
             $forceRefresh = $this->scalarBool($q, 'refresh', false);
             $allowFallback = $this->scalarBool($q, 'fallback', false);
             $includeTree = $this->scalarBool($q, 'includeTree', false);
-            $page = $all ? 1 : max(1, (int) $this->scalarString($q, 'page', '1'));
+            $page = $all ? 1 : ($this->parseBoundedIntQuery($q['page'] ?? null, 1, PHP_INT_MAX) ?? 1);
             $rawPerPage = $q['perPage'] ?? null;
             if (is_array($rawPerPage)) {
                 throw new FileManagerException('Parameter "perPage" must be a scalar integer.', 'errors.invalid_json');
             }
-            $requestedPerPage = (is_int($rawPerPage) || is_string($rawPerPage)) && is_numeric($rawPerPage)
-                ? max(1, min(500, (int) $rawPerPage))
-                : null;
+            $requestedPerPage = $this->parseBoundedIntQuery($rawPerPage, 1, 500);
             $hybridLimit = $this->resolveHybridClientLimit($q, $all, $recursive);
             $perPage = $all
                 ? ($hybridLimit ?? 10000)
@@ -642,7 +640,11 @@ final class ApiController implements ResetInterface
             ];
             if ($compact) {
                 $payload['compact'] = true;
-                $payload['urlBases'] = $urlTemplates;
+                $urlBases = $urlTemplates;
+                if (!$vol->isLocalFilesystem()) {
+                    $urlBases['noCreatedAt'] = true;
+                }
+                $payload['urlBases'] = $urlBases;
             }
             if ($inlineTree !== null) {
                 $payload['tree'] = $inlineTree;
@@ -823,6 +825,16 @@ final class ApiController implements ResetInterface
 
     public function action(Request $request): JsonResponse
     {
+        $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
+        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_JSON_BODY_BYTES)) {
+            $locale = $this->messageTranslator->resolveLocale($request);
+
+            return $this->privateJsonResponse([
+                'ok' => false,
+                'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+            ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
+        }
+
         $rawBody = $request->getContent();
         if (strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
             $locale = $this->messageTranslator->resolveLocale($request);
@@ -833,7 +845,7 @@ final class ApiController implements ResetInterface
             ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
-        $payload = json_decode($rawBody, true);
+        $payload = json_decode($rawBody, true, 16);
         if (!is_array($payload)) {
             $locale = $this->messageTranslator->resolveLocale($request);
 
@@ -915,7 +927,7 @@ final class ApiController implements ResetInterface
             'quotaDetails' => $this->handleQuotaDetails($profile, $volumeName),
             'clearCache' => $this->handleClearCache($profile, $volumeName, $payload, $locale),
             'importUrl' => $this->handleImportUrl($profile, $volumeName, $payload, $locale),
-            'abortUpload' => $this->handleAbortUpload($profile, $volumeName, $payload, $locale),
+            'abortUpload' => $this->handleAbortUpload($profile, $volumeName, $payload),
             default => throw new FileManagerException(sprintf('Unknown action "%s".', $action), 'errors.unknown_action', ['%action%' => $action]),
         };
     }
@@ -1128,11 +1140,6 @@ final class ApiController implements ResetInterface
      *
      * @return list<string>
      */
-    /**
-     * @param list<string> $paths
-     *
-     * @return list<string>
-     */
     private function pruneNestedPaths(array $paths, bool $caseInsensitive = false): array
     {
         $normalized = [];
@@ -1177,14 +1184,25 @@ final class ApiController implements ResetInterface
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $canRoot = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)
             && $this->isGranted($profile, FileManagerPermissions::TRASH_RESTORE, '', $volume->name);
-        if (!$canRoot && !$this->hasAnyVisibleTrashPermission($profile, $volume->name, FileManagerPermissions::TRASH_RESTORE)) {
+        if (!$canRoot && !$this->canAttemptTrashScan($profile)) {
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
         $trashId = trim($this->requireString($p, 'trashId', ''));
-        $existing = $this->getTrashManager()->findEntry($profile, $trashId, $volume->name);
-        if ($existing !== null) {
+        if (!$canRoot && $trashId === '') {
+            throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+        }
+        $existing = $this->getTrashManager()->findEntry($profile, $trashId, $volume->name, !$profile->isVoterEnabled());
+        if ($existing === null) {
+            if (!$canRoot) {
+                throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+            }
+        } else {
             $targetAuthPath = $this->pathNormalizer->normalize($existing->originalPath);
             if (!$this->isGranted($profile, FileManagerPermissions::VIEW, $targetAuthPath, $volume->name)) {
+                if (!$canRoot) {
+                    throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+                }
+
                 throw new FileManagerException(sprintf('Trash entry "%s" was not found.', $trashId), 'errors.trash_entry_not_found', ['%id%' => $trashId]);
             }
             $this->assertGranted($profile, FileManagerPermissions::TRASH_RESTORE, $targetAuthPath, $volume->name);
@@ -1203,16 +1221,27 @@ final class ApiController implements ResetInterface
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $canRoot = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)
             && $this->isGranted($profile, FileManagerPermissions::TRASH_PURGE, '', $volume->name);
-        if (!$canRoot && !$this->hasAnyVisibleTrashPermission($profile, $volume->name, FileManagerPermissions::TRASH_PURGE)) {
+        if (!$canRoot && !$this->canAttemptTrashScan($profile)) {
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
         $trashId = trim($this->requireString($p, 'trashId', ''));
-        $existing = $this->getTrashManager()->findEntry($profile, $trashId, $volume->name);
+        if (!$canRoot && $trashId === '') {
+            throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+        }
+        $existing = $this->getTrashManager()->findEntry($profile, $trashId, $volume->name, !$profile->isVoterEnabled());
         if ($existing === null) {
+            if (!$canRoot) {
+                throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+            }
+
             throw new FileManagerException(sprintf('Trash entry "%s" was not found.', $trashId), 'errors.trash_entry_not_found', ['%id%' => $trashId]);
         }
         $targetAuthPath = $this->pathNormalizer->normalize($existing->originalPath);
         if (!$this->isGranted($profile, FileManagerPermissions::VIEW, $targetAuthPath, $volume->name)) {
+            if (!$canRoot) {
+                throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+            }
+
             throw new FileManagerException(sprintf('Trash entry "%s" was not found.', $trashId), 'errors.trash_entry_not_found', ['%id%' => $trashId]);
         }
         $this->assertGranted($profile, FileManagerPermissions::TRASH_PURGE, $targetAuthPath, $volume->name);
@@ -1229,10 +1258,10 @@ final class ApiController implements ResetInterface
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $canRoot = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)
             && $this->isGranted($profile, FileManagerPermissions::TRASH_PURGE, '', $volume->name);
-        if (!$canRoot && !$this->hasAnyVisibleTrashPermission($profile, $volume->name, FileManagerPermissions::TRASH_PURGE)) {
+        if (!$canRoot && !$this->canAttemptTrashScan($profile)) {
             throw new AccessDeniedException('Access denied.', 'errors.access_denied');
         }
-        $executeEmpty = fn (): int => $this->getTrashManager()->purgeExpired($profile, $volume->name, 0, true);
+        $executeEmpty = fn (): int => $this->getTrashManager()->purgeExpired($profile, $volume->name, 0, true, !$canRoot);
         $count = $this->runInBulkListenerBatch($executeEmpty);
 
         return $this->messageTranslator->trans('messages.trash_emptied', ['%count%' => $count], $locale, 'Trash emptied (%count% item(s)).');
@@ -1259,32 +1288,9 @@ final class ApiController implements ResetInterface
             : $wrapped();
     }
 
-    private function hasAnyVisibleTrashPermission(ProfileConfig $profile, string $volumeName, string $permission): bool
-    {
-        if (!$this->canAttemptTrashScan($profile)) {
-            return false;
-        }
-
-        foreach ($this->getTrashManager()->listTrash($profile, $volumeName, true) as $entry) {
-            try {
-                $cleanOrig = $this->pathNormalizer->normalize($entry->originalPath);
-            } catch (Throwable) {
-                continue;
-            }
-            if (
-                $this->isGranted($profile, FileManagerPermissions::VIEW, $cleanOrig, $volumeName)
-                && $this->isGranted($profile, $permission, $cleanOrig, $volumeName)
-            ) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private function canAttemptTrashScan(ProfileConfig $profile): bool
     {
-        if (!$profile->isVoterEnabled()) {
+        if (!$profile->isVoterEnabled() || !$this->authorizer->hasExternalVoters()) {
             return false;
         }
         if ($profile->getPermissionRule('view') === false) {
@@ -1380,7 +1386,16 @@ final class ApiController implements ResetInterface
             throw new FileManagerException('Signed share links are disabled or unavailable.', 'errors.share_disabled');
         }
 
-        $ttl = is_numeric($p['ttl'] ?? null) ? (int) $p['ttl'] : null;
+        $rawTtl = $p['ttl'] ?? null;
+        $ttl = null;
+        if (is_int($rawTtl)) {
+            $ttl = $rawTtl;
+        } elseif (is_string($rawTtl)) {
+            $trimmedTtl = trim($rawTtl);
+            if ($trimmedTtl !== '' && ctype_digit($trimmedTtl)) {
+                $ttl = strlen($trimmedTtl) > 18 ? PHP_INT_MAX : (int) $trimmedTtl;
+            }
+        }
         $inline = filter_var($p['inline'] ?? false, FILTER_VALIDATE_BOOL);
         $signed = $shareLinkService->createSignedUrl(
             $profile,
@@ -1629,7 +1644,7 @@ final class ApiController implements ResetInterface
      *
      * @return array{aborted: bool}
      */
-    private function handleAbortUpload(ProfileConfig $profile, ?string $vol, array $p, string $locale): array
+    private function handleAbortUpload(ProfileConfig $profile, ?string $vol, array $p): array
     {
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $cleanPath = $this->pathNormalizer->normalize($this->requireString($p, 'path', ''));
@@ -1713,15 +1728,36 @@ final class ApiController implements ResetInterface
             return null;
         }
 
-        $raw = $query['hybridLimit'];
-        if (!is_int($raw) && !is_string($raw)) {
+        return $this->parseBoundedIntQuery($query['hybridLimit'], self::MIN_HYBRID_CLIENT_LIMIT, self::MAX_HYBRID_CLIENT_LIMIT);
+    }
+
+    private function parseBoundedIntQuery(mixed $raw, int $min, int $max): ?int
+    {
+        if (is_int($raw)) {
+            return max($min, min($max, $raw));
+        }
+        if (!is_string($raw)) {
             return null;
         }
-        if (!is_numeric($raw)) {
+        $trimmed = trim($raw);
+        if ($trimmed === '' || preg_match('/^-?\d+$/D', $trimmed) !== 1) {
             return null;
+        }
+        if ($trimmed[0] === '-') {
+            $digits = ltrim(substr($trimmed, 1), '0');
+            if ($digits === '') {
+                return max($min, min($max, 0));
+            }
+
+            return strlen($digits) > 18 ? $min : max($min, min($max, -(int) $digits));
         }
 
-        return max(self::MIN_HYBRID_CLIENT_LIMIT, min(self::MAX_HYBRID_CLIENT_LIMIT, (int) $raw));
+        $digits = ltrim($trimmed, '0');
+        if ($digits === '') {
+            return max($min, min($max, 0));
+        }
+
+        return strlen($digits) > 18 ? $max : max($min, min($max, (int) $digits));
     }
 
     /**
@@ -2034,9 +2070,10 @@ final class ApiController implements ResetInterface
         array $payload = [],
     ): JsonResponse {
         $locale = $this->messageTranslator->resolveLocale($request, $profile, $payload);
+        $qVol = $request->query->all()['volume'] ?? null;
         $volumeName = is_string($payload['volume'] ?? null)
             ? $payload['volume']
-            : (is_string($request->query->get('volume')) ? $request->query->get('volume') : null);
+            : (is_string($qVol) ? $qVol : null);
         $classified = $this->getCloudErrorClassifier()->classifyAndLog($exception, 'api', $volumeName);
 
         $body = [

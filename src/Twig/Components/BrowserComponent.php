@@ -611,7 +611,7 @@ final class BrowserComponent
         $this->viewMode = (string) ($config->ui['default_view'] ?? 'grid');
         $this->sortBy = $config->sortBy;
         $this->sortDirection = $config->sortDirection;
-        $this->thumbnailsEnabled = ($config->thumbnail['enabled'] ?? true) === true;
+        $this->thumbnailsEnabled = $config->isThumbnailEnabled();
         $this->thumbFit = (string) ($config->thumbnail['fit'] ?? 'contain');
         $this->treeLines = ($config->ui['tree_lines'] ?? true) === true;
     }
@@ -1049,7 +1049,7 @@ final class BrowserComponent
     /**
      * Trimmed initial URL bases omitting empty `dir`, null `publicPrefix`, and unused `thumb` for smaller SSR HTML.
      *
-     * @return array<string, string|null>
+     * @return array<string, string|bool|null>
      */
     public function getCompactInitialUrlBasesJson(): array
     {
@@ -1066,6 +1066,9 @@ final class BrowserComponent
         }
         if ($bases['publicPrefix'] !== null) {
             $compact['publicPrefix'] = $bases['publicPrefix'];
+        }
+        if (!$this->getActiveVolume()->isLocalFilesystem()) {
+            $compact['noCreatedAt'] = true;
         }
 
         return $compact;
@@ -1270,9 +1273,18 @@ final class BrowserComponent
     private function buildUrlGeneratorContextKey(): string
     {
         $ctx = $this->urlGenerator->getContext();
-        $ctxLocale = $ctx->getParameter('_locale');
+        $params = $ctx->getParameters();
+        $paramsKey = '';
+        if ($params !== []) {
+            ksort($params);
+            $encoded = json_encode($params, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if (is_string($encoded)) {
+                $paramsKey = $encoded;
+            }
+        }
+        $port = $ctx->getScheme() === 'https' ? $ctx->getHttpsPort() : $ctx->getHttpPort();
 
-        return $ctx->getBaseUrl() . '|' . (is_scalar($ctxLocale) ? (string) $ctxLocale : '');
+        return $ctx->getScheme() . '|' . $ctx->getHost() . '|' . $port . '|' . $ctx->getBaseUrl() . '|' . $paramsKey;
     }
 
     private function resolveBundleRouteUrl(string $routeName): string
@@ -1436,7 +1448,7 @@ final class BrowserComponent
 
         $drivers = [];
         $volumeMaxSizes = [];
-        foreach ($this->volumeRegistry->getVolumesForProfile($profile) as $vol) {
+        foreach ($this->getOrderedVolumes() as $vol) {
             $drivers[$vol->name] = $vol->driver;
             if ($vol->uploadMaxSize !== null && trim($vol->uploadMaxSize) !== '') {
                 $volBytes = ByteSizeParser::parse($vol->uploadMaxSize);
@@ -1971,45 +1983,45 @@ final class BrowserComponent
             return $caps;
         }
 
-        $canEverUpload = $config->getPermissionRule(FileManagerPermissions::UPLOAD) !== false;
-        $metadataEnabled = ($config->metadata['enabled'] ?? true) === true;
-        $canEverEditMetadata = $metadataEnabled && $config->getPermissionRule(FileManagerPermissions::EDIT_METADATA) !== false;
+        $canEverUpload = $config->getPermissionRule('upload') !== false;
+        $metadataEnabled = $config->isMetadataEnabled();
+        $canEverEditMetadata = $metadataEnabled && $config->getPermissionRule('edit_metadata') !== false;
 
         $caps['upload'] = ($caps['upload'] ?? false) || $canEverUpload;
         $caps['remoteImport'] = ($caps['remoteImport'] ?? false) || ($canEverUpload && (($config->security['allow_remote_url_import'] ?? false) === true));
         $caps['allowDropzoneUpload'] = ($caps['allowDropzoneUpload'] ?? false) || ($canEverUpload && (($config->ui['allow_dropzone_upload'] ?? true) === true));
         $caps['editImage'] = ($caps['editImage'] ?? false) || $canEverUpload;
-        $caps['createFolder'] = ($caps['createFolder'] ?? false) || $config->getPermissionRule(FileManagerPermissions::CREATE_FOLDER) !== false;
-        $caps['rename'] = ($caps['rename'] ?? false) || $config->getPermissionRule(FileManagerPermissions::RENAME) !== false;
-        $caps['clone'] = ($caps['clone'] ?? false) || $config->getPermissionRule(FileManagerPermissions::CLONE) !== false;
-        $caps['move'] = ($caps['move'] ?? false) || $config->getPermissionRule(FileManagerPermissions::MOVE) !== false;
-        $caps['copy'] = ($caps['copy'] ?? false) || $config->getPermissionRule(FileManagerPermissions::COPY) !== false;
-        $caps['delete'] = ($caps['delete'] ?? false) || $config->getPermissionRule(FileManagerPermissions::DELETE) !== false;
-        $caps['download'] = ($caps['download'] ?? false) || $config->getPermissionRule(FileManagerPermissions::DOWNLOAD) !== false;
+        $caps['createFolder'] = ($caps['createFolder'] ?? false) || $config->getPermissionRule('create_folder') !== false;
+        $caps['rename'] = ($caps['rename'] ?? false) || $config->getPermissionRule('rename') !== false;
+        $caps['clone'] = ($caps['clone'] ?? false) || $config->getPermissionRule('clone') !== false;
+        $caps['move'] = ($caps['move'] ?? false) || $config->getPermissionRule('move') !== false;
+        $caps['copy'] = ($caps['copy'] ?? false) || $config->getPermissionRule('copy') !== false;
+        $caps['delete'] = ($caps['delete'] ?? false) || $config->getPermissionRule('delete') !== false;
+        $caps['download'] = ($caps['download'] ?? false) || $config->getPermissionRule('download') !== false;
         $caps['clearCache'] = ($caps['clearCache'] ?? false) || (
-            $config->getPermissionRule(FileManagerPermissions::CLEAR_CACHE) !== false
-            && ((($config->cache['enabled'] ?? true) === true) || (($config->thumbnail['enabled'] ?? true) === true))
+            $config->getPermissionRule('clear_cache') !== false
+            && ((($config->cache['enabled'] ?? true) === true) || $config->isThumbnailEnabled())
         );
-        $caps['downloadZip'] = ($caps['downloadZip'] ?? false) || ($this->isZipDownloadAvailableForProfile($config) && $config->getPermissionRule(FileManagerPermissions::DOWNLOAD_ZIP) !== false);
-        $caps['extractZip'] = ($caps['extractZip'] ?? false) || ($this->isZipExtractAvailableForProfile($config) && $config->getPermissionRule(FileManagerPermissions::EXTRACT_ZIP) !== false);
+        $caps['downloadZip'] = ($caps['downloadZip'] ?? false) || ($this->isZipDownloadAvailableForProfile($config) && $config->getPermissionRule('download_zip') !== false);
+        $caps['extractZip'] = ($caps['extractZip'] ?? false) || ($this->isZipExtractAvailableForProfile($config) && $config->getPermissionRule('extract_zip') !== false);
         $caps['editMetadata'] = ($caps['editMetadata'] ?? false) || $canEverEditMetadata;
         $caps['aiEnrich'] = ($caps['aiEnrich'] ?? false) || (
             $canEverEditMetadata
             && (($config->ai['enabled'] ?? false) === true)
             && ($this->getAiEnrichmentService()?->isAvailableForProfile($config) ?? false)
-            && $config->getPermissionRule(FileManagerPermissions::AI_ENRICH) !== false
+            && $config->getPermissionRule('ai_enrich') !== false
         );
         $caps['share'] = ($caps['share'] ?? false) || (
             (($config->share['enabled'] ?? false) === true)
             && ($this->getShareLinkService()?->isAvailableForProfile($config) ?? false)
-            && $config->getPermissionRule(FileManagerPermissions::SHARE) !== false
+            && $config->getPermissionRule('share') !== false
         );
         $caps['trashEnabled'] = ($caps['trashEnabled'] ?? false) || (
             $this->isTrashFeatureEnabled($config)
             && (
-                $config->getPermissionRule(FileManagerPermissions::DELETE) !== false
-                || $config->getPermissionRule(FileManagerPermissions::TRASH_RESTORE) !== false
-                || $config->getPermissionRule(FileManagerPermissions::TRASH_PURGE) !== false
+                $config->getPermissionRule('delete') !== false
+                || $config->getPermissionRule('trash_restore') !== false
+                || $config->getPermissionRule('trash_purge') !== false
             )
         );
 
@@ -2501,9 +2513,9 @@ final class BrowserComponent
         $trashFeatureEnabled = $this->isTrashFeatureEnabled($config);
         $canTrashRestore = $trashFeatureEnabled && $this->isAllowed(FileManagerPermissions::TRASH_RESTORE);
         $canTrashPurge = $trashFeatureEnabled && $this->isAllowed(FileManagerPermissions::TRASH_PURGE);
-        $metadataEnabled = ($config->metadata['enabled'] ?? true) === true;
+        $metadataEnabled = $config->isMetadataEnabled();
         $canEditMetadata = $metadataEnabled && $this->isAllowed(FileManagerPermissions::EDIT_METADATA);
-        $cacheOrThumbEnabled = (($config->cache['enabled'] ?? true) === true) || (($config->thumbnail['enabled'] ?? true) === true);
+        $cacheOrThumbEnabled = (($config->cache['enabled'] ?? true) === true) || $config->isThumbnailEnabled();
         $shareFeatureEnabled = (($config->share['enabled'] ?? false) === true)
             && ($this->getShareLinkService()?->isAvailableForProfile($config) ?? false);
         $usageGuardEnabled = (($config->usageGuard['enabled'] ?? false) === true)
@@ -2649,7 +2661,7 @@ final class BrowserComponent
 
     public function getUploadMaxSizeBytes(): int
     {
-        return $this->parseIniByteSize($this->getProfileConfig()->uploadMaxSize);
+        return ByteSizeParser::parse($this->getProfileConfig()->uploadMaxSize);
     }
 
     public function getUploadMaxSizeLabel(): string
@@ -2664,14 +2676,14 @@ final class BrowserComponent
     public function getEffectiveChunkSizeBytes(): int
     {
         $rawChunk = $this->getProfileConfig()->chunkUpload['chunk_size'] ?? '2M';
-        $configured = is_int($rawChunk) ? $rawChunk : $this->parseIniByteSize((string) $rawChunk);
+        $configured = is_int($rawChunk) ? $rawChunk : ByteSizeParser::parse((string) $rawChunk);
         if ($configured <= 0) {
             $configured = 2097152;
         }
 
         $serverLimits = array_filter([
-            $this->parseIniByteSize((string) ini_get('upload_max_filesize')),
-            $this->parseIniByteSize((string) ini_get('post_max_size')),
+            ByteSizeParser::parse((string) ini_get('upload_max_filesize')),
+            ByteSizeParser::parse((string) ini_get('post_max_size')),
         ], static fn (int $bytes): bool => $bytes > 0);
 
         if ($serverLimits === []) {
@@ -2751,11 +2763,6 @@ final class BrowserComponent
         $this->quotaSummaryCache[$cacheKey] = $summary;
 
         return $summary;
-    }
-
-    private function parseIniByteSize(string $raw): int
-    {
-        return ByteSizeParser::parse($raw);
     }
 
     private function isAllowed(string $attribute): bool

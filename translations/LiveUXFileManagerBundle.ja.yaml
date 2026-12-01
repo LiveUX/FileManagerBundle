@@ -518,3 +518,5 @@ errors:
     folder_drop_truncated: "フォルダーのドロップ上限（%max% ファイル）に達したため、超過分のファイルはスキップされました。"
     invalid_path: "無効なファイルまたはフォルダーパスです。"
     invalid_target_directory: "無効な保存先ディレクトリです：親パスにファイルが既に存在します。"
+    file_exists: "保存先ファイルは既に存在するため上書きできません。"
+    operation_failed: "要求されたファイル操作を完了できませんでした。"

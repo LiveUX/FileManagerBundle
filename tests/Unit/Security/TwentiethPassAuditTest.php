@@ -719,6 +719,7 @@ final class TwentiethPassAuditTest extends TestCase
 
         $req = Request::create('/test');
         $req->setSession($session);
+        $req->cookies->set($session->getName(), $session->getId());
         SessionLockReleaser::release($req);
         self::assertFalse($session->isStarted());
     }
@@ -2400,8 +2401,8 @@ final class TwentiethPassAuditTest extends TestCase
             self::assertTrue($fresh->get('local::absent')->isEmpty());
         }
 
-        // AutoInjectDialogHostSubscriber must skip injection on unauthorized responses without picker markup,
-        // and still inject when active picker markup is present.
+        // AutoInjectDialogHostSubscriber must skip injection on unauthorized responses even if picker markup appears,
+        // and inject once the user is authorized for VIEW.
         $provider = new YamlConfigProvider(
             defaults: ['base_path' => $this->tempDir],
             volumes: ['local' => ['label' => 'Local', 'driver' => 'LocalFileSystem', 'path' => $this->tempDir]],
@@ -2419,8 +2420,20 @@ final class TwentiethPassAuditTest extends TestCase
         $sub->onKernelResponse(new \Symfony\Component\HttpKernel\Event\ResponseEvent($kernel, Request::create('/'), \Symfony\Component\HttpKernel\HttpKernelInterface::MAIN_REQUEST, $plainResp));
         self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $plainResp->getContent());
 
+        $deniedPickerResp = new \Symfony\Component\HttpFoundation\Response('<html><body><div data-controller="liveux--file-manager-bundle--picker"></div></body></html>', 200, ['Content-Type' => 'text/html']);
+        $sub->onKernelResponse(new \Symfony\Component\HttpKernel\Event\ResponseEvent($kernel, Request::create('/'), \Symfony\Component\HttpKernel\HttpKernelInterface::MAIN_REQUEST, $deniedPickerResp));
+        self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $deniedPickerResp->getContent());
+
+        $allowAll = $this->createStub(AuthorizationCheckerInterface::class);
+        $allowAll->method('isGranted')->willReturn(true);
+        $allowedProvider = new YamlConfigProvider(
+            defaults: ['base_path' => $this->tempDir],
+            volumes: ['local' => ['label' => 'Local', 'driver' => 'LocalFileSystem', 'path' => $this->tempDir]],
+            profiles: ['default' => ['volumes' => ['local'], 'permissions' => ['view' => true], 'security' => ['voter_enabled' => true]]],
+        );
+        $allowedSub = new AutoInjectDialogHostSubscriber($twig, true, 'default', 1050, $allowedProvider, $allowAll);
         $pickerResp = new \Symfony\Component\HttpFoundation\Response('<html><body><div data-controller="liveux--file-manager-bundle--picker"></div></body></html>', 200, ['Content-Type' => 'text/html']);
-        $sub->onKernelResponse(new \Symfony\Component\HttpKernel\Event\ResponseEvent($kernel, Request::create('/'), \Symfony\Component\HttpKernel\HttpKernelInterface::MAIN_REQUEST, $pickerResp));
+        $allowedSub->onKernelResponse(new \Symfony\Component\HttpKernel\Event\ResponseEvent($kernel, Request::create('/'), \Symfony\Component\HttpKernel\HttpKernelInterface::MAIN_REQUEST, $pickerResp));
         self::assertStringContainsString('liveux--file-manager-bundle--dialog', (string) $pickerResp->getContent());
     }
 

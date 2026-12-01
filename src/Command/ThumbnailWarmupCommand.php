@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
@@ -125,8 +127,8 @@ final class ThumbnailWarmupCommand extends Command
                         $limit,
                         $processedGlobal,
                     );
-                } catch (FileManagerException $e) {
-                    $io->error($e->getMessage());
+                } catch (FileManagerException|FilesystemException $e) {
+                    $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
                     return Command::FAILURE;
                 }
@@ -356,7 +358,7 @@ final class ThumbnailWarmupCommand extends Command
                 : ['files' => [], 'oversized' => []];
             foreach ($chunk as $img) {
                 if (isset($batch['oversized'][$img['path']])) {
-                    ++$stats['failed'];
+                    ++$stats['skipped'];
                     $bar?->advance();
                     continue;
                 }

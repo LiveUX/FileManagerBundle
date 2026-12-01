@@ -251,7 +251,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             'client' => $client,
             'bucket' => $bucket,
             'prefix' => $prefix,
-            'acl' => $hasExplicitAcl ? $options['acl'] : null,
+            'acl' => (!$disableAcl && $hasExplicitAcl) ? $options['acl'] : null,
         ];
     }
 
@@ -816,6 +816,9 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 continue;
             }
             $objectKey = $prefix !== '' ? $prefix . '/' . $cleanRel : $cleanRel;
+            if (isset($keyToRel[$objectKey])) {
+                continue;
+            }
             $keyToRel[$objectKey] = $rel;
             $objects[] = ['Key' => $objectKey];
         }
@@ -999,7 +1002,11 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 if (!isset($ordered[$idx])) {
                     return;
                 }
-                if (is_object($reason) && method_exists($reason, 'getStatusCode') && (int) $reason->getStatusCode() === 404) {
+                $isNotFound = is_object($reason) && (
+                    (method_exists($reason, 'getStatusCode') && (int) $reason->getStatusCode() === 404)
+                    || (method_exists($reason, 'getAwsErrorCode') && in_array((string) $reason->getAwsErrorCode(), ['NotFound', 'NoSuchKey'], true))
+                );
+                if ($isNotFound) {
                     $results[$ordered[$idx]] = ['exists' => false, 'size' => 0, 'lastModified' => 0];
                 }
             },

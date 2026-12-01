@@ -1204,27 +1204,73 @@ function formatKb(bytes) {
     return `${(bytes / 1024).toFixed(1).padStart(6)} KB`;
 }
 
+function collectFilesRecursive(dir, baseDir = dir) {
+    if (!fs.existsSync(dir)) {
+        return [];
+    }
+    const found = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+            found.push(...collectFilesRecursive(fullPath, baseDir));
+        } else if (entry.isFile()) {
+            found.push(path.relative(baseDir, fullPath).split(path.sep).join('/'));
+        }
+    }
+    return found.sort();
+}
+
+function pruneEmptyDirs(dir, rootDir) {
+    if (!fs.existsSync(dir) || dir === rootDir) {
+        return;
+    }
+    if (fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir);
+        pruneEmptyDirs(path.dirname(dir), rootDir);
+    }
+}
+
 async function buildOrCheck() {
     const diffs = [];
+    const expectedDistPaths = new Set();
     let totalRaw = 0;
     let totalMin = 0;
     let totalGzip = 0;
     let totalBrotli = 0;
+
+    // 0. Ensure every source .js module under controllers/ and js/ is explicitly listed in JS_FILES
+    const listedJs = new Set(JS_FILES);
+    for (const srcRoot of ['controllers', 'js']) {
+        for (const rel of collectFilesRecursive(path.join(__dirname, srcRoot), __dirname)) {
+            if (rel.endsWith('.js') && !listedJs.has(rel)) {
+                diffs.push(`UNLISTED: ${rel} (register in JS_FILES in assets/build.mjs)`);
+            }
+        }
+    }
+    if (!CHECK_ONLY && diffs.length > 0) {
+        console.error('Unlisted JS source files found! Register them in assets/build.mjs:');
+        for (const d of diffs) {
+            console.error(`  - ${d}`);
+        }
+        process.exit(1);
+    }
 
     if (!CHECK_ONLY) {
         fs.mkdirSync(DIST_DIR, { recursive: true });
     }
 
     const writeOrVerify = (relPath, expectedBuf) => {
+        const normalizedRel = relPath.split(path.sep).join('/');
+        expectedDistPaths.add(normalizedRel);
         const dest = path.join(DIST_DIR, relPath);
         if (CHECK_ONLY) {
             if (!fs.existsSync(dest)) {
-                diffs.push(`MISSING: dist/${relPath}`);
+                diffs.push(`MISSING: dist/${normalizedRel}`);
                 return;
             }
             const currentBuf = fs.readFileSync(dest);
             if (!currentBuf.equals(expectedBuf)) {
-                diffs.push(`STALE:   dist/${relPath}`);
+                diffs.push(`STALE:   dist/${normalizedRel}`);
             }
             return;
         }
@@ -1324,6 +1370,19 @@ async function buildOrCheck() {
         const srcPath = path.join(__dirname, rel);
         const rawBuf = fs.readFileSync(srcPath);
         writeOrVerify(rel, rawBuf);
+    }
+
+    // 4. Detect (in --check) or remove (in build) stale orphan files inside assets/dist/
+    for (const distRel of collectFilesRecursive(DIST_DIR, DIST_DIR)) {
+        if (!expectedDistPaths.has(distRel)) {
+            if (CHECK_ONLY) {
+                diffs.push(`ORPHAN:  dist/${distRel}`);
+            } else {
+                const orphanPath = path.join(DIST_DIR, distRel);
+                fs.unlinkSync(orphanPath);
+                pruneEmptyDirs(path.dirname(orphanPath), DIST_DIR);
+            }
+        }
     }
 
     if (CHECK_ONLY) {

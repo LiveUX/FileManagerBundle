@@ -60,6 +60,9 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             return;
         }
         const c = cur.ctrl;
+        if (!c || c.isDisconnected) {
+            return;
+        }
         const st = cur.state;
         const target = e.target;
 
@@ -217,7 +220,7 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
         } else if (action === 'extractZip') {
             c.extractZipArchive(path);
         } else if (action === 'copyUrl') {
-            if (url && c.isSafeUrl(url) && await c.copyTextToClipboard(url)) {
+            if (url && c.isSafeUrl(url) && await c.copyTextToClipboard(url) && !c.isDisconnected) {
                 c.showStatus(c.t('actions.copied'), 'success');
             }
         } else if (action === 'shareLink') {
@@ -255,14 +258,18 @@ export function positionAndOpenContextMenu(ctrl, menu, clientX, clientY) {
     }
     menu.hidden = false;
     menu.classList.add('is-open');
+    menu.style.left = '0px';
+    menu.style.top = '0px';
     const rect = typeof menu.getBoundingClientRect === 'function' ? menu.getBoundingClientRect() : null;
     const menuW = Math.max(200, Math.round(rect?.width || menu.offsetWidth || 215));
     const menuH = Math.max(80, Math.round(rect?.height || menu.offsetHeight || 260));
-    const left = Math.min(clientX, window.innerWidth - menuW - 8);
+    const clampedLeft = Math.max(8, Math.min(clientX, window.innerWidth - menuW - 8));
     const top = Math.min(clientY, window.innerHeight - menuH - 8);
-    menu.style.left = `${Math.max(8, left)}px`;
+    menu.style.left = `${clampedLeft}px`;
     menu.style.top = `${Math.max(8, top)}px`;
-    const shouldFlipX = ctrl.isRtl() ? (left - 190 < 0) : (left + menuW + 190 > window.innerWidth);
+    const ctxSize = ctrl.element?.dataset?.ctxSize;
+    const submenuClearance = ctxSize === 'comfortable' ? 224 : (ctxSize === 'normal' ? 200 : 180);
+    const shouldFlipX = ctrl.isRtl() ? (clampedLeft - submenuClearance < 0) : (clampedLeft + menuW + submenuClearance > window.innerWidth);
     menu.classList.toggle('is-flip-left', shouldFlipX);
     menu.classList.toggle('is-flip-x', shouldFlipX);
     const firstMenuItem = menu.querySelector?.('button:not([disabled]), a[href]');
@@ -338,7 +345,7 @@ export function showEmptyAreaContextMenu(ctrl, clientX, clientY) {
     if (canPaste) {
         items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="paste">${ctrl.ctxIcon('paste')}<span>${ctrl.escapeHtml(ctrl.t('actions.paste'))} (${ctrl.clipboard.paths.length})</span></button>`);
     }
-    if (ctrl.renderedPaths.length > 0) {
+    if (ctrl.renderedPaths.length > 0 && !ctrl.isSinglePickerMode?.()) {
         items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="selectAll">${ctrl.ctxIcon('selectAll')}<span>${ctrl.escapeHtml(ctrl.t('actions.select_all'))}</span></button>`);
     }
     if (caps.showContextNav === false && caps.showRefreshButton !== false) {
@@ -466,14 +473,30 @@ export function showContextMenuForElement(ctrl, el, clientX, clientY) {
             ];
             const folderVol = el.dataset.volume || ctrl.volumeValue;
             const sameClipboardVol = Boolean(ctrl.clipboard && ctrl.clipboard.volume === folderVol);
+            const validClipboardPaths = (ctrl.clipboard && Array.isArray(ctrl.clipboard.paths))
+                ? ctrl.clipboard.paths.filter((p) => {
+                    if (!p) {
+                        return false;
+                    }
+                    if (sameClipboardVol && (p === path || path.startsWith(`${p}/`))) {
+                        return false;
+                    }
+                    if (ctrl.clipboard.mode === 'move' && sameClipboardVol) {
+                        const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+                        if (parent === path) {
+                            return false;
+                        }
+                    }
+                    return true;
+                })
+                : [];
             const canPasteIntoFolder = Boolean(
                 ctrl.clipboard
-                && ctrl.clipboard.paths.length > 0
-                && ((ctrl.clipboard.mode === 'copy' && caps.copy) || (ctrl.clipboard.mode === 'move' && caps.move))
-                && (!sameClipboardVol || !ctrl.clipboard.paths.some((p) => p === path || path.startsWith(`${p}/`))),
+                && validClipboardPaths.length > 0
+                && ((ctrl.clipboard.mode === 'copy' && caps.copy) || (ctrl.clipboard.mode === 'move' && caps.move)),
             );
             if (canPasteIntoFolder) {
-                primaryRows.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="pasteIntoFolder">${ctrl.ctxIcon('paste')}<span>${ctrl.escapeHtml(ctrl.t('actions.paste_into_folder'))} (${ctrl.clipboard.paths.length})</span></button>`);
+                primaryRows.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="pasteIntoFolder">${ctrl.ctxIcon('paste')}<span>${ctrl.escapeHtml(ctrl.t('actions.paste_into_folder'))} (${validClipboardPaths.length})</span></button>`);
             }
             if (caps.upload) {
                 primaryRows.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="uploadToFolder">${ctrl.ctxIcon('upload')}<span>${ctrl.escapeHtml(ctrl.t('actions.upload_to_folder'))}</span></button>`);

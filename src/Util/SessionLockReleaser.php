@@ -34,7 +34,17 @@ final class SessionLockReleaser
 
         try {
             $session = $request->getSession();
-            if ($session->isStarted()) {
+            // Only release early when the client already holds this exact session ID cookie;
+            // saving a brand-new or regenerated session early would clear isStarted() before
+            // Symfony's AbstractSessionListener runs and suppress its Set-Cookie header.
+            $sessionId = $session->getId();
+            $sessionName = $session->getName();
+            if (
+                $session->isStarted()
+                && $sessionId !== ''
+                && $sessionName !== ''
+                && $request->cookies->get($sessionName) === $sessionId
+            ) {
                 $session->save();
             }
         } catch (Throwable) {

@@ -140,7 +140,7 @@ final readonly class FolderMetadata
         );
     }
 
-    private static function sanitizeText(mixed $raw, int $maxLength): ?string
+    public static function sanitizeText(mixed $raw, int $maxLength): ?string
     {
         if (!is_string($raw)) {
             return null;
@@ -203,8 +203,14 @@ final readonly class FolderMetadata
             return null;
         }
 
-        $x = round(min(1.0, max(0.0, (float) $raw['x'])), 4);
-        $y = round(min(1.0, max(0.0, (float) $raw['y'])), 4);
+        $fx = (float) $raw['x'];
+        $fy = (float) $raw['y'];
+        if (!is_finite($fx) || !is_finite($fy)) {
+            return null;
+        }
+
+        $x = round(min(1.0, max(0.0, $fx)), 4);
+        $y = round(min(1.0, max(0.0, $fy)), 4);
 
         return ['x' => $x, 'y' => $y];
     }

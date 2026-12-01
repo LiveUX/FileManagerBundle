@@ -237,7 +237,7 @@ test('3. Private SVG prefers thumbUrl, Canvas Image Editor restricted to jpg/jpe
         'https://s3.amazonaws.com/bucket/hero.jpg',
         '/_liveux-file-manager/download?profile=default&volume=s3&path=hero.jpg',
     );
-    assert.equal(loadedImgSrc, '/_liveux-file-manager/download?profile=default&volume=s3&path=hero.jpg&inline=1&proxy=1');
+    assert.match(loadedImgSrc, /^\/_liveux-file-manager\/download\?profile=default&volume=s3&path=hero\.jpg&inline=1&proxy=1&v=\d+$/);
 });
 
 test('4. Multi-instance remember_last_dir isolation, onDialogOpened reset, race cancellation, double-submit guards, slugged folder drop, clipboard prune & multi-drag', async () => {
