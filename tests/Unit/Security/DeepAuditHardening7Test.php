@@ -1975,7 +1975,13 @@ final class DeepAuditHardening7Test extends TestCase
     public function testSweep28BundlePreservesEnvZIndexAndResolvesParamLocales(): void
     {
         $bundle = new FileManagerBundle();
-        $builder = new ContainerBuilder(new EnvPlaceholderParameterBag(['kernel.environment' => 'test']));
+        $builder = new ContainerBuilder(new EnvPlaceholderParameterBag([
+            'kernel.environment' => 'test',
+            'kernel.debug' => false,
+            'kernel.build_dir' => sys_get_temp_dir(),
+            'kernel.cache_dir' => sys_get_temp_dir(),
+            'kernel.project_dir' => sys_get_temp_dir(),
+        ]));
         $builder->setParameter('app.locale', 'tr');
         $builder->setParameter('kernel.default_locale', '%app.locale%');
         $builder->setParameter('kernel.enabled_locales', ['%app.locale%', 'de']);
@@ -2355,7 +2361,13 @@ final class DeepAuditHardening7Test extends TestCase
         self::assertNotSame($keyA, $keyB, 'Distinct FlysystemService IDs sharing a volume name must produce distinct canonical keys.');
 
         $bundle = new FileManagerBundle();
-        $builder = new ContainerBuilder(new EnvPlaceholderParameterBag(['kernel.environment' => 'test']));
+        $builder = new ContainerBuilder(new EnvPlaceholderParameterBag([
+            'kernel.environment' => 'test',
+            'kernel.debug' => false,
+            'kernel.build_dir' => sys_get_temp_dir(),
+            'kernel.cache_dir' => sys_get_temp_dir(),
+            'kernel.project_dir' => sys_get_temp_dir(),
+        ]));
         $extension = $bundle->getContainerExtension();
         self::assertNotNull($extension);
         $builder->registerExtension($extension);
