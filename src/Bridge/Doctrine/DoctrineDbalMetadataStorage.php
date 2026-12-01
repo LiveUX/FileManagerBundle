@@ -88,7 +88,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
 
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         try {
             $rawPayload = $conn->fetchOne(
                 sprintf('SELECT payload FROM %s WHERE key_hash = :hash', $quotedTable),
@@ -146,7 +146,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
 
         foreach (array_chunk($missingByHash, 400, true) as $chunk) {
             $hashes = array_keys($chunk);
@@ -223,7 +223,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         [$prefixClause, $prefixParams] = $this->buildPrefixWhere($conn, $canonicalPrefix);
         try {
             $rows = $conn->fetchAllAssociative(
@@ -269,7 +269,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $conn = $this->getConnection();
         $this->ensureTableBeforeActiveTransaction($conn);
 
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         try {
             $rows = $conn->fetchAllAssociative(sprintf('SELECT canonical_key, payload FROM %s', $quotedTable));
             $this->tableVerified = true;
@@ -310,7 +310,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         if ($metadata->isEmpty()) {
             $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($keyHash): void {
-                $c->delete($c->quoteSingleIdentifier($this->tableName), ['key_hash' => $keyHash]);
+                $c->delete($this->quoteIdentifier($c, $this->tableName), ['key_hash' => $keyHash]);
             });
             if (count($this->itemCache) >= self::MAX_ITEM_CACHE_ENTRIES) {
                 $this->itemCache = array_slice($this->itemCache, -self::ITEM_CACHE_TRIM_KEEP, null, true);
@@ -329,7 +329,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($quotedTable, $keyHash, $canonicalKey, $json, $now): void {
             $this->upsertRow($c, $quotedTable, $keyHash, $canonicalKey, $json, $now);
         });
@@ -356,7 +356,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
         $normalized = [];
         foreach ($entries as $rawKey => $meta) {
@@ -607,7 +607,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
 
         $singleExactDelete = $targets === [] && count($exactTargets) <= 400;
 
@@ -752,7 +752,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $prefixQueries = [];
@@ -887,7 +887,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $conn = $this->getConnection();
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
@@ -1218,8 +1218,8 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                     function () use ($conn, $indexName): void {
                         $conn->executeStatement(sprintf(
                             'CREATE INDEX IF NOT EXISTS %s ON %s (LEFT(canonical_key, 191) text_pattern_ops)',
-                            $conn->quoteSingleIdentifier($indexName),
-                            $conn->quoteSingleIdentifier($this->tableName),
+                            $this->quoteIdentifier($conn, $indexName),
+                            $this->quoteIdentifier($conn, $this->tableName),
                         ));
                     },
                     ignoreAllErrors: true,
@@ -1290,7 +1290,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             return;
         }
 
-        $quotedTable = $conn->quoteSingleIdentifier($this->tableName);
+        $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         foreach (array_chunk($unique, 400) as $chunk) {
             $placeholders = implode(', ', array_fill(0, count($chunk), '?'));
             $conn->executeStatement(
@@ -1423,6 +1423,15 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 'prefix' => $likePrefix,
             ],
         ];
+    }
+
+    /**
+     * Quotes a single SQL identifier via the database platform so both Doctrine DBAL 3.x and 4.x
+     * are supported (`Connection::quoteSingleIdentifier()` was added in DBAL 4.0).
+     */
+    private function quoteIdentifier(Connection $conn, string $identifier): string
+    {
+        return $conn->getDatabasePlatform()->quoteSingleIdentifier($identifier);
     }
 
     private static function buildChildPrefix(string $canonicalPrefix): string
