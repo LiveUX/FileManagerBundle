@@ -9,6 +9,11 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-05
+
+### Fixed
+- **Symfony 6.4 LTS CI Test Compatibility (`DeepAuditHardening7Test`):** Guarded `UriSigner::sign()` in `testSweep65...` with `method_exists($uriSigner, 'verify')` so Symfony `6.4` (`symfony/http-foundation` 6.4.*, single-argument `sign()`) appends `&_expiration=` identically to `ShareLinkService` and all other share-link tests.
+
 ## [0.2.5] - 2026-12-05
 
 ### Added
