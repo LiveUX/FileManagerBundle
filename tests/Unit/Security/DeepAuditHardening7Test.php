@@ -10708,7 +10708,11 @@ final class DeepAuditHardening7Test extends TestCase
             $urlGen->method('generate')->willReturn('https://example.test/_liveux-file-manager/share');
             $shareSvc = new ShareLinkService($dupReg, $thumbNorm, $urlGen, $uriSigner, $allowAll, $guard, authorizer: $authorizer);
             $shareCtrl = new ShareController($dupProv, $dupReg, $thumbNorm, $shareSvc);
-            $signedPath = $uriSigner->sign('https://example.test/_liveux-file-manager/share?profile=p&volume=main&path=0', time() + 300);
+            $shareExpires = time() + 300;
+            $baseShareUrl = 'https://example.test/_liveux-file-manager/share?profile=p&volume=main&path=0';
+            $signedPath = method_exists($uriSigner, 'verify')
+                ? $uriSigner->sign($baseShareUrl, $shareExpires)
+                : $uriSigner->sign($baseShareUrl . '&_expiration=' . $shareExpires);
             $shareResp = ($shareCtrl)(Request::create($signedPath, 'GET'));
             $shareDisp = (string) $shareResp->headers->get('Content-Disposition');
             self::assertStringContainsString('filename=0', $shareDisp, 'Share download of file named "0" must preserve filename=0');
