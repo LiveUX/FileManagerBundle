@@ -53,6 +53,11 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
     ) {
     }
 
+    public function isAvailable(): bool
+    {
+        return interface_exists(PlatformInterface::class) && $this->hasPlatformAvailable();
+    }
+
     public function supports(string $mimeType): bool
     {
         if (!interface_exists(PlatformInterface::class) || !$this->hasPlatformAvailable()) {
@@ -170,7 +175,7 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
                 || str_contains($trimmed, '```')
                 || str_contains($trimmed, "\n")
                 || mb_strlen($trimmed, 'UTF-8') > 200
-                || preg_match('/^(?:i\s*\'?m\s+sorry|sorry[,! ]|i\s+cannot|i\s+can\'?t|as\s+an\s+ai\b|unable\s+to\b|üzgünüm|bunu\s+yapamam|yardımcı\s+olamam|bir\s+yapay\s+zeka|désolé|je\s+ne\s+peux\s+pas|en\s+tant\s+qu\'?ia|es\s+tut\s+mir\s+leid|ich\s+kann\s+nicht|als\s+ki\b|lo\s+siento|no\s+puedo|como\s+ia\b|آسف|لا\s+أستطيع|لا\s+يمكنني|كذكاء\s+اصطناعي|متأسفم|نمی‌?توانم|извините|я\s+не\s+могу|как\s+ии\b|申し訳ありません|できません|aiとして|抱歉|无法|不能|作为人工智能|죄송합니다|할\s+수\s+없습니다|ai로서)/iu', $trimmed) === 1
+                || preg_match('/^(?:i\s*\'?m\s+sorry|sorry[,! ]|i\s+cannot|i\s+can\'?t|as\s+an\s+ai\b|unable\s+to\b|üzgünüm|bunu\s+yapamam|yardımcı\s+olamam|bir\s+yapay\s+zeka|désolé|je\s+ne\s+peux\s+pas|en\s+tant\s+qu\'?ia|es\s+tut\s+mir\s+leid|ich\s+kann\s+nicht|als\s+ki\b|lo\s+siento|no\s+puedo|como\s+ia\b|آسف|لا\s+أستطيع|لا\s+يمكنني|كذكاء\s+اصطناعي|متأسفم|نمی‌?توانم|извините|я\s+не\s+могу|как\s+ии\b|申し訳ありません|できません|aiとして|抱歉|无法|不能|作为人工智能|죄송합니다|할\s+수\s+없습니다|ai로서)/iu', $trimmed) !== 0
             ) {
                 return new AssetEnrichmentResult(
                     provider: $provider,
@@ -191,7 +196,10 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
         if (is_string($rawTags)) {
             $rawTags = preg_split('/[,،、，]+/u', $rawTags) ?: [];
         }
-        $tags = is_array($rawTags) ? array_slice($rawTags, 0, max(1, $maxTags)) : [];
+        $sanitizedTags = is_array($rawTags)
+            ? \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($rawTags)
+            : [];
+        $tags = array_slice($sanitizedTags, 0, max(1, $maxTags));
 
         return new AssetEnrichmentResult(
             alt: is_string($decoded['alt'] ?? null) ? $decoded['alt'] : null,

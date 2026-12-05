@@ -33,7 +33,7 @@ Follow this checklist whenever modifying the bundle's own source code (`src/`, `
 2. **Symfony 6.4 LTS + 7.2 + 8.0 Compatibility:** Never write anonymous classes directly implementing `AuthorizationCheckerInterface` (Symfony 8 added a 3rd `?AccessDecision` param to `isGranted()`). Always use PHPUnit `$this->createStub(AuthorizationCheckerInterface::class)`.
 3. **Zero XSS / Zero `|raw`:** Never add Twig `|raw`, JS `eval`/`new Function`/`insertAdjacentHTML`, or inline `on*=` attributes. Escape dynamic HTML with `escapeHtml()`/`escapeAttr()`, guard URLs with `isSafeUrl()`, and keep `rel="noopener noreferrer"` on `_blank` links.
 4. **CSRF-First & Per-Path Authorization:** Validate `CsrfRequestValidator::assertValid()` before reading files/payloads on POST routes. Check Voter permissions per individual path for bulk/ZIP actions. Never emit `Cache-Control: public` on private or Voter-protected profiles.
-5. **100% 12-Locale Translation & Placeholder Parity:** Any new UI string must be added to all 12 locale YAML files (preserving `%placeholder%` tokens verbatim) AND exposed in `BrowserComponent::getI18nJson()` if rendered in JS.
+5. **100% 12-Locale Translation & Placeholder Parity:** Any new UI string must be added to all 12 locale YAML files (preserving `%placeholder%` tokens verbatim); Stimulus loads translations lazily via `ApiController::i18n()` (`GET /_liveux-file-manager/api/i18n`).
 6. **Zero CSS Framework Dependency & `assets/dist/` Sync:** Keep styling inside `assets/styles/core.css` using `.liveux-fm-*` classes and CSS custom properties. Whenever editing any JS or CSS file under `assets/`, run `npm --prefix assets run build` (or `composer assets:build`) and verify with `composer assets:check` so `assets/dist/` stays in sync.
 
 ## 3. Required QA Gate Before Opening a PR
@@ -47,10 +47,11 @@ composer qa
 Which executes:
 1. `composer validate --strict`
 2. `composer cs:check` (fix with `composer cs:fix`)
-3. `composer stan` (PHPStan static analysis)
+3. `composer stan` (PHPStan Level 8 static analysis)
 4. `composer test` (PHPUnit — includes `TranslationParityTest`, `SecurityAuditHardeningTest`, `SkillsPackageIntegrityTest`)
-5. `composer test:js:syntax` (`node --check` on all JS controllers & adapters)
-6. `composer test:js` (`node --test tests/Js/dom_security_test.mjs tests/Js/frontend_audit_test.mjs`)
+5. `composer assets:check` (verifies `assets/dist/` matches `assets/` sources)
+6. `composer test:js:syntax` (`node --check` on all JS controllers & adapters)
+7. `composer test:js` (`node --test tests/Js/dom_security_test.mjs tests/Js/frontend_audit_test.mjs`)
 
 If testing inside a host Symfony app with compiled `public/assets/`, also run:
 ```bash

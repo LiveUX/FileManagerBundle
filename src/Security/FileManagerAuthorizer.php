@@ -59,6 +59,11 @@ final class FileManagerAuthorizer implements ResetInterface
         return $this->hasExternalVoters;
     }
 
+    public function hasAuthChecker(): bool
+    {
+        return $this->authChecker !== null;
+    }
+
     public function isGranted(
         ProfileConfig $profile,
         string $attribute,

@@ -109,7 +109,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
             return;
         }
 
-        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->newPath, true, $event->childPaths);
+        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->newPath, true, $event->childPaths, $event->childPathsScanned);
     }
 
     public function onItemMoved(ItemMovedEvent $event): void
@@ -125,7 +125,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
             return;
         }
 
-        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->targetVolume, $event->targetPath, !$event->isCopy, $event->childPaths);
+        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->targetVolume, $event->targetPath, !$event->isCopy, $event->childPaths, $event->childPathsScanned);
     }
 
     public function onItemCloned(ItemClonedEvent $event): void
@@ -138,7 +138,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
             return;
         }
 
-        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->clonedPath, false, $event->childPaths);
+        $this->cleanupFolderTransition($event->profile, $event->volume, $event->path, $event->volume, $event->clonedPath, false, $event->childPaths, $event->childPathsScanned);
     }
 
     private function isThumbnailCandidatePath(string $path): bool
@@ -172,6 +172,9 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
         if ($event->childPaths !== []) {
             $this->cleanupKnownChildThumbnails($targets, $event->profile, $event->volume, $event->childPaths);
 
+            return;
+        }
+        if ($event->childPathsScanned) {
             return;
         }
         $this->cleanupLiveFolderThumbnails($event->profile, $event->volume, $event->path);
@@ -220,11 +223,20 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
      */
     private function resolveUniqueThumbnailProfiles(ProfileConfig $triggerProfile): array
     {
+        $thumb = $triggerProfile->thumbnail;
         $triggerKey = $triggerProfile->name
             . '|' . $triggerProfile->basePath
-            . '|' . ((($triggerProfile->thumbnail['enabled'] ?? true) === true) ? '1' : '0')
-            . '|' . (string) ($triggerProfile->thumbnail['driver'] ?? 'auto')
-            . '|' . (string) ($triggerProfile->thumbnail['cache_dir'] ?? '');
+            . '|' . $triggerProfile->driver
+            . '|' . implode(',', $triggerProfile->volumes)
+            . '|' . ($triggerProfile->volumes === [] ? $triggerProfile->path : '')
+            . '|' . ((($thumb['enabled'] ?? true) === true) ? '1' : '0')
+            . '|' . (string) ($thumb['driver'] ?? 'auto')
+            . '|' . (string) ($thumb['cache_dir'] ?? '')
+            . '|' . (string) ($thumb['width'] ?? 320)
+            . '|' . (string) ($thumb['height'] ?? 240)
+            . '|' . (string) ($thumb['fit'] ?? 'contain')
+            . '|' . (string) ($thumb['quality'] ?? 80)
+            . '|' . (string) ($thumb['format'] ?? 'webp');
         if (isset($this->uniqueThumbnailProfilesCache[$triggerKey])) {
             return $this->uniqueThumbnailProfilesCache[$triggerKey];
         }
@@ -249,6 +261,11 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
                 (string) ($thumb['quality'] ?? 80),
                 (string) ($thumb['format'] ?? 'webp'),
                 $profile->basePath,
+                $profile->driver,
+                implode(',', $profile->volumes),
+                $profile->volumes === []
+                    ? (strtolower($profile->driver) === 'flysystemservice' ? $profile->name : $profile->path)
+                    : '',
             ]);
             if (isset($seen[$sig])) {
                 return;
@@ -291,6 +308,38 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
         ?string $path = null,
     ): void {
         foreach ($targets as $targetProfile) {
+            if ($volume !== null && $path !== null && $volume->isLocalFilesystem()) {
+                $keys = $this->pathNormalizer->resolveLocalCanonicalKeysForTarget(
+                    $volume,
+                    $path,
+                    $targetProfile->basePath,
+                    $this->resolveTargetProfileVolumes($targetProfile),
+                );
+                if ($triggerProfile !== null && $targetProfile->name === $triggerProfile->name && !in_array($canonicalPath, $keys, true)) {
+                    $keys[] = $canonicalPath;
+                }
+                foreach ($keys as $key) {
+                    $this->thumbnailManager->deleteCachedThumbnail($targetProfile, $key);
+                }
+                continue;
+            }
+
+            if ($volume !== null && $path !== null && strtolower($volume->driver) === 'flysystemservice') {
+                $keys = $this->pathNormalizer->resolveFlysystemServiceCanonicalKeysForTarget(
+                    $volume,
+                    $path,
+                    $targetProfile->basePath,
+                    $this->resolveTargetProfileVolumes($targetProfile),
+                );
+                if ($triggerProfile !== null && $targetProfile->name === $triggerProfile->name && !in_array($canonicalPath, $keys, true)) {
+                    $keys[] = $canonicalPath;
+                }
+                foreach ($keys as $key) {
+                    $this->thumbnailManager->deleteCachedThumbnail($targetProfile, $key);
+                }
+                continue;
+            }
+
             $key = $canonicalPath;
             if (
                 $volume !== null
@@ -302,6 +351,46 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
             }
             $this->thumbnailManager->deleteCachedThumbnail($targetProfile, $key);
         }
+    }
+
+    /**
+     * @return list<VolumeConfig>
+     */
+    private function resolveTargetProfileVolumes(ProfileConfig $profile): array
+    {
+        if ($this->volumeRegistry !== null) {
+            try {
+                return $this->volumeRegistry->getVolumesForProfile($profile);
+            } catch (Throwable) {
+            }
+        }
+
+        if ($this->configProvider === null) {
+            return [];
+        }
+
+        if ($profile->volumes === []) {
+            return [new VolumeConfig(
+                name: $profile->name,
+                label: $profile->name,
+                group: $profile->driver === 'LocalFileSystem' ? 'local' : 'network',
+                driver: $profile->driver,
+                path: $profile->path,
+                urlPrefix: $profile->urlPrefix,
+                private: $profile->private,
+                driverOptions: $profile->driverOptions,
+            )];
+        }
+
+        $volumes = [];
+        foreach ($profile->volumes as $volName) {
+            try {
+                $volumes[] = $this->configProvider->getVolume($volName);
+            } catch (Throwable) {
+            }
+        }
+
+        return $volumes;
     }
 
     /**
@@ -334,6 +423,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
         string $newFolderPath,
         bool $deleteOld = true,
         array $knownNewChildPaths = [],
+        bool $knownChildPathsScanned = false,
     ): void {
         if ($this->volumeRegistry === null && $knownNewChildPaths === []) {
             return;
@@ -362,7 +452,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
                     }
                     $this->deleteTransitionChildThumbnails($targets, $profile, $oldVolume, $cleanOldFolder, $newVolume, $cleanNewFolder, $childNewPath, $deleteOld);
                 }
-            } elseif ($this->volumeRegistry !== null) {
+            } elseif (!$knownChildPathsScanned && $this->volumeRegistry !== null) {
                 $fs = $this->volumeRegistry->getFilesystem($profile, $newVolume->name);
                 if ($newVolume->isLocalFilesystem() && !$fs->directoryExists($cleanNewFolder)) {
                     return;

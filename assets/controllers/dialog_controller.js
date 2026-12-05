@@ -337,7 +337,10 @@ export default class extends Controller {
                 const effIconSet = iconSet || profDef?.iconSet || '';
                 const i18nSharedKey = `${profile}|${effLocale}`;
                 const cachedI18n = shared?.i18n?.[i18nSharedKey] || shared?.i18n?.[effLocale];
-                const hasModalSafeI18n = Boolean(shared?.fullI18n?.[effLocale] || cachedI18n?.['footer.hint']);
+                const hasModalSafeI18n = Boolean(
+                    shared?.fullI18n?.[effLocale]
+                    || (cachedI18n?.['footer.hint'] && (!type || type === 'all' || (cachedI18n?.['empty.filtered'] && cachedI18n?.['actions.clear_filters'])))
+                );
                 if (effLocale && effIconSet && hasModalSafeI18n && shared?.iconSets?.[effIconSet]) {
                     params.set('omitShared', '1');
                 }

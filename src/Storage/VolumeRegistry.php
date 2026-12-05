@@ -168,6 +168,27 @@ final class VolumeRegistry implements ResetInterface
     }
 
     /**
+     * Returns all globally configured and implicit profile volumes with dynamic tokens resolved for physical-path overlap checks.
+     *
+     * @return list<VolumeConfig>
+     */
+    public function getAllResolvedVolumes(): array
+    {
+        $volumes = array_values(array_map(
+            $this->resolveDynamicVolume(...),
+            $this->configProvider->getVolumes(),
+        ));
+        foreach ($this->configProvider->getProfileNames() as $profileName) {
+            $profile = $this->configProvider->getProfile($profileName);
+            if ($profile->volumes === []) {
+                $volumes[] = $this->resolveDynamicVolume($this->createImplicitVolume($profile));
+            }
+        }
+
+        return $volumes;
+    }
+
+    /**
      * Returns volume definitions with dynamic tokens ({user_id}, {Y}, {m}, {d}) resolved
      * so canonical cache keys, metadata keys, thumbnails, and public URLs are strictly tenant-isolated.
      *

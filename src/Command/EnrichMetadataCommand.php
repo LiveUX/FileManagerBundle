@@ -6,6 +6,7 @@ namespace LiveUX\FileManagerBundle\Command;
 
 use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
@@ -101,6 +102,7 @@ final class EnrichMetadataCommand extends Command
         $totalErrors = 0;
         $processedGlobal = 0;
         $matchedVolumes = 0;
+        $seenPhysicalVolumes = [];
 
         foreach ($profiles as $profile) {
             if (!$profile->isMetadataEnabled()) {
@@ -133,6 +135,11 @@ final class EnrichMetadataCommand extends Command
                     $io->note(sprintf('Skipping private volume "%s" on profile "%s" (ai.block_private_volumes is true).', $volume->name, $profile->name));
                     continue;
                 }
+                $physKey = $this->buildVolumeDedupKey($profile, $volume);
+                if ($profileName === null && isset($seenPhysicalVolumes[$physKey])) {
+                    continue;
+                }
+                $seenPhysicalVolumes[$physKey] = true;
                 try {
                     $stats = $this->processVolume($io, $profile, $volume, $subPath, $localeOverride, $force, $dryRun, $limit, $processedGlobal);
                 } catch (FileManagerException|FilesystemException $e) {
@@ -185,7 +192,7 @@ final class EnrichMetadataCommand extends Command
     private function processVolume(
         SymfonyStyle $io,
         ProfileConfig $profile,
-        \LiveUX\FileManagerBundle\Config\VolumeConfig $volume,
+        VolumeConfig $volume,
         string $subPath,
         ?string $localeOverride,
         bool $force,
@@ -252,7 +259,7 @@ final class EnrichMetadataCommand extends Command
                 continue;
             }
 
-            $itemExt = PathNormalizer::extensionUtf8($item['path']);
+            $itemExt = $item['extension'];
             $candidateMimes = $itemExt !== '' ? \Symfony\Component\Mime\MimeTypes::getDefault()->getMimeTypes($itemExt) : [];
             if ($candidateMimes !== [] && !$this->supportsAnyCandidateMime(array_values($candidateMimes))) {
                 ++$stats['skipped'];
@@ -261,7 +268,7 @@ final class EnrichMetadataCommand extends Command
 
             ++$processedGlobal;
             if ($dryRun) {
-                $io->text(sprintf('  [dry-run] %s/%s (%s)', $volumeName, $item['path'], PathNormalizer::extensionUtf8($item['path'])));
+                $io->text(sprintf('  [dry-run] %s/%s (%s)', $volumeName, $item['path'], $itemExt));
                 ++$stats['enriched'];
                 continue;
             }
@@ -306,5 +313,40 @@ final class EnrichMetadataCommand extends Command
         }
 
         return false;
+    }
+
+    private function buildVolumeDedupKey(ProfileConfig $profile, VolumeConfig $volume): string
+    {
+        $canonicalRoot = $this->scanner->buildCanonicalVolumeRoot($profile, $volume);
+        $driver = strtolower($volume->driver);
+        $physicalId = match ($driver) {
+            'localfilesystem' => 'local|' . $this->normalizeLocalPhysicalPath($volume->path),
+            'awss3' => implode('|', [
+                'awss3',
+                PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? '')),
+                trim((string) ($volume->driverOptions['bucket'] ?? '')),
+                trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
+            ]),
+            'flysystemservice' => 'flysystemservice|' . (
+                trim((string) ($volume->driverOptions['service'] ?? '')) !== ''
+                    ? trim((string) ($volume->driverOptions['service'] ?? ''))
+                    : $volume->name
+            ),
+            default => $driver . '|' . $volume->name,
+        };
+
+        return $canonicalRoot . '|' . $physicalId;
+    }
+
+    private function normalizeLocalPhysicalPath(?string $rawPath): string
+    {
+        if ($rawPath === null || $rawPath === '') {
+            return '';
+        }
+        $real = @realpath($rawPath);
+        $resolved = is_string($real) ? $real : $rawPath;
+        $forward = rtrim(str_replace('\\', '/', $resolved), '/');
+
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
     }
 }

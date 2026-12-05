@@ -30,7 +30,7 @@ Follow this workflow when installing `liveux/file-manager-bundle` or configuring
    liveux_file_manager:
        resource: '@FileManagerBundle/config/routes.php'
    ```
-3. CSS & JS are loaded **zero-config** via Symfony UX `autoimport` in `assets/controllers.json` (`dialog` eagerly auto-imports pre-minified `assets/dist/styles/core.css` and `file_manager_api.js` for both AssetMapper and Webpack Encore — no manual imports needed in `assets/app.js`).
+3. CSS & JS are loaded **zero-config** via Symfony UX `autoimport` in `assets/package.json` (all 3 controllers — `dialog`, `browser`, `picker` — use `"fetch": "lazy"` with split pre-minified CSS autoimports `dialog.css`, `browser.css`, `picker.css` and `file_manager_api.js` for both AssetMapper and Webpack Encore — no manual imports needed in `assets/app.js`).
    - `DialogHost` is auto-injected before `</body>` on full HTML responses (`defaults.auto_inject_dialog_host: true`). Do NOT manually duplicate `{% include '@LiveUXFileManager/components/DialogHost.html.twig' %}` unless you disable auto-injection.
 
 ## 2. Configuring Volumes & Profiles

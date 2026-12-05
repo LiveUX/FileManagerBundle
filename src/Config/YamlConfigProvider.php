@@ -53,7 +53,7 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
 
     public function getProfileNames(): array
     {
-        return array_keys($this->profiles);
+        return array_map('strval', array_keys($this->profiles));
     }
 
     public function hasVolume(string $name): bool
@@ -78,7 +78,8 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
     {
         $result = [];
         foreach ($this->volumes as $name => $raw) {
-            $result[$name] = $this->volumeCache[$name] ??= $this->hydrateVolume($name, $raw);
+            $strName = (string) $name;
+            $result[$strName] = $this->volumeCache[$strName] ??= $this->hydrateVolume($strName, $raw);
         }
 
         return $result;
@@ -106,7 +107,7 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
             driverOptions: is_array($raw['driver_options'] ?? null) ? $raw['driver_options'] : [],
             icon: is_string($raw['icon'] ?? null) && trim($raw['icon']) !== '' ? trim($raw['icon']) : null,
             cacheTtl: is_int($raw['cache_ttl'] ?? null) ? max(0, $raw['cache_ttl']) : null,
-            uploadMaxSize: is_string($raw['upload_max_size'] ?? null) && trim($raw['upload_max_size']) !== '' ? trim($raw['upload_max_size']) : null,
+            uploadMaxSize: $this->normalizeByteSizeScalar($raw['upload_max_size'] ?? null),
         );
     }
 
@@ -159,21 +160,23 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
             basePath: $basePath,
             theme: $theme,
             locale: $resolvedLocale,
-            volumes: is_array($raw['volumes'] ?? null) ? array_values($raw['volumes']) : [],
+            volumes: $this->normalizeStringList($raw['volumes'] ?? null),
             driver: $driver,
             path: $resolvedPath,
             urlPrefix: $resolvedUrlPrefix,
             private: (bool) ($raw['private'] ?? false),
             driverOptions: is_array($raw['driver_options'] ?? null) ? $raw['driver_options'] : [],
             ignoreDotFiles: (bool) ($raw['ignore_dot_files'] ?? true),
-            excludePatterns: is_array($raw['exclude_patterns'] ?? null) ? array_values($raw['exclude_patterns']) : [],
+            excludePatterns: $this->normalizeStringList($raw['exclude_patterns'] ?? null),
             sortBy: is_string($raw['sort_by'] ?? null) ? $raw['sort_by'] : 'name',
             sortDirection: is_string($raw['sort_direction'] ?? null) ? $raw['sort_direction'] : 'asc',
             foldersFirst: (bool) ($raw['folders_first'] ?? true),
             uploadSubfolder: is_string($raw['upload_subfolder'] ?? null) ? $raw['upload_subfolder'] : null,
-            uploadAllow: is_array($raw['upload_allow'] ?? null) ? array_values($raw['upload_allow']) : [],
-            uploadDeny: is_array($raw['upload_deny'] ?? null) ? array_values($raw['upload_deny']) : [],
-            uploadMaxSize: is_string($raw['upload_max_size'] ?? null) ? $raw['upload_max_size'] : '10M',
+            uploadAllow: $this->normalizeStringList($raw['upload_allow'] ?? null),
+            uploadDeny: $this->normalizeStringList($raw['upload_deny'] ?? null),
+            uploadMaxSize: is_string($raw['upload_max_size'] ?? null)
+                ? $raw['upload_max_size']
+                : ($this->normalizeByteSizeScalar($raw['upload_max_size'] ?? null) ?? '10M'),
             overwritePolicy: is_string($raw['overwrite_policy'] ?? null) ? $raw['overwrite_policy'] : 'rename',
             chunkUpload: is_array($raw['chunk_upload'] ?? null) ? $raw['chunk_upload'] : [],
             naming: is_array($raw['naming'] ?? null) ? $raw['naming'] : [],
@@ -186,7 +189,7 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
             security: is_array($raw['security'] ?? null) ? $raw['security'] : [],
             cache: $this->mergeProfileCache($raw),
             metadata: is_array($this->defaults['metadata'] ?? null) ? $this->defaults['metadata'] : [],
-            storageQuota: is_string($raw['storage_quota'] ?? null) && trim($raw['storage_quota']) !== '' ? trim($raw['storage_quota']) : null,
+            storageQuota: $this->normalizeByteSizeScalar($raw['storage_quota'] ?? null),
             duplicateDetection: is_array($raw['duplicate_detection'] ?? null) ? $raw['duplicate_detection'] : [],
             share: is_array($raw['share'] ?? null) ? $raw['share'] : [],
             ai: is_array($raw['ai'] ?? null) ? $raw['ai'] : [],
@@ -195,6 +198,42 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
             directUpload: is_array($raw['direct_upload'] ?? null) ? $raw['direct_upload'] : [],
             directDownload: is_array($raw['direct_download'] ?? null) ? $raw['direct_download'] : [],
         );
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function normalizeStringList(mixed $value): array
+    {
+        if (!is_array($value)) {
+            return [];
+        }
+
+        $result = [];
+        foreach ($value as $item) {
+            if (is_string($item) || is_int($item) || is_float($item)) {
+                $result[] = (string) $item;
+            }
+        }
+
+        return $result;
+    }
+
+    private function normalizeByteSizeScalar(mixed $value): ?string
+    {
+        if (is_int($value)) {
+            return (string) $value;
+        }
+        if (is_float($value) && is_finite($value)) {
+            return rtrim(rtrim(sprintf('%.6F', $value), '0'), '.');
+        }
+        if (is_string($value)) {
+            $trimmed = trim($value);
+
+            return $trimmed !== '' ? $trimmed : null;
+        }
+
+        return null;
     }
 
     /**

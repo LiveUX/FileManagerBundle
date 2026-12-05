@@ -7,8 +7,9 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
     const silent = Boolean(options.silent);
     const signal = options.signal;
     ctrl.lastActionError = null;
-    if (!silent) {
-        ctrl.setLoading(true, 'action');
+    const loadingScope = silent ? null : `action:${(ctrl._actionLoadingSeq = (ctrl._actionLoadingSeq || 0) + 1)}`;
+    if (loadingScope) {
+        ctrl.setLoading(true, loadingScope);
     }
     try {
         const actionUrl = ctrl._getApiUrl?.('actionUrlValue') ?? ctrl.actionUrlValue;
@@ -32,11 +33,12 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
             return null;
         }
         if (!res.ok || !data.ok) {
-            ctrl.lastActionError = data.error || ctrl.t('errors.action_failed');
+            const errMsg = data.error || ctrl.t('errors.action_failed');
+            ctrl.lastActionError = errMsg;
             if (!silent) {
-                ctrl.showStatus(ctrl.lastActionError, 'danger');
+                ctrl.showStatus(errMsg, 'danger');
             }
-            return null;
+            return options.returnError ? { ok: false, error: errMsg } : null;
         }
         if (!silent && data.message) {
             ctrl.showStatus(data.message, 'success');
@@ -46,14 +48,15 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
         if (ctrl.isDisconnected || err?.name === 'AbortError' || signal?.aborted) {
             return null;
         }
-        ctrl.lastActionError = ctrl.t('errors.network');
+        const errMsg = ctrl.t('errors.network');
+        ctrl.lastActionError = errMsg;
         if (!silent) {
-            ctrl.showStatus(ctrl.lastActionError, 'danger');
+            ctrl.showStatus(errMsg, 'danger');
         }
-        return null;
+        return options.returnError ? { ok: false, error: errMsg } : null;
     } finally {
-        if (!silent && !ctrl.isDisconnected) {
-            ctrl.setLoading(false, 'action');
+        if (loadingScope && !ctrl.isDisconnected) {
+            ctrl.setLoading(false, loadingScope);
         }
     }
 }
@@ -85,6 +88,7 @@ export async function ensureFullI18nLoaded(ctrl, url) {
         if (ctrl._jsonValueCache) {
             delete ctrl._jsonValueCache.i18nValue;
         }
+        ctrl._formatBytesCache?.clear?.();
         if (shared && localeKey) {
             shared.fullI18n[localeKey] = catalog;
             shared.i18n[`${profileKey}|${localeKey}`] = merged;

@@ -65,17 +65,8 @@ final class FilenameNormalizer
         if (!$allowExtChange && $currentExt === '' && $newExt !== '') {
             throw new UploadValidationException(sprintf('Adding file extension ".%s" during rename is not allowed.', $newExt), 'errors.extension_change_forbidden', ['%from%' => '', '%to%' => $newExt]);
         }
-        if (
-            !$allowExtChange
-            && $currentExt === ''
-            && $newExt === ''
-            && str_starts_with($nfcNew, '.')
-            && !str_starts_with(PathNormalizer::basenameUtf8(UnicodeHelper::toNfc($currentFilename)), '.')
-        ) {
-            $dotExt = ltrim(substr($nfcNew, 1), '.');
-            if ($dotExt !== '' && !str_contains($dotExt, '.') && (FileSecurityGuard::isSvgFilename($nfcNew) || MimeTypes::getDefault()->getMimeTypes(strtolower($dotExt)) !== [])) {
-                throw new UploadValidationException(sprintf('Adding file extension ".%s" during rename is not allowed.', $dotExt), 'errors.extension_change_forbidden', ['%from%' => '', '%to%' => $dotExt]);
-            }
+        if (!$allowExtChange && $currentExt === '' && $newExt === '') {
+            $this->assertNoLeadingDotExtensionChange($currentFilename, $nfcNew);
         }
         if (!$allowExtChange && $currentExt !== '' && $newExt !== $currentExt) {
             if ($newExt !== '') {
@@ -435,5 +426,25 @@ final class FilenameNormalizer
         }
 
         return $safeBase . '.' . strtolower($extension);
+    }
+
+    private function assertNoLeadingDotExtensionChange(string $currentFilename, string $nfcNew): void
+    {
+        $currentBase = PathNormalizer::basenameUtf8(UnicodeHelper::toNfc($currentFilename));
+        $currentDotExt = FileSecurityGuard::resolveLeadingDotExtension($currentBase);
+        $newDotExt = FileSecurityGuard::resolveLeadingDotExtension($nfcNew);
+        $currentHasKnownDotExt = $currentDotExt !== ''
+            && (FileSecurityGuard::isSvgFilename($currentBase) || MimeTypes::getDefault()->getMimeTypes($currentDotExt) !== []);
+        $newHasKnownDotExt = $newDotExt !== ''
+            && (FileSecurityGuard::isSvgFilename($nfcNew) || MimeTypes::getDefault()->getMimeTypes($newDotExt) !== []);
+
+        if ($currentDotExt === $newDotExt || (!$currentHasKnownDotExt && !$newHasKnownDotExt)) {
+            return;
+        }
+
+        $fromExt = $currentHasKnownDotExt ? $currentDotExt : '';
+        $toExt = $newHasKnownDotExt ? $newDotExt : '';
+
+        throw new UploadValidationException($fromExt === '' ? sprintf('Adding file extension ".%s" during rename is not allowed.', $toExt) : sprintf('Changing file extension from ".%s" to ".%s" is not allowed.', $fromExt, $toExt), 'errors.extension_change_forbidden', ['%from%' => $fromExt, '%to%' => $toExt]);
     }
 }

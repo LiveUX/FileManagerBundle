@@ -532,10 +532,13 @@ final class ApiController implements ResetInterface
                     $fallbackApplied = $resolved['fallbackApplied'];
                     $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
                     $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $vol->name);
-                    if ($this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, $cleanPath, $vol->name)) {
-                        $canViewRootForFallback = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name);
-                        $this->getDirectoryLister()->invalidateFallbackCaches($profile, $vol, $requestedCleanPath, $cleanPath, $canViewRootForFallback);
+                    $canClearFallback = $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, $cleanPath, $vol->name);
+                    if ($canClearFallback) {
+                        $canInvalidateRootTreeForFallback = $this->isGranted($profile, FileManagerPermissions::VIEW, '', $vol->name)
+                            && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, '', $vol->name);
+                        $this->getDirectoryLister()->invalidateFallbackCaches($profile, $vol, $requestedCleanPath, $cleanPath, $canInvalidateRootTreeForFallback);
                     }
+                    $forceRefresh = $forceRefresh && $canClearFallback;
                 }
             }
 
@@ -1153,7 +1156,7 @@ final class ApiController implements ResetInterface
         }
 
         $sorted = array_values($normalized);
-        usort($sorted, static fn (string $a, string $b): int => strlen($a) <=> strlen($b));
+        usort($sorted, static fn (string $a, string $b): int => (substr_count($a, '/') <=> substr_count($b, '/')) ?: (strlen($a) <=> strlen($b)));
 
         $kept = [];
         $keptPrefixes = [];
@@ -1548,7 +1551,10 @@ final class ApiController implements ResetInterface
         }
 
         $keys = [$this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath)];
-        if ($this->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)) {
+        if (
+            $this->isGranted($profile, FileManagerPermissions::VIEW, '', $volume->name)
+            && $this->isGranted($profile, FileManagerPermissions::CLEAR_CACHE, '', $volume->name)
+        ) {
             $keys[] = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $profile->basePath);
         }
         $this->cacheManager->invalidateBatch($keys);

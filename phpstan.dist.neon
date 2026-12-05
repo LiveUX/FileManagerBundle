@@ -12,6 +12,8 @@ parameters:
         - '#Aws\\CommandPool#'
         - '#Aws\\S3\\S3Client#'
         - '#Doctrine\\Persistence\\ManagerRegistry#'
+        - '#Doctrine\\Persistence\\ObjectManager#'
+        - '#GuzzleHttp\\#'
         - '#League\\Flysystem\\AwsS3V3#'
         - '#Imagick#'
     reportUnmatchedIgnoredErrors: false

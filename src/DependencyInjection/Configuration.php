@@ -63,6 +63,14 @@ final class Configuration implements ConfigurationInterface
         'application/x-perl',
         'application/x-ruby',
         'application/x-tcl',
+        'application/vnd.microsoft.portable-executable',
+        'text/x-msdos-batch',
+        'text/x-tcl',
+        'text/x-awk',
+        'application/x-java-applet',
+        'application/x-ms-shortcut',
+        'application/x-elf',
+        'application/x-msi',
     ];
 
     public function getConfigTreeBuilder(): TreeBuilder
@@ -92,6 +100,14 @@ final class Configuration implements ConfigurationInterface
                 ->scalarNode('locale')->defaultNull()->end()
                 ->integerNode('z_index')->min(1)->defaultValue(1050)->end()
                 ->booleanNode('auto_inject_dialog_host')->defaultTrue()->end()
+                ->arrayNode('auto_inject_paths')
+                    ->scalarPrototype()->end()
+                    ->defaultValue([])
+                ->end()
+                ->arrayNode('auto_inject_exclude_paths')
+                    ->scalarPrototype()->end()
+                    ->defaultValue([])
+                ->end()
                 ->scalarNode('dialog_host_profile')->defaultValue('default')->end()
                 ->arrayNode('audit_log')
                     ->addDefaultsIfNotSet()

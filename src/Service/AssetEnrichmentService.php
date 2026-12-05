@@ -42,7 +42,7 @@ final readonly class AssetEnrichmentService
         private VolumeRegistry $volumeRegistry,
         private PathNormalizer $pathNormalizer,
         private FolderMetadataStorageInterface $metadataStorage,
-        private DirectoryCacheManager $cacheManager,
+        DirectoryCacheManager $cacheManager,
         private ImageOptimizer $imageOptimizer = new ImageOptimizer(),
         private ?AssetEnricherInterface $enricher = null,
         ?AuthorizationCheckerInterface $authChecker = null,
@@ -50,12 +50,20 @@ final readonly class AssetEnrichmentService
         private ?FlysystemStorageFactory $storageFactory = null,
         ?FileManagerAuthorizer $authorizer = null,
     ) {
+        unset($cacheManager);
         $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
     public function hasActiveEnricher(): bool
     {
-        return $this->enricher !== null && !$this->enricher instanceof NullAssetEnricher;
+        if ($this->enricher === null || $this->enricher instanceof NullAssetEnricher) {
+            return false;
+        }
+        if (method_exists($this->enricher, 'isAvailable') && !$this->enricher->isAvailable()) {
+            return false;
+        }
+
+        return true;
     }
 
     public function isAvailableForProfile(ProfileConfig $profile): bool
@@ -178,9 +186,6 @@ final readonly class AssetEnrichmentService
 
         if ($merged->toArray() !== $existing->toArray()) {
             $this->metadataStorage->save($canonical, $merged);
-            $parentDir = PathNormalizer::dirnameUtf8($cleanPath);
-            $parentCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $parentDir, $profile->basePath);
-            $this->cacheManager->invalidateDirectory($parentCanonical);
         }
 
         return $suggestion;

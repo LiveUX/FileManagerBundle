@@ -20,6 +20,7 @@ final class TrashRestoredEvent extends AbstractFileManagerEvent
         public readonly ?string $originalCanonicalPath = null,
         public readonly ?bool $isFolder = null,
         public readonly array $childPaths = [],
+        public readonly bool $childPathsScanned = false,
     ) {
         parent::__construct($profile, $volume, $path, $canonicalPath);
     }

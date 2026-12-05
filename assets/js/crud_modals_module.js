@@ -9,6 +9,13 @@ const SETTINGS_UI_ICON_PATHS = {
     quota: '<path d="M21.8 17.2V17a4.5 4.5 0 0 0-.1-1l-2.3-9.6A3.4 3.4 0 0 0 16.1 3.8H7.9a3.4 3.4 0 0 0-3.3 2.6L2.3 16a4.5 4.5 0 0 0-.1 1v.2m19.6 0a3 3 0 0 1-3 3H5.2a3 3 0 0 1-3-3m19.6 0a3 3 0 0 0-3-3H5.2a3 3 0 0 0-3 3m16.6 0h0m-3 0h0"/>',
 };
 
+function modalFieldId(ctrl, base) {
+    const token = typeof ctrl?.dragInstanceToken === 'string' && ctrl.dragInstanceToken !== ''
+        ? ctrl.dragInstanceToken.replace(/[^a-zA-Z0-9_-]/g, '')
+        : '';
+    return token ? `${base}-${token}` : base;
+}
+
 function bindModalForm(ctrl, onSubmit) {
     const form = ctrl.modalBodyTarget?.querySelector?.('[data-fm-modal-form]');
     ctrl.modalBodyTarget?.querySelector?.('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
@@ -24,6 +31,7 @@ export function openNewFolderModal(ctrl, parentOverride = null) {
     const targetParent = typeof parentOverride === 'string' ? parentOverride : ctrl.pathValue;
     const sourceVolume = ctrl.volumeValue;
     const targetLabel = targetParent ? `/${targetParent}` : `/ (${ctrl.volumeLabelValue || ctrl.volumeValue})`;
+    const newFolderId = modalFieldId(ctrl, 'liveux-fm-new-folder-name');
 
     ctrl.openModal(ctrl.t('actions.new_folder'), `
         <form data-fm-modal-form>
@@ -33,8 +41,8 @@ export function openNewFolderModal(ctrl, parentOverride = null) {
                     <span>${ctrl.escapeHtml(ctrl.t('modals.location'))}:</span>
                     <code dir="ltr" title="${ctrl.escapeAttr(targetLabel)}">${ctrl.escapeHtml(targetLabel)}</code>
                 </div>
-                <label class="liveux-fm-label" for="liveux-fm-new-folder-name">${ctrl.escapeHtml(ctrl.t('modals.folder_name'))}</label>
-                <input type="text" id="liveux-fm-new-folder-name" class="liveux-fm-input" name="name" placeholder="${ctrl.escapeAttr(ctrl.t('ui.new_folder_placeholder'))}" required>
+                <label class="liveux-fm-label" for="${newFolderId}">${ctrl.escapeHtml(ctrl.t('modals.folder_name'))}</label>
+                <input type="text" id="${newFolderId}" class="liveux-fm-input" name="name" placeholder="${ctrl.escapeAttr(ctrl.t('ui.new_folder_placeholder'))}" required>
             </div>
             <div class="liveux-fm-modal-footer">
                 <button type="button" class="liveux-fm-btn" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.cancel'))}</button>
@@ -65,11 +73,12 @@ export function openRenameModal(ctrl, path, currentName) {
     const sourceVolume = ctrl.volumeValue;
     const activeItem = ctrl.getActiveItemsByPathMap?.().get(path) || ctrl.selectedMap?.get?.(path) || null;
     const isFile = activeItem?.kind === 'file';
+    const renameId = modalFieldId(ctrl, 'liveux-fm-rename-input');
     ctrl.openModal(ctrl.t('actions.rename'), `
         <form data-fm-modal-form>
             <div class="liveux-fm-modal-body">
-                <label class="liveux-fm-label" for="liveux-fm-rename-input">${ctrl.escapeHtml(ctrl.t('modals.new_name'))}</label>
-                <input type="text" id="liveux-fm-rename-input" class="liveux-fm-input" name="newName" value="${ctrl.escapeAttr(currentName)}" required>
+                <label class="liveux-fm-label" for="${renameId}">${ctrl.escapeHtml(ctrl.t('modals.new_name'))}</label>
+                <input type="text" id="${renameId}" class="liveux-fm-input" name="newName" value="${ctrl.escapeAttr(currentName)}" required>
             </div>
             <div class="liveux-fm-modal-footer">
                 <button type="button" class="liveux-fm-btn" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.cancel'))}</button>
@@ -105,11 +114,12 @@ export function openCloneModal(ctrl, path, currentName) {
     const defaultCloneName = hasCloneTpl
         ? ctrl.t('modals.clone_default_name', { '%name%': currentName })
         : `copy-${currentName}`;
+    const cloneId = modalFieldId(ctrl, 'liveux-fm-clone-input');
     ctrl.openModal(ctrl.t('modals.clone_title'), `
         <form data-fm-modal-form>
             <div class="liveux-fm-modal-body">
-                <label class="liveux-fm-label" for="liveux-fm-clone-input">${ctrl.escapeHtml(ctrl.t('modals.clone_name'))}</label>
-                <input type="text" id="liveux-fm-clone-input" class="liveux-fm-input" name="newName" value="${ctrl.escapeAttr(defaultCloneName)}" required>
+                <label class="liveux-fm-label" for="${cloneId}">${ctrl.escapeHtml(ctrl.t('modals.clone_name'))}</label>
+                <input type="text" id="${cloneId}" class="liveux-fm-input" name="newName" value="${ctrl.escapeAttr(defaultCloneName)}" required>
             </div>
             <div class="liveux-fm-modal-footer">
                 <button type="button" class="liveux-fm-btn" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.cancel'))}</button>
@@ -246,7 +256,7 @@ export async function openDeleteModal(ctrl, paths, label) {
     const executeDelete = async () => {
         if (await ctrl.callAction('delete', { paths, volume: sourceVolume })) {
             ctrl.pruneClipboardPaths(paths, sourceVolume);
-            if (!ctrl.isDisconnected) {
+            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 ctrl.clearSelection();
             }
             const capsNow = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
@@ -260,7 +270,7 @@ export async function openDeleteModal(ctrl, paths, label) {
             if (ctrl.isDisconnected) {
                 return;
             }
-            if (ctrl.trashMode) {
+            if (ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 const tasks = [ctrl.fetchTrash()];
                 if (needsTree) {
                     tasks.push(ctrl.refreshFullTree(true));
@@ -285,9 +295,10 @@ export async function openDeleteModal(ctrl, paths, label) {
     if (caps.confirmDelete === false && usageGuardEnabled) {
         const modalToken = ctrl._modalOpenToken;
         const startNav = ctrl.navToken;
-        preloadedUsage = await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true });
+        const precheckSignal = ctrl.createModalActionSignal?.();
+        preloadedUsage = await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true, signal: precheckSignal });
         usagePreloaded = true;
-        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav) {
+        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav || precheckSignal?.aborted) {
             return;
         }
         if (preloadedUsage && (preloadedUsage.totalUsages || 0) === 0 && !preloadedUsage.blocked) {
@@ -416,7 +427,7 @@ function buildShortcutsHtml(ctrl) {
 
 function buildAboutHtml(ctrl) {
     const esc = (v) => ctrl.escapeHtml(v);
-    const version = esc(ctrl.bundleVersionValue || '0.2.3');
+    const version = esc(ctrl.bundleVersionValue || '0.2.5');
     return `<div class="liveux-fm-about-hero">
         <div class="liveux-fm-about-hero-row">
             <span class="liveux-fm-about-logo" role="img" aria-label="LiveUX for Symfony"></span>
@@ -513,7 +524,11 @@ export function populateSettingsPopover(ctrl) {
         : '';
     let cacheSection = '';
     if (caps.clearCache === true) {
-        const perfText = ctrl._lastPerfBadgeText || pop.dataset?.initialPerf || '';
+        const perfText = (ctrl._lastPerfBadge && typeof ctrl.formatPerfBadgeText === 'function')
+            ? ctrl.formatPerfBadgeText(ctrl._lastPerfBadge)
+            : (ctrl._lastPerfBadge
+                ? `${ctrl.t(ctrl._lastPerfBadge.fromCache ? 'ui.cache_hit' : 'ui.cache_disk')} • ${ctrl._lastPerfBadge.durationMs}ms`
+                : (ctrl._lastPerfBadgeText || pop.dataset?.initialPerf || ''));
         const thumbFmt = pop.dataset?.thumbFormat || '';
         const cacheBtns = [];
         if (caps.cacheEnabled !== false) {
@@ -523,12 +538,14 @@ export function populateSettingsPopover(ctrl) {
         if (ctrl.thumbnailsEnabledValue !== false && thumbFmt) {
             cacheBtns.push(`<button type="button" class="liveux-fm-ctx-item is-between" data-action="${C}#clearCache" data-scope="thumbs"><span>${esc(ctrl.t('settings.cache_thumbs'))}</span><span class="liveux-fm-muted liveux-fm-mono" style="font-size:0.65rem;">${esc(thumbFmt)}</span></button>`);
         }
-        cacheSection = `<div class="liveux-fm-ctx-sep"></div>
-            <div class="liveux-fm-row-between" style="margin:6px 0;">
-                <span class="liveux-fm-section-label">${esc(ctrl.t('settings.cache_title'))}</span>
-                <span class="liveux-fm-mono" style="font-size:0.68rem;color:var(--liveux-fm-success);" data-${C}-target="settingsCachePill">${esc(perfText)}</span>
-            </div>
-            <div class="liveux-fm-stack" style="gap:2px;margin-bottom:4px;">${cacheBtns.join('')}</div>`;
+        if (cacheBtns.length > 0) {
+            cacheSection = `<div class="liveux-fm-ctx-sep"></div>
+                <div class="liveux-fm-row-between" style="margin:6px 0;">
+                    <span class="liveux-fm-section-label">${esc(ctrl.t('settings.cache_title'))}</span>
+                    <span class="liveux-fm-mono" style="font-size:0.68rem;color:var(--liveux-fm-success);" data-${C}-target="settingsCachePill">${esc(perfText)}</span>
+                </div>
+                <div class="liveux-fm-stack" style="gap:2px;margin-bottom:4px;">${cacheBtns.join('')}</div>`;
+        }
     }
     const shortcutsSection = ctrl.keyboardShortcutsValue !== false
         ? `<div class="liveux-fm-ctx-sep"></div><div style="margin:4px 0;">
@@ -541,16 +558,16 @@ export function populateSettingsPopover(ctrl) {
     pop.innerHTML = `<div class="liveux-fm-row-between" style="margin-bottom:8px;">
         <span class="liveux-fm-section-label">${esc(ctrl.t('settings.color_scheme'))}</span>
         <div class="liveux-fm-segmented" data-${C}-target="colorSchemeButtons">
-            <button type="button" class="${scheme === 'auto' ? 'is-active' : ''}" data-scheme="auto" data-action="${C}#setColorScheme" title="${escA(ctrl.t('settings.color_scheme_auto'))}">${schemeAuto}</button>
-            <button type="button" class="${scheme === 'light' ? 'is-active' : ''}" data-scheme="light" data-action="${C}#setColorScheme" title="${schemeLight}" aria-label="${schemeLight}">${sunIcon}</button>
-            <button type="button" class="${scheme === 'dark' ? 'is-active' : ''}" data-scheme="dark" data-action="${C}#setColorScheme" title="${schemeDark}" aria-label="${schemeDark}">${moonIcon}</button>
+            <button type="button" class="${scheme === 'auto' ? 'is-active' : ''}" aria-pressed="${scheme === 'auto' ? 'true' : 'false'}" data-scheme="auto" data-action="${C}#setColorScheme" title="${escA(ctrl.t('settings.color_scheme_auto'))}">${schemeAuto}</button>
+            <button type="button" class="${scheme === 'light' ? 'is-active' : ''}" aria-pressed="${scheme === 'light' ? 'true' : 'false'}" data-scheme="light" data-action="${C}#setColorScheme" title="${schemeLight}" aria-label="${schemeLight}">${sunIcon}</button>
+            <button type="button" class="${scheme === 'dark' ? 'is-active' : ''}" aria-pressed="${scheme === 'dark' ? 'true' : 'false'}" data-scheme="dark" data-action="${C}#setColorScheme" title="${schemeDark}" aria-label="${schemeDark}">${moonIcon}</button>
         </div>
     </div>
     <div class="liveux-fm-row-between" style="margin-bottom:8px;">
         <span class="liveux-fm-section-label">${esc(ctrl.t('settings.folder_style'))}</span>
         <div class="liveux-fm-segmented" data-${C}-target="folderStyleButtons">
-            <button type="button" class="${fStyle === 'tile' ? 'is-active' : ''}" data-folder-style="tile" data-action="${C}#setFolderStyle">${esc(ctrl.t('settings.folder_style_tile'))}</button>
-            <button type="button" class="${fStyle === 'card' ? 'is-active' : ''}" data-folder-style="card" data-action="${C}#setFolderStyle">${esc(ctrl.t('settings.folder_style_card'))}</button>
+            <button type="button" class="${fStyle === 'tile' ? 'is-active' : ''}" aria-pressed="${fStyle === 'tile' ? 'true' : 'false'}" data-folder-style="tile" data-action="${C}#setFolderStyle">${esc(ctrl.t('settings.folder_style_tile'))}</button>
+            <button type="button" class="${fStyle === 'card' ? 'is-active' : ''}" aria-pressed="${fStyle === 'card' ? 'true' : 'false'}" data-folder-style="card" data-action="${C}#setFolderStyle">${esc(ctrl.t('settings.folder_style_card'))}</button>
         </div>
     </div>
     ${sizeSection}
@@ -629,8 +646,15 @@ export function setFolderStyle(ctrl, style) {
     try {
         localStorage.setItem(`liveux_fm_folder_style:${ctrl.profileValue || 'default'}`, next);
     } catch (_) { }
-    if (!ctrl.trashMode && ctrl.viewModeValue !== 'list') {
+    if (!ctrl.trashMode && !ctrl.navRollbackBase && ctrl.viewModeValue !== 'list') {
         ctrl.applyClientView();
+    }
+    if (next === 'card' && !ctrl.getI18n?.()?.['empty.folder_label'] && (ctrl.i18nUrlValue || '').trim() !== '' && typeof ctrl.ensureFullI18nLoaded === 'function') {
+        ctrl.ensureFullI18nLoaded().then(() => {
+            if (!ctrl.isDisconnected && !ctrl.trashMode && !ctrl.navRollbackBase && ctrl.activeFolderStyle === 'card') {
+                ctrl.applyClientView();
+            }
+        }).catch(() => {});
     }
 }
 
@@ -652,7 +676,7 @@ export function toggleTreeLines(ctrl, checked) {
 
 export function toggleThumbnails(ctrl, checked) {
     ctrl.thumbnailsEnabledValue = Boolean(checked);
-    if (!ctrl.trashMode) {
+    if (!ctrl.trashMode && !ctrl.navRollbackBase) {
         ctrl.applyClientView();
     }
     if (

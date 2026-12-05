@@ -18,6 +18,7 @@ final class FileUploadedEvent extends AbstractFileManagerEvent
         public readonly ?string $mimeType = null,
         public readonly bool $fromArchiveExtraction = false,
         public readonly ?string $localTempPath = null,
+        public readonly bool $createdParentDirectory = false,
     ) {
         parent::__construct($profile, $volume, $path, $canonicalPath);
     }

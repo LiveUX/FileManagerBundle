@@ -170,13 +170,6 @@ final class ImagickThumbnailDriver implements ThumbnailDriverInterface
             $iccProfile = $this->normalizeColorAndExtractIcc($imagick);
             $imagick->autoOrient();
             $imagick->stripImage();
-            if ($iccProfile !== null) {
-                try {
-                    $imagick->profileImage('icc', $iccProfile);
-                } catch (Throwable) {
-                    // Best-effort ICC profile preservation.
-                }
-            }
 
             if ($fit === 'cover') {
                 $imagick->cropThumbnailImage($safeW, $safeH);

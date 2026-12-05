@@ -23,7 +23,7 @@ These rules apply whenever you read, modify, test, or extend files inside `liveu
 
 ## Localization & Assets
 - Keep all 12 built-in translation catalogs (`translations/LiveUXFileManagerBundle.{en,tr,fr,de,es,ar,it,pt,nl,pl,ja,zh_CN}.yaml`) in 100% key, non-empty value, and `%placeholder%` parity (enforced by `TranslationParityTest`).
-- Never hardcode user-visible UI strings inside Stimulus JS controllers; expose keys via `BrowserComponent::getI18nJson()` and read with `this.t('key')`.
+- Never hardcode user-visible UI strings inside Stimulus JS controllers; add keys to all 12 translation catalogs (served lazily via `ApiController::i18n()` / `GET /_liveux-file-manager/api/i18n` and read with `this.t('key')`).
 - After editing any JS or CSS file under `assets/`, rebuild `assets/dist/` with `npm --prefix assets run build` (`composer assets:build`) and verify with `composer assets:check`. In host Symfony apps with compiled `public/assets/`, also run `bin/console asset-map:compile`.
 
 ## Verification Gate (Required Before Finishing Changes)

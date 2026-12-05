@@ -17,7 +17,9 @@ export const DEFAULT_UPLOAD_DENY = Object.freeze([
     'text/xsl', 'application/xslt+xml', 'application/vnd.wap.xhtml+xml', 'multipart/related',
     'application/rdf+xml', 'application/x-shockwave-flash', 'application/hta', 'text/vbscript',
     'image/svg+xml-compressed', 'application/x-csh', 'application/x-perl', 'application/x-ruby',
-    'application/x-tcl',
+    'application/x-tcl', 'application/vnd.microsoft.portable-executable', 'text/x-msdos-batch',
+    'text/x-tcl', 'text/x-awk', 'application/x-java-applet', 'application/x-ms-shortcut',
+    'application/x-elf', 'application/x-msi',
 ]);
 
 function markPostUploadScope(ctrl, volume, targetDir) {
@@ -35,8 +37,8 @@ function markPostUploadScope(ctrl, volume, targetDir) {
     dirs.add(dir);
 }
 
-function abortPresignedMultipartUpload(ctrl, completionToken, volume = '', keepalive = false) {
-    const presignAbortUrl = ctrl._getApiUrl?.('presignAbortUrlValue') ?? ctrl.presignAbortUrlValue;
+function abortPresignedMultipartUpload(ctrl, completionToken, volume = '', keepalive = false, explicitAbortUrl = '') {
+    const presignAbortUrl = explicitAbortUrl || (ctrl._getApiUrl?.('presignAbortUrlValue') ?? ctrl.presignAbortUrlValue);
     if (!completionToken || !presignAbortUrl || typeof fetch !== 'function') {
         return;
     }
@@ -148,9 +150,13 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
     const pending = state.parts.filter((p) => !state.completedParts.has(p.partNumber));
     let cursor = 0;
     let fatalError = null;
-    const failFatal = (msg) => {
+    let fatalFallbackEligible = false;
+    const failFatal = (msg, fallbackEligible = false) => {
         if (!fatalError) {
             fatalError = msg;
+            fatalFallbackEligible = fallbackEligible;
+        } else if (fallbackEligible) {
+            fatalFallbackEligible = true;
         }
         for (const fn of Array.from(activeAborts)) {
             try { fn(); } catch (_) { }
@@ -205,7 +211,7 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
                         return;
                     }
                     if (!res.etag) {
-                        failFatal(ctrl.t('errors.cloud_cors_failed'));
+                        failFatal(ctrl.t('errors.cloud_cors_failed'), true);
                         return;
                     }
                     state.inFlightBytes.delete(part.partNumber);
@@ -222,9 +228,13 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
                     }
                     attempt += 1;
                     if (attempt > maxRetries) {
-                        failFatal(err?.message === 'network_or_cors'
-                            ? ctrl.t('errors.cloud_cors_failed')
-                            : `${ctrl.t('errors.upload_failed')} (${err?.message || 'part'})`);
+                        const isCorsOrNet = err?.message === 'network_or_cors';
+                        failFatal(
+                            isCorsOrNet
+                                ? ctrl.t('errors.cloud_cors_failed')
+                                : `${ctrl.t('errors.upload_failed')} (${err?.message || 'part'})`,
+                            isCorsOrNet,
+                        );
                         return;
                     }
                     await new Promise((resolve) => {
@@ -261,6 +271,15 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
             abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume);
         }
         job.directMultipart = null;
+        const fallbackEnabled = (ctrl.getDirectUpload?.() ?? ctrl.directUploadValue)?.fallbackToServer !== false;
+        const serverMaxBytes = typeof ctrl.getEffectiveMaxUploadForVolume === 'function'
+            ? (ctrl.getEffectiveMaxUploadForVolume(jobVolume, false)?.bytes ?? 0)
+            : 0;
+        if (fallbackEnabled && fatalFallbackEligible && (serverMaxBytes <= 0 || job.file.size <= serverMaxBytes)) {
+            job.directUpload = false;
+            job.directProgress = null;
+            return false;
+        }
         job.status = 'error';
         job.error = fatalError;
         ctrl.showStatus(`${job.file.name} — ${fatalError}`, 'danger');
@@ -341,6 +360,7 @@ async function processDirectUploadJob(ctrl, job, runToken) {
     job.directProgress = 0;
     ctrl.renderUploadQueue();
 
+    const presignAbortUrl = ctrl._getApiUrl?.('presignAbortUrlValue') ?? ctrl.presignAbortUrlValue;
     let presignData = null;
     try {
         const initRes = await fetch(ctrl._getApiUrl?.('presignUrlValue') ?? ctrl.presignUrlValue, {
@@ -359,12 +379,16 @@ async function processDirectUploadJob(ctrl, job, runToken) {
         presignData = await initRes.json().catch(() => ({}));
         if (ctrl.isDisconnected || job.cancelled || job.runToken !== runToken) {
             if (presignData?.mode === 'multipart' && presignData.completionToken) {
-                abortPresignedMultipartUpload(ctrl, presignData.completionToken, jobVolume, ctrl.isDisconnected);
+                abortPresignedMultipartUpload(ctrl, presignData.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl);
             }
             return true;
         }
-        if (!initRes.ok || !presignData.ok) {
-            if (fallbackEnabled && presignData?.code === 'errors.direct_upload_unsupported') {
+        const serverMaxBytes = typeof ctrl.getEffectiveMaxUploadForVolume === 'function'
+            ? (ctrl.getEffectiveMaxUploadForVolume(jobVolume, false)?.bytes ?? 0)
+            : 0;
+        const withinServerLimit = serverMaxBytes <= 0 || job.file.size <= serverMaxBytes;
+        if (!initRes.ok || !presignData?.ok) {
+            if (fallbackEnabled && withinServerLimit && (presignData?.code === 'errors.direct_upload_unsupported' || initRes.status >= 500 || initRes.status === 404)) {
                 job.directUpload = false;
                 job.directProgress = null;
                 return false;
@@ -378,7 +402,10 @@ async function processDirectUploadJob(ctrl, job, runToken) {
         if (ctrl.isDisconnected || job.cancelled || job.runToken !== runToken) {
             return true;
         }
-        if (fallbackEnabled) {
+        const serverMaxBytes = typeof ctrl.getEffectiveMaxUploadForVolume === 'function'
+            ? (ctrl.getEffectiveMaxUploadForVolume(jobVolume, false)?.bytes ?? 0)
+            : 0;
+        if (fallbackEnabled && (serverMaxBytes <= 0 || job.file.size <= serverMaxBytes)) {
             job.directUpload = false;
             job.directProgress = null;
             return false;

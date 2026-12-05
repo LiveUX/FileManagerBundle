@@ -77,6 +77,31 @@ final class AutoInjectDialogHostSubscriberTest extends TestCase
         self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $htmlRes->getContent());
     }
 
+    public function testRespectsAutoInjectIncludeAndExcludePathPatterns(): void
+    {
+        $subscriber = new AutoInjectDialogHostSubscriber(
+            twig: $this->createTwig(),
+            enabled: true,
+            includePaths: ['^/panel'],
+            excludePaths: ['^/panel/departman', '[invalid-regex'],
+        );
+
+        // Public storefront path outside ^/panel -> skipped
+        $publicRes = new Response('<html><body>Store</body></html>', 200, ['Content-Type' => 'text/html']);
+        $subscriber->onKernelResponse($this->createEvent(Request::create('/urunler'), $publicRes));
+        self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $publicRes->getContent());
+
+        // Included ^/panel path -> injected
+        $panelRes = new Response('<html><body>Panel</body></html>', 200, ['Content-Type' => 'text/html']);
+        $subscriber->onKernelResponse($this->createEvent(Request::create('/panel/medya/dosyayoneticisi/'), $panelRes));
+        self::assertStringContainsString('liveux--file-manager-bundle--dialog', (string) $panelRes->getContent());
+
+        // Excluded ^/panel/departman path -> exclude takes precedence over include
+        $excludedRes = new Response('<html><body>Dept</body></html>', 200, ['Content-Type' => 'text/html']);
+        $subscriber->onKernelResponse($this->createEvent(Request::create('/panel/departman/uretim'), $excludedRes));
+        self::assertStringNotContainsString('liveux--file-manager-bundle--dialog', (string) $excludedRes->getContent());
+    }
+
     private function createTwig(): Environment
     {
         return new Environment(new ArrayLoader([

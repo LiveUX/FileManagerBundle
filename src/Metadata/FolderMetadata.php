@@ -28,6 +28,13 @@ final readonly class FolderMetadata
     ) {
     }
 
+    public static function empty(): self
+    {
+        static $empty = null;
+
+        return $empty ??= new self();
+    }
+
     public function isEmpty(): bool
     {
         return ($this->color === null || $this->color === '')

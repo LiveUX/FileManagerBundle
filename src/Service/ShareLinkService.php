@@ -75,7 +75,9 @@ final readonly class ShareLinkService
 
         $cleanPath = $this->pathNormalizer->normalize($path);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
+        if ($cleanPath !== '') {
+            $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
+        }
 
         $now = new DateTimeImmutable();
         $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volumeName);

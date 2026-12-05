@@ -6,6 +6,13 @@
  */
 
 let folderBadgesModulePromise = null;
+function modalFieldId(ctrl, base) {
+    const token = typeof ctrl?.dragInstanceToken === 'string' && ctrl.dragInstanceToken !== ''
+        ? ctrl.dragInstanceToken.replace(/[^a-zA-Z0-9_-]/g, '')
+        : '';
+    return token ? `${base}-${token}` : base;
+}
+
 function loadFolderBadgesModule() {
     if (!folderBadgesModulePromise) {
         folderBadgesModulePromise = import('./folder_badges_module.js').catch((err) => {
@@ -75,7 +82,9 @@ export async function openQuotaDetailsModal(ctrl) {
             <div class="liveux-fm-modal-footer">
                 <button type="button" class="liveux-fm-btn liveux-fm-btn-primary" style="padding: 5px 14px;" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.close'))}</button>
             </div>`;
-        ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
+        const closeBtn = ctrl.modalBodyTarget.querySelector('[data-fm-cancel]');
+        closeBtn?.addEventListener('click', () => ctrl.closeModal());
+        closeBtn?.focus?.({ preventScroll: true });
         return;
     }
 
@@ -89,6 +98,9 @@ export async function openQuotaDetailsModal(ctrl) {
         btn.addEventListener('click', () => {
             const targetPath = btn.dataset.quotaNav || '';
             ctrl.closeModal();
+            if (ctrl.isMobileSidebarOpen?.()) {
+                ctrl.closeMobileSidebar();
+            }
             ctrl.navigateTo(targetPath);
         });
     });
@@ -291,6 +303,9 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
         </div>`
         : '';
 
+    const colorHexId = modalFieldId(ctrl, 'liveux-fm-folder-color-hex');
+    const colorNativeId = modalFieldId(ctrl, 'liveux-fm-folder-color-native');
+
     ctrl.openModal(ctrl.t('actions.customize'), `
         <div class="liveux-fm-modal-body">
             <div class="liveux-fm-color-preview">
@@ -305,9 +320,9 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
             <div class="liveux-fm-swatches" data-color-swatches>${swatches}</div>
 
             <div class="liveux-fm-row liveux-fm-row-wrap" style="padding-top: 10px; border-top: 1px solid var(--liveux-fm-border);">
-                <label class="liveux-fm-muted liveux-fm-text-sm" for="liveux-fm-folder-color-hex">${ctrl.escapeHtml(ctrl.t('modals.color_custom'))}:</label>
-                <input type="color" id="liveux-fm-folder-color-native" class="liveux-fm-color-input" aria-label="${ctrl.escapeAttr(ctrl.t('modals.color_custom'))}" value="${ctrl.escapeAttr(previewColor)}" data-color-native>
-                <input type="text" id="liveux-fm-folder-color-hex" dir="ltr" class="liveux-fm-input liveux-fm-mono" value="${ctrl.escapeAttr(pickedColor)}" placeholder="#2563eb" maxlength="7" data-color-hex style="width:92px;height:28px;font-size:0.74rem;">
+                <label class="liveux-fm-muted liveux-fm-text-sm" for="${colorHexId}">${ctrl.escapeHtml(ctrl.t('modals.color_custom'))}:</label>
+                <input type="color" id="${colorNativeId}" class="liveux-fm-color-input" aria-label="${ctrl.escapeAttr(ctrl.t('modals.color_custom'))}" value="${ctrl.escapeAttr(previewColor)}" data-color-native>
+                <input type="text" id="${colorHexId}" dir="ltr" class="liveux-fm-input liveux-fm-mono" value="${ctrl.escapeAttr(pickedColor)}" placeholder="#2563eb" maxlength="7" data-color-hex style="width:92px;height:28px;font-size:0.74rem;">
                 <button type="button" class="liveux-fm-btn-link" style="margin-inline-start: auto; color: var(--liveux-fm-text-muted);" data-color-reset>${ctrl.escapeHtml(ctrl.t('actions.reset_default'))}</button>
             </div>
 
@@ -516,7 +531,7 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
                         } else if (!ctrl.recursiveItems && parentDir !== (ctrl.pathValue || '')) {
                             contentPatched = true;
                         }
-                        if (contentPatched) {
+                        if (contentPatched || ctrl.navRollbackBase) {
                             ctrl.renderInspector?.();
                         } else {
                             ctrl.applyClientView();
@@ -525,7 +540,7 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
                 }
             } else {
                 ctrl.invalidateClientCaches();
-                if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
+                if (!ctrl.isDisconnected && !ctrl.trashMode && !ctrl.navRollbackBase && ctrl.volumeValue === sourceVolume) {
                     await ctrl.refreshDirectoryAndTree();
                 } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                     await ctrl.refreshFullTree?.(true);
@@ -569,25 +584,30 @@ export function openFileMetadataModal(ctrl, item) {
         ? `<button type="button" class="liveux-fm-btn liveux-fm-btn-outline-primary" data-ai-suggest>✨ ${ctrl.escapeHtml(ctrl.t('actions.ai_suggest'))}</button>`
         : '<span></span>';
 
+    const metaAltId = modalFieldId(ctrl, 'liveux-fm-meta-alt');
+    const metaTitleId = modalFieldId(ctrl, 'liveux-fm-meta-title');
+    const metaCaptionId = modalFieldId(ctrl, 'liveux-fm-meta-caption');
+    const metaTagsId = modalFieldId(ctrl, 'liveux-fm-meta-tags');
+
     ctrl.openModal(`${ctrl.t('modals.file_meta_title')} — ${item.name}`, `
         <form data-fm-file-meta-form>
             <div class="liveux-fm-modal-body">
                 ${focalSectionHtml}
                 <div style="margin-bottom: 8px;">
-                    <label class="liveux-fm-label" for="liveux-fm-meta-alt">${ctrl.escapeHtml(ctrl.t('modals.meta_alt'))}</label>
-                    <input type="text" id="liveux-fm-meta-alt" class="liveux-fm-input" name="alt" maxlength="255" value="${ctrl.escapeAttr(meta.alt || '')}" placeholder="${ctrl.escapeAttr(ctrl.t('modals.meta_alt_placeholder'))}">
+                    <label class="liveux-fm-label" for="${metaAltId}">${ctrl.escapeHtml(ctrl.t('modals.meta_alt'))}</label>
+                    <input type="text" id="${metaAltId}" class="liveux-fm-input" name="alt" maxlength="255" value="${ctrl.escapeAttr(meta.alt || '')}" placeholder="${ctrl.escapeAttr(ctrl.t('modals.meta_alt_placeholder'))}">
                 </div>
                 <div style="margin-bottom: 8px;">
-                    <label class="liveux-fm-label" for="liveux-fm-meta-title">${ctrl.escapeHtml(ctrl.t('modals.meta_title'))}</label>
-                    <input type="text" id="liveux-fm-meta-title" class="liveux-fm-input" name="title" maxlength="255" value="${ctrl.escapeAttr(meta.title || '')}">
+                    <label class="liveux-fm-label" for="${metaTitleId}">${ctrl.escapeHtml(ctrl.t('modals.meta_title'))}</label>
+                    <input type="text" id="${metaTitleId}" class="liveux-fm-input" name="title" maxlength="255" value="${ctrl.escapeAttr(meta.title || '')}">
                 </div>
                 <div style="margin-bottom: 8px;">
-                    <label class="liveux-fm-label" for="liveux-fm-meta-caption">${ctrl.escapeHtml(ctrl.t('modals.meta_caption'))}</label>
-                    <textarea id="liveux-fm-meta-caption" class="liveux-fm-textarea" name="caption" maxlength="1000">${ctrl.escapeHtml(meta.caption || '')}</textarea>
+                    <label class="liveux-fm-label" for="${metaCaptionId}">${ctrl.escapeHtml(ctrl.t('modals.meta_caption'))}</label>
+                    <textarea id="${metaCaptionId}" class="liveux-fm-textarea" name="caption" maxlength="1000">${ctrl.escapeHtml(meta.caption || '')}</textarea>
                 </div>
                 <div>
-                    <label class="liveux-fm-label" for="liveux-fm-meta-tags">${ctrl.escapeHtml(ctrl.t('modals.meta_tags'))}</label>
-                    <input type="text" id="liveux-fm-meta-tags" class="liveux-fm-input" name="tags" value="${ctrl.escapeAttr(tagsStr)}" placeholder="${ctrl.escapeAttr(ctrl.t('modals.meta_tags_placeholder'))}">
+                    <label class="liveux-fm-label" for="${metaTagsId}">${ctrl.escapeHtml(ctrl.t('modals.meta_tags'))}</label>
+                    <input type="text" id="${metaTagsId}" class="liveux-fm-input" name="tags" value="${ctrl.escapeAttr(tagsStr)}" placeholder="${ctrl.escapeAttr(ctrl.t('modals.meta_tags_placeholder'))}">
                 </div>
             </div>
             <div class="liveux-fm-modal-footer is-between">
@@ -718,7 +738,7 @@ export function openFileMetadataModal(ctrl, item) {
             if (typeof ctrl.invalidateScope === 'function') {
                 ctrl.invalidateScope(sourceVolume, [parentDir], { tree: false, keepDirCache: true });
                 ctrl._viewFilterCache = null;
-                if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
+                if (!ctrl.isDisconnected && !ctrl.trashMode && !ctrl.navRollbackBase && ctrl.volumeValue === sourceVolume) {
                     if (ctrl.searchQuery) {
                         ctrl.applyClientView();
                     } else {
@@ -740,6 +760,7 @@ export function openShareLinkModal(ctrl, item) {
         return;
     }
     const pathLabel = `/${item.path}`;
+    const shareTtlId = modalFieldId(ctrl, 'liveux-fm-share-ttl');
 
     ctrl.openModal(`${ctrl.t('modals.share_title')} — ${item.name}`, `
         <div class="liveux-fm-modal-body">
@@ -748,8 +769,8 @@ export function openShareLinkModal(ctrl, item) {
                 <code dir="ltr" title="${ctrl.escapeAttr(pathLabel)}">${ctrl.escapeHtml(pathLabel)}</code>
             </div>
             <div style="margin-bottom: 10px;">
-                <label class="liveux-fm-label" for="liveux-fm-share-ttl">${ctrl.escapeHtml(ctrl.t('modals.share_duration'))}</label>
-                <select id="liveux-fm-share-ttl" class="liveux-fm-select liveux-fm-w-full" data-share-ttl>
+                <label class="liveux-fm-label" for="${shareTtlId}">${ctrl.escapeHtml(ctrl.t('modals.share_duration'))}</label>
+                <select id="${shareTtlId}" class="liveux-fm-select liveux-fm-w-full" data-share-ttl>
                     <option value="900">${ctrl.escapeHtml(ctrl.t('modals.share_ttl_15m'))}</option>
                     <option value="3600">${ctrl.escapeHtml(ctrl.t('modals.share_ttl_1h'))}</option>
                     <option value="86400" selected>${ctrl.escapeHtml(ctrl.t('modals.share_ttl_24h'))}</option>
@@ -824,6 +845,14 @@ export function openShareLinkModal(ctrl, item) {
         generate();
     });
 
+    let copyResetTimer = null;
+    ctrl._registerModalCloseCleanup?.('shareModal:copyTimer', () => {
+        if (copyResetTimer) {
+            clearTimeout(copyResetTimer);
+            copyResetTimer = null;
+        }
+    });
+
     copyBtn?.addEventListener('click', async () => {
         const val = urlInput?.value || '';
         if (!val) {
@@ -838,8 +867,12 @@ export function openShareLinkModal(ctrl, item) {
             return;
         }
         copyBtn.textContent = `✓ ${ctrl.t('actions.copied')}`;
-        setTimeout(() => {
-            if (copyBtn.isConnected) {
+        if (copyResetTimer) {
+            clearTimeout(copyResetTimer);
+        }
+        copyResetTimer = setTimeout(() => {
+            copyResetTimer = null;
+            if (!ctrl.isDisconnected && copyBtn.isConnected) {
                 copyBtn.textContent = ctrl.t('modals.share_copy');
             }
         }, 1600);

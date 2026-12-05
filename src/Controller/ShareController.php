@@ -323,7 +323,10 @@ final readonly class ShareController
             ? HeaderUtils::DISPOSITION_INLINE
             : HeaderUtils::DISPOSITION_ATTACHMENT;
 
-        $asciiFallback = preg_replace('/[^\x20-\x7E]/', '_', $filename) ?: 'download';
+        $asciiFallback = preg_replace('/[^\x20-\x7E]/', '_', $filename);
+        if (!is_string($asciiFallback) || $asciiFallback === '') {
+            $asciiFallback = 'download';
+        }
         $asciiFallback = str_replace(['/', '\\', '"', '%'], '_', $asciiFallback);
         $safeContentType = $lowerMime === 'text/plain' ? 'text/plain; charset=UTF-8' : $lowerMime;
         $contentDisposition = HeaderUtils::makeDisposition($disposition, $filename, $asciiFallback);
@@ -529,7 +532,7 @@ final readonly class ShareController
                         $rangeStream = $storageFactory->openS3ObjectRangeStream($volume, $cleanPath, $start, $end, $filesystem);
                         if (is_resource($rangeStream)) {
                             try {
-                                fpassthru($rangeStream);
+                                HttpByteRangeParser::echoStreamRange($rangeStream, 0, $length);
                             } finally {
                                 if (is_resource($rangeStream)) {
                                     fclose($rangeStream);

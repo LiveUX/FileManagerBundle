@@ -9,6 +9,8 @@ use Aws\CommandPool;
 use Aws\S3\S3Client;
 use DateTimeInterface;
 use Generator;
+use GuzzleHttp\Promise\EachPromise;
+use GuzzleHttp\Psr7\LazyOpenStream;
 use League\Flysystem\AwsS3V3\AwsS3V3Adapter;
 use League\Flysystem\Config;
 use League\Flysystem\Filesystem;
@@ -17,6 +19,7 @@ use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use Psr\Container\ContainerInterface;
+use ReflectionProperty;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 use WeakMap;
@@ -215,13 +218,15 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         }
 
         $options = $volume->driverOptions;
-        $bucket = $options['bucket'] ?? null;
-        if (!is_string($bucket) || $bucket === '') {
+        $bucket = is_string($options['bucket'] ?? null) ? trim($options['bucket']) : '';
+        if ($bucket === '') {
             throw new FileManagerException(sprintf('AwsS3 volume "%s" requires a "bucket" option.', $volume->name));
         }
 
         $clientConfig = $this->buildS3ClientConfig($options);
-        $prefix = is_string($options['prefix'] ?? null) ? trim($this->pathResolver->resolve($options['prefix']), '/') : '';
+        $prefix = is_string($options['prefix'] ?? null)
+            ? trim(str_replace('\\', '/', $this->pathResolver->resolve($options['prefix'])), '/')
+            : '';
 
         $hasCustomEndpoint = isset($clientConfig['endpoint']);
         $hasExplicitAcl = is_string($options['acl'] ?? null) && $options['acl'] !== '';
@@ -285,7 +290,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
      * existence, size, Content-Type, and Last-Modified together (replacing 3–5 separate Flysystem calls).
      * Returns null when the volume is not AwsS3 or when $filesystem was not created by this factory.
      *
-     * @return array{exists: bool, size: int, mimeType: string, lastModified: int}|null
+     * @return array{exists: bool, size: int, mimeType: string, lastModified: int, etag: string}|null
      */
     public function headS3Object(
         VolumeConfig $volume,
@@ -314,7 +319,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             $status = method_exists($e, 'getStatusCode') ? $e->getStatusCode() : null;
             $awsCode = method_exists($e, 'getAwsErrorCode') ? $e->getAwsErrorCode() : null;
             if ($status === 404 || (is_string($awsCode) && in_array($awsCode, ['NotFound', 'NoSuchKey'], true))) {
-                return ['exists' => false, 'size' => 0, 'mimeType' => '', 'lastModified' => 0];
+                return ['exists' => false, 'size' => 0, 'mimeType' => '', 'lastModified' => 0, 'etag' => ''];
             }
 
             throw $e;
@@ -330,6 +335,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             'size' => max(0, (int) ($result['ContentLength'] ?? 0)),
             'mimeType' => is_string($result['ContentType'] ?? null) ? trim($result['ContentType']) : '',
             'lastModified' => $lastModified,
+            'etag' => is_string($result['ETag'] ?? null) ? trim($result['ETag']) : '',
         ];
     }
 
@@ -346,6 +352,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         string $relativePath,
         int $maxBytes,
         ?FilesystemOperator $filesystem = null,
+        int $offset = 0,
     ): ?array {
         if ($volume->driver !== 'AwsS3' || !class_exists(S3Client::class)) {
             return null;
@@ -360,12 +367,14 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         $cleanRel = ltrim($relativePath, '/');
         $objectKey = $ctx['prefix'] !== '' ? $ctx['prefix'] . '/' . $cleanRel : $cleanRel;
         $safeMax = max(1, $maxBytes);
+        $safeOffset = max(0, $offset);
+        $rangeEnd = $safeOffset > PHP_INT_MAX - ($safeMax - 1) ? PHP_INT_MAX : ($safeOffset + $safeMax - 1);
 
         try {
             $result = $ctx['client']->getObject([
                 'Bucket' => $ctx['bucket'],
                 'Key' => $objectKey,
-                'Range' => sprintf('bytes=0-%d', $safeMax - 1),
+                'Range' => sprintf('bytes=%d-%d', $safeOffset, $rangeEnd),
                 '@http' => ['stream' => true],
             ]);
         } catch (Throwable $e) {
@@ -375,34 +384,27 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 return ['exists' => false, 'content' => '', 'size' => 0];
             }
             if ($status === 416 || $awsCode === 'InvalidRange') {
-                // 0-byte empty object returns 416 InvalidRange on bytes=0-N; confirm emptiness cleanly.
-                return ['exists' => true, 'content' => '', 'size' => 0];
+                // Recover actual object size from Content-Range (`bytes */N`) when offset is past EOF.
+                $resp = method_exists($e, 'getResponse') ? $e->getResponse() : null;
+                $cr = is_object($resp) && method_exists($resp, 'getHeaderLine')
+                    ? (string) $resp->getHeaderLine('Content-Range')
+                    : '';
+                $actualSize = preg_match('/\/(\d+)\s*$/', $cr, $m) === 1 ? max(0, (int) $m[1]) : 0;
+
+                return ['exists' => true, 'content' => '', 'size' => $actualSize];
             }
 
             throw $e;
         }
 
-        $content = '';
         $body = $result['Body'] ?? null;
-        if (is_object($body) && method_exists($body, 'read')) {
-            $remaining = $safeMax;
-            while ($remaining > 0 && (!method_exists($body, 'eof') || !$body->eof())) {
-                $chunk = $body->read($remaining);
-                if (!is_string($chunk) || $chunk === '') {
-                    break;
-                }
-                $content .= $chunk;
-                $remaining -= strlen($chunk);
-            }
-            if (method_exists($body, 'close')) {
-                $body->close();
-            }
-        } elseif (is_string($body)) {
-            $content = substr($body, 0, $safeMax);
-        }
+        $meta = $result['@metadata'] ?? null;
+        $statusCode = is_array($meta) ? ($meta['statusCode'] ?? null) : null;
+        $contentRange = is_string($result['ContentRange'] ?? null) ? $result['ContentRange'] : '';
+        $skipBytes = ($safeOffset > 0 && $statusCode === 200 && $contentRange === '') ? $safeOffset : 0;
+        $content = $this->readBoundedPsrBody($body, $safeMax, $skipBytes);
 
         $totalSize = strlen($content);
-        $contentRange = is_string($result['ContentRange'] ?? null) ? $result['ContentRange'] : '';
         if (preg_match('/\/(\d+)\s*$/', $contentRange, $m) === 1) {
             $totalSize = max(0, (int) $m[1]);
         } elseif (is_numeric($result['ContentLength'] ?? null)) {
@@ -464,29 +466,12 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             $client,
             $commands,
             $concurrency,
-            static function (mixed $result, int|string $index) use (&$results, $orderedPaths, $safeMax): void {
+            function (mixed $result, int|string $index) use (&$results, $orderedPaths, $safeMax): void {
                 $idx = (int) $index;
                 if (!isset($orderedPaths[$idx]) || !($result instanceof ArrayAccess || is_array($result))) {
                     return;
                 }
-                $content = '';
-                $body = $result['Body'] ?? null;
-                if (is_object($body) && method_exists($body, 'read')) {
-                    $remaining = $safeMax;
-                    while ($remaining > 0 && (!method_exists($body, 'eof') || !$body->eof())) {
-                        $chunk = $body->read($remaining);
-                        if (!is_string($chunk) || $chunk === '') {
-                            break;
-                        }
-                        $content .= $chunk;
-                        $remaining -= strlen($chunk);
-                    }
-                    if (method_exists($body, 'close')) {
-                        $body->close();
-                    }
-                } elseif (is_string($body)) {
-                    $content = substr($body, 0, $safeMax);
-                }
+                $content = $this->readBoundedPsrBody($result['Body'] ?? null, $safeMax);
                 $results[$orderedPaths[$idx]] = ['exists' => true, 'content' => $content];
             },
             static function (mixed $reason, int|string $index) use (&$results, $orderedPaths): void {
@@ -532,7 +517,13 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         $client = $ctx['client'];
         $bucket = $ctx['bucket'];
         $prefix = $ctx['prefix'];
-        $orderedPaths = array_values(array_unique($relativePaths));
+        $orderedPaths = array_values(array_unique(array_filter(
+            $relativePaths,
+            static fn (string $path): bool => ltrim($path, '/') !== '',
+        )));
+        if (count($orderedPaths) < 2) {
+            return [];
+        }
         $commands = [];
         foreach ($orderedPaths as $rel) {
             $cleanRel = ltrim($rel, '/');
@@ -550,28 +541,16 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             $client,
             $commands,
             $concurrency,
-            static function (mixed $result, int|string $index) use (&$results, $orderedPaths, $safeMax): void {
+            function (mixed $result, int|string $index) use (&$results, $orderedPaths, $safeMax): void {
                 $idx = (int) $index;
                 if (!isset($orderedPaths[$idx]) || !($result instanceof ArrayAccess || is_array($result))) {
                     return;
                 }
                 $body = $result['Body'] ?? null;
                 if (is_object($body) && method_exists($body, 'read')) {
-                    $buf = '';
-                    $remaining = $safeMax + 1;
-                    while ($remaining > 0 && (!method_exists($body, 'eof') || !$body->eof())) {
-                        $chunk = $body->read($remaining);
-                        if (!is_string($chunk) || $chunk === '') {
-                            break;
-                        }
-                        $buf .= $chunk;
-                        $remaining -= strlen($chunk);
-                    }
+                    $buf = $this->readBoundedPsrBody($body, $safeMax + 1);
                     if (strlen($buf) <= $safeMax) {
                         $results[$orderedPaths[$idx]] = $buf;
-                    }
-                    if (method_exists($body, 'close')) {
-                        $body->close();
                     }
                 } elseif (is_string($body) && strlen($body) <= $safeMax) {
                     $results[$orderedPaths[$idx]] = $body;
@@ -601,7 +580,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         int $concurrency = 6,
         int $maxTotalBytes = 0,
     ): array {
-        if (!$this->canRunS3CommandPool($volume, $filesystem) || count($targets) < 2) {
+        if (!$this->canRunS3CommandPool($volume, $filesystem) || count($targets) < 2 || !class_exists(EachPromise::class)) {
             return ['files' => [], 'exceededTotal' => false, 'oversized' => []];
         }
 
@@ -609,14 +588,17 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         $client = $ctx['client'];
         $bucket = $ctx['bucket'];
         $prefix = $ctx['prefix'];
+        $safeConcurrency = max(1, min(10, $concurrency));
         $downloaded = [];
         $oversized = [];
+        /** @var array<int, object> $inFlight */
+        $inFlight = [];
         $state = new class {
             public bool $exceeded = false;
             public int $bytes = 0;
         };
 
-        $commandGenerator = (static function () use ($targets, $client, $bucket, $prefix, $state): Generator {
+        $promiseGenerator = (static function () use ($targets, $client, $bucket, $prefix, $state, &$inFlight): Generator {
             foreach ($targets as $idx => $entry) {
                 if ($state->exceeded) {
                     break;
@@ -633,21 +615,31 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 if ($entry['maxBytes'] > 0) {
                     $cmdArgs['Range'] = sprintf('bytes=0-%d', $entry['maxBytes']);
                 }
-                yield $idx => $client->getCommand('GetObject', $cmdArgs);
+                $promise = $client->executeAsync($client->getCommand('GetObject', $cmdArgs));
+                if (is_object($promise)) {
+                    $inFlight[$idx] = $promise;
+                }
+                yield $idx => $promise;
             }
         })();
 
-        $this->executeS3CommandPool(
-            $client,
-            $commandGenerator,
-            $concurrency,
-            static function (mixed $result, int|string $index, mixed $aggregatePromise = null) use (&$downloaded, &$oversized, $state, $targets, $maxTotalBytes): void {
-                unset($result);
+        $pool = new EachPromise($promiseGenerator, [
+            'concurrency' => static fn (): int => $state->exceeded ? 0 : $safeConcurrency,
+            'fulfilled' => function (mixed $result, int|string $index) use (&$downloaded, &$oversized, &$inFlight, $state, $targets, $maxTotalBytes): void {
                 $idx = (int) $index;
+                unset($inFlight[$idx]);
+                $body = (is_array($result) || $result instanceof ArrayAccess) ? ($result['Body'] ?? null) : null;
+                $this->closeStreamIfInitialized($body);
+                unset($result);
                 if (!isset($targets[$idx])) {
                     return;
                 }
                 $tempFile = $targets[$idx]['tempFile'];
+                if ($state->exceeded) {
+                    @unlink($tempFile);
+
+                    return;
+                }
                 $maxBytes = $targets[$idx]['maxBytes'];
                 clearstatcache(true, $tempFile);
                 $size = @filesize($tempFile);
@@ -659,9 +651,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                         // applies; per-file CLI batch workers skip oversized files individually without aborting peers.
                         if ($maxTotalBytes > 0) {
                             $state->exceeded = true;
-                            if (is_object($aggregatePromise) && method_exists($aggregatePromise, 'resolve')) {
-                                $aggregatePromise->resolve(null);
-                            }
+                            $this->cancelPendingTransfers($inFlight);
                         }
                     }
 
@@ -670,18 +660,25 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 if ($maxTotalBytes > 0 && ($state->bytes + $size) > $maxTotalBytes) {
                     @unlink($tempFile);
                     $state->exceeded = true;
-                    if (is_object($aggregatePromise) && method_exists($aggregatePromise, 'resolve')) {
-                        $aggregatePromise->resolve(null);
-                    }
+                    $this->cancelPendingTransfers($inFlight);
 
                     return;
                 }
                 $state->bytes += $size;
                 $downloaded[$targets[$idx]['path']] = $size;
             },
-            static function (mixed $reason, int|string $index) use (&$downloaded, $targets): void {
+            'rejected' => function (mixed $reason, int|string $index) use (&$downloaded, &$inFlight, $state, $targets): void {
                 $idx = (int) $index;
+                unset($inFlight[$idx]);
+                $resp = is_object($reason) && method_exists($reason, 'getResponse') ? $reason->getResponse() : null;
+                $respBody = is_object($resp) && method_exists($resp, 'getBody') ? $resp->getBody() : null;
+                $this->closeStreamIfInitialized($respBody);
                 if (!isset($targets[$idx])) {
+                    return;
+                }
+                if ($state->exceeded) {
+                    @unlink($targets[$idx]['tempFile']);
+
                     return;
                 }
                 // By RFC 9110 §14.1.2, `Range: bytes=0-$maxBytes` ($maxBytes > 0) is satisfiable for any
@@ -695,22 +692,105 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                         || (method_exists($reason, 'getAwsErrorCode') && (string) $reason->getAwsErrorCode() === 'InvalidRange')
                     )
                 ) {
-                    $resp = method_exists($reason, 'getResponse') ? $reason->getResponse() : null;
                     $contentRange = is_object($resp) && method_exists($resp, 'getHeaderLine')
                         ? trim((string) $resp->getHeaderLine('Content-Range'))
                         : '';
                     if ($contentRange === '' || str_ends_with($contentRange, '/0')) {
-                        @file_put_contents($targets[$idx]['tempFile'], '');
-                        $downloaded[$targets[$idx]['path']] = 0;
+                        if (@file_put_contents($targets[$idx]['tempFile'], '') !== false) {
+                            $downloaded[$targets[$idx]['path']] = 0;
 
-                        return;
+                            return;
+                        }
                     }
                 }
                 @unlink($targets[$idx]['tempFile']);
             },
-        );
+        ]);
+        try {
+            $pool->promise()->wait();
+        } finally {
+            $this->cancelPendingTransfers($inFlight);
+        }
 
         return ['files' => $downloaded, 'exceededTotal' => $state->exceeded, 'oversized' => $oversized];
+    }
+
+    private function readBoundedPsrBody(mixed $body, int $maxBytes, int $skipBytes = 0): string
+    {
+        $safeMax = max(1, $maxBytes);
+        $safeSkip = max(0, $skipBytes);
+        if (is_string($body)) {
+            return substr($body, $safeSkip, $safeMax);
+        }
+        if (!is_object($body) || !method_exists($body, 'read')) {
+            return '';
+        }
+
+        $content = '';
+        try {
+            $remainingSkip = $safeSkip;
+            while ($remainingSkip > 0 && (!method_exists($body, 'eof') || !$body->eof())) {
+                $discardLen = min(65536, $remainingSkip);
+                $discard = $body->read($discardLen);
+                if (!is_string($discard) || $discard === '') {
+                    return '';
+                }
+                $remainingSkip -= strlen($discard);
+            }
+
+            $remaining = $safeMax;
+            while ($remaining > 0 && (!method_exists($body, 'eof') || !$body->eof())) {
+                $chunk = $body->read($remaining);
+                if (!is_string($chunk) || $chunk === '') {
+                    break;
+                }
+                $content .= $chunk;
+                $remaining -= strlen($chunk);
+            }
+        } finally {
+            $this->closeStreamIfInitialized($body);
+        }
+
+        return $content;
+    }
+
+    /**
+     * @param array<int, object> $inFlight
+     */
+    private function cancelPendingTransfers(array &$inFlight): void
+    {
+        $pending = $inFlight;
+        $inFlight = [];
+        foreach ($pending as $promise) {
+            if (method_exists($promise, 'cancel')) {
+                try {
+                    $promise->cancel();
+                } catch (Throwable) {
+                    // Best-effort cancellation of sibling transfers.
+                }
+            }
+        }
+    }
+
+    private function closeStreamIfInitialized(mixed $stream): void
+    {
+        if (!is_object($stream) || !method_exists($stream, 'close')) {
+            return;
+        }
+        if (class_exists(LazyOpenStream::class) && $stream instanceof LazyOpenStream) {
+            try {
+                if (!(new ReflectionProperty(LazyOpenStream::class, 'stream'))->isInitialized($stream)) {
+                    return;
+                }
+            } catch (Throwable) {
+                return;
+            }
+        }
+        try {
+            $stream->close();
+        } catch (Throwable) {
+            // Best-effort file handle release.
+        }
     }
 
     /**
@@ -1016,6 +1096,78 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
     }
 
     /**
+     * Checks existence of multiple S3 directory prefixes concurrently via batched `ListObjectsV2`
+     * (`Delimiter: '/'`, `MaxKeys: 1`) calls, avoiding sequential N+1 directory probes during bulk operations.
+     *
+     * @param list<string> $relativePaths
+     *
+     * @return array<string, bool>
+     */
+    public function batchCheckS3DirectoriesExist(
+        VolumeConfig $volume,
+        array $relativePaths,
+        ?FilesystemOperator $filesystem = null,
+        int $concurrency = 6,
+    ): array {
+        if (!$this->canRunS3CommandPool($volume, $filesystem) || count($relativePaths) < 2) {
+            return [];
+        }
+
+        $ctx = $this->createS3PresignContext($volume);
+        $client = $ctx['client'];
+        $bucket = $ctx['bucket'];
+        $prefix = $ctx['prefix'];
+
+        $ordered = array_values(array_unique(array_filter($relativePaths, static fn (string $p): bool => trim($p, '/') !== '')));
+        if (count($ordered) < 2) {
+            return [];
+        }
+
+        $commands = [];
+        foreach ($ordered as $rel) {
+            $cleanRel = trim($rel, '/');
+            $dirPrefix = ($prefix !== '' ? $prefix . '/' : '') . $cleanRel . '/';
+            $commands[] = $client->getCommand('ListObjectsV2', [
+                'Bucket' => $bucket,
+                'Prefix' => $dirPrefix,
+                'Delimiter' => '/',
+                'MaxKeys' => 1,
+            ]);
+        }
+
+        $results = [];
+        $this->executeS3CommandPool(
+            $client,
+            $commands,
+            $concurrency,
+            static function (mixed $result, int|string $index) use (&$results, $ordered): void {
+                $idx = (int) $index;
+                if (!isset($ordered[$idx]) || !($result instanceof ArrayAccess || is_array($result))) {
+                    return;
+                }
+                $contents = $result['Contents'] ?? [];
+                $prefixes = $result['CommonPrefixes'] ?? [];
+                $results[$ordered[$idx]] = (is_array($contents) && $contents !== []) || (is_array($prefixes) && $prefixes !== []);
+            },
+            static function (mixed $reason, int|string $index) use (&$results, $ordered): void {
+                $idx = (int) $index;
+                if (!isset($ordered[$idx])) {
+                    return;
+                }
+                $isNotFound = is_object($reason) && (
+                    (method_exists($reason, 'getStatusCode') && (int) $reason->getStatusCode() === 404)
+                    || (method_exists($reason, 'getAwsErrorCode') && in_array((string) $reason->getAwsErrorCode(), ['NotFound', 'NoSuchKey'], true))
+                );
+                if ($isNotFound) {
+                    $results[$ordered[$idx]] = false;
+                }
+            },
+        );
+
+        return $results;
+    }
+
+    /**
      * Opens a streaming PHP resource for an inclusive byte range of an S3 object (`Range: bytes=$start-$end`)
      * so proxied video/audio/PDF downloads serve HTTP 206 Partial Content without fetching from byte 0.
      *
@@ -1043,12 +1195,24 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                 '@http' => ['stream' => true],
             ]);
             $body = $result['Body'] ?? null;
+            $meta = $result['@metadata'] ?? null;
+            $statusCode = is_array($meta) ? ($meta['statusCode'] ?? null) : null;
+            $contentRange = is_string($result['ContentRange'] ?? null) ? $result['ContentRange'] : '';
+            if (
+                $statusCode !== 206
+                || ($contentRange !== '' && (preg_match('/^bytes\s+(\d+)-(\d+)\//i', $contentRange, $m) !== 1 || (int) $m[1] !== $start))
+            ) {
+                $this->closeStreamIfInitialized($body);
+
+                return null;
+            }
             if (is_object($body) && method_exists($body, 'detach')) {
                 $stream = $body->detach();
                 if (is_resource($stream)) {
                     return $stream;
                 }
             }
+            $this->closeStreamIfInitialized($body);
         } catch (Throwable) {
             return null;
         }
@@ -1142,8 +1306,8 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             'region' => is_string($region) && $region !== '' ? $region : 'us-east-1',
         ];
 
-        $endpoint = $options['endpoint'] ?? null;
-        $hasCustomEndpoint = is_string($endpoint) && $endpoint !== '';
+        $endpoint = is_string($options['endpoint'] ?? null) ? trim($options['endpoint']) : '';
+        $hasCustomEndpoint = $endpoint !== '';
         if ($hasCustomEndpoint) {
             $clientConfig['endpoint'] = $endpoint;
         }
@@ -1211,8 +1375,8 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
 
     private function resolveFlysystemService(VolumeConfig $volume): FilesystemOperator
     {
-        $serviceId = $volume->driverOptions['service'] ?? null;
-        if (!is_string($serviceId) || $serviceId === '') {
+        $serviceId = is_string($volume->driverOptions['service'] ?? null) ? trim($volume->driverOptions['service']) : '';
+        if ($serviceId === '') {
             throw new FileManagerException(sprintf('FlysystemService volume "%s" requires a "service" option.', $volume->name));
         }
 

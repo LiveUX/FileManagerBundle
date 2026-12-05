@@ -295,6 +295,7 @@ return static function (ContainerConfigurator $container): void {
             '$messageTranslator' => null,
             '$configProvider' => null,
             '$volumeRegistry' => null,
+            '$pathNormalizer' => null,
         ])
         ->tag('twig.extension');
     $services->set(FileManagerPickerType::class)
@@ -325,6 +326,8 @@ return static function (ContainerConfigurator $container): void {
                 'authorizer' => service(FileManagerAuthorizer::class)->nullOnInvalid(),
                 'messageTranslator' => service(MessageTranslator::class)->nullOnInvalid(),
             ]),
+            '$includePaths' => param('liveux_file_manager.auto_inject_paths'),
+            '$excludePaths' => param('liveux_file_manager.auto_inject_exclude_paths'),
         ])
         ->tag('kernel.event_subscriber')
         ->tag('kernel.reset', ['method' => 'reset']);
@@ -369,21 +372,25 @@ return static function (ContainerConfigurator $container): void {
         ->tag('kernel.event_subscriber')
         ->tag('kernel.reset', ['method' => 'reset']);
 
-    // CLI Commands & Profiler DataCollector (autoconfigure registers #[AsCommand] automatically)
-    $services->set(DoctorCommand::class);
-    $services->set(CacheClearCommand::class);
-    $services->set(ThumbnailClearCommand::class);
-    $services->set(ThumbnailWarmupCommand::class);
-    $services->set(OptimizeImagesCommand::class);
-    $services->set(DuplicatesCommand::class);
-    $services->set(EnrichMetadataCommand::class);
-    $services->set(StorageStatsCommand::class);
-    $services->set(TrashPurgeCommand::class);
-    $services->set(InstallSkillsCommand::class)
-        ->args([
-            '$bundleSkillsDir' => \dirname(__DIR__) . '/skills',
-            '$projectDir' => param('kernel.project_dir'),
-        ]);
+    // CLI Commands (optional symfony/console; autoconfigure registers #[AsCommand] automatically)
+    if (class_exists(\Symfony\Component\Console\Command\Command::class)) {
+        $services->set(DoctorCommand::class);
+        $services->set(CacheClearCommand::class);
+        $services->set(ThumbnailClearCommand::class);
+        $services->set(ThumbnailWarmupCommand::class);
+        $services->set(OptimizeImagesCommand::class);
+        $services->set(DuplicatesCommand::class);
+        $services->set(EnrichMetadataCommand::class);
+        $services->set(StorageStatsCommand::class);
+        $services->set(TrashPurgeCommand::class);
+        $services->set(InstallSkillsCommand::class)
+            ->args([
+                '$bundleSkillsDir' => \dirname(__DIR__) . '/skills',
+                '$projectDir' => param('kernel.project_dir'),
+            ]);
+    }
+
+    // Profiler DataCollector
     $services->set(FileManagerDataCollector::class)
         ->args([
             '$thumbnailManager' => null,

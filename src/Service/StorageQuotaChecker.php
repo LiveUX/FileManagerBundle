@@ -17,6 +17,7 @@ use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Storage\ManagedLocalScanner;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use SplMinHeap;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Symfony\Contracts\Service\ResetInterface;
@@ -52,6 +53,11 @@ final class StorageQuotaChecker implements ResetInterface
      * @var array<string, int>
      */
     private static array $heldLocks = [];
+
+    /**
+     * @var array<string, int>
+     */
+    private static array $heldSharedVolumeLocks = [];
 
     private readonly FileManagerAuthorizer $authorizer;
 
@@ -121,20 +127,200 @@ final class StorageQuotaChecker implements ResetInterface
         }
 
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $lockScope = $this->resolvePhysicalLockScope($profile, $volume);
+        $volumeScope = $this->resolvePhysicalLockScope($profile, $volume);
         $isDirScoped = $maxQuotaBytes <= 0 && $collisionScope !== null;
+
         if ($isDirScoped) {
             $cleanScope = trim($collisionScope, '/');
-            if ($volume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')) {
-                $cleanScope = mb_strtolower($cleanScope, 'UTF-8');
-            }
-            $lockScope .= '|dir:' . $cleanScope;
+            $dirScope = $this->resolvePhysicalDirLockScope($profile, $volume, $cleanScope);
             // Bounded 256-stripe directory lock pool prevents unbounded /tmp inode accumulation.
-            $lockKey = 'dir_' . substr(hash('sha256', $lockScope), 0, 2);
-        } else {
-            $lockKey = 'quota_' . substr(hash('sha256', $lockScope), 0, 3);
+            $dirLockKey = 'dir_' . substr(hash('sha256', $dirScope), 0, 2);
+            $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volume, $volumeScope, $dirScope);
+
+            return $this->withSharedVolumeLocks(
+                $volumeLockKeys,
+                fn (): mixed => $this->withExclusiveLockFile($dirLockKey, $callback),
+            );
         }
 
+        $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volume, $volumeScope, null);
+
+        return $this->withExclusiveVolumeLocks($volumeLockKeys, $callback);
+    }
+
+    /**
+     * @param list<string>  $volumeLockKeys
+     * @param callable(): T $callback
+     *
+     * @template T
+     *
+     * @return T
+     */
+    private function withSharedVolumeLocks(array $volumeLockKeys, callable $callback): mixed
+    {
+        $runner = $callback;
+        foreach (array_reverse($volumeLockKeys) as $lockKey) {
+            $next = $runner;
+            $runner = fn (): mixed => $this->withSharedVolumeLock($lockKey, $next);
+        }
+
+        return $runner();
+    }
+
+    /**
+     * @param list<string>  $volumeLockKeys
+     * @param callable(): T $callback
+     *
+     * @template T
+     *
+     * @return T
+     */
+    private function withExclusiveVolumeLocks(array $volumeLockKeys, callable $callback): mixed
+    {
+        $runner = $callback;
+        foreach (array_reverse($volumeLockKeys) as $lockKey) {
+            $next = $runner;
+            $runner = fn (): mixed => $this->withExclusiveVolumeLock($lockKey, $next);
+        }
+
+        return $runner();
+    }
+
+    /**
+     * Acquires an OS-level shared lock (`LOCK_SH`) on a physical volume lock when running
+     * a directory-scoped operation, allowing distinct directories to run in parallel while
+     * serializing cleanly against volume-wide exclusive writers (`ZipArchiveService`, strict dupes, quota profiles).
+     *
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T
+     */
+    private function withSharedVolumeLock(string $volumeLockKey, callable $callback): mixed
+    {
+        if ((self::$heldLocks[$volumeLockKey] ?? 0) > 0) {
+            return $callback();
+        }
+
+        if ((self::$heldSharedVolumeLocks[$volumeLockKey] ?? 0) > 0) {
+            ++self::$heldSharedVolumeLocks[$volumeLockKey];
+            try {
+                return $callback();
+            } finally {
+                --self::$heldSharedVolumeLocks[$volumeLockKey];
+            }
+        }
+
+        $lockPath = $this->resolvePrivateLockFilePath($volumeLockKey);
+        $lockFp = @fopen($lockPath, 'c+');
+        if ($lockFp === false || !@flock($lockFp, LOCK_SH)) {
+            if (is_resource($lockFp)) {
+                fclose($lockFp);
+            }
+
+            throw new FileManagerException('Unable to acquire shared storage volume lock.', 'errors.action_failed');
+        }
+
+        self::$heldSharedVolumeLocks[$volumeLockKey] = 1;
+        try {
+            return $callback();
+        } finally {
+            unset(self::$heldSharedVolumeLocks[$volumeLockKey]);
+            @flock($lockFp, LOCK_UN);
+            fclose($lockFp);
+        }
+    }
+
+    /**
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T
+     */
+    private function withExclusiveVolumeLock(string $volumeLockKey, callable $callback): mixed
+    {
+        if ((self::$heldSharedVolumeLocks[$volumeLockKey] ?? 0) > 0 && (self::$heldLocks[$volumeLockKey] ?? 0) === 0) {
+            // flock() cannot atomically upgrade LOCK_SH -> LOCK_EX across processes without releasing; fail closed to avoid AB-BA deadlocks.
+            throw new FileManagerException('Cannot acquire volume-wide exclusive lock while holding a directory-scoped lock.', 'errors.action_failed');
+        }
+
+        return $this->withExclusiveLockFile($volumeLockKey, $callback);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function collectOverlappingVolumeLockKeys(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $lockScope,
+        ?string $dirScope,
+    ): array {
+        $keys = ['quota_' . substr(hash('sha256', $lockScope), 0, 3)];
+
+        foreach ($this->volumeRegistry->getAllResolvedVolumes() as $candidateVolume) {
+            $otherScope = $this->resolvePhysicalLockScope($profile, $candidateVolume);
+            if ($otherScope === $lockScope) {
+                continue;
+            }
+            $overlaps = $dirScope !== null
+                ? $this->isPhysicalScopeAncestorOrEqual($otherScope, $dirScope)
+                : ($this->isPhysicalScopeAncestorOrEqual($otherScope, $lockScope) || $this->isPhysicalScopeAncestorOrEqual($lockScope, $otherScope));
+            if ($overlaps) {
+                $keys[] = 'quota_' . substr(hash('sha256', $otherScope), 0, 3);
+            }
+        }
+
+        $unique = array_values(array_unique($keys));
+        sort($unique, SORT_STRING);
+
+        return $unique;
+    }
+
+    private function isPhysicalScopeAncestorOrEqual(string $ancestorScope, string $targetScope): bool
+    {
+        if ($ancestorScope === $targetScope) {
+            return true;
+        }
+
+        if (str_starts_with($ancestorScope, 'local|') && str_starts_with($targetScope, 'local|')) {
+            $ancPath = substr($ancestorScope, 6);
+            $tgtPath = substr($targetScope, 6);
+            $prefix = $ancPath === '' ? '/' : $ancPath . '/';
+
+            return str_starts_with($tgtPath, $prefix);
+        }
+
+        if (str_starts_with($ancestorScope, 's3|') && str_starts_with($targetScope, 's3|')) {
+            $ancParts = explode('|', $ancestorScope, 4);
+            $tgtParts = explode('|', $targetScope, 4);
+            if (count($ancParts) !== 4 || count($tgtParts) !== 4) {
+                return false;
+            }
+            if ($ancParts[1] !== $tgtParts[1] || $ancParts[2] !== $tgtParts[2]) {
+                return false;
+            }
+            if ($ancParts[3] === '') {
+                return $tgtParts[3] !== '';
+            }
+
+            return str_starts_with($tgtParts[3], $ancParts[3] . '/');
+        }
+
+        return false;
+    }
+
+    /**
+     * @template T
+     *
+     * @param callable(): T $callback
+     *
+     * @return T
+     */
+    private function withExclusiveLockFile(string $lockKey, callable $callback): mixed
+    {
         if ((self::$heldLocks[$lockKey] ?? 0) > 0) {
             ++self::$heldLocks[$lockKey];
             try {
@@ -145,7 +331,7 @@ final class StorageQuotaChecker implements ResetInterface
         }
 
         $lockPath = $this->resolvePrivateLockFilePath($lockKey);
-        $lockFp = @fopen($lockPath, 'c');
+        $lockFp = @fopen($lockPath, 'c+');
         if ($lockFp === false || !@flock($lockFp, LOCK_EX)) {
             if (is_resource($lockFp)) {
                 fclose($lockFp);
@@ -164,12 +350,13 @@ final class StorageQuotaChecker implements ResetInterface
         }
     }
 
-    private function resolvePhysicalLockScope(ProfileConfig $profile, VolumeConfig $volume): string
+    private function resolvePhysicalDirLockScope(ProfileConfig $profile, VolumeConfig $volume, string $cleanScope): string
     {
         if ($volume->isLocalFilesystem() && $volume->path !== null) {
-            $real = @realpath($volume->path);
-            $resolved = is_string($real) ? $real : $volume->path;
-            $normalized = rtrim(str_replace('\\', '/', $resolved), '/');
+            $normalized = $this->resolveNearestExistingPhysicalPath($volume->path);
+            if ($cleanScope !== '') {
+                $normalized .= '/' . $cleanScope;
+            }
             if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
                 $normalized = mb_strtolower($normalized, 'UTF-8');
             }
@@ -180,7 +367,30 @@ final class StorageQuotaChecker implements ResetInterface
         if (strtolower($volume->driver) === 'awss3') {
             $endpoint = PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? ''));
             $bucket = trim((string) ($volume->driverOptions['bucket'] ?? ''));
-            $prefix = trim((string) ($volume->driverOptions['prefix'] ?? ''), '/');
+            $prefix = trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/');
+            $combinedPrefix = trim($prefix . ($prefix !== '' && $cleanScope !== '' ? '/' : '') . $cleanScope, '/');
+
+            return 's3|' . $endpoint . '|' . $bucket . '|' . $combinedPrefix;
+        }
+
+        return $this->resolvePhysicalLockScope($profile, $volume) . '|dir:' . $cleanScope;
+    }
+
+    private function resolvePhysicalLockScope(ProfileConfig $profile, VolumeConfig $volume): string
+    {
+        if ($volume->isLocalFilesystem() && $volume->path !== null) {
+            $normalized = $this->resolveNearestExistingPhysicalPath($volume->path);
+            if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
+                $normalized = mb_strtolower($normalized, 'UTF-8');
+            }
+
+            return 'local|' . $normalized;
+        }
+
+        if (strtolower($volume->driver) === 'awss3') {
+            $endpoint = PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? ''));
+            $bucket = trim((string) ($volume->driverOptions['bucket'] ?? ''));
+            $prefix = trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/');
 
             return 's3|' . $endpoint . '|' . $bucket . '|' . $prefix;
         }
@@ -193,6 +403,67 @@ final class StorageQuotaChecker implements ResetInterface
         }
 
         return $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath);
+    }
+
+    private function resolveNearestExistingPhysicalPath(string $path): string
+    {
+        $real = @realpath($path);
+        if (is_string($real)) {
+            return rtrim(str_replace('\\', '/', $real), '/');
+        }
+
+        $slashed = rtrim(str_replace('\\', '/', $path), '/');
+        if ($slashed === '') {
+            return '';
+        }
+
+        $prefix = '';
+        $rest = $slashed;
+        if (preg_match('/^([a-z]:)(?:\/(.*))?$/i', $slashed, $m) === 1) {
+            $prefix = $m[1];
+            $rest = $m[2] ?? '';
+        } elseif (str_starts_with($slashed, '//')) {
+            $prefix = '//';
+            $rest = substr($slashed, 2);
+        } elseif (str_starts_with($slashed, '/')) {
+            $prefix = '/';
+            $rest = substr($slashed, 1);
+        }
+
+        $stack = [];
+        foreach (explode('/', $rest) as $part) {
+            if ($part === '' || $part === '.') {
+                continue;
+            }
+            if ($part === '..') {
+                if ($stack !== [] && end($stack) !== '..') {
+                    array_pop($stack);
+                } elseif ($prefix === '') {
+                    $stack[] = '..';
+                }
+                continue;
+            }
+            $stack[] = $part;
+        }
+
+        $joined = implode('/', $stack);
+        $collapsed = $prefix === '' ? $joined : ($joined === '' ? $prefix : (str_ends_with($prefix, '/') ? $prefix . $joined : $prefix . '/' . $joined));
+        $cursor = $collapsed;
+        $tail = [];
+        while ($cursor !== '') {
+            $parent = dirname($cursor);
+            if ($parent === $cursor) {
+                break;
+            }
+            $tail[] = PathNormalizer::basenameUtf8($cursor);
+            $cursor = $parent;
+            $parentReal = @realpath($cursor);
+            if (is_string($parentReal)) {
+                return rtrim(rtrim(str_replace('\\', '/', $parentReal), '/') . '/' . implode('/', array_reverse($tail)), '/');
+            }
+        }
+
+        return rtrim($collapsed, '/');
     }
 
     private function resolvePrivateLockFilePath(string $lockKey): string
@@ -311,7 +582,7 @@ final class StorageQuotaChecker implements ResetInterface
 
         if ($hasFollowUpEvent) {
             if (count($this->adjustedEventCanonicals) >= 512) {
-                $this->adjustedEventCanonicals = [];
+                $this->adjustedEventCanonicals = array_slice($this->adjustedEventCanonicals, -256, null, true);
             }
             $this->adjustedEventCanonicals[$eventCanonicalPath] = true;
         }
@@ -583,29 +854,41 @@ final class StorageQuotaChecker implements ResetInterface
         $maxIterations = self::MAX_SCANNED_ITEMS * 4;
         $capped = false;
 
+        $trashFirstSegment = ($trashDir !== '' && str_contains($trashDir, '/'))
+            ? explode('/', $trashDir, 2)[0]
+            : null;
+
         $handledLocal = ManagedLocalScanner::walk(
             $this->volumeRegistry,
             $this->pathNormalizer,
             $volume,
             $filesystem,
             '',
-            function (string $relPath) use ($trashDir, $profile): bool {
-                $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+            function (string $relPath, string $name) use ($trashDir, $trashFirstSegment, $profile): bool {
+                $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
-                $isTrashAncestor = $trashDir !== '' && str_starts_with($trashDir, $lowerPath . '/');
+                $isTrashAncestor = $trashFirstSegment !== null && str_starts_with($trashDir, $lowerPath . '/');
+                if ($inTrash || $isTrashAncestor) {
+                    return false;
+                }
+                if ($trashFirstSegment !== null && str_starts_with($lowerPath, $trashFirstSegment . '/')) {
+                    return $this->isHiddenOrExcludedPath($relPath, $profile);
+                }
 
-                return !$inTrash && !$isTrashAncestor && $this->isHiddenOrExcludedPath($relPath, $profile);
+                return $this->fileSecurityGuard->isLeafSegmentIgnored($name, $profile);
             },
-            function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $profile, &$total, &$countedFiles, &$capped): bool {
+            function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $trashFirstSegment, $profile, &$total, &$countedFiles, &$capped): bool {
                 unset($name);
                 if ($isDir) {
                     return true;
                 }
-                if ($trashDir !== '' && str_contains($trashDir, '/')) {
-                    $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
-                    $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
-                    if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
-                        return true;
+                if ($trashFirstSegment !== null) {
+                    $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                    if ($lowerPath === $trashFirstSegment || str_starts_with($lowerPath, $trashFirstSegment . '/')) {
+                        $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
+                        if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
+                            return true;
+                        }
                     }
                 }
                 ++$countedFiles;
@@ -640,7 +923,7 @@ final class StorageQuotaChecker implements ResetInterface
             if ($rawPath === null || $rawPath === '') {
                 continue;
             }
-            $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+            $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
             $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
             if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
                 continue;
@@ -709,7 +992,7 @@ final class StorageQuotaChecker implements ResetInterface
             &$folderTotals,
             $topFilesHeap,
         ): bool {
-            $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+            $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
             $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
 
             if ($isDir) {
@@ -785,25 +1068,37 @@ final class StorageQuotaChecker implements ResetInterface
             return true;
         };
 
+        $trashFirstSegment = ($trashDir !== '' && str_contains($trashDir, '/'))
+            ? explode('/', $trashDir, 2)[0]
+            : null;
+
         $handledLocal = ManagedLocalScanner::walk(
             $this->volumeRegistry,
             $this->pathNormalizer,
             $volume,
             $filesystem,
             '',
-            function (string $relPath) use ($trashDir, $profile): bool {
-                $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+            function (string $relPath, string $name) use ($trashDir, $trashFirstSegment, $profile): bool {
+                $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
-                $isTrashAncestor = $trashDir !== '' && str_starts_with($trashDir, $lowerPath . '/');
+                $isTrashAncestor = $trashFirstSegment !== null && str_starts_with($trashDir, $lowerPath . '/');
+                if ($inTrash || $isTrashAncestor) {
+                    return false;
+                }
+                if ($trashFirstSegment !== null && str_starts_with($lowerPath, $trashFirstSegment . '/')) {
+                    return $this->isHiddenOrExcludedPath($relPath, $profile);
+                }
 
-                return !$inTrash && !$isTrashAncestor && $this->isHiddenOrExcludedPath($relPath, $profile);
+                return $this->fileSecurityGuard->isLeafSegmentIgnored($name, $profile);
             },
-            function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $profile, $recordEntry): bool {
-                if ($trashDir !== '' && str_contains($trashDir, '/')) {
-                    $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
-                    $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
-                    if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
-                        return true;
+            function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $trashFirstSegment, $profile, $recordEntry): bool {
+                if ($trashFirstSegment !== null) {
+                    $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                    if ($lowerPath === $trashFirstSegment || str_starts_with($lowerPath, $trashFirstSegment . '/')) {
+                        $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
+                        if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
+                            return true;
+                        }
                     }
                 }
 
@@ -827,7 +1122,7 @@ final class StorageQuotaChecker implements ResetInterface
                     continue;
                 }
 
-                $lowerPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+                $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
                 if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
                     continue;

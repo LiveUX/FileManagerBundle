@@ -76,11 +76,23 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
     public function get(string $canonicalKey): FolderMetadata
     {
-        $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
         if ($this->memoryCache !== null) {
-            return $this->memoryCache[$canonicalKey] ?? new FolderMetadata();
+            if ($this->memoryCache === []) {
+                return FolderMetadata::empty();
+            }
+            if (isset($this->memoryCache[$canonicalKey])) {
+                return $this->memoryCache[$canonicalKey];
+            }
+            $nfcKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
+
+            return $nfcKey !== $canonicalKey ? ($this->memoryCache[$nfcKey] ?? FolderMetadata::empty()) : FolderMetadata::empty();
         }
 
+        if (array_key_exists($canonicalKey, $this->itemCache)) {
+            return $this->itemCache[$canonicalKey];
+        }
+
+        $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
         if (array_key_exists($canonicalKey, $this->itemCache)) {
             return $this->itemCache[$canonicalKey];
         }
@@ -103,7 +115,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             $rawPayload = false;
         }
 
-        $resolved = new FolderMetadata();
+        $resolved = FolderMetadata::empty();
         if (is_string($rawPayload) && $rawPayload !== '') {
             $decoded = json_decode($rawPayload, true);
             if (is_array($decoded)) {
@@ -163,7 +175,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 }
                 $this->ensureTable($conn);
                 foreach ($missingByHash as $canonicalKey) {
-                    $this->itemCache[$canonicalKey] = new FolderMetadata();
+                    $this->itemCache[$canonicalKey] = FolderMetadata::empty();
                 }
                 if (count($this->itemCache) > self::MAX_ITEM_CACHE_ENTRIES) {
                     $this->itemCache = array_slice($this->itemCache, -self::ITEM_CACHE_TRIM_KEEP, null, true);
@@ -180,7 +192,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                     continue;
                 }
                 $canonicalKey = $chunk[$rowHash];
-                $resolved = new FolderMetadata();
+                $resolved = FolderMetadata::empty();
                 if (is_string($rawPayload) && $rawPayload !== '') {
                     $decoded = json_decode($rawPayload, true);
                     if (is_array($decoded)) {
@@ -193,7 +205,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
             foreach ($chunk as $hash => $canonicalKey) {
                 if (!isset($foundHashes[$hash])) {
-                    $this->itemCache[$canonicalKey] = new FolderMetadata();
+                    $this->itemCache[$canonicalKey] = FolderMetadata::empty();
                 }
             }
 
@@ -213,8 +225,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         if ($this->memoryCache !== null) {
             $filtered = [];
             foreach ($this->memoryCache as $k => $v) {
-                if ($k === $canonicalPrefix || str_starts_with($k, $childPrefix)) {
-                    $filtered[$k] = $v;
+                $kStr = (string) $k;
+                if ($kStr === $canonicalPrefix || str_starts_with($kStr, $childPrefix)) {
+                    $filtered[$kStr] = $v;
                 }
             }
 
@@ -360,14 +373,15 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
         $normalized = [];
         foreach ($entries as $rawKey => $meta) {
-            $nfcKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            $nfcKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) $rawKey);
             $normalized[$nfcKey] = $meta;
         }
 
         $hashesToDelete = [];
         $rowsToUpsert = [];
         foreach ($normalized as $canonicalKey => $meta) {
-            $keyHash = self::hashKey($canonicalKey);
+            $canonicalKeyStr = (string) $canonicalKey;
+            $keyHash = self::hashKey($canonicalKeyStr);
             if ($meta->isEmpty()) {
                 $hashesToDelete[] = $keyHash;
                 continue;
@@ -378,7 +392,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             }
             $rowsToUpsert[] = [
                 'key_hash' => $keyHash,
-                'canonical_key' => $canonicalKey,
+                'canonical_key' => $canonicalKeyStr,
                 'payload' => $json,
                 'updated_at' => $now,
             ];
@@ -625,7 +639,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
             $targetEntries = [];
             foreach ($targets as $canonicalKey => $prefix) {
-                $targetEntries[] = ['canonical' => $canonicalKey, 'prefix' => $prefix];
+                $targetEntries[] = ['canonical' => (string) $canonicalKey, 'prefix' => $prefix];
             }
 
             foreach (array_chunk($targetEntries, 25) as $chunk) {
@@ -689,13 +703,14 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         });
 
         foreach (array_keys($this->itemCache) as $cachedKey) {
-            if (isset($exactTargets[$cachedKey])) {
-                unset($this->itemCache[$cachedKey]);
+            $cachedKeyStr = (string) $cachedKey;
+            if (isset($exactTargets[$cachedKeyStr])) {
+                unset($this->itemCache[$cachedKeyStr]);
                 continue;
             }
             foreach ($targets as $canonicalKey => $prefix) {
-                if ($cachedKey === $canonicalKey || str_starts_with($cachedKey, $prefix)) {
-                    unset($this->itemCache[$cachedKey]);
+                if ($cachedKeyStr === (string) $canonicalKey || str_starts_with($cachedKeyStr, $prefix)) {
+                    unset($this->itemCache[$cachedKeyStr]);
                     break;
                 }
             }
@@ -703,13 +718,14 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
         if ($this->memoryCache !== null) {
             foreach (array_keys($this->memoryCache) as $key) {
-                if (isset($exactTargets[$key])) {
-                    unset($this->memoryCache[$key]);
+                $keyStr = (string) $key;
+                if (isset($exactTargets[$keyStr])) {
+                    unset($this->memoryCache[$keyStr]);
                     continue;
                 }
                 foreach ($targets as $canonicalKey => $prefix) {
-                    if ($key === $canonicalKey || str_starts_with($key, $prefix)) {
-                        unset($this->memoryCache[$key]);
+                    if ($keyStr === (string) $canonicalKey || str_starts_with($keyStr, $prefix)) {
+                        unset($this->memoryCache[$keyStr]);
                         break;
                     }
                 }
@@ -815,14 +831,15 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
 
                     $next = [];
                     $pairChanged = false;
-                    foreach ($state as $nfcKey => $entry) {
-                        if ($nfcKey === $oldPrefix || (!$isExact && str_starts_with($nfcKey, $oldSlash))) {
+                    foreach ($state as $entry) {
+                        $nfcKeyStr = $entry['nfcKey'];
+                        if ($nfcKeyStr === $oldPrefix || (!$isExact && str_starts_with($nfcKeyStr, $oldSlash))) {
                             foreach ($entry['originalHashes'] as $origHash) {
                                 $hashesToDelete[] = $origHash;
                             }
-                            $newKey = $nfcKey === $oldPrefix
+                            $newKey = $nfcKeyStr === $oldPrefix
                                 ? $newPrefix
-                                : $newSlash . substr($nfcKey, strlen($oldSlash));
+                                : $newSlash . substr($nfcKeyStr, strlen($oldSlash));
                             $next[$newKey] = [
                                 'nfcKey' => $newKey,
                                 'payload' => $entry['payload'],
@@ -831,13 +848,13 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                                 'originalHashes' => [],
                             ];
                             $pairChanged = true;
-                        } elseif ($nfcKey === $newPrefix || (!$isExact && str_starts_with($nfcKey, $newSlash))) {
+                        } elseif ($nfcKeyStr === $newPrefix || (!$isExact && str_starts_with($nfcKeyStr, $newSlash))) {
                             foreach ($entry['originalHashes'] as $origHash) {
                                 $hashesToDelete[] = $origHash;
                             }
                             $pairChanged = true;
-                        } elseif (!isset($next[$nfcKey])) {
-                            $next[$nfcKey] = $entry;
+                        } elseif (!isset($next[$nfcKeyStr])) {
+                            $next[$nfcKeyStr] = $entry;
                         }
                     }
                     if ($pairChanged) {
@@ -978,23 +995,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         if ($this->doctrineOrConnection instanceof ManagerRegistry) {
-            if ($this->resolveViaEntityManager) {
-                try {
-                    $manager = $this->doctrineOrConnection->getManager($this->connectionName);
-                    if (is_object($manager) && method_exists($manager, 'getConnection')) {
-                        $emConn = $manager->getConnection();
-                        if ($emConn instanceof Connection) {
-                            return $emConn;
-                        }
-                    }
-                } catch (Throwable) {
-                    // Fall back to DBAL connection name lookup below.
-                }
-            }
-
-            $conn = $this->doctrineOrConnection->getConnection($this->connectionName);
-            if ($conn instanceof Connection) {
-                return $conn;
+            $registryConn = $this->resolveConnectionFromRegistry($this->doctrineOrConnection);
+            if ($registryConn instanceof Connection) {
+                return $registryConn;
             }
         }
 
@@ -1018,6 +1021,53 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         throw new RuntimeException('Doctrine DBAL connection is unavailable. Install doctrine/doctrine-bundle or doctrine/dbal to use metadata.driver="doctrine".');
+    }
+
+    private function resolveConnectionFromRegistry(ManagerRegistry $registry): ?Connection
+    {
+        $isImplicitDefault = $this->resolveViaEntityManager && $this->connectionName === 'default';
+
+        if ($this->resolveViaEntityManager) {
+            $manager = null;
+            try {
+                $manager = $registry->getManager($this->connectionName);
+            } catch (Throwable) {
+                if ($isImplicitDefault) {
+                    try {
+                        $manager = $registry->getManager(null);
+                    } catch (Throwable) {
+                        $manager = null;
+                    }
+                }
+            }
+            if (is_object($manager) && method_exists($manager, 'getConnection')) {
+                $emConn = $manager->getConnection();
+                if ($emConn instanceof Connection) {
+                    return $emConn;
+                }
+            }
+        }
+
+        try {
+            $conn = $registry->getConnection($this->connectionName);
+            if ($conn instanceof Connection) {
+                return $conn;
+            }
+        } catch (Throwable $e) {
+            if (!$isImplicitDefault) {
+                throw $e;
+            }
+            try {
+                $defaultConn = $registry->getConnection(null);
+                if ($defaultConn instanceof Connection) {
+                    return $defaultConn;
+                }
+            } catch (Throwable) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1053,7 +1103,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             $clauses = [];
             $params = [];
             foreach ($chunk as $idx => $prefix) {
-                [$clause, $cParams] = $this->buildPrefixWhere($conn, $prefix);
+                [$clause, $cParams] = $this->buildPrefixWhere($conn, (string) $prefix);
                 $renamedClause = str_replace(
                     [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
                     [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
@@ -1188,13 +1238,14 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             if ($conn->isTransactionActive() && $conn->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
                 throw new RuntimeException(sprintf('Cannot auto-create metadata table "%s" inside an active MySQL/MariaDB transaction because DDL triggers an implicit commit. Create the table beforehand or disable auto_create_table.', $this->tableName));
             }
-            $table = new Table($this->tableName);
+            $table = new Table($this->quoteIdentifier($conn, $this->tableName));
             $table->addColumn('key_hash', 'string', ['length' => 64, 'fixed' => true]);
             $table->addColumn('canonical_key', 'string', ['length' => 4096]);
             $table->addColumn('payload', 'text');
             $table->addColumn('updated_at', 'datetime_immutable');
             $table->setPrimaryKey(['key_hash']);
-            $indexName = 'idx_' . substr($this->tableName, 0, 40) . '_ckey';
+            $safeTableSuffix = preg_replace('/[^a-zA-Z0-9_]/', '_', $this->tableName) ?? $this->tableName;
+            $indexName = 'idx_' . substr($safeTableSuffix, 0, 40) . '_ckey';
             $isPostgres = $conn->getDatabasePlatform() instanceof PostgreSQLPlatform;
             if (!$isPostgres) {
                 $table->addIndex(['canonical_key'], $indexName, [], ['lengths' => [191]]);

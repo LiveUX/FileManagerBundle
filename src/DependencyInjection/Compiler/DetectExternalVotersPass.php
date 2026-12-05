@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\DependencyInjection\Compiler;
 
+use AllowDynamicProperties;
 use LiveUX\FileManagerBundle\Config\ChainConfigProvider;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\YamlConfigProvider;
@@ -51,7 +52,8 @@ final class DetectExternalVotersPass implements CompilerPassInterface
 
         $hasLister = $container->hasDefinition(DirectoryLister::class);
         $hasAuthorizer = $container->hasDefinition(FileManagerAuthorizer::class);
-        if (!$hasLister && !$hasAuthorizer) {
+        $hasCacheListener = $container->hasDefinition(CacheInvalidationListener::class);
+        if (!$hasLister && !$hasAuthorizer && !$hasCacheListener) {
             return;
         }
 
@@ -80,6 +82,14 @@ final class DetectExternalVotersPass implements CompilerPassInterface
             $this->applyHasExternalVotersArgument(
                 $container->getDefinition(FileManagerAuthorizer::class),
                 FileManagerAuthorizer::class,
+                $hasExternalVoters,
+            );
+        }
+
+        if ($hasCacheListener) {
+            $this->applyHasExternalVotersArgument(
+                $container->getDefinition(CacheInvalidationListener::class),
+                CacheInvalidationListener::class,
                 $hasExternalVoters,
             );
         }
@@ -138,7 +148,7 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         $metadataEnabled = ($defaultsMeta['enabled'] ?? true) !== false
             && ($defaultsMeta['driver'] ?? 'json_file') !== 'none';
 
-        $autoEnrichActive = $metadataEnabled && $this->hasAnyProfileWithAutoEnrichActive($defaults, $profiles);
+        $autoEnrichActive = $metadataEnabled && $this->hasAnyProfileWithAutoEnrichActive($profiles);
 
         if (!$autoEnrichActive && $hasTerminateListener) {
             $container->getDefinition(DeferredEnrichmentTerminateListener::class)->clearTag('kernel.event_subscriber');
@@ -158,24 +168,12 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         if (!$container->hasDefinition(ThumbnailCleanupListener::class)) {
             return;
         }
-        if (
-            !$container->hasParameter('liveux_file_manager.defaults')
-            && !$container->hasParameter('liveux_file_manager.profiles')
-        ) {
+        if (!$container->hasParameter('liveux_file_manager.profiles')) {
             return;
         }
 
-        $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
-        $defaultsThumb = is_array($defaults['thumbnail'] ?? null) ? $defaults['thumbnail'] : [];
-
         if ($profiles === []) {
-            $defaultActive = ($defaultsThumb['enabled'] ?? true) !== false
-                && ($defaultsThumb['driver'] ?? 'auto') !== 'none';
-            if (!$defaultActive) {
-                $container->getDefinition(ThumbnailCleanupListener::class)->clearTag('kernel.event_subscriber');
-            }
-
             return;
         }
 
@@ -184,12 +182,8 @@ final class DetectExternalVotersPass implements CompilerPassInterface
                 continue;
             }
             $profileThumb = is_array($profileCfg['thumbnail'] ?? null) ? $profileCfg['thumbnail'] : [];
-            $effEnabled = ($profileThumb['enabled'] ?? null) !== null
-                ? $profileThumb['enabled']
-                : ($defaultsThumb['enabled'] ?? true);
-            $effDriver = ($profileThumb['driver'] ?? null) !== null
-                ? $profileThumb['driver']
-                : ($defaultsThumb['driver'] ?? 'auto');
+            $effEnabled = $profileThumb['enabled'] ?? true;
+            $effDriver = $profileThumb['driver'] ?? 'auto';
             if ($effEnabled !== false && $effDriver !== 'none') {
                 return;
             }
@@ -214,6 +208,11 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
         $defaultsCache = is_array($defaults['cache'] ?? null) ? $defaults['cache'] : [];
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
+        $volumes = $this->readContainerArrayParameter($container, 'liveux_file_manager.volumes');
+
+        if ($this->hasAnyNonLocalDriver($profiles, $volumes)) {
+            return;
+        }
 
         if ($profiles === []) {
             if (($defaultsCache['enabled'] ?? true) !== false) {
@@ -237,29 +236,34 @@ final class DetectExternalVotersPass implements CompilerPassInterface
     }
 
     /**
-     * @param array<mixed, mixed> $defaults
      * @param array<mixed, mixed> $profiles
+     * @param array<mixed, mixed> $volumes
      */
-    private function hasAnyProfileWithAutoEnrichActive(array $defaults, array $profiles): bool
+    private function hasAnyNonLocalDriver(array $profiles, array $volumes): bool
     {
-        $defaultsAi = is_array($defaults['ai'] ?? null) ? $defaults['ai'] : [];
-        if ($profiles === []) {
-            return ($defaultsAi['enabled'] ?? false) !== false
-                && ($defaultsAi['auto_enrich_on_upload'] ?? false) !== false;
+        foreach ([$volumes, $profiles] as $entries) {
+            foreach ($entries as $entryCfg) {
+                $driver = is_array($entryCfg) ? ($entryCfg['driver'] ?? null) : null;
+                if (is_string($driver) && trim($driver) !== '' && strtolower(trim($driver)) !== 'localfilesystem') {
+                    return true;
+                }
+            }
         }
 
+        return false;
+    }
+
+    /**
+     * @param array<mixed, mixed> $profiles
+     */
+    private function hasAnyProfileWithAutoEnrichActive(array $profiles): bool
+    {
         foreach ($profiles as $profileCfg) {
             if (!is_array($profileCfg)) {
                 continue;
             }
             $profileAi = is_array($profileCfg['ai'] ?? null) ? $profileCfg['ai'] : [];
-            $effEnabled = ($profileAi['enabled'] ?? null) !== null
-                ? $profileAi['enabled']
-                : ($defaultsAi['enabled'] ?? false);
-            $effAutoEnrich = ($profileAi['auto_enrich_on_upload'] ?? null) !== null
-                ? $profileAi['auto_enrich_on_upload']
-                : ($defaultsAi['auto_enrich_on_upload'] ?? false);
-            if ($effEnabled !== false && $effAutoEnrich !== false) {
+            if (($profileAi['enabled'] ?? false) !== false && ($profileAi['auto_enrich_on_upload'] ?? false) !== false) {
                 return true;
             }
         }
@@ -578,7 +582,13 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         Definition $decisionManagerDef,
         array &$visitedManagers = [],
     ): bool {
-        if ($decisionManagerDef->getFactory() !== null || $decisionManagerDef->isSynthetic() || $decisionManagerDef->getMethodCalls() !== []) {
+        if (
+            $decisionManagerDef->getFactory() !== null
+            || $decisionManagerDef->isSynthetic()
+            || $decisionManagerDef->getMethodCalls() !== []
+            || $decisionManagerDef->getConfigurator() !== null
+            || $decisionManagerDef->getProperties() !== []
+        ) {
             return true;
         }
 
@@ -706,7 +716,13 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         string $serviceId,
         array &$visited,
     ): bool {
-        if ($definition->getFactory() !== null || $definition->isSynthetic() || $definition->getMethodCalls() !== []) {
+        if (
+            $definition->getFactory() !== null
+            || $definition->isSynthetic()
+            || $definition->getMethodCalls() !== []
+            || $definition->getConfigurator() !== null
+            || $definition->getProperties() !== []
+        ) {
             return true;
         }
 
@@ -721,7 +737,7 @@ final class DetectExternalVotersPass implements CompilerPassInterface
             : $this->isBuiltinVoterClass($resolvedClass));
 
         if (!$isCore) {
-            if ($expectedCorePrefix === null && !$this->canCustomVoterSupportFileManager($resolvedClass)) {
+            if ($expectedCorePrefix === null && !$this->canCustomVoterSupportFileManager($resolvedClass, $definition)) {
                 return false;
             }
 
@@ -850,18 +866,23 @@ final class DetectExternalVotersPass implements CompilerPassInterface
      * Symfony's `CacheableVoterInterface::supportsType()` or `supportsAttribute()`) that can
      * never vote on `FileManagerSubject` or any `FILE_MANAGER_*` attribute.
      *
-     * Strictly fail-closed: returns `true` for unknown classes, non-cacheable voters, voters
-     * with default/untyped instance properties, or any thrown Error/Exception.
+     * Strictly fail-closed: returns `true` for unknown classes, non-cacheable voters, decorated/
+     * argument-configured voters, voters with instance/static/dynamic properties, magic accessors,
+     * constructor parameters, or any thrown Error/Exception.
      */
-    private function canCustomVoterSupportFileManager(string $className): bool
+    private function canCustomVoterSupportFileManager(string $className, ?Definition $definition = null): bool
     {
         if (!class_exists($className) || !is_subclass_of($className, CacheableVoterInterface::class)) {
             return true;
         }
 
+        if ($definition !== null && ($definition->getArguments() !== [] || $this->collectInnerServiceIds($definition) !== [])) {
+            return true;
+        }
+
         try {
             $reflection = new ReflectionClass($className);
-            if ($reflection->isAbstract() || $reflection->isInterface() || !$this->hasOnlyUninitializedOrNoProperties($reflection)) {
+            if ($reflection->isAbstract() || $reflection->isInterface() || !$this->isStatelessCacheableVoter($reflection)) {
                 return true;
             }
 
@@ -882,23 +903,26 @@ final class DetectExternalVotersPass implements CompilerPassInterface
     }
 
     /**
-     * Ensures every instance property in the class hierarchy is strictly typed with no default value,
-     * so `newInstanceWithoutConstructor()` leaves all properties uninitialized and any `$this->prop`
-     * read throws an `Error` (failing closed to `true`) instead of silently reading a default value.
+     * Ensures the voter class hierarchy is completely stateless (no constructor parameters,
+     * no magic property handlers, no static/instance properties, and no `#[AllowDynamicProperties]`),
+     * so `newInstanceWithoutConstructor()` cannot skip injected configuration or state.
      *
      * @param ReflectionClass<CacheableVoterInterface> $reflection
      */
-    private function hasOnlyUninitializedOrNoProperties(ReflectionClass $reflection): bool
+    private function isStatelessCacheableVoter(ReflectionClass $reflection): bool
     {
+        $ctor = $reflection->getConstructor();
+        if ($ctor !== null && $ctor->getNumberOfParameters() > 0) {
+            return false;
+        }
+        if ($reflection->hasMethod('__get') || $reflection->hasMethod('__isset')) {
+            return false;
+        }
+
         $current = $reflection;
         while ($current !== false) {
-            foreach ($current->getProperties() as $property) {
-                if ($property->isStatic()) {
-                    continue;
-                }
-                if (!$property->hasType() || $property->hasDefaultValue()) {
-                    return false;
-                }
+            if ($current->getProperties() !== [] || $current->getAttributes(AllowDynamicProperties::class) !== []) {
+                return false;
             }
             $current = $current->getParentClass();
         }

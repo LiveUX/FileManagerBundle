@@ -4,6 +4,43 @@
  */
 import { UI_ICON_FALLBACK_PATHS } from './ui_icons_module.js';
 
+function applySortOrLimitView(c) {
+    if (typeof c._applySortOrPerPageView === 'function') {
+        c._applySortOrPerPageView();
+        return;
+    }
+    if (c.navRollbackBase) {
+        return;
+    }
+    if (
+        c.recursiveSearch
+        && c.isRecursiveQueryReady?.()
+        && c.recursiveItems === null
+        && !c.searchAbortController
+        && !c.recursiveTimer
+        && c.listUrlValue
+    ) {
+        if (c.abortController) {
+            try {
+                c.abortController.abort();
+            } catch (_) { }
+            c.abortController = null;
+            c.dirRequestToken = (c.dirRequestToken || 0) + 1;
+            if (!c.isDisconnected) {
+                c.setLoading?.(false, 'dir');
+            }
+        }
+        c.ensureOverlayCssLoaded?.();
+        c.fetchRecursiveSearch?.();
+        return;
+    }
+    if (c.isServerPaginatedDirectory?.()) {
+        c.fetchServerPage(1);
+        return;
+    }
+    c.applyClientView();
+}
+
 function buildContextNavHtml(ctrl) {
     ctrl.registerUiIconFallbacks?.(UI_ICON_FALLBACK_PATHS);
     const caps = ctrl.getCapabilities?.() ?? ctrl.capabilitiesValue ?? {};
@@ -72,7 +109,7 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             if (navBtn.disabled) {
                 return;
             }
-            c.hideContextMenu();
+            c.hideContextMenu(true);
             const nav = navBtn.dataset.ctxNav;
             if (nav === 'back') {
                 await c.goBack();
@@ -104,56 +141,59 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
 
         const dlLink = target?.closest?.('[data-ctx-download]');
         if (dlLink && menu.contains?.(dlLink)) {
-            c.hideContextMenu();
+            c.hideContextMenu(true);
             return;
         }
 
         const sortByBtn = target?.closest?.('[data-ctx-sort-by]');
         if (sortByBtn && menu.contains?.(sortByBtn)) {
             e.stopPropagation?.();
-            c.hideContextMenu();
+            c.hideContextMenu(true);
+            if (c.trashMode) {
+                return;
+            }
+            c._cancelPendingTrashEnter?.();
+            c._filterActionToken = (c._filterActionToken || 0) + 1;
             c.sortByValue = sortByBtn.dataset.ctxSortBy;
             if (c.hasSortBySelectTarget) {
                 c.sortBySelectTarget.value = c.sortByValue;
             }
             c.pageValue = 1;
-            if (c.isServerPaginatedDirectory?.()) {
-                c.fetchServerPage(1);
-                return;
-            }
-            c.applyClientView();
+            applySortOrLimitView(c);
             return;
         }
 
         const sortDirBtn = target?.closest?.('[data-ctx-sort-dir]');
         if (sortDirBtn && menu.contains?.(sortDirBtn)) {
             e.stopPropagation?.();
-            c.hideContextMenu();
+            c.hideContextMenu(true);
+            if (c.trashMode) {
+                return;
+            }
+            c._cancelPendingTrashEnter?.();
+            c._filterActionToken = (c._filterActionToken || 0) + 1;
             c.sortDirValue = sortDirBtn.dataset.ctxSortDir;
             c.syncSortDirButton();
             c.pageValue = 1;
-            if (c.isServerPaginatedDirectory?.()) {
-                c.fetchServerPage(1);
-                return;
-            }
-            c.applyClientView();
+            applySortOrLimitView(c);
             return;
         }
 
         const limitBtn = target?.closest?.('[data-ctx-limit]');
         if (limitBtn && menu.contains?.(limitBtn)) {
             e.stopPropagation?.();
-            c.hideContextMenu();
+            c.hideContextMenu(true);
+            if (c.trashMode) {
+                return;
+            }
+            c._cancelPendingTrashEnter?.();
+            c._filterActionToken = (c._filterActionToken || 0) + 1;
             c.perPageValue = parseInt(limitBtn.dataset.ctxLimit, 10) || 24;
             if (c.hasPerPageSelectTarget) {
                 c.perPageSelectTarget.value = String(c.perPageValue);
             }
             c.pageValue = 1;
-            if (c.isServerPaginatedDirectory?.()) {
-                c.fetchServerPage(1);
-                return;
-            }
-            c.applyClientView();
+            applySortOrLimitView(c);
             return;
         }
 
@@ -162,8 +202,13 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             return;
         }
         e.stopPropagation?.();
-        c.hideContextMenu();
         const action = btn.dataset.ctx;
+        const modalActions = new Set([
+            'newFolder', 'uploadHere', 'newSubfolder', 'uploadToFolder',
+            'move', 'editImage', 'editMeta', 'shareLink',
+            'rename', 'clone', 'color', 'delete', 'preview',
+        ]);
+        c.hideContextMenu(!modalActions.has(action));
         if (st.mode === 'empty') {
             if (action === 'newFolder') {
                 c.openNewFolderModal(c.pathValue);
@@ -341,9 +386,32 @@ export function showEmptyAreaContextMenu(ctrl, clientX, clientY) {
     if (caps.upload) {
         items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="uploadHere">${ctrl.ctxIcon('upload')}<span>${ctrl.escapeHtml(ctrl.t('actions.upload_here'))}</span></button>`);
     }
-    const canPaste = Boolean(ctrl.clipboard && ctrl.clipboard.paths.length > 0 && ((ctrl.clipboard.mode === 'copy' && caps.copy) || (ctrl.clipboard.mode === 'move' && caps.move)));
+    const currentDir = ctrl.pathValue || '';
+    const sameClipboardVol = Boolean(ctrl.clipboard && ctrl.clipboard.volume === ctrl.volumeValue);
+    const validPastePaths = (!ctrl.isPasting && ctrl.clipboard && Array.isArray(ctrl.clipboard.paths))
+        ? ctrl.clipboard.paths.filter((p) => {
+            if (!p) {
+                return false;
+            }
+            if (sameClipboardVol && (p === currentDir || currentDir.startsWith(`${p}/`))) {
+                return false;
+            }
+            if (ctrl.clipboard.mode === 'move' && sameClipboardVol) {
+                const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+                if (parent === currentDir) {
+                    return false;
+                }
+            }
+            return true;
+        })
+        : [];
+    const canPaste = Boolean(
+        ctrl.clipboard
+        && validPastePaths.length > 0
+        && ((ctrl.clipboard.mode === 'copy' && caps.copy) || (ctrl.clipboard.mode === 'move' && caps.move)),
+    );
     if (canPaste) {
-        items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="paste">${ctrl.ctxIcon('paste')}<span>${ctrl.escapeHtml(ctrl.t('actions.paste'))} (${ctrl.clipboard.paths.length})</span></button>`);
+        items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="paste">${ctrl.ctxIcon('paste')}<span>${ctrl.escapeHtml(ctrl.t('actions.paste'))} (${validPastePaths.length})</span></button>`);
     }
     if (ctrl.renderedPaths.length > 0 && !ctrl.isSinglePickerMode?.()) {
         items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="selectAll">${ctrl.ctxIcon('selectAll')}<span>${ctrl.escapeHtml(ctrl.t('actions.select_all'))}</span></button>`);

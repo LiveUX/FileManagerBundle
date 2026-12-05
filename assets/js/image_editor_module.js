@@ -86,10 +86,10 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                     </div>
                     <div class="liveux-fm-row-sm liveux-fm-row-wrap">
                         <div class="liveux-fm-segmented" data-ed-ratios>
-                            <button type="button" class="is-active" data-ed-ratio="free">${this.escapeHtml(this.t('modals.crop_free'))}</button>
-                            <button type="button" data-ed-ratio="1:1">1:1</button>
-                            <button type="button" data-ed-ratio="4:3">4:3</button>
-                            <button type="button" data-ed-ratio="16:9">16:9</button>
+                            <button type="button" class="is-active" aria-pressed="true" data-ed-ratio="free">${this.escapeHtml(this.t('modals.crop_free'))}</button>
+                            <button type="button" aria-pressed="false" data-ed-ratio="1:1">1:1</button>
+                            <button type="button" aria-pressed="false" data-ed-ratio="4:3">4:3</button>
+                            <button type="button" aria-pressed="false" data-ed-ratio="16:9">16:9</button>
                         </div>
                         <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-ed-crop-reset title="${this.escapeAttr(this.t('modals.crop_reset'))}" aria-label="${this.escapeAttr(this.t('modals.crop_reset'))}">↺</button>
                     </div>
@@ -249,6 +249,10 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             if (formatSelect) {
                                 formatSelect.disabled = isSaving;
                             }
+                            const canTransform = Boolean(imageLoaded && !isSaving);
+                            this.modalBodyTarget.querySelectorAll('[data-ed-op], [data-ed-ratio], [data-ed-crop-reset]').forEach((actionBtn) => {
+                                actionBtn.disabled = !canTransform;
+                            });
                             if (saveCopyBtn) {
                                 saveCopyBtn.disabled = !imageLoaded || isSaving;
                             }
@@ -257,7 +261,9 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                 const canOverwriteNow = Boolean(imageLoaded && !isSaving && canDel && origMime && outputMime === origMime);
                                 overwriteBtn.disabled = !canOverwriteNow;
                                 overwriteBtn.title = !canOverwriteNow && !isSaving
-                                    ? (!canDel ? this.t('errors.access_denied') : this.t('errors.overwrite_format_mismatch'))
+                                    ? (!canDel
+                                        ? this.t('errors.access_denied')
+                                        : (imageLoaded && origMime && outputMime !== origMime ? this.t('errors.overwrite_format_mismatch') : ''))
                                     : '';
                             }
                         };
@@ -477,6 +483,9 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             syncFormatUi();
                         };
                         img.onerror = () => {
+                            if (disposed || this.isDisconnected) {
+                                return;
+                            }
                             imageLoaded = false;
                             rotW = 0;
                             rotH = 0;
@@ -490,12 +499,15 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                         if (editorSrcUrl) {
                             img.src = editorSrcUrl;
                         } else {
+                            if (dimsEl) {
+                                dimsEl.textContent = this.t('errors.preview_unsupported');
+                            }
                             syncFormatUi();
                         }
 
                         this.modalBodyTarget.querySelectorAll('[data-ed-op]').forEach((btn) => {
                             btn.addEventListener('click', () => {
-                                if (!imageLoaded) {
+                                if (disposed || isSaving || !imageLoaded || !rotW || !rotH) {
                                     return;
                                 }
                                 const [a, b, c, d] = orientation;
@@ -511,24 +523,42 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                 }
                                 cropRatio = 'free';
                                 cropRect = null;
-                                this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((rb) => rb.classList.toggle('is-active', rb.dataset.edRatio === 'free'));
+                                this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((rb) => {
+                                    const active = rb.dataset.edRatio === 'free';
+                                    rb.classList.toggle('is-active', active);
+                                    rb.setAttribute('aria-pressed', active ? 'true' : 'false');
+                                });
                                 rebuildPreviewCanvas();
                             });
                         });
 
                         this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((btn) => {
                             btn.addEventListener('click', () => {
+                                if (disposed || isSaving || !imageLoaded || !rotW || !rotH) {
+                                    return;
+                                }
                                 cropRatio = btn.dataset.edRatio || 'free';
-                                this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((b) => b.classList.toggle('is-active', b.dataset.edRatio === cropRatio));
+                                this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((b) => {
+                                    const active = b.dataset.edRatio === cropRatio;
+                                    b.classList.toggle('is-active', active);
+                                    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+                                });
                                 applyCenteredRatioCrop(cropRatio);
                                 renderCropOverlay();
                             });
                         });
 
                         this.modalBodyTarget.querySelector('[data-ed-crop-reset]')?.addEventListener('click', () => {
+                            if (disposed || isSaving || !imageLoaded || !rotW || !rotH) {
+                                return;
+                            }
                             cropRatio = 'free';
                             cropRect = null;
-                            this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((b) => b.classList.toggle('is-active', b.dataset.edRatio === 'free'));
+                            this.modalBodyTarget.querySelectorAll('[data-ed-ratio]').forEach((b) => {
+                                const active = b.dataset.edRatio === 'free';
+                                b.classList.toggle('is-active', active);
+                                b.setAttribute('aria-pressed', active ? 'true' : 'false');
+                            });
                             renderCropOverlay();
                         });
 

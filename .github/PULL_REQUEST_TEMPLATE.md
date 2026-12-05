@@ -29,5 +29,5 @@ Please verify every applicable item before marking your PR ready for review:
 - [ ] **JavaScript & Security Tests:** `composer test:js:syntax` and `composer test:js` (`dom_security_test.mjs`) pass.
 - [ ] **Strict CSP & XSS Safety:** Zero inline `on*=` attributes, zero `|raw` filters in Twig, all dynamic URLs validated with `isSafeUrl()`, and all external links include `rel="noopener noreferrer"`.
 - [ ] **Zero Framework Lock-In:** All new UI styles live in `assets/styles/core.css` under `.liveux-fm-*` variables and work in both light and dark modes without requiring Bootstrap or Tailwind.
-- [ ] **Translations (i18n):** Any new UI string is added to **all** locales in `translations/` (`en`, `tr`, `fr`) and exposed in `BrowserComponent::getI18nJson()` when used by Stimulus.
+- [ ] **Translations (i18n):** Any new UI string is added to **all 12** locales in `translations/` (`en`, `tr`, `fr`, `de`, `es`, `ar`, `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN`) (served lazily to Stimulus via `ApiController::i18n()`).
 - [ ] **Documentation & Changelog:** Relevant guides under `docs/` and `CHANGELOG.md` are updated (for features or config changes).

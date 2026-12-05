@@ -686,11 +686,12 @@ final class DuplicateDetector implements ResetInterface
                 if (count($targets) >= 2 && $this->storageFactory !== null) {
                     $batch = $this->storageFactory->batchDownloadS3ObjectsToTemp($volume, $targets, $filesystem, 6);
                     foreach ($batch['files'] as $path => $_bytes) {
-                        $tmpFile = $tempMap[$path] ?? null;
+                        $pathStr = (string) $path;
+                        $tmpFile = $tempMap[$pathStr] ?? null;
                         if ($tmpFile !== null && is_file($tmpFile)) {
                             $hash = @hash_file('sha256', $tmpFile);
                             if (is_string($hash)) {
-                                $index[$hash][] = ['path' => $path, 'size' => $sizeMap[$path] ?? 0];
+                                $index[$hash][] = ['path' => $pathStr, 'size' => $sizeMap[$pathStr] ?? 0];
                             }
                         }
                     }

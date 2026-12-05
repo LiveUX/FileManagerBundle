@@ -19,26 +19,26 @@
     --liveux-fm-border-hover: #94a3b8;
     --liveux-fm-text: #0f172a;
     --liveux-fm-text-secondary: #334155;
-    --liveux-fm-text-muted: #64748b;
+    --liveux-fm-text-muted: #526074;
 
     /* Semantic Accent Tokens */
-    --liveux-fm-accent: #0d6efd;
-    --liveux-fm-accent-hover: #0b5ed7;
+    --liveux-fm-accent: #0b5ed7;
+    --liveux-fm-accent-hover: #0a53be;
     --liveux-fm-accent-fg: #ffffff;
     --liveux-fm-accent-soft: #eff6ff;
     --liveux-fm-accent-border: rgba(13, 110, 253, 0.24);
     --liveux-fm-ring: rgba(13, 110, 253, 0.28);
 
-    --liveux-fm-danger: #dc2626;
+    --liveux-fm-danger: #c81e1e;
     --liveux-fm-danger-hover: #b91c1c;
     --liveux-fm-danger-soft: #fef2f2;
     --liveux-fm-danger-border: #fecaca;
 
-    --liveux-fm-success: #16a34a;
+    --liveux-fm-success: #15803d;
     --liveux-fm-success-soft: #f0fdf4;
     --liveux-fm-success-border: #bbf7d0;
 
-    --liveux-fm-warning: #d97706;
+    --liveux-fm-warning: #b45309;
     --liveux-fm-warning-soft: #fffbeb;
     --liveux-fm-warning-border: #fde68a;
 
@@ -62,8 +62,8 @@
 
 /* Theme Variant: Tailwind Indigo */
 [data-liveux-theme="tailwind"] {
-    --liveux-fm-accent: #6366f1;
-    --liveux-fm-accent-hover: #4f46e5;
+    --liveux-fm-accent: #4f46e5;
+    --liveux-fm-accent-hover: #4338ca;
     --liveux-fm-accent-soft: #eef2ff;
     --liveux-fm-accent-border: rgba(99, 102, 241, 0.26);
     --liveux-fm-ring: rgba(99, 102, 241, 0.28);
@@ -83,7 +83,7 @@
     --liveux-fm-border-hover: #a1a1aa;
     --liveux-fm-text: #09090b;
     --liveux-fm-text-secondary: #27272a;
-    --liveux-fm-text-muted: #71717a;
+    --liveux-fm-text-muted: #63636b;
     --liveux-fm-accent: #18181b;
     --liveux-fm-accent-hover: #27272a;
     --liveux-fm-accent-fg: #fafafa;
@@ -105,7 +105,7 @@
     --liveux-fm-border-hover: #9ca3af;
     --liveux-fm-text: #111827;
     --liveux-fm-text-secondary: #374151;
-    --liveux-fm-text-muted: #6b7280;
+    --liveux-fm-text-muted: #5d6470;
     --liveux-fm-accent: #1a56db;
     --liveux-fm-accent-hover: #1e429f;
     --liveux-fm-accent-soft: #ebf5ff;
@@ -126,7 +126,7 @@
     --liveux-fm-border-hover: #9ca3af;
     --liveux-fm-text: var(--color-base-content, #1f2937);
     --liveux-fm-text-secondary: var(--color-base-content, #374151);
-    --liveux-fm-text-muted: #6b7280;
+    --liveux-fm-text-muted: #5b6370;
     --liveux-fm-accent: var(--color-primary, #422ad5);
     --liveux-fm-accent-hover: var(--color-primary, #3720c2);
     --liveux-fm-accent-fg: var(--color-primary-content, #ffffff);
@@ -156,8 +156,8 @@
     --liveux-fm-border-hover: #9ba9ba;
     --liveux-fm-text: #182433;
     --liveux-fm-text-secondary: #3b4b5e;
-    --liveux-fm-text-muted: #667382;
-    --liveux-fm-accent: #066fd1;
+    --liveux-fm-text-muted: #596574;
+    --liveux-fm-accent: #0563bc;
     --liveux-fm-accent-hover: #055eb0;
     --liveux-fm-accent-soft: #e6f1fc;
     --liveux-fm-accent-border: rgba(6, 111, 209, 0.25);
@@ -178,7 +178,7 @@
     --liveux-fm-border-hover: #a3a3a3;
     --liveux-fm-text: #171717;
     --liveux-fm-text-secondary: #404040;
-    --liveux-fm-text-muted: #737373;
+    --liveux-fm-text-muted: #666666;
     --liveux-fm-accent: #2563eb;
     --liveux-fm-accent-hover: #1d4ed8;
     --liveux-fm-accent-border: rgba(37, 99, 235, 0.24);
@@ -264,12 +264,12 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-text: #f1f5f9;
     --liveux-fm-text-secondary: #e2e8f0;
     --liveux-fm-text-muted: #94a3b8;
-    --liveux-fm-accent: #2563eb;
-    --liveux-fm-accent-hover: #1d4ed8;
-    --liveux-fm-accent-fg: #ffffff;
-    --liveux-fm-accent-soft: rgba(59, 130, 246, 0.16);
-    --liveux-fm-accent-border: rgba(59, 130, 246, 0.35);
-    --liveux-fm-ring: rgba(59, 130, 246, 0.35);
+    --liveux-fm-accent: #60a5fa;
+    --liveux-fm-accent-hover: #93c5fd;
+    --liveux-fm-accent-fg: #0f172a;
+    --liveux-fm-accent-soft: rgba(96, 165, 250, 0.16);
+    --liveux-fm-accent-border: rgba(96, 165, 250, 0.35);
+    --liveux-fm-ring: rgba(96, 165, 250, 0.35);
     --liveux-fm-danger: #f87171;
     --liveux-fm-danger-hover: #ef4444;
     --liveux-fm-danger-solid: #dc2626;
@@ -296,7 +296,7 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
 .liveux-fm-picker[data-fm-color-scheme="dark"][data-liveux-theme="tailwind"],
 [data-fm-color-scheme="dark"] [data-liveux-theme="tailwind"] {
     --liveux-fm-accent: #818cf8;
-    --liveux-fm-accent-hover: #6366f1;
+    --liveux-fm-accent-hover: #a5b4fc;
     --liveux-fm-accent-fg: #0f172a;
     --liveux-fm-accent-soft: rgba(129, 140, 248, 0.16);
     --liveux-fm-accent-border: rgba(129, 140, 248, 0.36);
@@ -338,13 +338,14 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-border-hover: #6b7280;
     --liveux-fm-text: #f9fafb;
     --liveux-fm-text-secondary: #e5e7eb;
-    --liveux-fm-text-muted: #9ca3af;
-    --liveux-fm-accent: #2563eb;
-    --liveux-fm-accent-hover: #1d4ed8;
-    --liveux-fm-accent-fg: #ffffff;
-    --liveux-fm-accent-soft: rgba(63, 131, 248, 0.18);
-    --liveux-fm-accent-border: rgba(63, 131, 248, 0.38);
-    --liveux-fm-ring: rgba(63, 131, 248, 0.35);
+    --liveux-fm-text-muted: #adb5c2;
+    --liveux-fm-accent: #7cb7fb;
+    --liveux-fm-accent-hover: #93c5fd;
+    --liveux-fm-accent-fg: #0f172a;
+    --liveux-fm-accent-soft: rgba(124, 183, 251, 0.18);
+    --liveux-fm-accent-border: rgba(96, 165, 250, 0.38);
+    --liveux-fm-ring: rgba(96, 165, 250, 0.35);
+    --liveux-fm-danger: #fca5a5;
 }
 
 :is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-root:not([data-fm-color-scheme="light"]) [data-liveux-theme="daisyui"],
@@ -358,9 +359,9 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-border-hover: #4b5563;
     --liveux-fm-text: var(--color-base-content, #a6adbb);
     --liveux-fm-text-secondary: var(--color-base-content, #cbd5e1);
-    --liveux-fm-text-muted: #8b95a5;
-    --liveux-fm-accent: var(--color-primary, #7480ff);
-    --liveux-fm-accent-hover: var(--color-primary, #606cf5);
+    --liveux-fm-text-muted: #929cad;
+    --liveux-fm-accent: var(--color-primary, #949eff);
+    --liveux-fm-accent-hover: var(--color-primary, #b0b8ff);
     --liveux-fm-accent-fg: var(--color-primary-content, #0f172a);
     --liveux-fm-accent-soft: rgba(116, 128, 255, 0.18);
     --liveux-fm-accent-border: rgba(116, 128, 255, 0.36);
@@ -387,9 +388,9 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-border-hover: #4b5563;
     --liveux-fm-text: #e2e8f0;
     --liveux-fm-text-secondary: #cbd5e1;
-    --liveux-fm-text-muted: #8b95a5;
-    --liveux-fm-accent: #7480ff;
-    --liveux-fm-accent-hover: #606cf5;
+    --liveux-fm-text-muted: #929cad;
+    --liveux-fm-accent: #949eff;
+    --liveux-fm-accent-hover: #b0b8ff;
     --liveux-fm-accent-fg: #0f172a;
     --liveux-fm-accent-soft: rgba(116, 128, 255, 0.18);
     --liveux-fm-accent-border: rgba(116, 128, 255, 0.36);
@@ -407,7 +408,7 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-border-hover: #9ca3af;
     --liveux-fm-text: #1f2937;
     --liveux-fm-text-secondary: #374151;
-    --liveux-fm-text-muted: #6b7280;
+    --liveux-fm-text-muted: #5d6470;
     --liveux-fm-accent: #422ad5;
     --liveux-fm-accent-hover: #3720c2;
     --liveux-fm-accent-fg: #ffffff;
@@ -430,12 +431,12 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-text: #eef2f6;
     --liveux-fm-text-secondary: #cbd5e1;
     --liveux-fm-text-muted: #8fa0b5;
-    --liveux-fm-accent: #206bc4;
-    --liveux-fm-accent-hover: #1a5ba8;
-    --liveux-fm-accent-fg: #ffffff;
-    --liveux-fm-accent-soft: rgba(32, 107, 196, 0.2);
-    --liveux-fm-accent-border: rgba(32, 107, 196, 0.42);
-    --liveux-fm-ring: rgba(32, 107, 196, 0.35);
+    --liveux-fm-accent: #7cb4ff;
+    --liveux-fm-accent-hover: #93c0ff;
+    --liveux-fm-accent-fg: #0f172a;
+    --liveux-fm-accent-soft: rgba(107, 166, 255, 0.2);
+    --liveux-fm-accent-border: rgba(107, 166, 255, 0.42);
+    --liveux-fm-ring: rgba(107, 166, 255, 0.35);
 }
 
 :is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-root:not([data-fm-color-scheme="light"]) [data-liveux-theme="preline"],
@@ -452,12 +453,12 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-text: #fafafa;
     --liveux-fm-text-secondary: #e5e5e5;
     --liveux-fm-text-muted: #a3a3a3;
-    --liveux-fm-accent: #2563eb;
-    --liveux-fm-accent-hover: #1d4ed8;
-    --liveux-fm-accent-fg: #ffffff;
-    --liveux-fm-accent-soft: rgba(59, 130, 246, 0.18);
-    --liveux-fm-accent-border: rgba(59, 130, 246, 0.38);
-    --liveux-fm-ring: rgba(59, 130, 246, 0.35);
+    --liveux-fm-accent: #60a5fa;
+    --liveux-fm-accent-hover: #93c5fd;
+    --liveux-fm-accent-fg: #0f172a;
+    --liveux-fm-accent-soft: rgba(96, 165, 250, 0.18);
+    --liveux-fm-accent-border: rgba(96, 165, 250, 0.38);
+    --liveux-fm-ring: rgba(96, 165, 250, 0.35);
 }
 
 :is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-root:not([data-fm-color-scheme="light"]) [data-liveux-theme="material"],
@@ -2794,9 +2795,14 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
     width: 10px;
 }
 
-.liveux-fm-ctx-sub:hover > .liveux-fm-ctx-submenu,
 .liveux-fm-ctx-sub.is-open > .liveux-fm-ctx-submenu {
     display: block;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .liveux-fm-ctx-sub:hover > .liveux-fm-ctx-submenu {
+        display: block;
+    }
 }
 
 .liveux-fm-ctx-menu.is-flip-left .liveux-fm-ctx-submenu,
@@ -3217,13 +3223,16 @@ dialog.liveux-fm-dialog[data-mode="offcanvas"] .liveux-fm-shell {
 
 .liveux-fm-lightbox-img {
     max-width: 100%;
-    max-height: 82vh;
+    max-height: 78vh;
+    flex-shrink: 0;
     border-radius: 8px;
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
     display: block;
     margin: 0 auto;
-    transition: transform 0.14s ease;
-    transform-origin: center center;
+}
+
+.liveux-fm-lightbox-stage.is-zoomed .liveux-fm-lightbox-img {
+    cursor: zoom-out;
 }
 /* @liveux-slice:overlay-modal-lightbox-end */
 

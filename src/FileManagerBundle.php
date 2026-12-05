@@ -34,7 +34,7 @@ use Throwable;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.2.4';
+    public const string VERSION = '0.2.5';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -75,6 +75,18 @@ final class FileManagerBundle extends AbstractBundle
         $container->parameters()->set('liveux_file_manager.metadata_file', $metadataFile);
         $autoInjectDialogHost = $config['defaults']['auto_inject_dialog_host'] ?? true;
         $container->parameters()->set('liveux_file_manager.auto_inject_dialog_host', $autoInjectDialogHost);
+        $rawIncludePaths = is_array($config['defaults']['auto_inject_paths'] ?? null) ? $config['defaults']['auto_inject_paths'] : [];
+        $rawExcludePaths = is_array($config['defaults']['auto_inject_exclude_paths'] ?? null) ? $config['defaults']['auto_inject_exclude_paths'] : [];
+        $autoInjectPaths = array_values(array_filter(
+            array_map(static fn (mixed $p): string => is_scalar($p) ? trim((string) $p) : '', $rawIncludePaths),
+            static fn (string $p): bool => $p !== '',
+        ));
+        $autoInjectExcludePaths = array_values(array_filter(
+            array_map(static fn (mixed $p): string => is_scalar($p) ? trim((string) $p) : '', $rawExcludePaths),
+            static fn (string $p): bool => $p !== '',
+        ));
+        $container->parameters()->set('liveux_file_manager.auto_inject_paths', $autoInjectPaths);
+        $container->parameters()->set('liveux_file_manager.auto_inject_exclude_paths', $autoInjectExcludePaths);
         $container->parameters()->set('liveux_file_manager.dialog_host_profile', (string) ($config['defaults']['dialog_host_profile'] ?? 'default'));
         $container->parameters()->set('liveux_file_manager.default_z_index', $config['defaults']['z_index'] ?? 1050);
 
@@ -307,7 +319,11 @@ final class FileManagerBundle extends AbstractBundle
         if ($builder->hasParameter('translator.default_path')) {
             $rawTransPath = $builder->getParameter('translator.default_path');
             if (is_string($rawTransPath) && $rawTransPath !== '') {
-                $resolvedTransPath = $builder->getParameterBag()->resolveValue($rawTransPath);
+                try {
+                    $resolvedTransPath = $builder->getParameterBag()->resolveValue($rawTransPath);
+                } catch (Throwable) {
+                    $resolvedTransPath = null;
+                }
                 if (is_string($resolvedTransPath) && $resolvedTransPath !== '') {
                     $candidateDirs[] = $resolvedTransPath;
                 }

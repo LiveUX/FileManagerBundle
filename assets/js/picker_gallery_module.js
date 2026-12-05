@@ -54,6 +54,7 @@ export function renderGallery(ctrl, preDisabled = null) {
     if (!ctrl.hasGalleryGridTarget) {
         return;
     }
+    ctrl._dragFromIndex = null;
     const grid = ctrl.galleryGridTarget;
     const items = ctrl.readGalleryValues();
     const variant = ctrl.variantValue;
@@ -279,6 +280,7 @@ export function removeGalleryDomInPlace(ctrl, removedIndex, remainingCount = nul
     const disabled = ctrl.isDisabled();
     const canDrag = !disabled && expectedNext > 1;
     ctrl.isRendering = true;
+    ctrl._dragFromIndex = null;
     try {
         targetEl.remove();
         nodes.splice(removedIndex, 1);

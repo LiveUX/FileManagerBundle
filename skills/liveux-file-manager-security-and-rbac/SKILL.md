@@ -36,7 +36,8 @@ security:
 > Every `permissions.*` key defaults to `true` (except `extract_zip`: `false`), and `security.voter_enabled` defaults to `true`. A boolean `true` rule grants the action to **authenticated users only**; anonymous visitors are denied. Boolean `true` is therefore NOT a substitute for a firewall: always also protect the routes with `access_control` (section 1) and set explicit roles per permission for production.
 >
 > - `voter_enabled: true` + Symfony Security installed: `FileManagerAuthorizer` delegates to `FileManagerVoter`. `false` denies, role string/array rules are decided through the access decision manager, and a boolean `true` applies only to authenticated users.
-> - `voter_enabled: false` (or Symfony Security absent): RBAC is skipped for every endpoint. Only an explicit boolean `true` grants; `false` and role rules fail closed. Use this for local development only.
+> - `voter_enabled: true` + Symfony Security absent: `FileManagerAuthorizer` **always fails closed** (`false`) for every permission, even boolean `true`.
+> - `voter_enabled: false`: RBAC is explicitly opted out for that profile. Only an explicit boolean `true` grants; `false` and role rules fail closed. Use this for local development only.
 > - `usage_guard.max_references` defaults to `20` (range 1–200).
 
 ## 2. Profile RBAC Permissions (`FileManagerVoter`)

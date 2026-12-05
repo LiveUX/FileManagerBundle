@@ -63,8 +63,8 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
     ctrl.openModal(`${ctrl.t(modalVerbKey).replace('…', '')} — ${titleSuffix}`, `
         <div class="liveux-fm-modal-body">
             <div class="liveux-fm-search-wrap liveux-fm-w-full" style="margin-bottom: 8px;">
-                <svg width="13" height="13" class="liveux-fm-search-icon" style="inset-inline-start: 8px;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
-                <input type="search" class="liveux-fm-input" style="padding-inline-start: 28px; font-size: 0.75rem; height: 28px;" placeholder="${ctrl.escapeAttr(ctrl.t('search.target_folder'))}" data-move-search>
+                <svg width="13" height="13" aria-hidden="true" class="liveux-fm-search-icon" style="inset-inline-start: 8px;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
+                <input type="search" class="liveux-fm-input" style="padding-inline-start: 28px; font-size: 0.75rem; height: 28px;" aria-label="${ctrl.escapeAttr(ctrl.t('search.target_folder'))}" placeholder="${ctrl.escapeAttr(ctrl.t('search.target_folder'))}" data-move-search>
             </div>
 
             <div class="liveux-fm-move-tree liveux-fm-tree" role="tree" aria-label="${ctrl.escapeAttr(ctrl.t('search.target_folder'))}" data-tree-lines="${ctrl.treeLinesValue ? 'true' : 'false'}" data-move-tree-box></div>
@@ -76,8 +76,8 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
         </div>
         <div class="liveux-fm-modal-footer is-between">
             <div class="liveux-fm-segmented" data-move-mode-group>
-                ${caps.move ? `<button type="button" class="${mode === 'move' ? 'is-active' : ''}" data-move-mode="move">${ctrl.escapeHtml(ctrl.t('actions.move_verb'))}</button>` : ''}
-                ${caps.copy ? `<button type="button" class="${mode === 'copy' ? 'is-active' : ''}" data-move-mode="copy">${ctrl.escapeHtml(ctrl.t('actions.copy_verb'))}</button>` : ''}
+                ${caps.move ? `<button type="button" class="${mode === 'move' ? 'is-active' : ''}" aria-pressed="${mode === 'move' ? 'true' : 'false'}" data-move-mode="move">${ctrl.escapeHtml(ctrl.t('actions.move_verb'))}</button>` : ''}
+                ${caps.copy ? `<button type="button" class="${mode === 'copy' ? 'is-active' : ''}" aria-pressed="${mode === 'copy' ? 'true' : 'false'}" data-move-mode="copy">${ctrl.escapeHtml(ctrl.t('actions.copy_verb'))}</button>` : ''}
             </div>
             <div class="liveux-fm-row">
                 <button type="button" class="liveux-fm-btn" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.cancel'))}</button>
@@ -392,7 +392,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
         btn.addEventListener('click', () => {
             mode = btn.dataset.moveMode;
             ctrl.modalBodyTarget.querySelectorAll('[data-move-mode]').forEach((b) => {
-                b.classList.toggle('is-active', b.dataset.moveMode === mode);
+                const active = b.dataset.moveMode === mode;
+                b.classList.toggle('is-active', active);
+                b.setAttribute('aria-pressed', active ? 'true' : 'false');
             });
         });
     });
@@ -421,7 +423,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             if (mode !== 'copy') {
                 ctrl.pruneClipboardPaths(paths, sourceVolume);
             }
-            if (!ctrl.isDisconnected) {
+            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 ctrl.clearSelection();
             }
             const capsNow = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};

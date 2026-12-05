@@ -68,11 +68,11 @@ final class ChainConfigProvider implements ConfigProviderInterface
         $names = [];
         foreach ($this->providers() as $provider) {
             foreach ($provider->getProfileNames() as $name) {
-                $names[$name] = true;
+                $names[$name] = $name;
             }
         }
 
-        return array_keys($names);
+        return array_values($names);
     }
 
     public function hasVolume(string $name): bool

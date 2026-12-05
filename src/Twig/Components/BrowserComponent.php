@@ -763,7 +763,7 @@ final class BrowserComponent
             if ($this->page === 1 && trim($this->search) === '' && $this->sortBy === $profile->sortBy && $this->sortDirection === $profile->sortDirection) {
                 $full = $this->getFullInitialDirectoryListing();
                 $safePerPage = max(1, $this->perPage);
-                if ($full->total <= self::HYBRID_CLIENT_THRESHOLD) {
+                if (!$full->serverPaginated) {
                     $matched = $this->filterListingItemsByType($full->items, $this->typeFilter);
                     $total = count($matched);
                     $slice = array_slice($matched, 0, $safePerPage);
@@ -777,33 +777,8 @@ final class BrowserComponent
                         fromCache: $full->fromCache,
                         durationMs: $full->durationMs,
                     );
-                } elseif ($this->typeFilter === 'all') {
-                    $this->cachedListing = $full;
                 } else {
-                    try {
-                        $this->cachedListing = $this->directoryLister->list(
-                            profile: $profile,
-                            volumeName: $this->volume,
-                            path: $this->path,
-                            page: 1,
-                            perPage: $safePerPage,
-                            typeFilter: $this->typeFilter,
-                            search: '',
-                            sortBy: $this->sortBy,
-                            sortDirection: $this->sortDirection,
-                        );
-                    } catch (FilesystemException|RuntimeException $e) {
-                        $this->recordInitialStorageError($e, 'ssr_list');
-                        $this->cachedListing = new DirectoryListing(
-                            items: [],
-                            total: 0,
-                            page: 1,
-                            perPage: $safePerPage,
-                            totalPages: 1,
-                            fromCache: false,
-                            durationMs: 0.0,
-                        );
-                    }
+                    $this->cachedListing = $full;
                 }
             } else {
                 try {
@@ -866,7 +841,7 @@ final class BrowserComponent
 
     public function isInitialServerPaginated(): bool
     {
-        return $this->getFullInitialDirectoryListing()->total > self::HYBRID_CLIENT_THRESHOLD;
+        return $this->getFullInitialDirectoryListing()->serverPaginated;
     }
 
     public function getInitialTotalCount(): int
@@ -1121,7 +1096,7 @@ final class BrowserComponent
         $vol = $this->volume ?? $this->getActiveVolume()->name;
         $fullListing = $this->getFullInitialDirectoryListing($vol);
 
-        return $this->cachedInitialSourceItems = $fullListing->total > self::HYBRID_CLIENT_THRESHOLD
+        return $this->cachedInitialSourceItems = $fullListing->serverPaginated
             ? $this->getListing()->items
             : $fullListing->items;
     }
@@ -1145,7 +1120,7 @@ final class BrowserComponent
     }
 
     /**
-     * Elides the 47-entry default `upload_deny` array from SSR HTML (mirrored in `upload_engine_module.js`),
+     * Elides the 55-entry default `upload_deny` array from SSR HTML (mirrored in `upload_engine_module.js`),
      * emitting it only when customized in bundle/profile configuration.
      */
     public function shouldEmitUploadDeny(): bool
@@ -1184,7 +1159,7 @@ final class BrowserComponent
         $items = [];
         $vol = $this->volume ?? $this->getActiveVolume()->name;
         $fullListing = $this->getFullInitialDirectoryListing($vol);
-        $sourceItems = $fullListing->total > self::HYBRID_CLIENT_THRESHOLD
+        $sourceItems = $fullListing->serverPaginated
             ? $this->getListing()->items
             : $fullListing->items;
         $urlBases = $this->getInitialUrlBasesJson();
@@ -1918,9 +1893,10 @@ final class BrowserComponent
         $showPerfBadge = !empty($caps['showPerfBadge']);
         $listReachable = !empty($caps['showViewToggle']) || $this->viewMode === 'list';
         $inlineFooterActive = $this->mode === 'inline' && !empty($caps['showFooter']);
+        $folderCardReachable = $this->getResolvedFolderStyle() === 'card';
         $cacheKey = $this->profile . '|' . ($this->volume ?? '') . '|' . $this->path . '|' . $locale . '|' . $capMask
             . '|' . $this->mode . '|' . $this->viewMode . '|' . $this->typeFilter
-            . '|' . ($inspectorAlways ? '1' : '0') . ($showPerfBadge ? '1' : '0');
+            . '|' . ($inspectorAlways ? '1' : '0') . ($showPerfBadge ? '1' : '0') . ($folderCardReachable ? '1' : '0');
         if ($this->cachedCoreI18nJson !== null && $this->cachedCoreI18nJsonKey === $cacheKey) {
             return $this->cachedCoreI18nJson;
         }
@@ -1949,7 +1925,16 @@ final class BrowserComponent
             $coreSkip['sort.field_size'] = true;
             $coreSkip['sort.field_date'] = true;
             $coreSkip['sort.field_type'] = true;
-            $coreSkip['empty.folder_label'] = true;
+            if (!$folderCardReachable) {
+                $coreSkip['empty.folder_label'] = true;
+            }
+        }
+        if (empty($caps['showPagination'])) {
+            $coreSkip['ui.key_enter'] = true;
+        }
+        if (empty($caps['showSearch']) && empty($caps['showTypeFilter']) && $this->typeFilter === 'all') {
+            $coreSkip['actions.clear_filters'] = true;
+            $coreSkip['empty.filtered'] = true;
         }
         if ($coreSkip !== []) {
             $activeKeys = array_values(array_filter(
@@ -2012,7 +1997,7 @@ final class BrowserComponent
             && $config->getPermissionRule('ai_enrich') !== false
         );
         $caps['share'] = ($caps['share'] ?? false) || (
-            (($config->share['enabled'] ?? false) === true)
+            (($config->share['enabled'] ?? true) === true)
             && ($this->getShareLinkService()?->isAvailableForProfile($config) ?? false)
             && $config->getPermissionRule('share') !== false
         );
@@ -2313,7 +2298,6 @@ final class BrowserComponent
         if (empty($caps['showPagination'])) {
             $disabledPrefixes[] = 'pagination.';
             $disabledExact['ui.page_label'] = true;
-            $disabledExact['ui.key_enter'] = true;
             $disabledExact['sort.limit'] = true;
         } elseif (empty($caps['showPerPageSelector'])) {
             $disabledExact['sort.limit'] = true;
@@ -2328,7 +2312,7 @@ final class BrowserComponent
         if (empty($caps['allowContextMenu'])) {
             $disabledExact['actions.more'] = true;
         }
-        if (empty($caps['showSearch']) && empty($caps['showTypeFilter']) && $this->typeFilter === 'all') {
+        if ($this->mode === 'inline' && empty($caps['showSearch']) && empty($caps['showTypeFilter']) && $this->typeFilter === 'all') {
             $disabledExact['actions.clear_filters'] = true;
             $disabledExact['empty.filtered'] = true;
         }
@@ -2357,6 +2341,9 @@ final class BrowserComponent
         }
         if (($ui['keyboard_shortcuts'] ?? true) === false) {
             $disabledPrefixes[] = 'shortcuts.';
+            if (empty($caps['showPagination'])) {
+                $disabledExact['ui.key_enter'] = true;
+            }
         }
         if (($ui['remember_last_dir'] ?? true) === false) {
             $disabledExact['messages.restoring_last_dir'] = true;
@@ -2372,13 +2359,17 @@ final class BrowserComponent
      */
     public function getInitialTreeJson(): array
     {
-        if (($this->getProfileConfig()->ui['show_folder_tree'] ?? true) === false) {
+        $profile = $this->getProfileConfig();
+        if (
+            ($profile->ui['show_folder_tree'] ?? true) === false
+            || !$this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $this->volume)
+        ) {
             return [];
         }
 
         if ($this->cachedInitialTree === null) {
             try {
-                $rawTree = $this->directoryLister->listFullTree($this->getProfileConfig(), $this->volume);
+                $rawTree = $this->directoryLister->listFullTree($profile, $this->volume);
                 $compact = [];
                 foreach ($rawTree as $node) {
                     if ($node['color'] === null && $node['icon'] === null && !$node['pinned'] && $node['itemCount'] === null) {
@@ -2449,7 +2440,7 @@ final class BrowserComponent
                     path: $this->path,
                     page: 1,
                     perPage: self::HYBRID_CLIENT_THRESHOLD,
-                    typeFilter: 'all',
+                    typeFilter: $this->typeFilter,
                     search: '',
                     sortBy: $this->sortBy,
                     sortDirection: $this->sortDirection,
@@ -2516,7 +2507,7 @@ final class BrowserComponent
         $metadataEnabled = $config->isMetadataEnabled();
         $canEditMetadata = $metadataEnabled && $this->isAllowed(FileManagerPermissions::EDIT_METADATA);
         $cacheOrThumbEnabled = (($config->cache['enabled'] ?? true) === true) || $config->isThumbnailEnabled();
-        $shareFeatureEnabled = (($config->share['enabled'] ?? false) === true)
+        $shareFeatureEnabled = (($config->share['enabled'] ?? true) === true)
             && ($this->getShareLinkService()?->isAvailableForProfile($config) ?? false);
         $usageGuardEnabled = (($config->usageGuard['enabled'] ?? false) === true)
             && ($this->getUsageGuardService()?->isEnabledForProfile($config) ?? false);

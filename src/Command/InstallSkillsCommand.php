@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use RuntimeException;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -111,20 +112,43 @@ final class InstallSkillsCommand extends Command
         $force = (bool) $input->getOption('force');
         $dryRun = (bool) $input->getOption('dry-run');
 
+        foreach ($destinations as $destRoot) {
+            try {
+                $this->assertNoSymlinkedAncestors($destRoot);
+            } catch (RuntimeException $e) {
+                $io->error($e->getMessage());
+
+                return Command::FAILURE;
+            }
+            foreach ($selectedSkills as $skillName => $sourceDir) {
+                $targetPath = $destRoot . DIRECTORY_SEPARATOR . (string) $skillName;
+                if ($this->pathsOverlap($sourceDir, $targetPath) || $this->pathsOverlap($this->bundleSkillsDir, $targetPath)) {
+                    $io->error(sprintf(
+                        'Refusing to install skill "%s" into "%s" because the destination overlaps the bundle source directory.',
+                        (string) $skillName,
+                        $this->formatDisplayPath($targetPath),
+                    ));
+
+                    return Command::FAILURE;
+                }
+            }
+        }
+
         $installed = 0;
         $skipped = 0;
         $rows = [];
 
         foreach ($destinations as $destRoot) {
             foreach ($selectedSkills as $skillName => $sourceDir) {
-                $targetPath = $destRoot . DIRECTORY_SEPARATOR . $skillName;
+                $skillNameStr = (string) $skillName;
+                $targetPath = $destRoot . DIRECTORY_SEPARATOR . $skillNameStr;
                 $status = $this->installSingleSkill($sourceDir, $targetPath, $useSymlink, $force, $dryRun);
                 if ($status === 'skipped') {
                     ++$skipped;
                 } else {
                     ++$installed;
                 }
-                $rows[] = [$skillName, $this->formatDisplayPath($targetPath), $status];
+                $rows[] = [$skillNameStr, $this->formatDisplayPath($targetPath), $status];
             }
         }
 
@@ -193,9 +217,10 @@ final class InstallSkillsCommand extends Command
 
         $matched = [];
         foreach ($availableSkills as $name => $dir) {
+            $nameStr = (string) $name;
             foreach ($tokens as $token) {
-                if ($name === $token || str_ends_with($name, '-' . $token) || str_contains($name, $token)) {
-                    $matched[$name] = $dir;
+                if ($nameStr === $token || str_ends_with($nameStr, '-' . $token) || str_contains($nameStr, $token)) {
+                    $matched[$nameStr] = $dir;
                     break;
                 }
             }
@@ -292,11 +317,51 @@ final class InstallSkillsCommand extends Command
     private function normalizeComparablePath(string $path): string
     {
         $clean = rtrim(str_replace('\\', '/', $path), '/');
-        if (\PHP_OS_FAMILY === 'Windows') {
+        if (\PHP_OS_FAMILY === 'Windows' || \PHP_OS_FAMILY === 'Darwin') {
             return mb_strtolower($clean, 'UTF-8');
         }
 
         return $clean;
+    }
+
+    private function pathsOverlap(string $sourceDir, string $targetPath): bool
+    {
+        $sourceComparable = $this->normalizeComparablePath(realpath($sourceDir) ?: $sourceDir);
+        $targetComparable = $this->resolveComparableTargetPath($targetPath);
+
+        return $targetComparable === $sourceComparable
+            || str_starts_with($targetComparable, $sourceComparable . '/')
+            || str_starts_with($sourceComparable, $targetComparable . '/');
+    }
+
+    private function resolveComparableTargetPath(string $targetPath): string
+    {
+        $cursor = $targetPath;
+        $suffix = [];
+
+        if (is_link($cursor) || $this->isWindowsDirectoryJunction($cursor)) {
+            $suffix[] = PathNormalizer::basenameUtf8(str_replace('\\', '/', $cursor));
+            $cursor = dirname($cursor);
+        }
+
+        for ($depth = 0; $depth < 64; ++$depth) {
+            if (file_exists($cursor)) {
+                break;
+            }
+            $parent = dirname($cursor);
+            if ($parent === $cursor) {
+                break;
+            }
+            $suffix[] = PathNormalizer::basenameUtf8(str_replace('\\', '/', $cursor));
+            $cursor = $parent;
+        }
+
+        $base = realpath($cursor) ?: $cursor;
+        $resolved = $suffix === []
+            ? $base
+            : rtrim($base, '/\\') . DIRECTORY_SEPARATOR . implode(DIRECTORY_SEPARATOR, array_reverse($suffix));
+
+        return $this->normalizeComparablePath($resolved);
     }
 
     private function installSingleSkill(
@@ -306,6 +371,10 @@ final class InstallSkillsCommand extends Command
         bool $force,
         bool $dryRun,
     ): string {
+        if ($this->pathsOverlap($sourceDir, $targetPath) || $this->pathsOverlap($this->bundleSkillsDir, $targetPath)) {
+            throw new RuntimeException(sprintf('Refusing to install skill into "%s" because it overlaps source directory "%s".', $targetPath, $sourceDir));
+        }
+
         $exists = is_dir($targetPath) || is_file($targetPath) || is_link($targetPath);
         if ($exists && !$force) {
             return 'skipped';
@@ -415,7 +484,7 @@ final class InstallSkillsCommand extends Command
 
         $parent = dirname($path);
         $realParent = realpath($parent);
-        $expected = ($realParent !== false ? $realParent : $parent) . DIRECTORY_SEPARATOR . basename($path);
+        $expected = ($realParent !== false ? $realParent : $parent) . DIRECTORY_SEPARATOR . PathNormalizer::basenameUtf8(str_replace('\\', '/', $path));
 
         return $this->normalizeComparablePath($realPath) !== $this->normalizeComparablePath($expected);
     }

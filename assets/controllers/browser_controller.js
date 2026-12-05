@@ -279,12 +279,12 @@ export default class extends Controller {
         for (const k of 'expandedFolders _prevSelectedPaths _prevCutPaths'.split(' ')) {
             this[k] = new Set();
         }
-        for (const k of 'serverSearchTimer treeByParentCache _activeItemsSourceRef _viewFilterCache _lastPagerSig _boundPagerGroupEl _pagerHandlers _formatBytesCache _formatDateCache _disconnectCleanups _recursiveSearchCache _clientSearchTimer _activeTreeRow _activePinnedRow _modalActionAbortController _boundContentEl _contentHandlers _boundTreeEl _treeHandlers _boundPinnedEl _pinnedHandlers clipboard lastSelectedPath dragging recursiveItems recursiveTimer _collator _collatorLocale lastActionError abortController searchAbortController navRollbackBase lightboxAbortController imageDimsCache _inspectorImageProbe _searchRenderRaf _treeRenderRaf _editorRenderRaf togglingPinPaths _hoverPrefetchTimer _treeSearchTimer _lightboxNextPreloadImg _activeDropOverlayKey _prefetchControllers _itemSizeRaf _itemSizeSaveTimer _treeScrollRaf _modalCloseCleanups _visibleTreeRowsCache _visibleTreeRowsTree _boundExternalDragCleanup prevBodyOverflow mobileBreakpointMql inspectorBreakpointMql _idlePrewarmHandle boundPaste boundOutsideClick boundContextMenu boundBeforeCache _keydownTarget boundDialogDocKeydown'.split(' ')) {
+        for (const k of 'serverSearchTimer treeByParentCache _activeItemsSourceRef _viewFilterCache _lastPagerSig _boundPagerGroupEl _pagerHandlers _formatBytesCache _formatDateCache _disconnectCleanups _recursiveSearchCache _clientSearchTimer _activeTreeRow _activePinnedRow _modalActionAbortController _boundContentEl _contentHandlers _boundTreeEl _treeHandlers _boundPinnedEl _pinnedHandlers clipboard lastSelectedPath dragging recursiveItems recursiveTimer _collator _collatorLocale lastActionError abortController _activeDirFetchKey searchAbortController navRollbackBase lightboxAbortController imageDimsCache _inspectorImageProbe _searchRenderRaf _treeRenderRaf _editorRenderRaf togglingPinPaths _hoverPrefetchTimer _treeSearchTimer _lightboxNextPreloadImg _activeDropOverlayKey _prefetchControllers _itemSizeRaf _itemSizeSaveTimer _treeScrollRaf _modalCloseCleanups _visibleTreeRowsCache _visibleTreeRowsTree _boundExternalDragCleanup prevBodyOverflow mobileBreakpointMql inspectorBreakpointMql _idlePrewarmHandle boundPaste boundOutsideClick boundContextMenu boundBeforeCache _keydownTarget boundDialogDocKeydown'.split(' ')) {
             this[k] = null;
         }
         Object.assign(this, {
             _sidebarTreeDirty: false, _sidebarTreeRendered: false, _autoDirApplied: false,
-            _fullscreenListenerAttached: false, _lastPointerWasTouch: false, _needsPostReconnectFetch: false,
+            _fullscreenListenerAttached: false, _needsPostReconnectFetch: false,
             _pendingTrashEnter: false, _pendingFullscreen: false, _idlePrewarmUsesRic: false,
             trashMode: false, isFullscreen: false, recursiveSearch: false, modalBackdropMouseDown: false,
             isDisconnected: false, zipDownloading: false, isPasting: false, isExtractingZip: false,
@@ -292,7 +292,7 @@ export default class extends Controller {
             activeUploads: 0, externalDragDepth: 0, historyIndex: 0, totalPages: 1, navToken: 0,
             dirRequestToken: 0, searchRequestToken: 0, lightboxIndex: 0, lightboxZoom: 1,
             _lightboxOpenToken: 0, _statusBannerToken: 0, _filterActionToken: 0, _trashToggleToken: 0,
-            _modalOpenToken: 0, _fsToken: 0,
+            _modalOpenToken: 0, _fsToken: 0, _nativeFsToken: 0,
             searchQuery: '', rawSearchQuery: '', treeSearchQuery: '',
             renderedPaths: [], currentDisplayedItems: [], uploadJobs: [], lightboxItems: [],
             history: [{ volume: this.volumeValue, path: this.pathValue }],
@@ -331,6 +331,7 @@ export default class extends Controller {
                 !this.initialServerPaginatedValue
                 || (
                     rawRestoredSnapshot.page === Math.max(1, this.pageValue || 1)
+                    && rawRestoredSnapshot.perPage === Math.max(1, this.perPageValue || 24)
                     && rawRestoredSnapshot.sortBy === (this.sortByValue || 'name')
                     && rawRestoredSnapshot.sortDir === (this.sortDirValue || 'asc')
                     && rawRestoredSnapshot.typeFilter === (this.typeFilterValue || 'all')
@@ -383,6 +384,7 @@ export default class extends Controller {
                     volume: this.volumeValue,
                     path: this.pathValue,
                     page: Math.max(1, this.pageValue || 1),
+                    perPage: Math.max(1, this.perPageValue || 24),
                     sortBy: this.sortByValue || 'name',
                     sortDir: this.sortDirValue || 'asc',
                     typeFilter: this.typeFilterValue || 'all',
@@ -430,9 +432,20 @@ export default class extends Controller {
             this.clipboardBarTarget.hidden = true;
             this.clipboardBarTarget.classList?.add?.('liveux-fm-hidden');
         }
+        if (this.hasInspectorTarget && this.inspectorModeValue === 'on_select' && !this.inspectorTarget.hidden) {
+            this.inspectorTarget.hidden = true;
+            this.inspectorTarget.classList?.add?.('liveux-fm-hidden');
+            this.inspectorTarget.innerHTML = '';
+        }
         if (this.hasRecursiveSearchBtnTarget) {
             this.recursiveSearchBtnTarget.classList?.remove?.('is-active');
             this.recursiveSearchBtnTarget.setAttribute?.('aria-pressed', 'false');
+        }
+        if (this.hasSearchInputTarget && this.searchInputTarget.value) {
+            this.searchInputTarget.value = '';
+        }
+        if (this.hasTreeSearchWrapTarget && this.treeSearchWrapTarget.value) {
+            this.treeSearchWrapTarget.value = '';
         }
         if (this.hasTrashBtnTarget && this.trashBtnTarget.classList?.contains?.('liveux-fm-btn-danger')) {
             this.syncTrashButton();
@@ -448,10 +461,20 @@ export default class extends Controller {
                 if (!hostDialog.open || (e.target && hostDialog.contains?.(e.target))) {
                     return;
                 }
-                if (e.key === 'Escape') {
-                    e.stopPropagation?.();
+                const targetDialog = e.target?.closest?.('dialog[open]');
+                if ((targetDialog && targetDialog !== hostDialog) || !this.isFileManagerActive()) {
+                    return;
                 }
                 this.onKeydown(e);
+                if (
+                    e.key === 'Escape'
+                    && (
+                        e.defaultPrevented
+                        || (typeof document !== 'undefined' && (e.target === document.body || e.target === document.documentElement))
+                    )
+                ) {
+                    e.stopPropagation?.();
+                }
             };
             document.addEventListener('keydown', this.boundDialogDocKeydown, true);
         }
@@ -537,6 +560,13 @@ export default class extends Controller {
         if ((savedFolderStyle === 'tile' || savedFolderStyle === 'card') && savedFolderStyle !== defaultFolderStyle) {
             this.activeFolderStyle = savedFolderStyle;
             this.syncFolderStyleUi();
+        }
+        if (this.activeFolderStyle === 'card' && !this.getI18n()['empty.folder_label'] && (this.i18nUrlValue || '').trim() !== '') {
+            this.ensureFullI18nLoaded().then(() => {
+                if (!this.isDisconnected && !this.trashMode && !this.navRollbackBase && this.activeFolderStyle === 'card') {
+                    this.applyClientView();
+                }
+            }).catch(() => {});
         }
 
         const defaultColorScheme = ['auto', 'light', 'dark'].includes(this.colorSchemeValue) ? this.colorSchemeValue : 'auto';
@@ -929,7 +959,7 @@ export default class extends Controller {
         this.needsPostUploadRefresh = false;
         this._pendingTrashEnter = false;
         this._pendingFullscreen = false;
-        for (const tk of '_trashToggleToken _filterActionToken _modalOpenToken _lightboxOpenToken _statusBannerToken _fsToken _pinnedRenderToken _settingsToken _clipboardToken'.split(' ')) {
+        for (const tk of '_dialogOpenToken _trashToggleToken _filterActionToken _modalOpenToken _lightboxOpenToken _statusBannerToken _fsToken _nativeFsToken _pinnedRenderToken _settingsToken _clipboardToken'.split(' ')) {
             this[tk] = (this[tk] || 0) + 1;
         }
         this._flushPendingSessionTrees();
@@ -963,7 +993,7 @@ export default class extends Controller {
         if (this.svgSanitizeCache && this.svgSanitizeCache !== sharedSvgSanitizeCache) {
             this.svgSanitizeCache.clear();
         }
-        for (const k of '_activeItemsSourceRef _viewFilterCache _lastPagerSig _lastFocusedBeforeModal _lastFocusedBeforeCtxMenu _lastFocusedBeforeLightbox _ctxMenuReturnFocus _settingsReturnFocus _activeTreeRow _activePinnedRow _lastTrashEntries _jsonValueCache _jsonValueOverrides _compactFileProto _postUploadScopes recursiveItems _availableVolumeNames _folderSvgCache _folderSvgCacheIconSet _fileTypeSvgCache _fileTypeSvgCacheIconSet _pendingSessionTrees _derivedApiUrls imageDimsCache'.split(' ')) {
+        for (const k of '_activeItemsSourceRef _viewFilterCache _lastPagerSig _lastFocusedBeforeModal _lastFocusedBeforeCtxMenu _lastFocusedBeforeLightbox _ctxMenuReturnFocus _settingsReturnFocus _activeTreeRow _activePinnedRow _lastTrashEntries _jsonValueCache _jsonValueOverrides _compactFileProto _postUploadScopes recursiveItems _availableVolumeNames _folderSvgCache _folderSvgCacheIconSet _fileTypeSvgCache _fileTypeSvgCacheIconSet _pendingSessionTrees imageDimsCache'.split(' ')) {
             this[k] = null;
         }
         this._postUploadCreatedDirs = false;
@@ -996,6 +1026,7 @@ export default class extends Controller {
             this.uploadJobs = [];
             this._abortDisconnectedUploadJobs(jobsToClean);
         }
+        this._derivedApiUrls = null;
         this.cancelInspectorImageProbe();
         this.cancelPendingImages(this.element);
         this.releaseMediaElements(this.element);
@@ -1139,7 +1170,7 @@ export default class extends Controller {
                     ? trackPromise(waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/core') || href.includes('file-manager-bundle/styles/browser-overlays'), 200))
                     : Promise.resolve();
             }
-            if (!document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"])')) {
+            if (!document.querySelector('link[href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[href*="file-manager-bundle/styles/picker"], link[href*="file-manager-bundle/styles/dialog"]')) {
                 try {
                     const cs = win?.getComputedStyle && document.documentElement ? win.getComputedStyle(document.documentElement) : null;
                     if (cs && (cs.getPropertyValue('--liveux-fm-core-css').trim() === '1' || cs.getPropertyValue('--liveux-fm-overlays-css').trim() === '1')) {
@@ -1280,13 +1311,35 @@ export default class extends Controller {
                 this.setLoading(false, 'trash');
             }
         }
+        this.navToken = (this.navToken || 0) + 1;
+        this.dirRequestToken = (this.dirRequestToken || 0) + 1;
+        if (this.abortController) {
+            try {
+                this.abortController.abort();
+            } catch (_) { }
+            this.abortController = null;
+        }
+        if (this.treeAbortController) {
+            try {
+                this.treeAbortController.abort();
+            } catch (_) { }
+            this.treeAbortController = null;
+        }
+        if (!this.isDisconnected) {
+            this.setLoading(false, 'dir');
+        }
+        this._restoreNavRollbackBase(false, false);
         this._pendingFullscreen = false;
         this._fsToken = (this._fsToken || 0) + 1;
+        this._nativeFsToken = (this._nativeFsToken || 0) + 1;
         this._modalOpenToken = (this._modalOpenToken || 0) + 1;
         this._lightboxOpenToken = (this._lightboxOpenToken || 0) + 1;
         // Perform synchronous visual cleanup immediately before awaiting the lazy module so stale
         // modals, lightboxes, menus, or selections never flash on reopen or steal dialog focus.
         this.cancelSearchTimers();
+        clearTimeout(this._treeSearchTimer);
+        this._treeSearchTimer = null;
+        this.cancelScheduledRender?.('_treeRenderRaf');
         this.dragging = null;
         this.hideDropOverlay();
         this.hideContextMenu();
@@ -1702,12 +1755,27 @@ export default class extends Controller {
         if (!this.hasSidebarTarget) {
             return;
         }
+        const hadFocusInside = typeof document !== 'undefined'
+            && Boolean(document.activeElement && this.sidebarTarget.contains?.(document.activeElement));
         this.showTreeValue = false;
         this.sidebarTarget.classList.add('liveux-fm-hidden');
         if (this.hasShellTarget) {
             this.shellTarget.dataset.sidebarOpen = 'false';
         }
         this.syncSidebarToggleAria();
+        if (hadFocusInside) {
+            this._restoreSidebarFocus();
+        }
+    }
+
+    _restoreSidebarFocus() {
+        const toggleBtn = Array.from(this.element?.querySelectorAll?.('[data-action*="#toggleSidebar"]') || [])
+            .find((el) => this._isFocusTargetVisible(el));
+        if (toggleBtn) {
+            toggleBtn.focus?.({ preventScroll: true });
+        } else {
+            this.restoreRootFocus?.();
+        }
     }
 
     syncSidebarToggleAria() {
@@ -1721,6 +1789,8 @@ export default class extends Controller {
         if (!this.hasSidebarTarget) {
             return;
         }
+        const hadFocusInside = typeof document !== 'undefined'
+            && Boolean(document.activeElement && this.sidebarTarget.contains?.(document.activeElement));
         this.showTreeValue = !this.showTreeValue;
         this.sidebarTarget.classList.toggle('liveux-fm-hidden', !this.showTreeValue);
         if (this.hasShellTarget) {
@@ -1732,6 +1802,8 @@ export default class extends Controller {
             if (!this.treeCache.has(this.volumeValue)) {
                 this.refreshFullTree(true);
             }
+        } else if (hadFocusInside) {
+            this._restoreSidebarFocus();
         }
     }
 
@@ -1775,7 +1847,9 @@ export default class extends Controller {
         }
         if (this.hasFolderStyleButtonsTarget) {
             this.folderStyleButtonsTarget.querySelectorAll('button').forEach((btn) => {
-                btn.classList.toggle('is-active', btn.dataset.folderStyle === this.activeFolderStyle);
+                const active = btn.dataset.folderStyle === this.activeFolderStyle;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', active ? 'true' : 'false');
             });
         }
     }
@@ -1795,7 +1869,9 @@ export default class extends Controller {
         }
         if (this.hasColorSchemeButtonsTarget) {
             this.colorSchemeButtonsTarget.querySelectorAll('button').forEach((btn) => {
-                btn.classList.toggle('is-active', btn.dataset.scheme === scheme);
+                const active = btn.dataset.scheme === scheme;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', active ? 'true' : 'false');
             });
         }
     }
@@ -1809,6 +1885,7 @@ export default class extends Controller {
             clearTimeout(this._clientSearchTimer);
             this._clientSearchTimer = null;
         }
+        this.cancelScheduledRender?.('_searchRenderRaf');
     }
 
     cancelRecursiveSearch() {
@@ -1947,17 +2024,35 @@ export default class extends Controller {
                 btn.setAttribute?.('aria-pressed', isActive ? 'true' : 'false');
             });
         }
-        if (!this.trashMode) {
+        if (!this.trashMode && !this.navRollbackBase) {
             this.applyClientView();
         }
     }
 
+    _cancelPendingTrashEnter() {
+        if (!this._pendingTrashEnter || this.trashMode) {
+            return;
+        }
+        this._pendingTrashEnter = false;
+        this._trashToggleToken = (this._trashToggleToken || 0) + 1;
+        if (this.trashAbortController) {
+            try {
+                this.trashAbortController.abort();
+            } catch (_) { }
+            this.trashAbortController = null;
+            if (!this.isDisconnected) {
+                this.setLoading(false, 'trash');
+            }
+        }
+    }
+
     async _callFilterNav(fnName, getArgs = null, reportError = true) {
+        this._cancelPendingTrashEnter();
         const token = (this._filterActionToken = (this._filterActionToken || 0) + 1);
         const startNav = this.navToken || 0;
         const startTrash = Boolean(this.trashMode);
         try {
-            const mod = await this.loadNavigationAsyncModule();
+            const mod = this._navigationAsyncModule || await this.loadNavigationAsyncModule();
             if (this.isDisconnected || token !== this._filterActionToken || (this.navToken || 0) !== startNav || Boolean(this.trashMode) !== startTrash) {
                 return undefined;
             }
@@ -1973,11 +2068,31 @@ export default class extends Controller {
 
     setTypeFilter(event) {
         const filter = event?.currentTarget?.value || event?.currentTarget?.dataset?.filter || 'all';
+        this.typeFilterValue = filter;
+        this.pageValue = 1;
+        if (this.hasTypeFiltersTarget) {
+            if (this.typeFiltersTarget.tagName === 'SELECT') {
+                this.typeFiltersTarget.value = filter;
+            } else {
+                this.typeFiltersTarget.querySelectorAll('button').forEach((btn) => {
+                    const active = btn.dataset.filter === filter;
+                    btn.classList.toggle('is-active', active);
+                    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+                });
+            }
+        }
         return this._callFilterNav('setTypeFilter', () => [filter]);
     }
 
     toggleRecursiveSearch() {
-        return this._callFilterNav('toggleRecursiveSearch');
+        const next = !this.recursiveSearch;
+        this.recursiveSearch = next;
+        this.pageValue = 1;
+        if (this.hasRecursiveSearchBtnTarget) {
+            this.recursiveSearchBtnTarget.classList.toggle('is-active', next);
+            this.recursiveSearchBtnTarget.setAttribute?.('aria-pressed', next ? 'true' : 'false');
+        }
+        return this._callFilterNav('toggleRecursiveSearch', () => [next]);
     }
 
     cancelScheduledRender(rafProp) {
@@ -2010,6 +2125,10 @@ export default class extends Controller {
         }
         const inputEl = event?.currentTarget || (this.hasSearchInputTarget ? this.searchInputTarget : null);
         const capturedValue = String(inputEl?.value ?? '');
+        const trimmed = capturedValue.trim();
+        this.rawSearchQuery = trimmed.normalize('NFC').replace(/^＃/, '#');
+        this.searchQuery = typeof this.foldSearch === 'function' ? this.foldSearch(trimmed) : trimmed.toLowerCase();
+        this.pageValue = 1;
         return this._callFilterNav('onSearchInput', () => [
             (inputEl && inputEl.isConnected !== false && typeof inputEl.value === 'string') ? inputEl.value : capturedValue,
         ], false);
@@ -2025,27 +2144,65 @@ export default class extends Controller {
         return mod.fetchRecursiveSearch(this, expectedToken, wasRecursive);
     }
 
-    setPerPage(event) {
-        this.perPageValue = parseInt(event.currentTarget.value, 10) || 24;
-        this.pageValue = 1;
+    _applySortOrPerPageView() {
+        if (this.navRollbackBase) {
+            return;
+        }
+        if (
+            this.recursiveSearch
+            && this.isRecursiveQueryReady()
+            && this.recursiveItems === null
+            && !this.searchAbortController
+            && !this.recursiveTimer
+            && this.listUrlValue
+        ) {
+            if (this.abortController) {
+                try {
+                    this.abortController.abort();
+                } catch (_) { }
+                this.abortController = null;
+                this.dirRequestToken = (this.dirRequestToken || 0) + 1;
+                if (!this.isDisconnected) {
+                    this.setLoading(false, 'dir');
+                }
+            }
+            this.ensureOverlayCssLoaded?.();
+            this.fetchRecursiveSearch();
+            return;
+        }
         if (this.isServerPaginatedDirectory()) {
             this.fetchServerPage(1);
             return;
         }
         this.applyClientView();
+    }
+
+    setPerPage(event) {
+        if (this.trashMode) {
+            return;
+        }
+        this._cancelPendingTrashEnter();
+        this._filterActionToken = (this._filterActionToken || 0) + 1;
+        this.perPageValue = parseInt(event.currentTarget.value, 10) || 24;
+        this.pageValue = 1;
+        this._applySortOrPerPageView();
     }
 
     setSortBy(event) {
-        this.sortByValue = event.currentTarget.value || 'name';
-        this.pageValue = 1;
-        if (this.isServerPaginatedDirectory()) {
-            this.fetchServerPage(1);
+        if (this.trashMode) {
             return;
         }
-        this.applyClientView();
+        this._cancelPendingTrashEnter();
+        this._filterActionToken = (this._filterActionToken || 0) + 1;
+        this.sortByValue = event.currentTarget.value || 'name';
+        this.pageValue = 1;
+        this._applySortOrPerPageView();
     }
 
     sortByColumn(event) {
+        if (this.trashMode) {
+            return;
+        }
         const col = event?.currentTarget?.dataset?.sortCol;
         if (!col) {
             return;
@@ -2054,14 +2211,15 @@ export default class extends Controller {
     }
 
     toggleSortDir() {
+        if (this.trashMode) {
+            return;
+        }
+        this._cancelPendingTrashEnter();
+        this._filterActionToken = (this._filterActionToken || 0) + 1;
         this.sortDirValue = this.sortDirValue === 'asc' ? 'desc' : 'asc';
         this.syncSortDirButton();
         this.pageValue = 1;
-        if (this.isServerPaginatedDirectory()) {
-            this.fetchServerPage(1);
-            return;
-        }
-        this.applyClientView();
+        this._applySortOrPerPageView();
     }
 
     _detachFullscreenListener() {
@@ -2086,6 +2244,7 @@ export default class extends Controller {
         if (!nativeActive && this.usingNativeFullscreen) {
             this._pendingFullscreen = false;
             this._fsToken = (this._fsToken || 0) + 1;
+            this._nativeFsToken = (this._nativeFsToken || 0) + 1;
             this.usingNativeFullscreen = false;
             this._detachFullscreenListener();
             this.isFullscreen = false;
@@ -2106,6 +2265,7 @@ export default class extends Controller {
         if (this._pendingFullscreen) {
             this._pendingFullscreen = false;
             this._fsToken = (this._fsToken || 0) + 1;
+            this._nativeFsToken = (this._nativeFsToken || 0) + 1;
             this.usingNativeFullscreen = false;
             this._detachFullscreenListener();
             if (typeof document !== 'undefined' && document.fullscreenElement === this.element && typeof document.exitFullscreen === 'function') {
@@ -2143,7 +2303,17 @@ export default class extends Controller {
                         document.addEventListener('fullscreenchange', this.boundFullscreenChange);
                         this._fullscreenListenerAttached = true;
                     }
+                    const nativeFsToken = (this._nativeFsToken = (this._nativeFsToken || 0) + 1);
                     Promise.resolve(this.element.requestFullscreen()).then(() => {
+                        if (nativeFsToken !== this._nativeFsToken) {
+                            if ((this.isDisconnected || (!this.isFullscreen && !this._pendingFullscreen))
+                                && typeof document !== 'undefined'
+                                && document.fullscreenElement === this.element
+                                && typeof document.exitFullscreen === 'function') {
+                                Promise.resolve(document.exitFullscreen()).catch(() => { });
+                            }
+                            return;
+                        }
                         if (this.isDisconnected || (!this.isFullscreen && !this._pendingFullscreen)) {
                             this.usingNativeFullscreen = false;
                             this._detachFullscreenListener();
@@ -2152,6 +2322,9 @@ export default class extends Controller {
                             }
                         }
                     }).catch(() => {
+                        if (nativeFsToken !== this._nativeFsToken) {
+                            return;
+                        }
                         if (typeof document === 'undefined' || document.fullscreenElement !== this.element) {
                             this.usingNativeFullscreen = false;
                             this._detachFullscreenListener();
@@ -2161,7 +2334,10 @@ export default class extends Controller {
             } catch (_) { }
         }
         return this.loadNavigationAsyncModule().then((mod) => {
-            if (this.isDisconnected || this._fsToken !== fsToken) {
+            if (this._fsToken !== fsToken) {
+                return undefined;
+            }
+            if (this.isDisconnected) {
                 this._pendingFullscreen = false;
                 return undefined;
             }
@@ -2170,6 +2346,7 @@ export default class extends Controller {
         }).catch(() => {
             if (this._fsToken === fsToken) {
                 this._pendingFullscreen = false;
+                this._nativeFsToken = (this._nativeFsToken || 0) + 1;
                 this.usingNativeFullscreen = false;
                 this._detachFullscreenListener();
                 if (typeof document !== 'undefined' && document.fullscreenElement === this.element && typeof document.exitFullscreen === 'function') {
@@ -2194,9 +2371,107 @@ export default class extends Controller {
         this.fullscreenBtnTarget.innerHTML = this.uiIcon(this.isFullscreen ? 'exit_fullscreen' : 'fullscreen', 14);
     }
 
+    _getServerPageMetaDriftTarget(cacheKey) {
+        const meta = cacheKey ? this.dirMeta?.get?.(cacheKey) : null;
+        if (!meta?.serverPaginated || (this.recursiveSearch && this.isRecursiveQueryReady?.())) {
+            return null;
+        }
+        const currentType = this.typeFilterValue || 'all';
+        const currentSearch = this.rawSearchQuery || this.searchQuery || '';
+        const filterOrSortDrift = (meta.typeFilter || 'all') !== currentType
+            || (meta.search || '') !== currentSearch
+            || (meta.sortBy || 'name') !== (this.sortByValue || 'name')
+            || (meta.sortDir || 'asc') !== (this.sortDirValue || 'asc')
+            || Number(meta.perPage || 24) !== Number(this.perPageValue || 24);
+        if (filterOrSortDrift) {
+            return 1;
+        }
+        const targetPage = Number(this.pageValue || 1);
+        if (Number(meta.page || 1) !== targetPage) {
+            return targetPage;
+        }
+        return null;
+    }
+
+    _restoreNavRollbackBase(renderView = false, reconcileServerPage = false) {
+        if (!this.navRollbackBase) {
+            return false;
+        }
+        const rb = this.navRollbackBase;
+        this.navRollbackBase = null;
+        this.volumeValue = rb.volume;
+        this.volumeLabelValue = rb.volumeLabel;
+        this.pathValue = rb.path;
+        if (rb.page !== undefined) {
+            this.pageValue = rb.page;
+        }
+        if (rb.clearedSearch) {
+            this.searchQuery = rb.searchQuery || '';
+            this.rawSearchQuery = rb.rawSearchQuery || '';
+            if (this.hasSearchInputTarget) {
+                this.searchInputTarget.value = this.rawSearchQuery;
+            }
+        }
+        this.trashMode = Boolean(rb.trashMode);
+        if (Array.isArray(rb.history)) {
+            this.history = rb.history.slice();
+            this.historyIndex = rb.historyIndex;
+        }
+        if (this.hasVolumeSelectTarget) {
+            this.volumeSelectTarget.value = rb.volume;
+        }
+        if (this.trashMode && typeof this.syncTrashUi === 'function') {
+            this.syncTrashUi();
+        } else {
+            this.syncTrashButton?.();
+            this.syncTrashToolbarState?.();
+            if (typeof this.renderBreadcrumbs === 'function' && typeof this.buildBreadcrumbs === 'function') {
+                this.renderBreadcrumbs(this.buildBreadcrumbs(rb.path));
+            }
+        }
+        this.syncNavButtons?.();
+        this.renderSidebarTree?.();
+        if (renderView && !this.trashMode) {
+            const cacheKey = typeof this.cacheKey === 'function' ? this.cacheKey(rb.volume, rb.path) : null;
+            const driftTargetPage = reconcileServerPage ? this._getServerPageMetaDriftTarget(cacheKey) : null;
+            if (driftTargetPage !== null && typeof this.fetchServerPage === 'function') {
+                this.pageValue = driftTargetPage;
+                this.fetchServerPage(driftTargetPage);
+            } else if (cacheKey && this.dirCache?.has?.(cacheKey)) {
+                this.applyClientView?.();
+            }
+            if (reconcileServerPage && this.recursiveSearch && this.isRecursiveQueryReady?.() && this.recursiveItems === null && !this.searchAbortController) {
+                this.fetchRecursiveSearch?.();
+            }
+        }
+        return true;
+    }
+
     onDialogClosed() {
+        this._dialogOpenToken = (this._dialogOpenToken || 0) + 1;
+        this._pendingFullscreen = false;
+        this._fsToken = (this._fsToken || 0) + 1;
+        this._nativeFsToken = (this._nativeFsToken || 0) + 1;
         this._trashToggleToken = (this._trashToggleToken || 0) + 1;
         this._pendingTrashEnter = false;
+        this.navToken = (this.navToken || 0) + 1;
+        this.dirRequestToken = (this.dirRequestToken || 0) + 1;
+        if (this.abortController) {
+            try {
+                this.abortController.abort();
+            } catch (_) { }
+            this.abortController = null;
+        }
+        if (this.treeAbortController) {
+            try {
+                this.treeAbortController.abort();
+            } catch (_) { }
+            this.treeAbortController = null;
+        }
+        if (!this.isDisconnected) {
+            this.setLoading(false, 'dir');
+        }
+        this._restoreNavRollbackBase(true, false);
         if (this.trashAbortController) {
             try {
                 this.trashAbortController.abort();
@@ -2206,6 +2481,17 @@ export default class extends Controller {
                 this.setLoading(false, 'trash');
             }
         }
+        this.cancelSearchTimers();
+        this.cancelRecursiveSearch();
+        clearTimeout(this._hoverPrefetchTimer);
+        this._hoverPrefetchTimer = null;
+        clearTimeout(this._treeSearchTimer);
+        this._treeSearchTimer = null;
+        this.cancelScheduledRender?.('_searchRenderRaf');
+        this.cancelScheduledRender?.('_treeRenderRaf');
+        this._prefetchControllers?.forEach?.((c) => { try { c.abort(); } catch (_) { } });
+        this._prefetchControllers?.clear?.();
+        this._prefetchInFlight?.clear?.();
         this._filterActionToken = (this._filterActionToken || 0) + 1;
         this._modalOpenToken = (this._modalOpenToken || 0) + 1;
         this._lightboxOpenToken = (this._lightboxOpenToken || 0) + 1;
@@ -2320,7 +2606,7 @@ export default class extends Controller {
         this._sidebarTreeRendered = true;
         this._invalidateTreeRowsCache();
         this.ensureDelegatedSurfaceListeners();
-        const allFolders = this.treeCache.get(this.volumeValue) || [];
+        const allFolders = this.treeCache?.get?.(this.volumeValue) || [];
         if (!options?.skipPinned) {
             this.renderPinnedFolders(allFolders);
         }
@@ -2837,6 +3123,8 @@ export default class extends Controller {
     }
 
     async navigateTo(targetPath, targetVolume = this.volumeValue, forceReload = false, options = {}) {
+        clearTimeout(this._hoverPrefetchTimer);
+        this._hoverPrefetchTimer = null;
         this.hideContextMenu();
         this.closeSettingsPopover();
         this.dragging = null;
@@ -2859,9 +3147,24 @@ export default class extends Controller {
         }
         const navToken = this.navToken;
         const trashToken = this._trashToggleToken;
+        if (
+            !this._navigationAsyncModule
+            && !forceReload
+            && !options.serverRefresh
+            && !this.trashMode
+            && !this.rawSearchQuery
+            && !this.searchQuery
+            && this.listUrlValue
+            && this.dirCache
+        ) {
+            this.prefetchDirectory(targetVolume, targetPath, { priority: 'high', allowFallback: Boolean(options.allowFallback) });
+        }
         const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
-        if (!mod || this.isDisconnected || this.navToken !== navToken || this._trashToggleToken !== trashToken) {
+        if (this.isDisconnected || this.navToken !== navToken || this._trashToggleToken !== trashToken) {
             return null;
+        }
+        if (!mod) {
+            return false;
         }
         return mod.navigateTo(this, targetPath, targetVolume, forceReload, options, navToken, hadRecursiveState);
     }
@@ -2973,7 +3276,7 @@ export default class extends Controller {
         try {
             mod = await this.loadNavigationAsyncModule();
         } catch (_) {
-            if (deferredInitialRender && !this.isDisconnected && !this.trashMode && this.navToken === startNavToken) {
+            if (deferredInitialRender && !this.isDisconnected && !this.trashMode && !this._pendingTrashEnter && this.navToken === startNavToken) {
                 if (!this._sidebarTreeRendered) {
                     this.renderSidebarTree(false);
                 }
@@ -2986,7 +3289,7 @@ export default class extends Controller {
             }
             return;
         }
-        if (this.isDisconnected || this.trashMode || this.navToken !== startNavToken) {
+        if (this.isDisconnected || this.trashMode || this._pendingTrashEnter || this.navToken !== startNavToken) {
             return;
         }
         return mod.restoreLastVisitedLocation(this, deferredInitialRender);
@@ -3056,8 +3359,16 @@ export default class extends Controller {
     }
 
     async refreshDirectoryAndTree(opts = {}) {
+        const startNav = this.navToken;
+        const startTrash = Boolean(this.trashMode);
         const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
-        return (!mod || this.isDisconnected) ? null : mod.refreshDirectoryAndTree(this, opts);
+        if (this.isDisconnected || this.navToken !== startNav || Boolean(this.trashMode) !== startTrash) {
+            return null;
+        }
+        if (!mod) {
+            return false;
+        }
+        return mod.refreshDirectoryAndTree(this, opts);
     }
 
     _buildListParams(volume, path, { activeType = 'all', activeSearch = '', serverRefresh = false, allowFallback = false, includeTree = false } = {}) {
@@ -3129,6 +3440,7 @@ export default class extends Controller {
             this.treeCache.set(resolvedVol, normalizedTree);
             this.persistSessionTree?.(resolvedVol, normalizedTree, '');
         }
+        this._invalidateHydratedSnapshot(resolvedVol, [resolvedPath], includedTree);
         return { resolvedVol, resolvedPath, resolvedItems, pageNum, includedTree };
     }
 
@@ -3144,17 +3456,20 @@ export default class extends Controller {
         if (!this.listUrlValue) {
             return false;
         }
+        clearTimeout(this._hoverPrefetchTimer);
+        this._hoverPrefetchTimer = null;
         if (this.abortController) {
             this.abortController.abort();
         }
         const controller = new AbortController();
         this.abortController = controller;
+        const expectedCacheKey = this.cacheKey(volume || '', path || '');
+        this._activeDirFetchKey = expectedCacheKey;
         const requestToken = (this.dirRequestToken = (this.dirRequestToken || 0) + 1);
         this.setLoading(true, 'dir');
         const activeType = this.typeFilterValue || 'all';
         const activeSearch = this.recursiveSearch ? '' : (this.rawSearchQuery || this.searchQuery || '');
         const listMeta = this._buildListParams(volume, path, { activeType, activeSearch, serverRefresh, allowFallback, includeTree });
-        const expectedCacheKey = this.cacheKey(volume || '', path || '');
         const reqHeaders = { 'X-Requested-With': 'XMLHttpRequest' };
         const cachedEtag = !serverRefresh && !includeTree && !this.dirMeta?.get(expectedCacheKey)?.serverPaginated && this.dirCache.has(expectedCacheKey)
             ? this.dirEtags?.get(expectedCacheKey) : null;
@@ -3171,6 +3486,7 @@ export default class extends Controller {
                 controller.abort();
                 if (this.abortController === controller) {
                     this.abortController = null;
+                    this._activeDirFetchKey = null;
                     this.setLoading(false, 'dir');
                 }
                 if (!silent && !this.isDisconnected) {
@@ -3183,12 +3499,13 @@ export default class extends Controller {
             try { controller.abort(); } catch (_) {}
             if (this.abortController === controller) {
                 this.abortController = null;
+                this._activeDirFetchKey = null;
                 this.setLoading(false, 'dir');
             }
             return null;
         }
         return mod.completeFetchDirectory(this, fetchPromise, controller, {
-            volume, path, silent, expectedCacheKey, activeType, activeSearch, requestToken, persistLocation, ...listMeta,
+            volume, path, silent, expectedCacheKey, activeType, activeSearch, requestToken, persistLocation, serverRefresh, allowFallback, includeTree, ...listMeta,
         });
     }
 
@@ -3343,22 +3660,27 @@ export default class extends Controller {
                         if (this.isDisconnected || this.trashMode || !this.listUrlValue) {
                             return null;
                         }
+                        this.cancelSearchTimers();
                         if (this.abortController) {
                             this.abortController.abort();
                             this.abortController = null;
+                            this.setLoading(false, 'dir');
                         }
-                        const requestToken = ++this.dirRequestToken;
+                        const requestToken = (this.dirRequestToken = (this.dirRequestToken || 0) + 1);
                         const guard = {
                             volume: this.volumeValue || '',
                             path: this.pathValue || '',
                             requestToken,
                         };
                         const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
-                        if (!mod || this.isDisconnected || this.trashMode || this.dirRequestToken !== requestToken) {
-                            if (!this.isDisconnected && !this.abortController) {
+                        if (this.isDisconnected || this.trashMode || this.dirRequestToken !== requestToken) {
+                            return null;
+                        }
+                        if (!mod) {
+                            if (!this.abortController) {
                                 this.setLoading(false, 'dir');
                             }
-                            return null;
+                            return false;
                         }
                         return mod.fetchServerPage(this, targetPage, force, guard);
                     }
@@ -4007,7 +4329,9 @@ export default class extends Controller {
                     }
 
                     _fileCheckHtml(cls, isSelected, safeNameAttr, safePath, safeUrl) {
-                        return `<input type="checkbox" class="liveux-fm-checkbox ${cls}"${isSelected ? ' checked' : ''} aria-label="${safeNameAttr}" data-fm-card-check="1" data-path="${safePath}" data-name="${safeNameAttr}" data-url="${safeUrl}">`;
+                        const uid = this._domUid || (this._domUid = `lfm-${Math.random().toString(36).slice(2, 8)}`);
+                        const chkId = `${uid}-c${(this._checkSeq = (this._checkSeq || 0) + 1)}`;
+                        return `<input type="checkbox" id="${chkId}" class="liveux-fm-checkbox ${cls}"${isSelected ? ' checked' : ''} aria-label="${safeNameAttr}" data-fm-card-check="1" data-path="${safePath}" data-name="${safeNameAttr}" data-url="${safeUrl}">`;
                     }
 
                     renderGridItem(item, showParentPath = false, index = 99) {
@@ -4234,9 +4558,18 @@ export default class extends Controller {
                         });
                     }
 
+                    formatPerfBadgeText(perf) {
+                        if (!perf) {
+                            return '';
+                        }
+                        const label = this.t(perf.fromCache ? 'ui.cache_hit' : 'ui.cache_disk');
+
+                        return `${label} • ${perf.durationMs}ms`;
+                    }
+
                     updatePerfBadge(fromCache, durationMs) {
-                        const label = this.t(fromCache ? 'ui.cache_hit' : 'ui.cache_disk');
-                        const text = `${label} • ${durationMs}ms`;
+                        this._lastPerfBadge = { fromCache: Boolean(fromCache), durationMs };
+                        const text = this.formatPerfBadgeText(this._lastPerfBadge);
                         this._lastPerfBadgeText = text;
                         if (this.hasPerfBadgeTarget) {
                             this.perfBadgeTarget.textContent = text;
@@ -4429,8 +4762,12 @@ export default class extends Controller {
                             this.contextMenuTarget.classList.remove('is-open');
                             this.contextMenuTarget.hidden = true;
                         }
-                        if (restoreFocus && wasOpen && this._lastFocusedBeforeCtxMenu?.isConnected) {
-                            this._lastFocusedBeforeCtxMenu.focus?.();
+                        if (restoreFocus && wasOpen) {
+                            if (this._isFocusTargetVisible?.(this._lastFocusedBeforeCtxMenu) ?? Boolean(this._lastFocusedBeforeCtxMenu?.isConnected)) {
+                                this._lastFocusedBeforeCtxMenu.focus?.({ preventScroll: true });
+                            } else {
+                                this.restoreRootFocus?.();
+                            }
                         } else if (wasOpen && this._lastFocusedBeforeCtxMenu) {
                             // Remember the original trigger so a modal opened from a (now hidden) menu item restores focus to it.
                             this._ctxMenuReturnFocus = { el: this._lastFocusedBeforeCtxMenu, at: Date.now() };
@@ -4792,6 +5129,20 @@ export default class extends Controller {
                         } catch (_) { }
                     }
 
+                    _invalidateHydratedSnapshot(volume = null, dirs = null, tree = false) {
+                        if (!this.element || !HYDRATED_INITIAL_STATE) {
+                            return;
+                        }
+                        if (volume === null) {
+                            HYDRATED_INITIAL_STATE.delete(this.element);
+                            return;
+                        }
+                        const snap = HYDRATED_INITIAL_STATE.get(this.element);
+                        if (snap && volume === snap.volume && (tree || (Array.isArray(dirs) && dirs.some((d) => (d || '') === snap.path)))) {
+                            HYDRATED_INITIAL_STATE.delete(this.element);
+                        }
+                    }
+
                     invalidateScope(volume, dirs = [], { tree = false, keepDirCache = false, keepTreeCache = false } = {}) {
                         const targetVol = volume || this.volumeValue || '';
                         for (const dir of dirs) {
@@ -4830,6 +5181,7 @@ export default class extends Controller {
                         if (!keepDirCache) {
                             this.recursiveItems = null;
                         }
+                        this._invalidateHydratedSnapshot(targetVol, dirs, tree);
                     }
 
                     invalidateClientCaches() {
@@ -4855,6 +5207,7 @@ export default class extends Controller {
                         this._recursiveSearchCache?.clear?.();
                         this.clearSessionTrees();
                         this.recursiveItems = null;
+                        this._invalidateHydratedSnapshot();
                     }
 
     // =========================================================================
@@ -4869,6 +5222,8 @@ export default class extends Controller {
                             return;
                         }
                         this.hideContextMenu();
+                        this.closeLightbox();
+                        this.closeModal();
                         this.closeSettingsPopover();
                         this.dragging = null;
                         this.hideDropOverlay();
@@ -4877,6 +5232,12 @@ export default class extends Controller {
                         this._filterActionToken = (this._filterActionToken || 0) + 1;
                         if (this.isMobileSidebarOpen()) {
                             this.closeMobileSidebar();
+                        }
+                        if (this.trashMode) {
+                            this._pendingTrashEnter = false;
+                            this._trashToggleToken = (this._trashToggleToken || 0) + 1;
+                            await this.exitTrashAndRestoreView();
+                            return;
                         }
                         if (this._pendingTrashEnter) {
                             this._pendingTrashEnter = false;
@@ -4892,11 +5253,6 @@ export default class extends Controller {
                             }
                             return;
                         }
-                        if (this.trashMode) {
-                            this._trashToggleToken = (this._trashToggleToken || 0) + 1;
-                            await this.exitTrashAndRestoreView();
-                            return;
-                        }
                         const token = (this._trashToggleToken = (this._trashToggleToken || 0) + 1);
                         const startNav = this.navToken || 0;
                         this._pendingTrashEnter = true;
@@ -4908,9 +5264,10 @@ export default class extends Controller {
                             }
                             const ac = typeof AbortController === 'function' ? new AbortController() : null;
                             this.trashAbortController = ac;
+                            const trashVolume = this.navRollbackBase ? this.navRollbackBase.volume : this.volumeValue;
                             const params = new URLSearchParams({
                                 profile: this.profileValue,
-                                volume: this.volumeValue,
+                                volume: trashVolume,
                                 locale: this.localeValue || '',
                             });
                             const p = fetch(`${trashUrl}?${params.toString()}`, {
@@ -4918,7 +5275,7 @@ export default class extends Controller {
                                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
                             });
                             p.catch(() => {});
-                            prefetched = { controller: ac, promise: p };
+                            prefetched = { controller: ac, promise: p, volume: trashVolume };
                         }
                         const abortPrefetch = (pf) => {
                             if (pf?.controller && this.trashAbortController === pf.controller) {
@@ -4932,13 +5289,15 @@ export default class extends Controller {
                                 abortPrefetch(prefetched);
                                 return;
                             }
-                            this._pendingTrashEnter = false;
                             return await mod.enterTrashMode(this, prefetched);
                         } catch (_) {
-                            this._pendingTrashEnter = false;
                             abortPrefetch(prefetched);
                             if (!this.isDisconnected) {
                                 this.showStatus?.(this.t('errors.action_failed'), 'danger');
+                            }
+                        } finally {
+                            if (this._trashToggleToken === token) {
+                                this._pendingTrashEnter = false;
                             }
                         }
                     }
@@ -4948,11 +5307,14 @@ export default class extends Controller {
                     renderTrash(entries, visibleLimit) { return this._callLazy('loadTrashModule', 'renderTrash', entries, visibleLimit); }
 
                     syncTrashButton() {
+                        const pressed = this.trashMode ? 'true' : 'false';
                         if (this.hasTrashBtnTarget) {
                             this.trashBtnTarget.classList.toggle('liveux-fm-btn-danger', this.trashMode);
+                            this.trashBtnTarget.setAttribute('aria-pressed', pressed);
                         }
                         if (this.hasSidebarTrashBtnTarget) {
                             this.sidebarTrashBtnTarget.classList.toggle('is-active', this.trashMode);
+                            this.sidebarTrashBtnTarget.setAttribute('aria-pressed', pressed);
                         }
                     }
 
@@ -5135,7 +5497,20 @@ export default class extends Controller {
                         if (Object.keys(this.getI18n()).length === 0 && (this.i18nUrlValue || '').trim() !== '') {
                             this.ensureFullI18nLoaded().then(() => {
                                 if (!this.isDisconnected) {
-                                    this.applyClientView();
+                                    this._formatBytesCache?.clear?.();
+                                    this._lastPagerSig = null;
+                                    if (!this.trashMode && !this.navRollbackBase) {
+                                        this.applyClientView();
+                                    }
+                                    if (this.hasPinnedFoldersTarget && this.treeCache?.has?.(this.volumeValue)) {
+                                        this.renderPinnedFolders(this.treeCache.get(this.volumeValue));
+                                    }
+                                    if (this._lastQuota) {
+                                        this.renderQuota(this._lastQuota);
+                                    }
+                                    if (this._lastPerfBadge) {
+                                        this.updatePerfBadge(this._lastPerfBadge.fromCache, this._lastPerfBadge.durationMs);
+                                    }
                                     this.syncSortDirButton();
                                     this.syncFullscreenButton();
                                 }
@@ -5183,6 +5558,7 @@ export default class extends Controller {
                         }
                         clearTimeout(this._hoverPrefetchTimer);
                         this._hoverPrefetchTimer = setTimeout(() => {
+                            this._hoverPrefetchTimer = null;
                             this.prefetchDirectory(targetVol, targetPath);
                         }, 120);
                     }
@@ -5209,7 +5585,7 @@ export default class extends Controller {
                             this._prefetchControllers = new Map();
                         }
                         const key = this.cacheKey(volume, path);
-                        if (this.dirCache.has(key) || this._prefetchInFlight.has(key) || this._prefetchInFlight.size >= 2) {
+                        if (this.dirCache?.has?.(key) || this._prefetchInFlight.has(key) || (this.abortController && this._activeDirFetchKey === key) || this._prefetchInFlight.size >= 2) {
                             return;
                         }
                         const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5272,13 +5648,15 @@ export default class extends Controller {
                         return runPromise;
                     }
 
-                    _callLightbox(fnName) { return this._callMod('_previewLightboxModule', 'loadPreviewLightbox', fnName); }
+                    _callLightbox(fnName, ...args) { return this._callMod('_previewLightboxModule', 'loadPreviewLightbox', fnName, ...args); }
 
                     lightboxPrev() { return this._callLightbox('lightboxPrev'); }
                     lightboxNext() { return this._callLightbox('lightboxNext'); }
                     lightboxZoomIn() { return this._callLightbox('lightboxZoomIn'); }
                     lightboxZoomOut() { return this._callLightbox('lightboxZoomOut'); }
                     lightboxZoomReset() { return this._callLightbox('lightboxZoomReset'); }
+
+                    onLightboxStageClick(event) { return this._callLightbox('onLightboxStageClick', event); }
 
                     closeLightbox() {
                         this._lightboxOpenToken = (this._lightboxOpenToken || 0) + 1;
@@ -5292,6 +5670,7 @@ export default class extends Controller {
                             this._lightboxNextPreloadImg = null;
                         }
                         if (this.hasLightboxStageTarget) {
+                            this.lightboxStageTarget.classList?.remove?.('is-zoomed');
                             this.releaseMediaElements(this.lightboxStageTarget);
                             this.cancelPendingImages(this.lightboxStageTarget);
                             this.lightboxStageTarget.innerHTML = '';
@@ -5341,6 +5720,12 @@ export default class extends Controller {
                         this.closeLightbox();
                         this.closeModal();
                         this.closeSettingsPopover();
+                        if (this.hasSettingsPopoverTarget) {
+                            this.settingsPopoverTarget.innerHTML = '';
+                            if (this.settingsPopoverTarget.dataset) {
+                                delete this.settingsPopoverTarget.dataset.fmSettingsBuilt;
+                            }
+                        }
                         if (this.isMobileViewport()) {
                             this.closeMobileSidebar();
                         }
@@ -5358,6 +5743,29 @@ export default class extends Controller {
                             this.clipboardBarTarget.hidden = true;
                             this.clipboardBarTarget.classList?.add?.('liveux-fm-hidden');
                         }
+                        const hadVisualSelection = Boolean(
+                            this.selectedMap?.size > 0
+                            || this._prevSelectedPaths?.size > 0
+                            || this._prevCutPaths?.size > 0
+                            || this.clipboard?.paths?.length > 0,
+                        );
+                        this.clipboard = null;
+                        this.lastSelectedPath = null;
+                        if (this.selectedMap) {
+                            this.selectedMap.clear();
+                            if (hadVisualSelection || (this.hasInspectorTarget && (!this.inspectorTarget.hidden || this.inspectorModeValue === 'always'))) {
+                                this.syncSelectionUi(false, false);
+                            }
+                            if (this.hasInspectorTarget && (this.inspectorModeValue === 'on_select' || (this.inspectorModeValue === 'always' && this.isInspectorBreakpointHidden()))) {
+                                this.inspectorTarget.innerHTML = '';
+                            }
+                        } else if (this.hasInspectorTarget && this.inspectorModeValue === 'on_select') {
+                            this.cancelInspectorImageProbe?.();
+                            this.releaseMediaElements?.(this.inspectorTarget);
+                            this.inspectorTarget.hidden = true;
+                            this.inspectorTarget.classList?.add?.('liveux-fm-hidden');
+                            this.inspectorTarget.innerHTML = '';
+                        }
                         if (this.hasUploadQueueTarget) {
                             this.uploadQueueTarget.innerHTML = '';
                             this.uploadQueueTarget.classList?.add?.('liveux-fm-hidden');
@@ -5366,17 +5774,42 @@ export default class extends Controller {
                             this.recursiveSearchBtnTarget.classList?.remove?.('is-active');
                             this.recursiveSearchBtnTarget.setAttribute?.('aria-pressed', 'false');
                         }
+                        this.cancelSearchTimers?.();
+                        this.cancelRecursiveSearch?.();
+                        clearTimeout(this._treeSearchTimer);
+                        this._treeSearchTimer = null;
+                        this.cancelScheduledRender?.('_treeRenderRaf');
+                        this.recursiveSearch = false;
+                        this.searchQuery = '';
+                        this.rawSearchQuery = '';
+                        this.treeSearchQuery = '';
+                        if (this.hasSearchInputTarget) {
+                            this.searchInputTarget.value = '';
+                        }
+                        if (this.hasTreeSearchWrapTarget) {
+                            this.treeSearchWrapTarget.value = '';
+                        }
+                        this._pendingTrashEnter = false;
+                        this._trashToggleToken = (this._trashToggleToken || 0) + 1;
                         if (this.trashMode) {
                             this.trashMode = false;
                             this.syncTrashButton();
                             this.syncTrashToolbarState();
+                            const curKey = this.cacheKey(this.volumeValue, this.pathValue);
+                            if (this.dirCache?.has?.(curKey)) {
+                                this.applyClientView();
+                            } else if (this.hasContentAreaTarget) {
+                                this.contentAreaTarget.innerHTML = '';
+                            }
                         }
                         this.element?.querySelector?.('[data-fm-restore-banner]')?.remove?.();
                         if (this._pendingFullscreen) {
                             this._pendingFullscreen = false;
                             this._fsToken = (this._fsToken || 0) + 1;
+                            this._nativeFsToken = (this._nativeFsToken || 0) + 1;
                         }
                         if (this.isFullscreen || this.usingNativeFullscreen || this.element?.classList?.contains?.('is-fullscreen')) {
+                            this._nativeFsToken = (this._nativeFsToken || 0) + 1;
                             this.isFullscreen = false;
                             this.usingNativeFullscreen = false;
                             this._detachFullscreenListener();
@@ -5469,7 +5902,7 @@ export default class extends Controller {
                             const container = modalOpen && this.hasModalBackdropTarget
                                 ? (this.modalBackdropTarget.querySelector?.('.liveux-fm-modal-card') || this.modalBackdropTarget)
                                 : (lightboxOpen && this.hasLightboxTarget ? this.lightboxTarget : null);
-                            const f = Array.from(container?.querySelectorAll?.('button:not([disabled]),a[href],input:not([type="hidden"]):not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])') || []).filter((el) => this._isFocusTargetVisible(el));
+                            const f = Array.from(container?.querySelectorAll?.('button:not([disabled]),a[href],input:not([type="hidden"]):not([disabled]),select:not([disabled]),textarea:not([disabled]),video[controls]:not([hidden]):not(.liveux-fm-hidden),audio[controls]:not([hidden]):not(.liveux-fm-hidden),iframe:not([hidden]):not(.liveux-fm-hidden),[tabindex]:not([tabindex="-1"])') || []).filter((el) => this._isFocusTargetVisible(el));
                             if (f.length > 0 && (!container.contains?.(activeEl) || activeEl === f[event.shiftKey ? 0 : f.length - 1])) {
                                 event.preventDefault?.();
                                 f[event.shiftKey ? f.length - 1 : 0].focus?.({ preventScroll: true });
@@ -5480,7 +5913,7 @@ export default class extends Controller {
                             return;
                         }
                         if (key === 'Tab' && ctxMenuOpen) {
-                            this.hideContextMenu(false);
+                            this.hideContextMenu(true);
                             return;
                         }
                         if (!shortcuts && !ctxMenuOpen) {
@@ -5494,9 +5927,16 @@ export default class extends Controller {
                         }
                         let prePrevented = Boolean(willInterceptEscape || (isCtrlF && shortcuts && !hasOpenOverlay));
                         if (!prePrevented && ctxMenuOpen) {
-                            prePrevented = /^(ArrowUp|ArrowDown|Home|End)$/.test(key);
-                        } else if (!prePrevented && lightboxOpen && shortcuts) {
-                            prePrevented = /^(ArrowLeft|ArrowRight|\+|=|-|0)$/.test(key) || /^(Equal|NumpadAdd|Minus|NumpadSubtract|Digit0|Numpad0)$/.test(code);
+                            prePrevented = /^(ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End)$/.test(key)
+                                || ((key === ' ' || key === 'Spacebar') && activeTag === 'A')
+                                || ((key === 'Enter' || key === ' ' || key === 'Spacebar') && Boolean(activeEl?.closest?.('.liveux-fm-ctx-sub > .liveux-fm-ctx-item')));
+                        } else if (!prePrevented && lightboxOpen && shortcuts && !mod && !event.altKey) {
+                            const onMedia = activeTag === 'VIDEO' || activeTag === 'AUDIO';
+                            const isArrow = key === 'ArrowLeft' || key === 'ArrowRight';
+                            const isZoomKey = /^(\+|=|-|0)$/.test(key) || /^(Equal|NumpadAdd|Minus|NumpadSubtract|Digit0|Numpad0)$/.test(code);
+                            const canNav = !Array.isArray(this.lightboxItems) || this.lightboxItems.length > 1;
+                            const hasZoomImg = !this.hasLightboxStageTarget || Boolean(this.lightboxStageTarget?.querySelector?.('.liveux-fm-lightbox-img'));
+                            prePrevented = !onMedia && ((isArrow && canNav) || (isZoomKey && hasZoomImg));
                         } else if (!prePrevented && !inTextField && !hasOpenOverlay && shortcuts) {
                             if (event.altKey && !mod) {
                                 prePrevented = /^Arrow(Left|Right|Up)$/.test(key);
@@ -6535,6 +6975,7 @@ export default class extends Controller {
                         }
 
                         // Capture event & DataTransfer fields synchronously before awaiting lazy module.
+                        const startNav = this.navToken || 0;
                         const dropCtx = {
                             targetDir: event.currentTarget.dataset.folderPath ?? event.currentTarget.dataset.path ?? '',
                             targetVolume: event.currentTarget.dataset.volume || null,
@@ -6544,8 +6985,19 @@ export default class extends Controller {
                             dragItem: this.dragging ? { ...this.dragging } : null,
                             snapshot: this.snapshotDataTransfer(event.dataTransfer),
                         };
+                        const isInternalDrag = Boolean(dropCtx.dragItem || dropCtx.snapshot?.rawDragPayload);
+                        const modalToken = isInternalDrag ? (this._modalOpenToken = (this._modalOpenToken || 0) + 1) : null;
                         const mod = await this._tryLoad('loadDragDropModule');
-                        if (!mod || this.isDisconnected) {
+                        const hostDialog = this.element?.closest?.('dialog');
+                        if (
+                            !mod
+                            || this.isDisconnected
+                            || this.trashMode
+                            || (this.navToken || 0) !== startNav
+                            || (isInternalDrag && (this._modalOpenToken || 0) !== modalToken)
+                            || (hostDialog && !hostDialog.open)
+                        ) {
+                            this.dragging = null;
                             return;
                         }
                         return mod.handleFolderDropSnapshot(this, dropCtx);

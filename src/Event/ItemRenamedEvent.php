@@ -21,6 +21,7 @@ final class ItemRenamedEvent extends AbstractFileManagerEvent
         public readonly string $newCanonicalPath,
         public readonly bool $isFolder,
         public readonly array $childPaths = [],
+        public readonly bool $childPathsScanned = false,
     ) {
         parent::__construct($profile, $volume, $oldPath, $oldCanonicalPath);
     }

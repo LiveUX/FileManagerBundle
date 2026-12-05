@@ -1522,7 +1522,8 @@ final class PerformanceOptimizationRound2Test extends TestCase
         $thumbMgr = new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver());
         $canonicalImg = $normalizer->buildCanonicalKey($vol, 'docs/hero.jpg', $profile->basePath);
         $validThumbPath = $thumbMgr->getCachedPath($profile, $canonicalImg);
-        $orphanThumbPath = $thumbCache . DIRECTORY_SEPARATOR . 'ff' . DIRECTORY_SEPARATOR . str_repeat('f', 32) . '.webp';
+        $orphanShard = basename(dirname($validThumbPath)) === 'ff' ? 'fe' : 'ff';
+        $orphanThumbPath = $thumbCache . DIRECTORY_SEPARATOR . $orphanShard . DIRECTORY_SEPARATOR . str_repeat('f', 32) . '.webp';
         mkdir(dirname($validThumbPath), 0755, true);
         mkdir(dirname($orphanThumbPath), 0755, true);
         file_put_contents($validThumbPath, 'valid');

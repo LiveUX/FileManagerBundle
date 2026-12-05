@@ -20,6 +20,8 @@ final class UnicodeHelper
      */
     private const string PRINTABLE_ASCII_MASK = ' !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
 
+    private const string PRINTABLE_ASCII_NO_SPACE_MASK = '!"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
+
     /**
      * @var array<string, Collator>
      */
@@ -28,6 +30,28 @@ final class UnicodeHelper
     public static function isPrintableAscii(string $value): bool
     {
         return $value === '' || strspn($value, self::PRINTABLE_ASCII_MASK) === strlen($value);
+    }
+
+    public static function isPrintableAsciiNoSpace(string $value): bool
+    {
+        return $value === '' || strspn($value, self::PRINTABLE_ASCII_NO_SPACE_MASK) === strlen($value);
+    }
+
+    /**
+     * Fast-path whitelist for precomposed Latin/Turkish/European/Cyrillic UTF-8 + printable ASCII
+     * whose codepoints are all CCC=0, NFC/NFKC-invariant, and free of controls, dot-equivalents,
+     * and invisible fillers.
+     */
+    public static function isSafePrecomposedUtf8(string $value): bool
+    {
+        if ($value === '') {
+            return true;
+        }
+
+        return preg_match(
+            '/^[\x20-\x7E\x{00C0}-\x{00FF}\x{0100}-\x{0131}\x{0134}-\x{013E}\x{0141}-\x{0148}\x{014A}-\x{017E}\x{0410}-\x{044F}]+$/uD',
+            $value,
+        ) === 1;
     }
 
     public static function toNfc(string $value): string
@@ -77,11 +101,11 @@ final class UnicodeHelper
         }
 
         // Block C0/C1 controls (\p{Cc}), line/paragraph separators (\p{Zl}, \p{Zp}),
-        // BiDi marks/overrides/isolates, and interlinear/tag controls.
+        // BiDi marks/overrides/isolates, and interlinear/tag controls (fail-closed on invalid UTF-8).
         return preg_match(
             '/[\p{Cc}\p{Zl}\p{Zp}\x{061C}\x{200E}\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}\x{FFF9}-\x{FFFB}\x{E0000}-\x{E007F}]/u',
             $value,
-        ) === 1;
+        ) !== 0;
     }
 
     public static function foldDotEquivalents(string $value): string
@@ -155,7 +179,7 @@ final class UnicodeHelper
         if (preg_match(
             '/^[\s\p{Z}\x{00AD}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}-\x{200D}\x{2060}-\x{2064}\x{206A}-\x{206F}\x{2800}\x{3164}\x{FE00}-\x{FE0F}\x{FEFF}\x{FFA0}\x{E0100}-\x{E01EF}]/u',
             $segment,
-        ) === 1) {
+        ) !== 0) {
             return true;
         }
 
@@ -179,7 +203,7 @@ final class UnicodeHelper
         return preg_match(
             '/[\s\p{Z}\x{00AD}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}-\x{200D}\x{2060}-\x{2064}\x{206A}-\x{206F}\x{2800}\x{3164}\x{FEFF}\x{FFA0}]$/u',
             $baseTail,
-        ) === 1;
+        ) !== 0;
     }
 
     public static function visibleSkeleton(string $value): string

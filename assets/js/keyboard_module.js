@@ -201,7 +201,7 @@ function trapFocusInOverlay(event, container) {
     if (!container || typeof container.querySelectorAll !== 'function' || typeof document === 'undefined') {
         return false;
     }
-    const selector = 'button:not([disabled]):not([hidden]):not(.liveux-fm-hidden), a[href]:not([hidden]):not(.liveux-fm-hidden), input:not([type="hidden"]):not([disabled]):not([hidden]):not(.liveux-fm-hidden), select:not([disabled]):not([hidden]):not(.liveux-fm-hidden), textarea:not([disabled]):not([hidden]):not(.liveux-fm-hidden), [tabindex]:not([tabindex="-1"]):not([hidden]):not(.liveux-fm-hidden)';
+    const selector = 'button:not([disabled]):not([hidden]):not(.liveux-fm-hidden), a[href]:not([hidden]):not(.liveux-fm-hidden), input:not([type="hidden"]):not([disabled]):not([hidden]):not(.liveux-fm-hidden), select:not([disabled]):not([hidden]):not(.liveux-fm-hidden), textarea:not([disabled]):not([hidden]):not(.liveux-fm-hidden), video[controls]:not([hidden]):not(.liveux-fm-hidden), audio[controls]:not([hidden]):not(.liveux-fm-hidden), iframe:not([hidden]):not(.liveux-fm-hidden), [tabindex]:not([tabindex="-1"]):not([hidden]):not(.liveux-fm-hidden)';
     const focusables = Array.from(container.querySelectorAll(selector)).filter((el) => {
         if (el.hidden || el.closest?.('[hidden], .liveux-fm-hidden')) {
             return false;
@@ -243,7 +243,7 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
             return;
         }
         if (ctrl.isContextMenuOpen()) {
-            ctrl.hideContextMenu(false);
+            ctrl.hideContextMenu(true);
             return;
         }
     }
@@ -289,6 +289,30 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
     }
 
     if (ctrl.isContextMenuOpen() && ctrl.hasContextMenuTarget) {
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        if ((event.key === ' ' || event.key === 'Spacebar') && activeEl?.tagName?.toUpperCase?.() === 'A' && activeEl.getAttribute?.('role') === 'menuitem') {
+            event.preventDefault();
+            activeEl.click?.();
+            return;
+        }
+        if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+            const subWrap = activeEl?.closest?.('.liveux-fm-ctx-sub');
+            const subTrigger = subWrap?.querySelector?.(':scope > .liveux-fm-ctx-item, :scope > button[aria-haspopup="menu"]');
+            if (subWrap && subTrigger && activeEl === subTrigger) {
+                event.preventDefault();
+                ctrl.contextMenuTarget.querySelectorAll('.liveux-fm-ctx-sub.is-open').forEach((other) => {
+                    if (other !== subWrap) {
+                        other.classList.remove('is-open');
+                        other.querySelector(':scope > [aria-expanded]')?.setAttribute('aria-expanded', 'false');
+                    }
+                });
+                subWrap.classList.add('is-open');
+                subTrigger.setAttribute('aria-expanded', 'true');
+                const firstSubItem = subWrap.querySelector('.liveux-fm-ctx-submenu button:not([disabled]), .liveux-fm-ctx-submenu a[href]');
+                firstSubItem?.focus?.();
+                return;
+            }
+        }
         const isRtl = Boolean(ctrl.isRtl?.());
         const openSubKey = isRtl ? 'ArrowLeft' : 'ArrowRight';
         const closeSubKey = isRtl ? 'ArrowRight' : 'ArrowLeft';
@@ -324,11 +348,15 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
                 }
             }
         }
-        const menuItems = Array.from(ctrl.contextMenuTarget.querySelectorAll('button:not([disabled]), a[href]'))
-            .filter((el) => {
-                const sub = el.closest?.('.liveux-fm-ctx-submenu');
-                return !sub || Boolean(sub.parentElement?.classList?.contains('is-open'));
-            });
+        const activeSubmenu = document.activeElement?.closest?.('.liveux-fm-ctx-submenu');
+        const inOpenSubmenu = Boolean(activeSubmenu && activeSubmenu.parentElement?.classList?.contains('is-open'));
+        const menuItems = inOpenSubmenu
+            ? Array.from(activeSubmenu.querySelectorAll('button:not([disabled]), a[href]'))
+            : Array.from(ctrl.contextMenuTarget.querySelectorAll('button:not([disabled]), a[href]'))
+                .filter((el) => {
+                    const sub = el.closest?.('.liveux-fm-ctx-submenu');
+                    return !sub || Boolean(sub.parentElement?.classList?.contains('is-open'));
+                });
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
             event.preventDefault();
             if (menuItems.length > 0) {
@@ -356,27 +384,36 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
     }
 
     if (ctrl.isLightboxOpen()) {
-        if (event.key === 'ArrowLeft') {
+        if (event.ctrlKey || event.metaKey || event.altKey) {
+            return;
+        }
+        const activeTag = (typeof document !== 'undefined' && document.activeElement?.tagName)
+            ? document.activeElement.tagName.toUpperCase()
+            : '';
+        const onMedia = activeTag === 'VIDEO' || activeTag === 'AUDIO';
+        const canNav = !onMedia && (!Array.isArray(ctrl.lightboxItems) || ctrl.lightboxItems.length > 1);
+        const canZoom = !onMedia && (!ctrl.hasLightboxStageTarget || Boolean(ctrl.lightboxStageTarget?.querySelector?.('.liveux-fm-lightbox-img')));
+        if (canNav && event.key === 'ArrowLeft') {
             event.preventDefault();
             if (ctrl.isRtl()) {
                 ctrl.lightboxNext();
             } else {
                 ctrl.lightboxPrev();
             }
-        } else if (event.key === 'ArrowRight') {
+        } else if (canNav && event.key === 'ArrowRight') {
             event.preventDefault();
             if (ctrl.isRtl()) {
                 ctrl.lightboxPrev();
             } else {
                 ctrl.lightboxNext();
             }
-        } else if (event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd') {
+        } else if (canZoom && (event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd')) {
             event.preventDefault();
             ctrl.lightboxZoomIn();
-        } else if (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract') {
+        } else if (canZoom && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')) {
             event.preventDefault();
             ctrl.lightboxZoomOut();
-        } else if (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') {
+        } else if (canZoom && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')) {
             event.preventDefault();
             ctrl.lightboxZoomReset();
         }

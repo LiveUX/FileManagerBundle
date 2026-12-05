@@ -9,6 +9,31 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-05
+
+### Added
+- **Route-Scoped DialogHost Auto-Injection (`defaults.auto_inject_paths` & `defaults.auto_inject_exclude_paths`):** Added regex include/exclude path filtering to `AutoInjectDialogHostSubscriber` so host applications can restrict automatic DialogHost injection to admin/panel routes (e.g. `["^/panel"]`) while excluding specific subpaths (e.g. `["^/panel/departman"]`) with zero HTML scanning or FileManager asset overhead on public storefront pages (`0.081 ms`/request skip overhead).
+
+### Security
+- **Direct S3 Presigned Upload Hardening (`PresignedUploadService`):** Re-enforced `CREATE_FOLDER` authorization inside single-PUT `complete()` finalization with rollback of unauthorized newly created folders, preserved explicit S3 subfolder directory markers (`headS3Object`) under `upload_subfolder`, narrowed rollback catches to `FileManagerException` so transient storage errors remain safely retryable without burning single-use completion tokens, and aligned pre-normalization filename checks with `UploadManager` / `RemoteUrlImporter`.
+- **`CLEAR_CACHE` Authorization & Service Boundary Enforcement (`ApiController`, `DirectoryLister`):** Re-gated `$forceRefresh` on missing-folder fallback to volume root `''` in `ApiController::list()`, added defense-in-depth `CLEAR_CACHE` enforcement at the `DirectoryLister::list()` service boundary, and derived `DirectoryLister` external voter/auth-checker detection directly from `FileManagerAuthorizer::hasAuthChecker()` for programmatic callers.
+- **Atomic Sanitized SVG Rename Rollback (`FileOperationsService`):** Wrapped sanitized SVG renames in `withQuotaLock()` rollback handling so failed source deletion cleans up the orphan target and invalidates `__quota__` cache inside the lock on both success and failure paths.
+- **Unicode & Filename Edge-Case Hardening:** Depth-first then byte-length sorting before Unicode case-insensitive ancestor pruning (`İ`, `ẞ`) in `ApiController::pruneNestedPaths()` and `FileOperationsService::deduplicateAndPruneBatchPaths()`; explicit 246-byte extension tail guard in `UploadManager::resolveOverwritePolicy()`; `'0'` filename/path handling and numeric YAML scalar preservation (`YamlConfigProvider`, `TrashManager`).
+
+### Performance
+- **Zero Duplicate `/api/list` & Parallel Cold Folder Navigation (`browser_controller.js`, `navigation_async_module.js`):** `navigateTo()` now cancels pending hover-prefetch timers, prefetches the target directory in parallel while downloading `navigation_async_module.js` on cold first-folder clicks, and prevents `prefetchDirectory()` from issuing duplicate requests while `fetchDirectory()` is already in flight for the same key.
+- **Zero-Reflow Split-CSS Detection (`browser_controller.js`, `url_guard_module.js`):** Expanded split-stylesheet detection (`styles/browser`, `styles/picker`, `styles/dialog`) to avoid synchronous `getComputedStyle(document.documentElement)` forced reflows on cold split-CSS loads.
+- **Live Benchmark Verified (`promosyon82`):** Warm reload LCP improved `-57.1%` (`3,103 ms` → `1,331 ms`) with `thumbnail.private_max_age`, `0` redundant `304` thumbnail requests, `0` network requests on warm folder revisits, and `0 ms` FileManager forced reflow.
+
+### Fixed
+- **Frontend Async Race, Hydration & Turbo Drive Cache Hygiene:**
+  - Invalidated `HYDRATED_INITIAL_STATE` across `_commitDirectoryData()`, `invalidateScope()`, `invalidateClientCaches()`, `fetchServerPage()`, and `refreshFullTree()` so same-element Stimulus reconnects after mutations or server refreshes never resurrect stale SSR snapshots.
+  - Cleaned up `selectedMap`, `.is-selected`/`.is-cut` card classes, clipboard, open Inspector media/DOM (`on_select` & `always`), and search/tree-search inputs across `onTurboBeforeCache()`, `onDialogOpened()`, and `connect()`.
+  - Isolated concurrent non-silent `callActionJson()` loading spinners via per-request `action:<seq>` scopes and preserved per-worker server errors on concurrent `createFolder` drops via `options.returnError`.
+  - Hardened server-pagination drift handling (`completeFetchDirectory`, `fetchServerPage`), chained pager rollback, recursive-search transitions, cold `_callFilterNav` UI sync, and `_cancelPendingTrashEnter` during committed trash mode.
+  - Added per-instance unique `id` attributes (`lfm-...`) to all toolbar, sidebar, pagination, and file-card checkbox controls (zero outer `<form>` name leakage, zero FileManager DevTools form-field accessibility issues).
+- **Capabilities & Config Parity:** Aligned `$config->share['enabled'] ?? true` between `BrowserComponent::resolveI18nCapabilities()` and `getCapabilities()`, preserved numeric YAML byte-size scalars in `YamlConfigProvider` and `TrashManager`, and verified 100% 12-locale translation key/placeholder parity (`499` keys) and `0 / 0 / 0` findings across 81 cumulative audit sweeps (`621` PHPUnit tests / `11,998` assertions, `118/118` JS tests, `0` PHPStan errors, `0` PHP-CS-Fixer violations).
+
 ## [0.2.4] - 2026-12-01
 
 ### Security

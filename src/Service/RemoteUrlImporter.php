@@ -635,7 +635,7 @@ final readonly class RemoteUrlImporter
             }
         }
         if (
-            in_array($detectedMime, ['text/plain', 'text/xml', 'application/xml', 'image/svg'], true)
+            in_array($detectedMime, ['text/plain', 'text/xml', 'application/xml', 'application/octet-stream', 'image/svg'], true)
             && ($cleanHeaderMime === 'image/svg+xml' || ($tempFile !== '' && FileSecurityGuard::looksLikeSvgDocument($tempFile)))
         ) {
             $detectedMime = 'image/svg+xml';

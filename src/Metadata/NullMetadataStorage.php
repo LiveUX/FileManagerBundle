@@ -8,7 +8,7 @@ final readonly class NullMetadataStorage implements FolderMetadataStorageInterfa
 {
     public function get(string $canonicalKey): FolderMetadata
     {
-        return new FolderMetadata();
+        return FolderMetadata::empty();
     }
 
     public function all(): array

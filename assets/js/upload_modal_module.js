@@ -266,8 +266,8 @@ export function openUploadModal(ctrl, targetOverride = null) {
 
     const tabsHtml = allowUrl
         ? `<div class="liveux-fm-segmented" style="margin-bottom: 12px;" data-up-tabs>
-                <button type="button" class="is-active" data-up-tab="device">${ctrl.escapeHtml(ctrl.t('modals.tab_device'))}</button>
-                <button type="button" data-up-tab="url">${ctrl.escapeHtml(ctrl.t('modals.tab_url'))}</button>
+                <button type="button" class="is-active" aria-pressed="true" data-up-tab="device">${ctrl.escapeHtml(ctrl.t('modals.tab_device'))}</button>
+                <button type="button" aria-pressed="false" data-up-tab="url">${ctrl.escapeHtml(ctrl.t('modals.tab_url'))}</button>
                </div>`
         : '';
 
@@ -315,7 +315,11 @@ export function openUploadModal(ctrl, targetOverride = null) {
     ctrl.modalBodyTarget.querySelectorAll('[data-up-tab]').forEach((btn) => {
         btn.addEventListener('click', () => {
             const activeTab = btn.dataset.upTab;
-            ctrl.modalBodyTarget.querySelectorAll('[data-up-tab]').forEach((b) => b.classList.toggle('is-active', b.dataset.upTab === activeTab));
+            ctrl.modalBodyTarget.querySelectorAll('[data-up-tab]').forEach((b) => {
+                const active = b.dataset.upTab === activeTab;
+                b.classList.toggle('is-active', active);
+                b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            });
             ctrl.modalBodyTarget.querySelectorAll('[data-up-pane]').forEach((p) => p.classList.toggle('liveux-fm-hidden', p.dataset.upPane !== activeTab));
         });
     });

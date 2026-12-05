@@ -5099,10 +5099,9 @@ test('Performance Round 15: P0 race/SWR/a11y/FOUC fixes, single-RTT trash exit, 
     recCtrl.trashMode = true;
     recCtrl.recursiveSearch = false;
     recCtrl.isRecursiveQueryReady = () => true;
-    recCtrl.trashAbortController = { abort: () => { trashAborted += 1; } };
     await navAsyncMod.toggleRecursiveSearch(recCtrl);
-    assert.equal(trashAborted, 1, 'toggleRecursiveSearch with ready query must abort in-flight trashAbortController');
-    assert.equal(fetchedRec, 1);
+    assert.equal(exitedTrash, 2, 'toggleRecursiveSearch from Trash with ready query must route through exitTrashAndRestoreView()');
+    assert.equal(fetchedRec, 0);
 
     // 3. openPreview / openLightbox stale token cancellation
     const lbCtrl = new BrowserController();
@@ -5575,11 +5574,11 @@ test('Performance Round 16: Paket 1B P0 FOUC/SWR/a11y/URL fixes, Paket 2 disable
         assert.equal(swrCtrl._sessionTreePersistTimers.has('vol1'), false, 'invalidateScope(tree:true) must cancel & delete pending persist timer');
         assert.equal(timerFired, false);
 
-        // clearSessionTrees must cancel all timers (both BrowserController and sidebar_async_module)
+        // clearSessionTrees must cancel all pending persist timers on BrowserController
         const tId2 = setTimeout(() => { timerFired = true; }, 20);
         swrCtrl._sessionTreePersistTimers.set('vol2', { type: 'timeout', id: tId2 });
-        sidebarAsyncMod.clearSessionTrees(swrCtrl);
-        assert.equal(swrCtrl._sessionTreePersistTimers.size, 0, 'sidebar_async_module.clearSessionTrees must cancel pending timers');
+        swrCtrl.clearSessionTrees();
+        assert.equal(swrCtrl._sessionTreePersistTimers.size, 0, 'BrowserController.clearSessionTrees must cancel pending timers');
 
         // disconnect() flushes non-expired <=2000 _pendingSessionTrees to sessionStorage even without sidebar_async_module
         swrCtrl.persistSessionTree('vol1', [{ path: 'fresh', pinned: true }], 'e-fresh');
@@ -6481,10 +6480,10 @@ test('Deep Audit Hardening 3: fetchDirectory import-failure cleanup, picker writ
         fdCtrl.hideDropOverlay = () => {};
         fdCtrl.cancelSearchTimers = () => {};
         fdCtrl.cancelRecursiveSearch = () => {};
-        assert.equal(await fdCtrl.navigateTo('docs', 'local'), null);
+        assert.equal(await fdCtrl.navigateTo('docs', 'local'), false);
         assert.equal(await fdCtrl.refreshCurrent(), undefined);
-        assert.equal(await fdCtrl.refreshDirectoryAndTree(), null);
-        assert.equal(await fdCtrl.fetchServerPage(2), null);
+        assert.equal(await fdCtrl.refreshDirectoryAndTree(), false);
+        assert.equal(await fdCtrl.fetchServerPage(2), false);
 
         // 3. Missing target guards: drag_drop_module, trash_module, PickerController.clearSingle
         const modalLessCtrl = new BrowserController();
@@ -6531,25 +6530,7 @@ test('Deep Audit Hardening 3: fetchDirectory import-failure cleanup, picker writ
         picker.isDisabled = () => false;
         assert.doesNotThrow(() => picker.clearSingle(), 'clearSingle must guard missing inputTarget');
 
-        // 4. cancelTrashState aborts trashAbortController, resets flags, bumps token & syncs UI
-        let trashAborted = false;
-        let trashUiSynced = 0;
-        const trashCtrl = {
-            _pendingTrashEnter: true,
-            _trashToggleToken: 4,
-            trashAbortController: { abort: () => { trashAborted = true; } },
-            trashMode: true,
-            syncTrashUi: () => { trashUiSynced += 1; },
-        };
-        navMod.cancelTrashState(trashCtrl);
-        assert.equal(trashAborted, true);
-        assert.equal(trashCtrl.trashAbortController, null);
-        assert.equal(trashCtrl._pendingTrashEnter, false);
-        assert.equal(trashCtrl._trashToggleToken, 5);
-        assert.equal(trashCtrl.trashMode, false);
-        assert.equal(trashUiSynced, 1);
-
-        // 5. onFolderDrop snapshots sourceVolume before lazy drag-drop import resolves
+        // 4. onFolderDrop snapshots sourceVolume before lazy drag-drop import resolves
         let receivedDropCtx = null;
         const dropCtrl = new BrowserController();
         dropCtrl.volumeValue = 'vol_source';
@@ -6907,17 +6888,23 @@ test('Deep Audit Hardening 5: picker hasInputTarget guards, stale fetch abort, d
         await new Promise((r) => setTimeout(r, 0));
         assert.equal(focusModCalled, false, 'focusDialogInitial must not invoke runtime helper when hasDialogTarget is false');
 
-        // 5. Version sync (0.2.3) across package.json, package-lock.json, and crud_modals_module.js
+        // 5. Version sync across FileManagerBundle::VERSION, package.json, package-lock.json, and crud_modals_module.js
+        const bundlePhp = fs.readFileSync(path.join(assetsDir, '..', 'src', 'FileManagerBundle.php'), 'utf8');
+        const versionMatch = bundlePhp.match(/public const string VERSION = '([^']+)';/);
+        assert.ok(versionMatch, 'FileManagerBundle::VERSION constant must exist');
+        const expectedVersion = versionMatch[1];
+
         const pkgRaw = fs.readFileSync(path.join(assetsDir, 'package.json'), 'utf8');
         assert.equal(pkgRaw.endsWith('\n'), true, 'assets/package.json must end with a trailing newline');
-        assert.equal(JSON.parse(pkgRaw).version, '0.2.3', 'assets/package.json version must be 0.2.3');
+        assert.equal(JSON.parse(pkgRaw).version, expectedVersion, `assets/package.json version must match FileManagerBundle::VERSION (${expectedVersion})`);
 
         const lockJson = JSON.parse(fs.readFileSync(path.join(assetsDir, 'package-lock.json'), 'utf8'));
-        assert.equal(lockJson.version, '0.2.3', 'assets/package-lock.json root version must be 0.2.3');
-        assert.equal(lockJson.packages[''].version, '0.2.3', 'assets/package-lock.json root package version must be 0.2.3');
+        assert.equal(lockJson.version, expectedVersion, `assets/package-lock.json root version must be ${expectedVersion}`);
+        assert.equal(lockJson.packages[''].version, expectedVersion, `assets/package-lock.json root package version must be ${expectedVersion}`);
 
         const crudSrc = fs.readFileSync(path.join(assetsDir, 'js/crud_modals_module.js'), 'utf8');
-        assert.match(crudSrc, /ctrl\.bundleVersionValue\s*\|\|\s*'0\.2\.3'/, 'crud_modals_module.js fallback version must be 0.2.3');
+        const escapedVersion = expectedVersion.replace(/\./g, '\\.');
+        assert.match(crudSrc, new RegExp(`ctrl\\.bundleVersionValue\\s*\\|\\|\\s*'${escapedVersion}'`), `crud_modals_module.js fallback version must be ${expectedVersion}`);
     } finally {
         globalThis.fetch = prevFetch;
         globalThis.window = prevWindow;
@@ -7281,9 +7268,9 @@ test('Deep Audit Hardening 8: trash_module, clipboard_bulk_module, and move_moda
         await clipMod.pasteClipboard(clipCtrl);
         assert.deepEqual(clipCalls, [], 'pasteClipboard must skip clearSelection and syncClipboardUi when disconnected');
 
-        // 3. move_modal_module.js: submit handler guards clearSelection() with !ctrl.isDisconnected
+        // 3. move_modal_module.js: submit handler guards clearSelection() with !ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume
         const moveSrc = fs.readFileSync(path.join(assetsDir, 'js/move_modal_module.js'), 'utf8');
-        assert.match(moveSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/, 'move_modal_module must guard ctrl.clearSelection() with !ctrl.isDisconnected');
+        assert.match(moveSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*&&\s*!ctrl\.trashMode\s*&&\s*ctrl\.volumeValue\s*===\s*sourceVolume\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/, 'move_modal_module must guard ctrl.clearSelection() with !ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume');
     } finally {
         globalThis.fetch = prevFetch;
     }
@@ -7441,11 +7428,11 @@ test('Deep Audit Hardening 9: upload_engine, navigation_async, context_menu, cru
         await clickHandler({ target: copyBtn, stopPropagation: () => {} });
         assert.deepEqual(ctxCalls, [], 'context_menu copyUrl must skip showStatus when controller disconnects during clipboard copy');
 
-        // 4. crud_modals_module.js & drag_drop_module.js guard clearSelection() with !ctrl.isDisconnected
+        // 4. crud_modals_module.js & drag_drop_module.js guard clearSelection() with disconnect, trashMode & volume checks
         const crudSrc = fs.readFileSync(path.join(assetsDir, 'js/crud_modals_module.js'), 'utf8');
         const dragSrc = fs.readFileSync(path.join(assetsDir, 'js/drag_drop_module.js'), 'utf8');
-        assert.match(crudSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
-        assert.match(dragSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
+        assert.match(crudSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*&&\s*!ctrl\.trashMode\s*&&\s*ctrl\.volumeValue\s*===\s*sourceVolume\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
+        assert.match(dragSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*&&\s*!ctrl\.trashMode\s*&&\s*ctrl\.volumeValue\s*===\s*viewVolume\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
     } finally {
         globalThis.fetch = prevFetch;
         globalThis.window = prevWin;
@@ -7802,12 +7789,6 @@ test('Deep Audit Hardening 15: abort loading cleanup, fullscreen pending reset, 
     await trashMod.exitTrashAndRestoreView(loadCtrl);
     assert.equal(trashAborted, true);
     assert.equal(loadingStates.includes(false), true, 'exitTrashAndRestoreView must clear loading after aborting trashAbortController');
-
-    loadingStates = [];
-    loadCtrl.trashAbortController = { abort: () => {} };
-    loadCtrl.trashMode = true;
-    navAsyncMod.cancelTrashState(loadCtrl);
-    assert.deepEqual(loadingStates, [false], 'cancelTrashState must clear loading after aborting trashAbortController');
 
     // 2. onNativeFullscreenChange clears _pendingFullscreen & bumps _fsToken on both cold and warm paths
     const fsCtrl = new BrowserController();

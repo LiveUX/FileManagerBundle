@@ -14,6 +14,7 @@ use LiveUX\FileManagerBundle\Event\ItemMovedEvent;
 use LiveUX\FileManagerBundle\Event\ItemRenamedEvent;
 use LiveUX\FileManagerBundle\Event\TrashPurgedEvent;
 use LiveUX\FileManagerBundle\Event\TrashRestoredEvent;
+use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
 use LiveUX\FileManagerBundle\Metadata\NullMetadataStorage;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
@@ -49,17 +50,13 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     /** @var list<array{profile: ProfileConfig, path: string, volume: VolumeConfig, localTempPath: ?string}> */
     private array $pendingEnrichments = [];
 
-    /** @var list<string> */
-    private array $pendingDeletes = [];
-
-    /** @var list<string> */
-    private array $pendingExactDeletes = [];
-
-    /** @var list<array{old: string, new: string, exact?: bool}> */
-    private array $pendingRelocations = [];
-
-    /** @var list<array{0: string, 1: string}> */
-    private array $pendingSingleCopies = [];
+    /**
+     * Ordered coalesced batch phases preserving chronological causality across
+     * interleaved delete / relocate / copy operations (e.g. bulk soft-delete with FIFO trash eviction).
+     *
+     * @var list<array{type: 'delete', prefixes: list<string>, exact: list<string>}|array{type: 'relocate', items: list<array{old: string, new: string, exact?: bool}>}|array{type: 'copy', items: list<array{0: string, 1: string}>}>
+     */
+    private array $pendingBatchPhases = [];
 
     public function __construct(
         private readonly ?FolderMetadataStorageInterface $metadataStorage = null,
@@ -138,10 +135,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         $this->pendingEnrichments = [];
         $this->deferEnrichment = false;
         $this->batchDepth = 0;
-        $this->pendingDeletes = [];
-        $this->pendingExactDeletes = [];
-        $this->pendingRelocations = [];
-        $this->pendingSingleCopies = [];
+        $this->pendingBatchPhases = [];
     }
 
     /**
@@ -212,81 +206,175 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
     }
 
+    private function queuePrefixDelete(string $key): void
+    {
+        $lastIdx = count($this->pendingBatchPhases) - 1;
+        if ($lastIdx >= 0 && $this->pendingBatchPhases[$lastIdx]['type'] === 'delete') {
+            $this->pendingBatchPhases[$lastIdx]['prefixes'][] = $key;
+
+            return;
+        }
+
+        $this->pendingBatchPhases[] = ['type' => 'delete', 'prefixes' => [$key], 'exact' => []];
+    }
+
+    private function queueExactDelete(string $key): void
+    {
+        $lastIdx = count($this->pendingBatchPhases) - 1;
+        if ($lastIdx >= 0 && $this->pendingBatchPhases[$lastIdx]['type'] === 'delete') {
+            $this->pendingBatchPhases[$lastIdx]['exact'][] = $key;
+
+            return;
+        }
+
+        $this->pendingBatchPhases[] = ['type' => 'delete', 'prefixes' => [], 'exact' => [$key]];
+    }
+
+    private function queueRelocation(string $old, string $new, bool $exact): void
+    {
+        $item = ['old' => $old, 'new' => $new, 'exact' => $exact];
+        $lastIdx = count($this->pendingBatchPhases) - 1;
+        if ($lastIdx >= 0 && $this->pendingBatchPhases[$lastIdx]['type'] === 'relocate') {
+            $this->pendingBatchPhases[$lastIdx]['items'][] = $item;
+
+            return;
+        }
+
+        $this->pendingBatchPhases[] = ['type' => 'relocate', 'items' => [$item]];
+    }
+
+    private function queueSingleCopy(string $srcKey, string $dstKey): void
+    {
+        $pair = [$srcKey, $dstKey];
+        $lastIdx = count($this->pendingBatchPhases) - 1;
+        if ($lastIdx >= 0 && $this->pendingBatchPhases[$lastIdx]['type'] === 'copy') {
+            $this->pendingBatchPhases[$lastIdx]['items'][] = $pair;
+
+            return;
+        }
+
+        $this->pendingBatchPhases[] = ['type' => 'copy', 'items' => [$pair]];
+    }
+
     private function flushBatch(): void
     {
-        $deletes = $this->pendingDeletes;
-        $exactDeletes = $this->pendingExactDeletes;
-        $relocations = $this->pendingRelocations;
-        $copies = $this->pendingSingleCopies;
-        $this->pendingDeletes = [];
-        $this->pendingExactDeletes = [];
-        $this->pendingRelocations = [];
-        $this->pendingSingleCopies = [];
+        $phases = $this->pendingBatchPhases;
+        $this->pendingBatchPhases = [];
 
-        if ($deletes === [] && $exactDeletes === [] && $relocations === [] && $copies === []) {
+        if ($phases === []) {
             return;
         }
 
         $storage = $this->getMetadataStorage();
 
-        if ($deletes !== [] || $exactDeletes !== []) {
-            $uniqueDeletes = array_values(array_unique($deletes));
-            $uniqueExactDeletes = array_values(array_unique($exactDeletes));
-            if (method_exists($storage, 'deleteMany')) {
-                $storage->deleteMany($uniqueDeletes, $uniqueExactDeletes);
+        foreach ($phases as $phase) {
+            if ($phase['type'] === 'delete') {
+                $this->flushDeletePhase($storage, $phase['prefixes'], $phase['exact']);
+            } elseif ($phase['type'] === 'relocate') {
+                $this->flushRelocatePhase($storage, $phase['items']);
             } else {
-                foreach (array_merge($uniqueDeletes, $uniqueExactDeletes) as $key) {
-                    $storage->delete($key);
-                }
+                $this->flushCopyPhase($storage, $phase['items']);
             }
         }
+    }
 
-        if ($relocations !== []) {
-            if (
-                method_exists($storage, 'relocatePrefixes')
-                && (count($relocations) > 1 || ($relocations[0]['exact'] ?? false) === true)
-            ) {
-                $storage->relocatePrefixes($relocations);
-            } else {
-                foreach ($relocations as $reloc) {
-                    $storage->relocatePrefix($reloc['old'], $reloc['new']);
-                }
-            }
+    /**
+     * @param list<string> $deletes
+     * @param list<string> $exactDeletes
+     */
+    private function flushDeletePhase(FolderMetadataStorageInterface $storage, array $deletes, array $exactDeletes): void
+    {
+        if ($deletes === [] && $exactDeletes === []) {
+            return;
         }
 
-        if ($copies !== []) {
-            if (method_exists($storage, 'preload')) {
-                $srcKeys = array_values(array_unique(array_column($copies, 0)));
-                $storage->preload($srcKeys);
-            }
-            $toSave = [];
-            $emptyDstKeys = [];
-            foreach ($copies as [$srcKey, $dstKey]) {
+        $uniqueDeletes = array_values(array_unique($deletes));
+        $uniqueExactDeletes = array_values(array_unique($exactDeletes));
+        if (method_exists($storage, 'deleteMany')) {
+            $storage->deleteMany($uniqueDeletes, $uniqueExactDeletes);
+
+            return;
+        }
+
+        foreach (array_merge($uniqueDeletes, $uniqueExactDeletes) as $key) {
+            $storage->delete($key);
+        }
+    }
+
+    /**
+     * @param list<array{old: string, new: string, exact?: bool}> $relocations
+     */
+    private function flushRelocatePhase(FolderMetadataStorageInterface $storage, array $relocations): void
+    {
+        if ($relocations === []) {
+            return;
+        }
+
+        if (
+            method_exists($storage, 'relocatePrefixes')
+            && (count($relocations) > 1 || ($relocations[0]['exact'] ?? false) === true)
+        ) {
+            $storage->relocatePrefixes($relocations);
+
+            return;
+        }
+
+        foreach ($relocations as $reloc) {
+            $storage->relocatePrefix($reloc['old'], $reloc['new']);
+        }
+    }
+
+    /**
+     * @param list<array{0: string, 1: string}> $copies
+     */
+    private function flushCopyPhase(FolderMetadataStorageInterface $storage, array $copies): void
+    {
+        if ($copies === []) {
+            return;
+        }
+
+        if (method_exists($storage, 'preload')) {
+            $srcKeys = array_values(array_unique(array_column($copies, 0)));
+            $storage->preload($srcKeys);
+        }
+
+        $toSave = [];
+        $emptyDstKeys = [];
+        foreach ($copies as [$srcKey, $dstKey]) {
+            if (isset($toSave[$srcKey])) {
+                $meta = $toSave[$srcKey];
+            } elseif (isset($emptyDstKeys[$srcKey])) {
+                $meta = FolderMetadata::empty();
+            } else {
                 $meta = $storage->get($srcKey);
-                if (!$meta->isEmpty()) {
-                    $toSave[$dstKey] = $meta;
-                    unset($emptyDstKeys[$dstKey]);
-                } elseif (!isset($toSave[$dstKey])) {
-                    $emptyDstKeys[$dstKey] = true;
+            }
+
+            if (!$meta->isEmpty()) {
+                $toSave[$dstKey] = $meta;
+                unset($emptyDstKeys[$dstKey]);
+            } else {
+                unset($toSave[$dstKey]);
+                $emptyDstKeys[$dstKey] = true;
+            }
+        }
+
+        if ($emptyDstKeys !== []) {
+            $keysToClear = array_map('strval', array_keys($emptyDstKeys));
+            if (method_exists($storage, 'deleteMany')) {
+                $storage->deleteMany([], $keysToClear);
+            } else {
+                foreach ($keysToClear as $dstKey) {
+                    $storage->delete($dstKey);
                 }
             }
-            if ($emptyDstKeys !== []) {
-                $keysToClear = array_keys($emptyDstKeys);
-                if (method_exists($storage, 'deleteMany')) {
-                    $storage->deleteMany([], $keysToClear);
-                } else {
-                    foreach ($keysToClear as $dstKey) {
-                        $storage->delete($dstKey);
-                    }
-                }
-            }
-            if ($toSave !== []) {
-                if (count($toSave) > 1 && method_exists($storage, 'saveMany')) {
-                    $storage->saveMany($toSave);
-                } else {
-                    foreach ($toSave as $dstKey => $meta) {
-                        $storage->save($dstKey, $meta);
-                    }
+        }
+
+        if ($toSave !== []) {
+            if (count($toSave) > 1 && method_exists($storage, 'saveMany')) {
+                $storage->saveMany($toSave);
+            } else {
+                foreach ($toSave as $dstKey => $meta) {
+                    $storage->save((string) $dstKey, $meta);
                 }
             }
         }
@@ -385,7 +473,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     {
         if (!$event->movedToTrash) {
             if ($this->batchDepth > 0) {
-                $this->pendingExactDeletes[] = $event->canonicalPath;
+                $this->queueExactDelete($event->canonicalPath);
 
                 return;
             }
@@ -401,7 +489,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
         if ($event->trashCanonicalPath !== null && $event->trashCanonicalPath !== '') {
             if ($this->batchDepth > 0) {
-                $this->pendingRelocations[] = ['old' => $event->canonicalPath, 'new' => $event->trashCanonicalPath, 'exact' => true];
+                $this->queueRelocation($event->canonicalPath, $event->trashCanonicalPath, true);
 
                 return;
             }
@@ -413,7 +501,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     {
         if (!$event->movedToTrash) {
             if ($this->batchDepth > 0) {
-                $this->pendingDeletes[] = $event->canonicalPath;
+                $this->queuePrefixDelete($event->canonicalPath);
 
                 return;
             }
@@ -424,7 +512,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
         if ($event->trashCanonicalPath !== null && $event->trashCanonicalPath !== '') {
             if ($this->batchDepth > 0) {
-                $this->pendingRelocations[] = ['old' => $event->canonicalPath, 'new' => $event->trashCanonicalPath, 'exact' => false];
+                $this->queueRelocation($event->canonicalPath, $event->trashCanonicalPath, false);
 
                 return;
             }
@@ -434,6 +522,9 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
     public function onItemRenamed(ItemRenamedEvent $event): void
     {
+        if ($this->batchDepth > 0) {
+            $this->flushBatch();
+        }
         $this->relocateExactOrPrefix($event->canonicalPath, $event->newCanonicalPath, !$event->isFolder);
     }
 
@@ -441,7 +532,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     {
         if (!$event->isCopy) {
             if ($this->batchDepth > 0) {
-                $this->pendingRelocations[] = ['old' => $event->canonicalPath, 'new' => $event->targetCanonicalPath, 'exact' => !$event->isFolder];
+                $this->queueRelocation($event->canonicalPath, $event->targetCanonicalPath, !$event->isFolder);
 
                 return;
             }
@@ -451,6 +542,9 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         if ($event->isFolder) {
+            if ($this->batchDepth > 0) {
+                $this->flushBatch();
+            }
             $this->copyFilteredFolderMetadata(
                 $event->profile,
                 $event->targetVolume,
@@ -458,13 +552,14 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
                 $event->targetPath,
                 $event->targetCanonicalPath,
                 $event->childPaths,
+                $event->childPathsScanned,
             );
 
             return;
         }
 
         if ($this->batchDepth > 0) {
-            $this->pendingSingleCopies[] = [$event->canonicalPath, $event->targetCanonicalPath];
+            $this->queueSingleCopy($event->canonicalPath, $event->targetCanonicalPath);
 
             return;
         }
@@ -478,6 +573,9 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
     public function onItemCloned(ItemClonedEvent $event): void
     {
+        if ($this->batchDepth > 0) {
+            $this->flushBatch();
+        }
         if ($event->isFolder) {
             $this->copyFilteredFolderMetadata(
                 $event->profile,
@@ -486,6 +584,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
                 $event->clonedPath,
                 $event->clonedCanonicalPath,
                 $event->childPaths,
+                $event->childPathsScanned,
             );
 
             return;
@@ -513,9 +612,10 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         string $targetFolderPath,
         string $targetCanonicalPrefix,
         array $knownTargetChildPaths = [],
+        bool $knownChildPathsScanned = false,
     ): void {
         $storage = $this->getMetadataStorage();
-        if (!$this->hasVolumeRegistry() && $knownTargetChildPaths === []) {
+        if (!$this->hasVolumeRegistry() && $knownTargetChildPaths === [] && !$knownChildPathsScanned) {
             $storage->copyPrefix($sourceCanonicalPrefix, $targetCanonicalPrefix);
 
             return;
@@ -534,8 +634,9 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
             $relevant = [];
             foreach ($sourceEntries as $canonicalKey => $meta) {
-                if ($canonicalKey === $sourceCanonicalPrefix || str_starts_with($canonicalKey, $sourceSlashPrefix)) {
-                    $relevant[$canonicalKey] = $meta;
+                $canonicalKeyStr = (string) $canonicalKey;
+                if ($canonicalKeyStr === $sourceCanonicalPrefix || str_starts_with($canonicalKeyStr, $sourceSlashPrefix)) {
+                    $relevant[$canonicalKeyStr] = $meta;
                 }
             }
             if ($relevant === []) {
@@ -544,20 +645,26 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
             $hasChildEntries = count($relevant) > (isset($relevant[$sourceCanonicalPrefix]) ? 1 : 0);
             if ($hasChildEntries) {
-                $existingPaths = $knownTargetChildPaths !== []
+                $existingPaths = ($knownTargetChildPaths !== [] || $knownChildPathsScanned)
                     ? $this->indexKnownTargetPaths($knownTargetChildPaths, $targetFolderPath)
                     : $this->collectExistingTargetPaths($profile, $targetVolume, $targetFolderPath);
             } else {
                 $existingPaths = [];
             }
 
+            $sourcePrefixLen = strlen($sourceCanonicalPrefix);
+            $sourcePrefixEndsWithRootSep = str_ends_with($sourceCanonicalPrefix, '::');
             $toSave = [];
             foreach ($relevant as $sourceKey => $meta) {
-                if ($sourceKey === $sourceCanonicalPrefix) {
+                $sourceKeyStr = (string) $sourceKey;
+                if ($sourceKeyStr === $sourceCanonicalPrefix) {
                     $toSave[$targetCanonicalPrefix] = $meta;
                     continue;
                 }
-                $rel = ltrim(substr($sourceKey, strlen($sourceCanonicalPrefix)), '/');
+                if (!$sourcePrefixEndsWithRootSep && ($sourceKeyStr[$sourcePrefixLen] ?? '') !== '/') {
+                    continue;
+                }
+                $rel = ltrim(substr($sourceKeyStr, $sourcePrefixLen), '/');
                 if ($rel === '') {
                     continue;
                 }
@@ -575,7 +682,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
                     $storage->saveMany($toSave);
                 } else {
                     foreach ($toSave as $key => $meta) {
-                        $storage->save($key, $meta);
+                        $storage->save((string) $key, $meta);
                     }
                 }
             }
@@ -596,8 +703,9 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
         $staleKeys = [];
         foreach ($existingEntries as $canonicalKey => $_meta) {
-            if ($canonicalKey === $targetCanonicalPrefix || str_starts_with($canonicalKey, $targetSlashPrefix)) {
-                $staleKeys[] = $canonicalKey;
+            $canonicalKeyStr = (string) $canonicalKey;
+            if ($canonicalKeyStr === $targetCanonicalPrefix || str_starts_with($canonicalKeyStr, $targetSlashPrefix)) {
+                $staleKeys[] = $canonicalKeyStr;
             }
         }
         if ($staleKeys === []) {
@@ -674,7 +782,11 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
             $ancestor = PathNormalizer::dirnameUtf8($normalized);
             while ($ancestor !== '' && $ancestor !== $targetFolderPath) {
                 $existingPaths[$ancestor] = true;
-                $ancestor = PathNormalizer::dirnameUtf8($ancestor);
+                $next = PathNormalizer::dirnameUtf8($ancestor);
+                if ($next === $ancestor) {
+                    break;
+                }
+                $ancestor = $next;
             }
         }
 
@@ -683,6 +795,9 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
     public function onTrashRestored(TrashRestoredEvent $event): void
     {
+        if ($this->batchDepth > 0) {
+            $this->flushBatch();
+        }
         if ($event->originalCanonicalPath !== null && $event->originalCanonicalPath !== $event->canonicalPath) {
             $this->relocateExactOrPrefix($event->originalCanonicalPath, $event->canonicalPath, $event->isFolder === false);
         }
@@ -704,7 +819,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
 
         if ($this->batchDepth > 0) {
             foreach ($keysToDelete as $key) {
-                $this->pendingDeletes[] = $key;
+                $this->queuePrefixDelete($key);
             }
 
             return;

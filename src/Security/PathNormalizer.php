@@ -77,7 +77,9 @@ final class PathNormalizer implements ResetInterface
             return '';
         }
 
-        return mb_strtolower(substr($base, $dotPos + 1), 'UTF-8');
+        $ext = substr($base, $dotPos + 1);
+
+        return UnicodeHelper::isPrintableAscii($ext) ? strtolower($ext) : mb_strtolower($ext, 'UTF-8');
     }
 
     /**
@@ -215,7 +217,18 @@ final class PathNormalizer implements ResetInterface
 
     public static function normalizeS3Endpoint(string $endpoint): string
     {
-        return rtrim(strtolower(trim($endpoint)), '/');
+        $normalized = rtrim(strtolower(trim($endpoint)), '/');
+        if ($normalized === '') {
+            return '';
+        }
+
+        if (preg_match('~^(https?)://(\[[0-9a-f:.]+\]|[^/:?#]+):(80|443)(/.*)?$~', $normalized, $m) === 1) {
+            if (($m[1] === 'http' && $m[3] === '80') || ($m[1] === 'https' && $m[3] === '443')) {
+                return $m[1] . '://' . $m[2] . ($m[4] ?? '');
+            }
+        }
+
+        return $normalized;
     }
 
     public function buildCanonicalKey(VolumeConfig $volume, string $relativePath, string $basePath = ''): string
@@ -225,6 +238,101 @@ final class PathNormalizer implements ResetInterface
             $this->resolveRootPrefix($volume, $basePath),
             $this->normalize($relativePath),
         );
+    }
+
+    /**
+     * Resolves all canonical keys under `$targetBasePath` (and any matching local volumes of a target profile)
+     * that refer to the same physical local file as `($sourceVolume, $relativePath)`.
+     *
+     * @param iterable<VolumeConfig> $targetVolumes
+     *
+     * @return list<string>
+     */
+    public function resolveLocalCanonicalKeysForTarget(
+        VolumeConfig $sourceVolume,
+        string $relativePath,
+        string $targetBasePath,
+        iterable $targetVolumes = [],
+    ): array {
+        $cleanRel = $this->normalize($relativePath);
+        $keys = [];
+        $addKey = static function (string $key) use (&$keys): void {
+            if ($key !== '' && !in_array($key, $keys, true)) {
+                $keys[] = $key;
+            }
+        };
+
+        if (!$sourceVolume->isLocalFilesystem() || $sourceVolume->path === null || $sourceVolume->path === '') {
+            $addKey($this->buildCanonicalKey($sourceVolume, $cleanRel, $targetBasePath));
+
+            return $keys;
+        }
+
+        $sourceRoot = $this->canonicalizePhysicalPath($sourceVolume->path);
+        $physicalFile = $cleanRel === '' ? $sourceRoot : ($sourceRoot !== '' ? $sourceRoot . '/' . $cleanRel : $cleanRel);
+
+        if ($targetBasePath !== '') {
+            $relToBase = $this->relativePathInsideRoot($physicalFile, $targetBasePath);
+            if ($relToBase !== null) {
+                $addKey('local::' . $relToBase);
+            }
+        }
+
+        foreach ($targetVolumes as $targetVol) {
+            if (!$targetVol->isLocalFilesystem() || $targetVol->path === null || $targetVol->path === '') {
+                continue;
+            }
+            $relInVol = $this->relativePathInsideRoot($physicalFile, $targetVol->path);
+            if ($relInVol !== null) {
+                $addKey($this->buildCanonicalKey($targetVol, $relInVol, $targetBasePath));
+            }
+        }
+
+        if ($keys === []) {
+            $addKey($this->buildCanonicalKey($sourceVolume, $cleanRel, $targetBasePath));
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Resolves all canonical keys across `$targetVolumes` backed by the same `FlysystemService`
+     * service ID as `$sourceVolume` so cross-profile / cross-volume thumbnail cleanup catches
+     * sibling volumes sharing the same underlying Flysystem operator under different volume names.
+     *
+     * @param iterable<VolumeConfig> $targetVolumes
+     *
+     * @return list<string>
+     */
+    public function resolveFlysystemServiceCanonicalKeysForTarget(
+        VolumeConfig $sourceVolume,
+        string $relativePath,
+        string $targetBasePath,
+        iterable $targetVolumes = [],
+    ): array {
+        $cleanRel = $this->normalize($relativePath);
+        $sourceService = trim((string) ($sourceVolume->driverOptions['service'] ?? ''));
+        $keys = [];
+        $addKey = static function (string $key) use (&$keys): void {
+            if ($key !== '' && !in_array($key, $keys, true)) {
+                $keys[] = $key;
+            }
+        };
+
+        if ($sourceService !== '') {
+            foreach ($targetVolumes as $targetVol) {
+                if (strtolower($targetVol->driver) !== 'flysystemservice') {
+                    continue;
+                }
+                if (trim((string) ($targetVol->driverOptions['service'] ?? '')) === $sourceService) {
+                    $addKey($this->buildCanonicalKey($targetVol, $cleanRel, $targetBasePath));
+                }
+            }
+        }
+
+        $addKey($this->buildCanonicalKey($sourceVolume, $cleanRel, $targetBasePath));
+
+        return $keys;
     }
 
     /**
@@ -255,7 +363,7 @@ final class PathNormalizer implements ResetInterface
 
     private function resolveVolumeRootPrefix(VolumeConfig $volume, string $basePath): string
     {
-        $bucket = is_string($volume->driverOptions['bucket'] ?? null) ? $volume->driverOptions['bucket'] : '';
+        $bucket = is_string($volume->driverOptions['bucket'] ?? null) ? trim($volume->driverOptions['bucket']) : '';
         $endpoint = is_string($volume->driverOptions['endpoint'] ?? null) ? $volume->driverOptions['endpoint'] : '';
         $prefix = is_string($volume->driverOptions['prefix'] ?? null) ? $volume->driverOptions['prefix'] : '';
         $service = is_string($volume->driverOptions['service'] ?? null) ? trim($volume->driverOptions['service']) : '';
@@ -481,6 +589,33 @@ final class PathNormalizer implements ResetInterface
         }
 
         return str_ends_with($prefix, '/') ? $prefix . $joined : $prefix . '/' . $joined;
+    }
+
+    private function relativePathInsideRoot(string $cleanPhysicalPath, string $rootPath): ?string
+    {
+        $cleanRoot = $this->canonicalizePhysicalPath($rootPath);
+        if ($cleanRoot === '' || $cleanPhysicalPath === '') {
+            return null;
+        }
+        $isCaseInsensitive = DIRECTORY_SEPARATOR === '\\'
+            || preg_match('/^[a-zA-Z]:(?:\/|$)/', $cleanPhysicalPath) === 1
+            || preg_match('/^[a-zA-Z]:(?:\/|$)/', $cleanRoot) === 1;
+        $cmpPath = $isCaseInsensitive ? mb_strtolower($cleanPhysicalPath, 'UTF-8') : $cleanPhysicalPath;
+        $cmpRoot = $isCaseInsensitive ? mb_strtolower($cleanRoot, 'UTF-8') : $cleanRoot;
+
+        if ($cmpPath === $cmpRoot) {
+            return '';
+        }
+        if (!str_starts_with($cmpPath, $cmpRoot . '/')) {
+            return null;
+        }
+
+        $pathTrimmed = trim($cleanPhysicalPath, '/');
+        $rootTrimmed = trim($cleanRoot, '/');
+        $pathSegs = $pathTrimmed === '' ? [] : explode('/', $pathTrimmed);
+        $rootSegs = $rootTrimmed === '' ? [] : explode('/', $rootTrimmed);
+
+        return implode('/', array_slice($pathSegs, count($rootSegs)));
     }
 
     /**

@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Command;
 
 use League\Flysystem\FilesystemException;
+use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
 use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\TrashManager;
@@ -18,6 +21,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
+use Throwable;
 
 #[AsCommand(
     name: 'file-manager:trash:purge',
@@ -74,7 +78,8 @@ final class TrashPurgeCommand extends Command
 
         $totalPurged = 0;
         $matchedVolumes = 0;
-        /** @var array<string, array{profile: \LiveUX\FileManagerBundle\Config\ProfileConfig, volumeName: string, retentionDays: int}> $targets */
+        $pathNormalizer = new PathNormalizer();
+        /** @var array<string, array{profile: ProfileConfig, volumeName: string, retentionDays: int}> $targets */
         $targets = [];
 
         foreach ($profiles as $profile) {
@@ -93,7 +98,8 @@ final class TrashPurgeCommand extends Command
                 return Command::FAILURE;
             }
 
-            $trashDir = trim((string) ($profile->trash['directory'] ?? '.trash'), '/\\');
+            $rawTrashDir = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
+            $trashDir = $this->normalizeTrashDirectory($rawTrashDir, $pathNormalizer);
             $retentionDays = max(0, (int) ($profile->trash['retention_days'] ?? 30));
             foreach ($volumes as $volume) {
                 ++$matchedVolumes;
@@ -108,9 +114,7 @@ final class TrashPurgeCommand extends Command
                         $profile->name,
                     ));
                 }
-                $canonicalPath = $this->normalizePhysicalPath($volume->path);
-                $endpoint = \LiveUX\FileManagerBundle\Security\PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? ''));
-                $physicalKey = $volume->driver . '|' . $canonicalPath . '|' . $endpoint . '|' . (string) ($volume->driverOptions['bucket'] ?? '') . '|' . (string) ($volume->driverOptions['prefix'] ?? '') . '|' . (string) ($volume->driverOptions['service'] ?? '') . '|' . mb_strtolower($trashDir, 'UTF-8');
+                $physicalKey = $this->buildPhysicalTrashKey($volume, $trashDir);
                 if ($profileName !== null) {
                     $physicalKey .= '|' . $profile->name . '|' . $volume->name;
                 }
@@ -162,7 +166,7 @@ final class TrashPurgeCommand extends Command
         return Command::SUCCESS;
     }
 
-    private function countExpiredEntries(\LiveUX\FileManagerBundle\Config\ProfileConfig $profile, string $volumeName, ?int $overrideDays): int
+    private function countExpiredEntries(ProfileConfig $profile, string $volumeName, ?int $overrideDays): int
     {
         $days = $overrideDays ?? (int) ($profile->trash['retention_days'] ?? 30);
         $cutoff = time() - ($days * 86400);
@@ -187,5 +191,38 @@ final class TrashPurgeCommand extends Command
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
         return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+    }
+
+    private function normalizeTrashDirectory(string $rawTrashDir, PathNormalizer $pathNormalizer): string
+    {
+        try {
+            $normalized = $pathNormalizer->normalize($rawTrashDir);
+        } catch (Throwable) {
+            $normalized = trim(str_replace('\\', '/', $rawTrashDir), '/');
+        }
+
+        return $normalized !== '' ? $normalized : '.trash';
+    }
+
+    private function buildPhysicalTrashKey(VolumeConfig $volume, string $trashDir): string
+    {
+        $trashKey = ($volume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin'))
+            ? mb_strtolower($trashDir, 'UTF-8')
+            : $trashDir;
+        $driver = strtolower($volume->driver);
+        $serviceId = trim((string) ($volume->driverOptions['service'] ?? ''));
+        $physicalId = match ($driver) {
+            'localfilesystem' => 'local|' . $this->normalizePhysicalPath($volume->path),
+            'awss3' => implode('|', [
+                'awss3',
+                PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? '')),
+                trim((string) ($volume->driverOptions['bucket'] ?? '')),
+                trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
+            ]),
+            'flysystemservice' => 'flysystemservice|' . ($serviceId !== '' ? $serviceId : $volume->name),
+            default => $driver . '|' . $volume->name,
+        };
+
+        return $physicalId . '|' . $trashKey;
     }
 }

@@ -659,7 +659,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     private static function isBlockedDocumentExtension(string $ext): bool
     {
-        return in_array($ext, FileSecurityGuard::BLOCKED_EXTENSIONS, true);
+        return FileSecurityGuard::isBlockedExtension($ext);
     }
 
     private static function isSafeRootRelativeUrl(string $pathOnly): bool
@@ -806,7 +806,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
      */
     private static function sanitizeDisplayName(string $raw): string
     {
-        if (UnicodeHelper::isPrintableAscii($raw)) {
+        if (UnicodeHelper::isPrintableAscii($raw) || UnicodeHelper::isSafePrecomposedUtf8($raw)) {
             return trim($raw);
         }
 
@@ -818,12 +818,15 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     private static function isActiveDocumentExtension(string $ext): bool
     {
-        return in_array($ext, FileSecurityGuard::BLOCKED_EXTENSIONS, true) || $ext === 'svg';
+        return $ext === 'svg' || FileSecurityGuard::isBlockedExtension($ext);
     }
 
     private function hasSpoofedRelativeLeaf(string $fileName): bool
     {
-        if (UnicodeHelper::isPrintableAscii($fileName) && !str_contains($fileName, ' ')) {
+        if (
+            UnicodeHelper::isPrintableAsciiNoSpace($fileName)
+            || (UnicodeHelper::isSafePrecomposedUtf8($fileName) && !str_contains($fileName, ' '))
+        ) {
             return $fileName !== '' && str_ends_with($fileName, '.');
         }
 
@@ -877,7 +880,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         try {
             $isAsciiRel = UnicodeHelper::isPrintableAscii($cleanRel);
             foreach (explode('/', $cleanRel) as $seg) {
-                if ($isAsciiRel && !str_contains($seg, ' ')) {
+                if (($isAsciiRel || UnicodeHelper::isSafePrecomposedUtf8($seg)) && !str_contains($seg, ' ')) {
                     if ($seg !== '' && $seg[0] === '.') {
                         return ['name' => $safeDisplayName, 'href' => null, 'imgSrc' => null];
                     }

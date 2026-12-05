@@ -30,7 +30,7 @@ final class FileManagerTwigExtension extends AbstractExtension
         ?MessageTranslator $messageTranslator = null,
         ?ConfigProviderInterface $configProvider = null,
         ?VolumeRegistry $volumeRegistry = null,
-        PathNormalizer $pathNormalizer = new PathNormalizer(),
+        ?PathNormalizer $pathNormalizer = null,
     ) {
         $this->runtime = $urlGenerator !== null
             ? new FileManagerTwigRuntime(
@@ -39,7 +39,7 @@ final class FileManagerTwigExtension extends AbstractExtension
                 $messageTranslator,
                 $configProvider,
                 $volumeRegistry,
-                $pathNormalizer,
+                $pathNormalizer ?? new PathNormalizer(),
             )
             : null;
     }

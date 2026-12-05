@@ -23,6 +23,8 @@ final class DirectoryCacheManager implements ResetInterface
 
     private int $invalidationEpoch = 0;
 
+    private int $inRequestMutationEpoch = 0;
+
     /**
      * In-request generation cache so repeated remember() calls in the same HTTP request
      * (e.g. list + tree + quota) avoid redundant Redis/filesystem generation lookups.
@@ -43,11 +45,22 @@ final class DirectoryCacheManager implements ResetInterface
     {
         $this->requestGenCache = [];
         $this->invalidationEpoch = 0;
+        $this->inRequestMutationEpoch = 0;
     }
 
     public function getInvalidationEpoch(): int
     {
         return $this->invalidationEpoch;
+    }
+
+    public function bumpInRequestEpoch(): void
+    {
+        ++$this->inRequestMutationEpoch;
+    }
+
+    public function getRequestMemoEpoch(): int
+    {
+        return $this->invalidationEpoch + $this->inRequestMutationEpoch;
     }
 
     /**

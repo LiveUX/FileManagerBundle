@@ -19,7 +19,7 @@ Before writing code, please keep these 5 non-negotiable bundle principles in min
    - Always escape dynamic strings with `this.escapeHtml()` / `this.escapeAttr()` in Stimulus and validate URLs with `this.isSafeUrl()`.
    - Every `target="_blank"` link must include `rel="noopener noreferrer"`.
 4. **Strict PHP 8.3+ Typing:** Every PHP file must begin with `declare(strict_types=1);`, use strict comparisons (`===`, `!==`), wrap control structures in braces, and keep methods small and modular.
-5. **100% Translation Parity:** Every new UI text key must be added to **all** translation catalogs (`translations/LiveUXFileManagerBundle.{en,tr,fr}.yaml`). Our automated `TranslationParityTest` enforces this on every PR.
+5. **100% Translation Parity:** Every new UI text key must be added to **all 12** translation catalogs (`translations/LiveUXFileManagerBundle.{en,tr,fr,de,es,ar,it,pt,nl,pl,ja,zh_CN}.yaml`). Our automated `TranslationParityTest` enforces this on every PR.
 
 ---
 
@@ -28,7 +28,7 @@ Before writing code, please keep these 5 non-negotiable bundle principles in min
 ### 1. Fork & Clone
 ```bash
 git clone https://github.com/<your-username>/file-manager-bundle.git
-cd liveux-file-manager-bundle
+cd file-manager-bundle
 composer install
 ```
 
@@ -59,8 +59,9 @@ This runs:
 | :--- | :--- | :--- |
 | Composer validation | `composer validate --strict` | Valid package metadata & schema |
 | Coding standards | `composer cs:check` | PSR-12 + Symfony style (`composer cs:fix` auto-fixes!) |
-| Static analysis | `composer stan` | PHPStan Level 6 type safety |
+| Static analysis | `composer stan` | PHPStan Level 8 type safety |
 | PHP test suite | `composer test` | PHPUnit (security, storage, services, i18n parity, strict_types) |
+| Asset dist sync | `composer assets:check` | Verifies `assets/dist/` matches `assets/` sources |
 | JS syntax check | `composer test:js:syntax` | Valid ES module syntax across all Stimulus controllers & adapters |
 | JS DOM security | `composer test:js` | Node.js XSS, URL safety & modal DOM tests |
 
@@ -75,7 +76,7 @@ git push origin feat/my-improvement
 ```
 
 Then open a Pull Request on GitHub targeting `main` and fill out the **Symfony-style PR table & checklist**.
-All CI checks (`PHP 8.3/8.4`, `Symfony 7.2/8.0`, `Node 20/22`, `PHPStan`, `PHP-CS-Fixer`) must pass before a maintainer reviews and merges your PR.
+All CI checks (`PHP 8.3/8.4`, `Symfony 6.4/7.4/8.0`, `Node 20/22`, `PHPStan`, `PHP-CS-Fixer`) must pass before a maintainer reviews and merges your PR.
 
 ---
 

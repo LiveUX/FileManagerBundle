@@ -21,7 +21,7 @@ function ensureLightboxChrome(ctrl) {
     const tClose = ctrl.escapeAttr(ctrl.t('actions.close'));
     ctrl.lightboxTarget.setAttribute?.('aria-label', ctrl.t('actions.preview'));
     ctrl.lightboxTarget.innerHTML = `<div class="liveux-fm-lightbox-inner" data-action="click->${CTRL}#stopPropagation">
-<div class="liveux-fm-lightbox-stage" data-${CTRL}-target="lightboxStage"></div>
+<div class="liveux-fm-lightbox-stage" data-${CTRL}-target="lightboxStage" data-action="click->${CTRL}#onLightboxStageClick"></div>
 <div class="liveux-fm-lightbox-bar">
 <div class="liveux-fm-row-sm liveux-fm-minw-0"><span class="liveux-fm-truncate" data-${CTRL}-target="lightboxCaption"></span><span class="liveux-fm-mono liveux-fm-muted liveux-fm-text-xs liveux-fm-shrink-0" data-${CTRL}-target="lightboxCounter"></span></div>
 <div class="liveux-fm-row-sm liveux-fm-shrink-0" data-${CTRL}-target="lightboxControls">
@@ -172,6 +172,7 @@ export async function renderLightboxCurrent(ctrl) {
         return;
     }
 
+    ctrl.lightboxStageTarget.classList?.remove?.('is-zoomed');
     ctrl.releaseMediaElements(ctrl.lightboxStageTarget);
     ctrl.cancelPendingImages?.(ctrl.lightboxStageTarget);
     if (ctrl._lightboxNextPreloadImg) {
@@ -189,7 +190,12 @@ export async function renderLightboxCurrent(ctrl) {
             ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.preview_unsupported'))}</div>`;
             return;
         }
-        ctrl.lightboxStageTarget.innerHTML = `<img src="${safeUrl}" alt="${safeNameAttr}" decoding="async" fetchpriority="high" class="liveux-fm-lightbox-img" style="transform: scale(${ctrl.lightboxZoom}); transition: transform 0.15s ease;">`;
+        ctrl.lightboxStageTarget.innerHTML = `<img src="${safeUrl}" alt="${safeNameAttr}" decoding="async" fetchpriority="high" class="liveux-fm-lightbox-img">`;
+        if (ctrl.lightboxZoom !== 1) {
+            const renderedImg = ctrl.lightboxStageTarget.querySelector('.liveux-fm-lightbox-img');
+            renderedImg?.addEventListener?.('load', () => applyLightboxZoom(ctrl), { once: true });
+            applyLightboxZoom(ctrl);
+        }
         // Speculatively warm the next image slide at low priority when data-saver is off
         if (
             total > 1
@@ -347,8 +353,100 @@ export function lightboxZoomReset(ctrl) {
 }
 
 export function applyLightboxZoom(ctrl) {
-    const img = ctrl.hasLightboxStageTarget ? ctrl.lightboxStageTarget.querySelector('.liveux-fm-lightbox-img') : null;
-    if (img) {
-        img.style.transform = `scale(${ctrl.lightboxZoom})`;
+    const stage = ctrl.hasLightboxStageTarget ? ctrl.lightboxStageTarget : null;
+    const img = stage ? stage.querySelector('.liveux-fm-lightbox-img') : null;
+    if (!img) {
+        return;
+    }
+
+    const zoom = Number(ctrl.lightboxZoom) || 1;
+    if (zoom === 1) {
+        img.style.width = '';
+        img.style.height = '';
+        img.style.maxWidth = '';
+        img.style.maxHeight = '';
+        img.style.transform = '';
+        if (img.dataset) {
+            delete img.dataset.baseWidth;
+            delete img.dataset.baseHeight;
+            delete img.dataset.fmZoomPending;
+        }
+        stage?.classList?.remove('is-zoomed');
+        return;
+    }
+
+    if (typeof img.complete === 'boolean' && (!img.complete || (img.naturalWidth || 0) <= 0 || (img.naturalHeight || 0) <= 0)) {
+        img.style.width = '';
+        img.style.height = '';
+        img.style.maxWidth = '';
+        img.style.maxHeight = '';
+        if (img.dataset) {
+            delete img.dataset.baseWidth;
+            delete img.dataset.baseHeight;
+            if (img.dataset.fmZoomPending !== '1') {
+                img.dataset.fmZoomPending = '1';
+                img.addEventListener?.('load', () => {
+                    if (img.dataset) {
+                        delete img.dataset.fmZoomPending;
+                    }
+                    applyLightboxZoom(ctrl);
+                }, { once: true });
+            }
+        }
+        img.style.transform = `scale(${zoom})`;
+        stage?.classList?.toggle('is-zoomed', zoom > 1);
+        return;
+    }
+
+    let baseW = Number(img.dataset?.baseWidth || 0);
+    let baseH = Number(img.dataset?.baseHeight || 0);
+    if (!baseW || !baseH) {
+        baseW = img.clientWidth || img.naturalWidth || 0;
+        baseH = img.clientHeight || img.naturalHeight || 0;
+        if (baseW > 0 && baseH > 0 && img.dataset) {
+            img.dataset.baseWidth = String(baseW);
+            img.dataset.baseHeight = String(baseH);
+        }
+    }
+
+    if (baseW > 0 && baseH > 0) {
+        const isRtl = typeof getComputedStyle === 'function'
+            ? getComputedStyle(stage).direction === 'rtl'
+            : Boolean(ctrl.isRtl?.());
+        const prevW = stage.scrollWidth || stage.clientWidth || 0;
+        const prevH = stage.scrollHeight || stage.clientHeight || 0;
+        const clientW = stage.clientWidth || 0;
+        const prevMaxScrollX = Math.max(0, prevW - clientW);
+        const rawScrollLeft = stage.scrollLeft || 0;
+        const logicalLeft = isRtl ? Math.max(0, prevMaxScrollX + rawScrollLeft) : Math.max(0, rawScrollLeft);
+        const cx = prevW > 0 ? (logicalLeft + clientW / 2) / prevW : 0.5;
+        const cy = prevH > 0 ? ((stage.scrollTop || 0) + (stage.clientHeight || 0) / 2) / prevH : 0.5;
+
+        img.style.transform = '';
+        img.style.maxWidth = 'none';
+        img.style.maxHeight = 'none';
+        img.style.width = `${Math.round(baseW * zoom)}px`;
+        img.style.height = `${Math.round(baseH * zoom)}px`;
+        stage?.classList?.toggle('is-zoomed', zoom > 1);
+
+        if (stage.scrollWidth > 0 && stage.scrollHeight > 0) {
+            const nextMaxScrollX = Math.max(0, stage.scrollWidth - clientW);
+            const nextLogicalLeft = Math.max(0, Math.min(nextMaxScrollX, Math.round(cx * stage.scrollWidth - clientW / 2)));
+            stage.scrollLeft = isRtl ? (nextLogicalLeft - nextMaxScrollX) : nextLogicalLeft;
+            stage.scrollTop = Math.max(0, Math.round(cy * stage.scrollHeight - (stage.clientHeight || 0) / 2));
+        }
+        return;
+    }
+
+    img.style.transform = `scale(${zoom})`;
+    stage?.classList?.toggle('is-zoomed', zoom > 1);
+}
+
+export function onLightboxStageClick(ctrl, event) {
+    if ((Number(ctrl.lightboxZoom) || 1) <= 1) {
+        return;
+    }
+    if (event?.target?.closest?.('.liveux-fm-lightbox-img')) {
+        lightboxZoomReset(ctrl);
     }
 }

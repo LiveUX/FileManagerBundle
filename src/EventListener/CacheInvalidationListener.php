@@ -75,6 +75,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         private readonly ?StorageQuotaChecker $quotaChecker = null,
         private readonly ?DuplicateDetector $duplicateDetector = null,
         private readonly ?ContainerInterface $lazyServices = null,
+        private readonly bool $hasExternalVoters = true,
     ) {
     }
 
@@ -220,6 +221,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         if (!$this->hasAnyCacheEnabledForEvent($event)) {
+            $this->cacheManager->bumpInRequestEpoch();
+
             return;
         }
 
@@ -237,6 +240,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         if (!$this->hasAnyCacheEnabledForEvent($event)) {
+            $this->cacheManager->bumpInRequestEpoch();
+
             return;
         }
 
@@ -264,9 +269,9 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
             throw $e;
         } finally {
-            $dirs = array_keys($this->batchInvalidatedDirs ?? []);
-            $scopes = array_keys($this->batchInvalidatedScopes ?? []);
-            $profiles = array_keys($this->batchInvalidatedProfiles ?? []);
+            $dirs = array_map('strval', array_keys($this->batchInvalidatedDirs ?? []));
+            $scopes = array_map('strval', array_keys($this->batchInvalidatedScopes ?? []));
+            $profiles = array_map('strval', array_keys($this->batchInvalidatedProfiles ?? []));
             $this->batchInvalidatedDirs = null;
             $this->batchInvalidatedScopes = null;
             $this->batchInvalidatedProfiles = null;
@@ -295,6 +300,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             }
         }
         if ($activeEvents === []) {
+            $this->cacheManager->bumpInRequestEpoch();
+
             return;
         }
 
@@ -307,28 +314,30 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             foreach ($activeEvents as $event) {
                 if ($event instanceof ItemMovedEvent) {
                     $this->processMove($event, false);
-                    $srcRoot = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
-                    $volumeEventsByRoot[$srcRoot][] = $event;
-                    $dstRoot = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '', $event->profile->basePath);
-                    if ($dstRoot !== $srcRoot) {
-                        if (!isset($uniqueTargetVolumes[$dstRoot])) {
-                            $uniqueTargetVolumes[$dstRoot] = [
+                    $srcBatchKey = $this->buildBatchRootKey($event->volume, $event->profile->basePath);
+                    $dstBatchKey = $this->buildBatchRootKey($event->targetVolume, $event->profile->basePath);
+                    if (!$event->isCopy || $dstBatchKey === $srcBatchKey) {
+                        $volumeEventsByRoot[$srcBatchKey][] = $event;
+                    }
+                    if ($dstBatchKey !== $srcBatchKey) {
+                        if (!isset($uniqueTargetVolumes[$dstBatchKey])) {
+                            $uniqueTargetVolumes[$dstBatchKey] = [
                                 'volume' => $event->targetVolume,
                                 'basePath' => $event->profile->basePath,
                                 'targetCanonicals' => [],
                                 'profiles' => [],
                             ];
                         }
-                        $uniqueTargetVolumes[$dstRoot]['targetCanonicals'][] = $event->targetCanonicalPath;
-                        $uniqueTargetVolumes[$dstRoot]['profiles'][$event->profile->name] = $event->profile;
+                        $uniqueTargetVolumes[$dstBatchKey]['targetCanonicals'][] = $event->targetCanonicalPath;
+                        $uniqueTargetVolumes[$dstBatchKey]['profiles'][$event->profile->name] = $event->profile;
                     }
                     continue;
                 }
 
                 $this->processMutate($event, false);
                 if (!($event instanceof FileUploadedEvent && $event->fromArchiveExtraction)) {
-                    $volRoot = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
-                    $volumeEventsByRoot[$volRoot][] = $event;
+                    $volBatchKey = $this->buildBatchRootKey($event->volume, $event->profile->basePath);
+                    $volumeEventsByRoot[$volBatchKey][] = $event;
                 }
             }
 
@@ -399,7 +408,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             }
         } elseif (
             $event instanceof FolderDeletedEvent
-            || $event instanceof TrashRestoredEvent
+            || ($event instanceof TrashRestoredEvent && $event->isFolder !== false)
             || ($event instanceof FolderCreatedEvent && $event->fromArchiveExtraction)
         ) {
             $this->invalidateScopedVolume($event->volume, $event->profile->basePath);
@@ -412,7 +421,13 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
     private function processMove(ItemMovedEvent $event, bool $includeVolumeTree): void
     {
-        $this->processMutate($event, $includeVolumeTree);
+        $srcRoot = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
+        $dstRoot = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '', $event->profile->basePath);
+        $samePhysicalRoot = $srcRoot === $dstRoot;
+
+        if (!$event->isCopy || $samePhysicalRoot) {
+            $this->processMutate($event, $includeVolumeTree);
+        }
 
         $targetParentPath = PathNormalizer::dirnameUtf8($event->targetPath);
         $targetParentCanonical = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, $targetParentPath, $event->profile->basePath);
@@ -426,12 +441,14 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
         $this->invalidateDirectoryKey($event->targetCanonicalPath);
         if ($event->isFolder) {
-            $this->invalidateScopedVolume($event->volume, $event->profile->basePath);
-            if ($event->targetVolume->name !== $event->volume->name) {
+            if (!$event->isCopy || $samePhysicalRoot) {
+                $this->invalidateScopedVolume($event->volume, $event->profile->basePath);
+            }
+            if (!$samePhysicalRoot) {
                 $this->invalidateScopedVolume($event->targetVolume, $event->profile->basePath);
             }
         }
-        if ($includeVolumeTree && $event->targetVolume->name !== $event->volume->name) {
+        if ($includeVolumeTree && !$samePhysicalRoot) {
             $this->invalidateTargetVolumeMetadata(
                 $event->targetVolume,
                 $event->profile->basePath,
@@ -568,7 +585,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
         $flags = $this->resolveRootFeatureFlags($volume, $basePath, $triggerProfiles);
 
-        $skipTreeInvalidation = $allFileOnlyRenames || (!$anyTouchesFolder && !$flags['folderItemCount']);
+        $skipTreeInvalidation = ($allFileOnlyRenames && !($this->hasExternalVoters && $flags['folderItemCount']))
+            || ($volume->isLocalFilesystem() && !$anyTouchesFolder && !$flags['folderItemCount']);
         if (!$skipTreeInvalidation) {
             $treeKey = $this->pathNormalizer->buildCanonicalKey($volume, DirectoryLister::TREE_CACHE_KEY, $basePath);
             $this->invalidateDirectoryKey($treeKey);
@@ -594,8 +612,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             $isPureFolderCreate = $event instanceof FolderCreatedEvent && !$event->fromArchiveExtraction;
             $isZeroByteMutation = $isPureFolderCreate
                 || $event instanceof ItemRenamedEvent
-                || ($event instanceof ItemMovedEvent && !$event->isCopy && $samePhysicalRoot)
-                || ($event instanceof ItemMovedEvent && $event->isCopy && !$samePhysicalRoot);
+                || ($event instanceof ItemMovedEvent && !$event->isCopy && $samePhysicalRoot);
 
             if ($flags['quota']) {
                 $eventQuotaAccounted = $isZeroByteMutation;
@@ -618,7 +635,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 }
             }
 
-            if ($flags['quotaDetail'] && (!$isZeroByteMutation || $event instanceof FolderCreatedEvent || $event instanceof ItemMovedEvent || $event instanceof ItemRenamedEvent)) {
+            if ($flags['quotaDetail'] && (!$isZeroByteMutation || $event instanceof FolderCreatedEvent || ($event instanceof ItemMovedEvent && (!$event->isCopy || $samePhysicalRoot)) || $event instanceof ItemRenamedEvent)) {
                 $needsQuotaDetail = true;
             }
 
@@ -753,7 +770,9 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             return true;
         }
         if ($event instanceof FileUploadedEvent) {
-            return $event->fromArchiveExtraction;
+            return $event->fromArchiveExtraction
+                || $event->createdParentDirectory
+                || ($event->profile->uploadSubfolder !== null && trim($event->profile->uploadSubfolder) !== '');
         }
         if ($event instanceof FileDeletedEvent) {
             return false;
@@ -762,7 +781,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             return $event->isFolder;
         }
         if ($event instanceof TrashRestoredEvent) {
-            return $event->isFolder !== false;
+            return $event->isFolder !== false || PathNormalizer::dirnameUtf8($event->path) !== '';
         }
 
         return true;
@@ -778,8 +797,14 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         $volumes = [$event->volume];
-        if ($event instanceof ItemMovedEvent && $event->targetVolume->name !== $event->volume->name) {
-            $volumes[] = $event->targetVolume;
+        if ($event instanceof ItemMovedEvent) {
+            $srcRoot = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
+            $dstRoot = $this->pathNormalizer->buildCanonicalKey($event->targetVolume, '', $event->profile->basePath);
+            if ($event->isCopy && $dstRoot !== $srcRoot) {
+                $volumes = [$event->targetVolume];
+            } elseif ($event->targetVolume->name !== $event->volume->name) {
+                $volumes[] = $event->targetVolume;
+            }
         }
 
         foreach ($this->configProvider->getProfileNames() as $otherName) {
@@ -816,6 +841,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 $candRoot === $mutatedRootCanonical
                 || $this->canonicalRootsOverlap($mutatedRootCanonical, $candRoot)
                 || $this->localPhysicalPathsOverlap($mutatedVolume, $candidate)
+                || $this->flysystemServiceVolumesOverlap($mutatedVolume, $candidate)
             ) {
                 return true;
             }
@@ -919,6 +945,9 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             foreach ($candidates as $candidate) {
                 $candRoot = $this->pathNormalizer->buildCanonicalKey($candidate, '', $profileBase);
                 if ($candRoot === $mutatedRootCanonical) {
+                    if ($this->hasDistinctOverlappingLocalPaths($mutatedVolume, $candidate)) {
+                        $this->invalidateProfileKey($profileName);
+                    }
                     continue;
                 }
                 if ($this->canonicalRootsOverlap($mutatedRootCanonical, $candRoot) || $this->localPhysicalPathsOverlap($mutatedVolume, $candidate) || $this->flysystemServiceVolumesOverlap($mutatedVolume, $candidate)) {
@@ -947,6 +976,16 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
     }
 
+    private function hasDistinctOverlappingLocalPaths(VolumeConfig $a, VolumeConfig $b): bool
+    {
+        if (!$a->isLocalFilesystem() || !$b->isLocalFilesystem() || $a->path === null || $b->path === null) {
+            return false;
+        }
+
+        return $this->normalizePhysicalPath($a->path) !== $this->normalizePhysicalPath($b->path)
+            && $this->localPhysicalPathsOverlap($a, $b);
+    }
+
     private function localPhysicalPathsOverlap(VolumeConfig $a, VolumeConfig $b): bool
     {
         if (!$a->isLocalFilesystem() || !$b->isLocalFilesystem()) {
@@ -966,6 +1005,16 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             || str_starts_with($normA, $normB . '/');
     }
 
+    private function buildBatchRootKey(VolumeConfig $volume, string $basePath): string
+    {
+        $root = $this->pathNormalizer->buildCanonicalKey($volume, '', $basePath);
+        if ($volume->isLocalFilesystem() && $volume->path !== null && $volume->path !== '') {
+            return $root . '|' . $this->normalizePhysicalPath($volume->path);
+        }
+
+        return $root;
+    }
+
     private function normalizePhysicalPath(string $path): string
     {
         if (isset($this->normalizedPhysicalPathCache[$path])) {
@@ -973,7 +1022,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         $real = @realpath($path);
-        $resolved = is_string($real) ? $real : $path;
+        $resolved = is_string($real) ? $real : $this->resolveNearestExistingPhysicalPath($path);
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
         $normalized = (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
 
@@ -982,6 +1031,62 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         return $this->normalizedPhysicalPathCache[$path] = $normalized;
+    }
+
+    private function resolveNearestExistingPhysicalPath(string $path): string
+    {
+        $slashed = rtrim(str_replace('\\', '/', $path), '/');
+        if ($slashed === '') {
+            return '';
+        }
+
+        $prefix = '';
+        $rest = $slashed;
+        if (preg_match('/^([a-z]:)(?:\/(.*))?$/i', $slashed, $m) === 1) {
+            $prefix = $m[1];
+            $rest = $m[2] ?? '';
+        } elseif (str_starts_with($slashed, '//')) {
+            $prefix = '//';
+            $rest = substr($slashed, 2);
+        } elseif (str_starts_with($slashed, '/')) {
+            $prefix = '/';
+            $rest = substr($slashed, 1);
+        }
+
+        $stack = [];
+        foreach (explode('/', $rest) as $part) {
+            if ($part === '' || $part === '.') {
+                continue;
+            }
+            if ($part === '..') {
+                if ($stack !== [] && end($stack) !== '..') {
+                    array_pop($stack);
+                } elseif ($prefix === '') {
+                    $stack[] = '..';
+                }
+                continue;
+            }
+            $stack[] = $part;
+        }
+
+        $joined = implode('/', $stack);
+        $collapsed = $prefix === '' ? $joined : ($joined === '' ? $prefix : (str_ends_with($prefix, '/') ? $prefix . $joined : $prefix . '/' . $joined));
+        $cursor = $collapsed;
+        $tail = [];
+        while ($cursor !== '') {
+            $parent = dirname($cursor);
+            if ($parent === $cursor) {
+                break;
+            }
+            $tail[] = PathNormalizer::basenameUtf8($cursor);
+            $cursor = $parent;
+            $parentReal = @realpath($cursor);
+            if (is_string($parentReal)) {
+                return rtrim(str_replace('\\', '/', $parentReal), '/') . '/' . implode('/', array_reverse($tail));
+            }
+        }
+
+        return $collapsed;
     }
 
     /**
@@ -1091,7 +1196,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             return false;
         }
         $mutatedEndpoint = PathNormalizer::normalizeS3Endpoint((string) ($mutatedVolume->driverOptions['endpoint'] ?? ''));
-        $mutatedPrefix = trim((string) ($mutatedVolume->driverOptions['prefix'] ?? ''), '/');
+        $mutatedPrefix = trim(str_replace('\\', '/', (string) ($mutatedVolume->driverOptions['prefix'] ?? '')), '/');
 
         $rawVolumes = $profile->volumes !== [] ? $profile->volumes : [$profile->name];
         foreach ($rawVolumes as $volName) {
@@ -1111,7 +1216,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             if ($candBucket !== $mutatedBucket || $candEndpoint !== $mutatedEndpoint || !str_contains($rawPrefix, '{')) {
                 continue;
             }
-            $rawBeforeToken = explode('{', $rawPrefix, 2)[0];
+            $rawBeforeToken = str_replace('\\', '/', explode('{', $rawPrefix, 2)[0]);
             $endsWithSlash = str_ends_with($rawBeforeToken, '/');
             $staticPrefix = trim($rawBeforeToken, '/');
             if (

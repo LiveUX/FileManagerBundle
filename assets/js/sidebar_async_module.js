@@ -51,9 +51,18 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
             signal: controller.signal,
             headers: treeHeaders,
         });
-        if (res.status === 304 && ctrl.treeCache.has(requestedVol)) {
-            if (!ctrl.isDisconnected && !controller.signal.aborted && ctrl.treeAbortController === controller && ctrl.volumeValue === requestedVol) {
+        if (res.status === 304) {
+            if (ctrl.isDisconnected || controller.signal.aborted || ctrl.treeAbortController !== controller || ctrl.volumeValue !== requestedVol) {
+                return;
+            }
+            if (ctrl.treeCache.has(requestedVol)) {
                 ctrl.renderSidebarTree();
+                return;
+            }
+            ctrl.treeEtags?.delete?.(requestedVol);
+            ctrl.treeAbortController = null;
+            if (!serverRefresh) {
+                return refreshFullTree(ctrl, true, true, allowHidden, requestedVol, loadToken);
             }
             return;
         }
@@ -67,6 +76,7 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
                 ctrl.treeEtags.set(requestedVol, nextEtag);
             }
             ctrl.treeCache.set(requestedVol, ctrl.normalizeTreeFolders(data.folders));
+            ctrl._invalidateHydratedSnapshot?.(requestedVol, null, true);
             persistSessionTree(ctrl, requestedVol, data.folders, nextEtag || '');
             if (ctrl.volumeValue === requestedVol) {
                 ctrl.renderSidebarTree();
@@ -139,34 +149,6 @@ export function persistSessionTree(ctrl, volume, folders, etag = '') {
     } else {
         writeNow();
     }
-}
-
-export function clearSessionTrees(ctrl) {
-    if (ctrl._sessionTreePersistTimers) {
-        ctrl._sessionTreePersistTimers.forEach((h) => {
-            if (h?.type === 'idle' && typeof cancelIdleCallback === 'function') {
-                cancelIdleCallback(h.id);
-            } else if (h?.id !== undefined) {
-                clearTimeout(h.id);
-            }
-        });
-        ctrl._sessionTreePersistTimers.clear();
-    }
-    if (!ctrl.profileValue || typeof sessionStorage === 'undefined') {
-        return;
-    }
-    try {
-        if (sessionStorage.length === 0) {
-            return;
-        }
-        const prefix = `liveux_fm_swr_tree:${ctrl.profileValue}:`;
-        for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
-            const k = sessionStorage.key(i);
-            if (k && k.startsWith(prefix)) {
-                sessionStorage.removeItem(k);
-            }
-        }
-    } catch (_) {}
 }
 
 export function renderPinnedFolders(ctrl, allFolders) {

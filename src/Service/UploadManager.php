@@ -80,7 +80,7 @@ final readonly class UploadManager
         ?string $originalFilename = null,
     ): array {
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanDir, $profile);
+        $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $this->assertUploadGranted($profile, $cleanDir, $volume->name);
         $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir);
@@ -125,7 +125,7 @@ final readonly class UploadManager
         ?string $volumeName = null,
     ): array {
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanDir, $profile);
+        $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $effectiveDir = $this->assertCanImportInto($profile, $cleanDir, $volume->name);
         $this->fileSecurityGuard->assertSafeFilename($clientName, strictOsChars: false);
@@ -140,7 +140,7 @@ final readonly class UploadManager
     public function assertCanImportInto(ProfileConfig $profile, string $targetDirectory = '', ?string $volumeName = null): string
     {
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanDir, $profile);
+        $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $this->assertUploadGranted($profile, $cleanDir, $volume->name);
         $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir);
@@ -281,7 +281,11 @@ final readonly class UploadManager
         }
 
         try {
-            return $this->finalizeFile($profile, $assembledTempPath, $clientName, $cleanDir, $volumeName, $authorizedEffectiveDir);
+            $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volumeName);
+            $finalEffectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir);
+            $this->assertNoAncestorFileCollision($profile, $finalEffectiveDir, $volumeName);
+
+            return $this->finalizeFile($profile, $assembledTempPath, $clientName, $cleanDir, $volumeName, $finalEffectiveDir);
         } finally {
             @unlink($assembledTempPath);
         }
@@ -311,15 +315,27 @@ final readonly class UploadManager
                 if ($in === false) {
                     throw new UploadValidationException('Unable to assemble uploaded chunks.', 'errors.chunk_assemble_failed');
                 }
-                $copied = stream_copy_to_stream($in, $out);
-                fclose($in);
+                try {
+                    $copied = stream_copy_to_stream($in, $out);
+                } finally {
+                    fclose($in);
+                }
                 if ($copied === false) {
                     throw new UploadValidationException('Unable to assemble uploaded chunks.', 'errors.chunk_assemble_failed');
                 }
                 @unlink($part);
             }
+        } catch (Throwable $e) {
+            if (is_resource($out)) {
+                fclose($out);
+                $out = null;
+            }
+            @unlink($assembledPath);
+            throw $e;
         } finally {
-            fclose($out);
+            if (is_resource($out)) {
+                fclose($out);
+            }
         }
 
         return $assembledPath;
@@ -400,17 +416,22 @@ final readonly class UploadManager
         }
         @chmod($target, 0600);
 
+        $outClosed = false;
         try {
             $copied = stream_copy_to_stream($in, $out);
             if ($copied === false) {
                 throw new UploadValidationException('Unable to assemble uploaded chunks.', 'errors.chunk_assemble_failed');
             }
         } catch (Throwable $e) {
+            fclose($out);
+            $outClosed = true;
             @unlink($target);
             throw $e;
         } finally {
             fclose($in);
-            fclose($out);
+            if (!$outClosed) {
+                fclose($out);
+            }
             @unlink($assembledPath);
         }
 
@@ -455,7 +476,7 @@ final readonly class UploadManager
         string $targetDirectory = '',
     ): bool {
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanDir, $profile);
+        $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $this->assertUploadGranted($profile, $cleanDir, $volume->name);
         $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir);
@@ -1009,6 +1030,7 @@ final readonly class UploadManager
         $duplicateOf = null;
         $reusedDuplicate = null;
         $duplicateRecorded = false;
+        $createdParentDirectory = false;
         if ($dupEnabled && !$strictDuplicatePolicy) {
             $candidateDup = $this->duplicateDetector->findDuplicate(
                 $profile,
@@ -1033,6 +1055,7 @@ final readonly class UploadManager
             $dupPolicy,
             &$reusedDuplicate,
             &$duplicateRecorded,
+            &$createdParentDirectory,
         ): string {
             if ($strictDuplicatePolicy && $this->duplicateDetector !== null) {
                 $candidateDup = $this->duplicateDetector->findDuplicate(
@@ -1059,12 +1082,13 @@ final readonly class UploadManager
                 $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $effectiveDir, $profile->basePath);
                 $resolved = CloudPathReservationStore::withLockedReservations(
                     $canonicalDirKey,
-                    function (array &$reserved, int $now) use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume, &$reservedTargetPath): array {
-                        $res = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, $profile->overwritePolicy, $volume, $reserved);
-                        $shouldReserve = $profile->overwritePolicy !== 'overwrite' || $res['existedAsFile'] !== true;
+                    function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume, &$reservedTargetPath): array {
+                        $res = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, $profile->overwritePolicy, $volume, $reserved, $dirLeases);
+                        $candidateNormKey = CloudPathReservationStore::normalizeEntryKey($res['path']);
+                        $shouldReserve = ($res['reservedByOther'] ?? false) !== true && !isset($reserved[$candidateNormKey]);
                         if ($shouldReserve) {
                             $reservedTargetPath = $res['path'];
-                            $reserved[mb_strtolower($reservedTargetPath, 'UTF-8')] = $now + 120;
+                            $reserved[$candidateNormKey] = $now + 120;
                         }
 
                         return $res;
@@ -1107,6 +1131,10 @@ final readonly class UploadManager
                     throw new UploadValidationException('Unable to read uploaded file stream.', 'errors.upload_stream_unreadable');
                 }
 
+                if ($volume->isLocalFilesystem() && $effectiveDir !== '' && !$filesystem->directoryExists($effectiveDir)) {
+                    $createdParentDirectory = true;
+                }
+
                 try {
                     $filesystem->writeStream($targetPath, $stream);
                 } finally {
@@ -1130,7 +1158,7 @@ final readonly class UploadManager
         };
 
         $hasQuota = $profile->storageQuota !== null && trim($profile->storageQuota) !== '';
-        $needsCollisionLock = $profile->overwritePolicy !== 'overwrite' || $strictDuplicatePolicy;
+        $needsCollisionLock = $volume->isLocalFilesystem() || $profile->overwritePolicy !== 'overwrite' || $strictDuplicatePolicy;
         if (!$hasQuota && !$strictDuplicatePolicy && $profile->overwritePolicy === 'rename' && !$volume->isLocalFilesystem()) {
             // Release the per-directory collision lock immediately after reserving a unique target path
             // so parallel cloud uploads (`parallel_uploads: 3`) stream concurrently over the network.
@@ -1157,7 +1185,7 @@ final readonly class UploadManager
         if (!$duplicateRecorded && $dupEnabled && $this->duplicateDetector !== null) {
             $this->duplicateDetector->recordUploadedFile($profile, $volume->name, $targetPath, $size, $canonical);
         }
-        $this->eventDispatcher->dispatch(new FileUploadedEvent($profile, $volume, $targetPath, $canonical, $size, $mimeType, false, $localTempPath));
+        $this->eventDispatcher->dispatch(new FileUploadedEvent($profile, $volume, $targetPath, $canonical, $size, $mimeType, false, $localTempPath, $createdParentDirectory));
         $this->prewarmLocalThumbnail($profile, $targetPath, $canonical, $localTempPath, $size);
 
         $response = [
@@ -1193,7 +1221,7 @@ final readonly class UploadManager
                 $candidate = $resolved['path'];
                 $this->fileSecurityGuard->assertAccessiblePath($candidate, $profile);
                 $this->assertUploadGranted($profile, $candidate, $volume->name);
-                $reserved[mb_strtolower($candidate, 'UTF-8')] = $now + 120;
+                $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
 
                 return $candidate;
             });
@@ -1334,7 +1362,16 @@ final readonly class UploadManager
                 $isFile = $filesystem->fileExists($ancPrefix);
             }
 
-            if ($isFile) {
+            if (
+                $isFile
+                || (
+                    !$volume->isLocalFilesystem()
+                    && CloudPathReservationStore::isFileReserved(
+                        $this->pathNormalizer->buildCanonicalKey($volume, PathNormalizer::dirnameUtf8($ancPrefix), $profile->basePath),
+                        $ancPrefix,
+                    )
+                )
+            ) {
                 $basename = PathNormalizer::basenameUtf8($ancPrefix);
 
                 throw new UploadValidationException(sprintf('Target "%s" already exists.', $basename), 'errors.target_exists', ['%name%' => $basename]);
@@ -1366,7 +1403,7 @@ final readonly class UploadManager
         if ($ext === 'svg' && in_array($clean, ['text/plain', 'text/xml', 'application/xml', 'application/octet-stream'], true)) {
             return 'image/svg+xml';
         }
-        if (in_array($clean, ['text/plain', 'text/xml', 'application/xml'], true) && FileSecurityGuard::looksLikeSvgDocument($localTempPath)) {
+        if (in_array($clean, ['text/plain', 'text/xml', 'application/xml', 'application/octet-stream'], true) && FileSecurityGuard::looksLikeSvgDocument($localTempPath)) {
             return 'image/svg+xml';
         }
 
@@ -1382,8 +1419,13 @@ final readonly class UploadManager
         if ($this->fileSecurityGuard->matchesMimeList($normalizedMime, $profile->uploadDeny)) {
             throw new UploadValidationException(sprintf('MIME type "%s" is denied by upload_deny policy.', $normalizedMime), 'errors.upload_mime_denied', ['%mime%' => $normalizedMime]);
         }
+        $this->fileSecurityGuard->assertNotDeniedByExtensionFallback($clientName, $normalizedMime, $profile);
 
-        if ($profile->uploadAllow !== [] && !$this->fileSecurityGuard->matchesMimeList($normalizedMime, $profile->uploadAllow)) {
+        if (
+            $profile->uploadAllow !== []
+            && !$this->fileSecurityGuard->matchesMimeList($normalizedMime, $profile->uploadAllow)
+            && !$this->fileSecurityGuard->isZipContainerFallbackAllowed($clientName, $normalizedMime, $profile)
+        ) {
             throw new UploadValidationException(sprintf('MIME type "%s" is not in upload_allow list.', $normalizedMime), 'errors.upload_mime_not_allowed', ['%mime%' => $normalizedMime]);
         }
     }
@@ -1398,6 +1440,12 @@ final readonly class UploadManager
      *     reservedByOther?: bool
      * }
      */
+    /**
+     * @param array<string, int> $reservedLowerPaths
+     * @param array<string, int> $reservedDirLowerPaths
+     *
+     * @return array{path: string, existingHead: ?array{exists: bool, size: int, etag: string}, existedAsFile: ?bool, reservedByOther?: bool}
+     */
     private function resolveOverwritePolicy(
         FilesystemOperator $filesystem,
         string $cleanDir,
@@ -1405,13 +1453,16 @@ final readonly class UploadManager
         string $policy,
         VolumeConfig $volume,
         array $reservedLowerPaths = [],
+        array $reservedDirLowerPaths = [],
     ): array {
         $candidate = $this->pathNormalizer->join($cleanDir, $filename);
         $isLocal = $volume->isLocalFilesystem();
-        $isReservedCandidate = isset($reservedLowerPaths[mb_strtolower($candidate, 'UTF-8')]);
+        $normKey = CloudPathReservationStore::normalizeEntryKey($candidate);
+        $isReservedDir = isset($reservedDirLowerPaths[$normKey]);
+        $isReservedCandidate = isset($reservedLowerPaths[$normKey]);
         $s3Head = (!$isLocal && !$isReservedCandidate) ? $this->storageFactory?->headS3Object($volume, $candidate, $filesystem) : null;
         if ($isReservedCandidate) {
-            if ($policy === 'overwrite' && !$filesystem->directoryExists($candidate)) {
+            if ($policy === 'overwrite' && !$isReservedDir && !$filesystem->directoryExists($candidate)) {
                 return ['path' => $candidate, 'existingHead' => null, 'existedAsFile' => true, 'reservedByOther' => true];
             }
             if ($policy === 'reject') {
@@ -1441,7 +1492,11 @@ final readonly class UploadManager
         }
 
         $ext = PathNormalizer::extensionUtf8($filename);
-        $maxBaseBytes = max(1, min(200, 255 - ($ext !== '' ? strlen($ext) + 1 : 0) - 9));
+        $extTailBytes = $ext !== '' ? strlen($ext) + 1 : 0;
+        if ($extTailBytes >= 246) {
+            throw new UploadValidationException(sprintf('Filename "%s" is too long to rename safely.', $filename), 'errors.upload_failed');
+        }
+        $maxBaseBytes = min(200, 255 - $extTailBytes - 9);
         $base = UnicodeHelper::truncateStemBytes(PathNormalizer::stemUtf8($filename), $maxBaseBytes);
         if ($base === '') {
             $base = substr('file', 0, $maxBaseBytes);
@@ -1454,7 +1509,7 @@ final readonly class UploadManager
             }
         }
 
-        $isTaken = static fn (string $path): bool => isset($reservedLowerPaths[mb_strtolower($path, 'UTF-8')])
+        $isTaken = static fn (string $path): bool => isset($reservedLowerPaths[CloudPathReservationStore::normalizeEntryKey($path)])
             || $filesystem->fileExists($path)
             || $filesystem->directoryExists($path);
 
@@ -1494,11 +1549,11 @@ final readonly class UploadManager
         try {
             $existing = [];
             foreach (array_keys($reservedLowerPaths) as $reservedPath) {
-                $existing[mb_strtolower(PathNormalizer::basenameUtf8($reservedPath), 'UTF-8')] = true;
+                $existing[mb_strtolower(PathNormalizer::basenameUtf8((string) $reservedPath), 'UTF-8')] = true;
             }
             $count = 0;
             foreach ($filesystem->listContents($cleanDir, false) as $attr) {
-                $existing[mb_strtolower(PathNormalizer::basenameUtf8($attr->path()), 'UTF-8')] = true;
+                $existing[mb_strtolower(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8($attr->path())), 'UTF-8')] = true;
                 if (++$count >= 5000) {
                     return null;
                 }
@@ -1509,7 +1564,7 @@ final readonly class UploadManager
 
         for ($counter = 1; $counter <= 500; ++$counter) {
             $nextName = $ext !== '' ? sprintf('%s-%d.%s', $base, $counter, $ext) : sprintf('%s-%d', $base, $counter);
-            if (!isset($existing[mb_strtolower($nextName, 'UTF-8')])) {
+            if (!isset($existing[mb_strtolower(UnicodeHelper::toNfc($nextName), 'UTF-8')])) {
                 return $this->pathNormalizer->join($cleanDir, $nextName);
             }
         }

@@ -105,7 +105,7 @@
         }
     },
     "scripts": {
-        "test": "phpunit",
+        "test": "@php -d memory_limit=512M vendor/bin/phpunit",
         "test:js": "node --test tests/Js/dom_security_test.mjs tests/Js/frontend_audit_test.mjs",
         "test:js:syntax": "node -e \"const fs=require('fs'),p=require('path'),cp=require('child_process');const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory()&&e.name!=='node_modules')walk(f);else if(e.isFile()&&(f.endsWith('.js')||f.endsWith('.mjs'))){const r=cp.spawnSync(process.execPath,['--check',f],{stdio:'inherit'});if(r.status!==0)process.exit(r.status||1);}}};walk('assets');walk('tests/Js');\"",
         "assets:build": "npm --prefix assets run build",

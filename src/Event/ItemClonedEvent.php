@@ -21,6 +21,7 @@ final class ItemClonedEvent extends AbstractFileManagerEvent
         public readonly string $clonedCanonicalPath,
         public readonly bool $isFolder,
         public readonly array $childPaths = [],
+        public readonly bool $childPathsScanned = false,
     ) {
         parent::__construct($profile, $volume, $sourcePath, $sourceCanonicalPath);
     }

@@ -50,6 +50,10 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
     private ?string $lastMaskedHtmlRaw = null;
     private ?string $lastMaskedHtmlAttrs = null;
 
+    /**
+     * @param list<string> $includePaths
+     * @param list<string> $excludePaths
+     */
     public function __construct(
         private readonly ?Environment $twig = null,
         private readonly bool $enabled = true,
@@ -58,6 +62,8 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         private readonly ?ConfigProviderInterface $configProvider = null,
         private readonly ?AuthorizationCheckerInterface $authChecker = null,
         private readonly ?ContainerInterface $lazyServices = null,
+        private readonly array $includePaths = [],
+        private readonly array $excludePaths = [],
     ) {
     }
 
@@ -163,9 +169,9 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
     private function isProfileAuthorizedForView(FileManagerAuthorizer $authorizer, \LiveUX\FileManagerBundle\Config\ProfileConfig $profile): bool
     {
         $volumes = $profile->volumes !== [] ? $profile->volumes : [$profile->name];
-        // When voter_enabled is false, VIEW depends solely on the profile's static permission rule
-        // (same result across every attached volume), avoiding N redundant Security checks per page.
-        if (($profile->security['voter_enabled'] ?? true) !== true) {
+        // When voter_enabled is false or no external voters are registered, VIEW depends solely on the
+        // profile's static permission/role rule (identical across every attached volume).
+        if (($profile->security['voter_enabled'] ?? true) !== true || !$authorizer->hasExternalVoters()) {
             return $authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $volumes[0]);
         }
 
@@ -310,26 +316,51 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
 
     private function isPrefixSafeFromIgnoredContainers(string $prefix): bool
     {
-        $lastComment = strrpos($prefix, '<!--');
-        if ($lastComment !== false && strpos($prefix, '-->', $lastComment + 4) === false) {
+        $count = preg_match_all(
+            '/(?:<!--|<!\[CDATA\[|<(?:script|style|textarea|title|iframe|xmp|noembed|noframes|template)(?:$|[\t\n\f\r \/>]))/i',
+            $prefix,
+            $matches,
+            PREG_OFFSET_CAPTURE,
+        );
+        if ($count === false) {
             return false;
         }
 
-        $lastCdata = strripos($prefix, '<![CDATA[');
-        if ($lastCdata !== false && strpos($prefix, ']]>', $lastCdata + 9) === false) {
-            return false;
-        }
+        if ($count > 0) {
+            $lastComment = null;
+            $lastCdata = null;
+            $lastRawTag = [];
+            $firstTemplate = null;
 
-        foreach (self::RAW_TEXT_AND_RCDATA_TAGS as $tag => $_) {
-            $lastOpen = strripos($prefix, '<' . $tag);
-            if ($lastOpen !== false && !$this->hasClosedRawTextTagAfter($prefix, $tag, $lastOpen + 1)) {
+            foreach ($matches[0] as [$token, $offset]) {
+                if ($token === '<!--') {
+                    $lastComment = $offset;
+                } elseif ($token[1] === '!') {
+                    $lastCdata = $offset;
+                } else {
+                    $tag = strtolower(rtrim(substr($token, 1), "\t\n\f\r />"));
+                    if ($tag === 'template') {
+                        $firstTemplate ??= $offset;
+                    } else {
+                        $lastRawTag[$tag] = $offset;
+                    }
+                }
+            }
+
+            if ($lastComment !== null && strpos($prefix, '-->', $lastComment + 4) === false) {
                 return false;
             }
-        }
-
-        $firstTemplate = stripos($prefix, '<template');
-        if ($firstTemplate !== false && !$this->hasBalancedTemplates($prefix, $firstTemplate)) {
-            return false;
+            if ($lastCdata !== null && strpos($prefix, ']]>', $lastCdata + 9) === false) {
+                return false;
+            }
+            foreach ($lastRawTag as $tag => $lastOpen) {
+                if (!$this->hasClosedRawTextTagAfter($prefix, $tag, $lastOpen + 1)) {
+                    return false;
+                }
+            }
+            if ($firstTemplate !== null && !$this->hasBalancedTemplates($prefix, $firstTemplate)) {
+                return false;
+            }
         }
 
         // Reject only `<` inside quoted HTML attribute values (possessive zero-backtracking scan).
@@ -440,6 +471,10 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
             return false;
         }
 
+        if (!$this->matchesConfiguredPaths($request->getPathInfo())) {
+            return false;
+        }
+
         $response = $event->getResponse();
         $status = $response->getStatusCode();
         if (
@@ -466,6 +501,39 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         }
 
         return true;
+    }
+
+    private function matchesConfiguredPaths(string $pathInfo): bool
+    {
+        foreach ($this->excludePaths as $pattern) {
+            if ($this->matchesPathPattern($pattern, $pathInfo)) {
+                return false;
+            }
+        }
+
+        if ($this->includePaths === []) {
+            return true;
+        }
+
+        foreach ($this->includePaths as $pattern) {
+            if ($this->matchesPathPattern($pattern, $pathInfo)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function matchesPathPattern(string $pattern, string $pathInfo): bool
+    {
+        $trimmed = trim($pattern);
+        if ($trimmed === '') {
+            return false;
+        }
+
+        $regex = '#' . str_replace('#', '\\#', $trimmed) . '#u';
+
+        return @preg_match($regex, $pathInfo) === 1;
     }
 
     private function isSharedCacheableResponse(Response $response): bool
@@ -694,27 +762,43 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
                 break;
             }
 
-            if (substr_compare($html, '<!--', $lt, 4) === 0) {
-                $end = strpos($html, '-->', $lt + 4);
-                $next = $end === false ? $len : $end + 3;
-                if ($lt > $copyFrom) {
-                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
-                }
-                $chunks[] = str_repeat(' ', $next - $lt);
-                $cursor = $next;
-                $copyFrom = $next;
+            $nextCh = $html[$lt + 1] ?? '';
+            if ($nextCh === '/') {
+                $cursor = $lt + 2;
                 continue;
             }
 
-            if (substr_compare($html, '<![CDATA[', $lt, 9, true) === 0) {
-                $end = strpos($html, ']]>', $lt + 9);
-                $next = $end === false ? $len : $end + 3;
-                if ($lt > $copyFrom) {
-                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+            if ($nextCh === '!') {
+                if (substr_compare($html, '<!--', $lt, 4) === 0) {
+                    $end = strpos($html, '-->', $lt + 4);
+                    $next = $end === false ? $len : $end + 3;
+                    if ($lt > $copyFrom) {
+                        $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                    }
+                    $chunks[] = str_repeat(' ', $next - $lt);
+                    $cursor = $next;
+                    $copyFrom = $next;
+                    continue;
                 }
-                $chunks[] = str_repeat(' ', $next - $lt);
-                $cursor = $next;
-                $copyFrom = $next;
+
+                if (substr_compare($html, '<![CDATA[', $lt, 9, true) === 0) {
+                    $end = strpos($html, ']]>', $lt + 9);
+                    $next = $end === false ? $len : $end + 3;
+                    if ($lt > $copyFrom) {
+                        $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                    }
+                    $chunks[] = str_repeat(' ', $next - $lt);
+                    $cursor = $next;
+                    $copyFrom = $next;
+                    continue;
+                }
+
+                $cursor = $lt + 2;
+                continue;
+            }
+
+            if (!ctype_alpha($nextCh)) {
+                $cursor = $lt + 1;
                 continue;
             }
 

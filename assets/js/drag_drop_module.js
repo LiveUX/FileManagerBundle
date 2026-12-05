@@ -593,7 +593,7 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
                     const res = await ctrl.callActionJson(
                         'createFolder',
                         { volume: resolvedVol, parentPath: resolvedParent, name: leafSegment, ifNotExists: true },
-                        { silent: true },
+                        { silent: true, returnError: true },
                     );
                     if (ctrl.isDisconnected) {
                         return;
@@ -810,7 +810,7 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
             if (!isCopy) {
                 ctrl.pruneClipboardPaths(validPaths, sourceVolume);
             }
-            if (!ctrl.isDisconnected) {
+            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
                 ctrl.clearSelection();
             }
             const needsTree = involvesFolder || folderDropCaps.showFolderItemCount === true;
@@ -832,6 +832,8 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
             }
             if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
                 await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
+            } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === viewVolume && needsTree) {
+                await ctrl.refreshFullTree(true);
             }
         }
     };

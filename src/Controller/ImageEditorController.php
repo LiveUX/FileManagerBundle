@@ -166,18 +166,16 @@ final readonly class ImageEditorController
                 ? trim($volume->uploadMaxSize)
                 : $profile->uploadMaxSize;
             $mime = $this->assertValidUpload($file, $profile, $effectiveMaxLabel);
+            if ($saveMode === 'overwrite') {
+                $this->assertOverwriteAllowedBeforeDecode($profile, $volume, $cleanPath, $mime);
+            }
             [$workPath, $mime, $binarySize] = $this->prepareSanitizedRasterTempFile($file, $profile, $cleanPath, $mime, $saveMode, $effectiveMaxLabel);
 
             try {
-                $strictDuplicateReject = false;
-                if ($saveMode === 'overwrite') {
-                    if ($profile->overwritePolicy === 'reject') {
-                        throw new FileManagerException('Overwriting existing files is disabled for this profile.', 'errors.upload_file_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
-                    }
-                    $this->usageGuard?->assertAllowed($profile, $volume, $cleanPath, false, 'overwrite');
-                } elseif ($this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile) && $this->duplicateDetector->getPolicy($profile) === 'reject') {
-                    $strictDuplicateReject = true;
-                }
+                $strictDuplicateReject = $saveMode !== 'overwrite'
+                    && $this->duplicateDetector !== null
+                    && $this->duplicateDetector->isEnabled($profile)
+                    && $this->duplicateDetector->getPolicy($profile) === 'reject';
 
                 $cleanDir = PathNormalizer::dirnameUtf8($cleanPath);
 
@@ -205,6 +203,7 @@ final readonly class ImageEditorController
 
                     $canonicalDirKey = null;
                     $reservedTargetPath = null;
+                    $overwriteS3Head = null;
                     if (!$volume->isLocalFilesystem() && $saveMode === 'copy') {
                         $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
                         $targetPath = CloudPathReservationStore::withLockedReservations(
@@ -212,11 +211,17 @@ final readonly class ImageEditorController
                             function (array &$reserved, int $now) use ($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, &$reservedTargetPath): string {
                                 $candidate = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, $reserved);
                                 $reservedTargetPath = $candidate;
-                                $reserved[mb_strtolower($candidate, 'UTF-8')] = $now + 120;
+                                $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
 
                                 return $candidate;
                             },
                         );
+                    } elseif ($saveMode === 'overwrite') {
+                        $overwriteS3Head = $this->storageFactory?->headS3Object($volume, $cleanPath, $filesystem);
+                        if ($overwriteS3Head !== null && !$overwriteS3Head['exists']) {
+                            throw new FileManagerException('Original image does not exist to overwrite.', 'errors.overwrite_missing');
+                        }
+                        $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, $overwriteS3Head !== null);
                     } else {
                         $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true);
                     }
@@ -231,7 +236,9 @@ final readonly class ImageEditorController
 
                         // Re-read the existing size under the quota lock only when quota accounting is active (avoids a redundant S3 HeadObject RTT).
                         $hasQuota = $this->quotaChecker !== null && $profile->storageQuota !== null && trim($profile->storageQuota) !== '';
-                        $existingSize = ($saveMode === 'overwrite' && $hasQuota) ? $this->readExistingObjectSize($filesystem, $volume, $targetPath) : 0;
+                        $existingSize = ($saveMode === 'overwrite' && $hasQuota)
+                            ? ($overwriteS3Head !== null ? $overwriteS3Head['size'] : $this->readExistingObjectSize($filesystem, $volume, $targetPath))
+                            : 0;
                         $netDelta = $binarySize - $existingSize;
                         if ($hasQuota && $netDelta > 0) {
                             $this->quotaChecker->assertHasQuota($profile, $volume->name, $netDelta);
@@ -259,7 +266,7 @@ final readonly class ImageEditorController
                 };
 
                 if ($this->quotaChecker !== null) {
-                    $needsCollisionLock = $saveMode === 'copy' || $strictDuplicateReject;
+                    $needsCollisionLock = $volume->isLocalFilesystem() || $saveMode === 'copy' || $strictDuplicateReject;
                     $lockScope = $strictDuplicateReject ? null : $cleanDir;
                     $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, $needsCollisionLock, $lockScope);
                 } else {
@@ -595,6 +602,30 @@ final readonly class ImageEditorController
         }
     }
 
+    private function assertOverwriteAllowedBeforeDecode(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $cleanPath,
+        string $mime,
+    ): void {
+        if ($profile->overwritePolicy === 'reject') {
+            throw new FileManagerException('Overwriting existing files is disabled for this profile.', 'errors.upload_file_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
+        }
+
+        $ext = PathNormalizer::extensionUtf8($cleanPath);
+        $expectedMime = match ($ext) {
+            'jpg', 'jpeg' => 'image/jpeg',
+            'png' => 'image/png',
+            'webp' => 'image/webp',
+            default => null,
+        };
+        if ($expectedMime === null || $expectedMime !== $mime) {
+            throw new FileManagerException('Overwrite is only allowed when the output format matches the original JPEG, PNG, or WebP file.', 'errors.overwrite_format_mismatch');
+        }
+
+        $this->usageGuard?->assertAllowed($profile, $volume, $cleanPath, false, 'overwrite');
+    }
+
     /**
      * @param array<string, int> $reservedLowerPaths Lowercased in-flight reserved paths in the same directory
      */
@@ -642,7 +673,8 @@ final readonly class ImageEditorController
         };
 
         $dir = PathNormalizer::dirnameUtf8($cleanPath);
-        $rawBase = UnicodeHelper::stripIgnorableFillers(UnicodeHelper::toNfc(PathNormalizer::stemUtf8($cleanPath) ?: 'image'));
+        $stem = PathNormalizer::stemUtf8($cleanPath);
+        $rawBase = UnicodeHelper::stripIgnorableFillers(UnicodeHelper::toNfc($stem !== '' ? $stem : 'image'));
         $sanitizedBase = trim(preg_replace('/[^\p{L}\p{M}\p{N}\x{200C}_-]+/u', '-', $rawBase) ?? '', '-');
         $sanitizedBase = preg_replace('/(?<=^|-)[\p{M}]+/u', '', $sanitizedBase) ?? $sanitizedBase;
         $sanitizedBase = UnicodeHelper::truncateStemBytes($sanitizedBase, 190);
@@ -659,7 +691,7 @@ final readonly class ImageEditorController
         $this->fileSecurityGuard->assertSafeFilename($firstFilename);
         $firstCandidate = $this->pathNormalizer->join($dir, $firstFilename);
         $this->fileSecurityGuard->assertAccessiblePath($firstCandidate, $profile);
-        $firstReserved = isset($reservedLowerPaths[mb_strtolower($firstCandidate, 'UTF-8')]);
+        $firstReserved = isset($reservedLowerPaths[CloudPathReservationStore::normalizeEntryKey($firstCandidate)]);
         if ($firstReserved) {
             $firstTaken = true;
         } else {
@@ -677,11 +709,12 @@ final readonly class ImageEditorController
         // On network/cloud volumes, snapshot up to 5,000 entries once instead of firing up to 200 sequential HEAD probes.
         $existingEntries = $isLocalFilesystem ? null : $this->snapshotExistingPaths($filesystem, $dir, 5000);
         $pathTaken = static function (string $candidate) use ($filesystem, $existingEntries, $reservedLowerPaths): bool {
-            if (isset($reservedLowerPaths[mb_strtolower($candidate, 'UTF-8')])) {
+            if (isset($reservedLowerPaths[CloudPathReservationStore::normalizeEntryKey($candidate)])) {
                 return true;
             }
+            $normalizedLower = mb_strtolower(UnicodeHelper::toNfc($candidate), 'UTF-8');
             if ($existingEntries !== null) {
-                return isset($existingEntries[$candidate]);
+                return isset($existingEntries[$normalizedLower]);
             }
 
             return $filesystem->fileExists($candidate) || $filesystem->directoryExists($candidate);
@@ -718,7 +751,7 @@ final readonly class ImageEditorController
             $existing = [];
             $count = 0;
             foreach ($filesystem->listContents($dir, false) as $item) {
-                $existing[ltrim($item->path(), '/')] = true;
+                $existing[mb_strtolower(UnicodeHelper::toNfc(ltrim($item->path(), '/')), 'UTF-8')] = true;
                 if (++$count >= $maxEntries) {
                     return null;
                 }

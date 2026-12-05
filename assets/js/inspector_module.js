@@ -88,6 +88,10 @@ function ensureInspectorDelegation(container, ctrl, activeItem) {
             if ((curCtrl.getCapabilities?.() ?? curCtrl.capabilitiesValue ?? {}).showSearch === false) {
                 return;
             }
+            curCtrl.cancelSearchTimers?.();
+            curCtrl.cancelRecursiveSearch?.();
+            curCtrl._cancelPendingTrashEnter?.();
+            curCtrl._filterActionToken = (curCtrl._filterActionToken || 0) + 1;
             const tagQ = `#${trigger.dataset.inspFilterTag || ''}`;
             curCtrl.rawSearchQuery = tagQ.trim().normalize('NFC').replace(/^＃/, '#');
             curCtrl.searchQuery = curCtrl.foldSearch(tagQ.trim());
@@ -95,7 +99,24 @@ function ensureInspectorDelegation(container, ctrl, activeItem) {
                 curCtrl.searchInputTarget.value = tagQ;
             }
             curCtrl.pageValue = 1;
+            if (curCtrl.trashMode) {
+                await curCtrl.exitTrashAndRestoreView();
+                return;
+            }
+            if (curCtrl.navRollbackBase) {
+                return;
+            }
             if (curCtrl.recursiveSearch && curCtrl.isRecursiveQueryReady()) {
+                if (curCtrl.abortController) {
+                    try {
+                        curCtrl.abortController.abort();
+                    } catch (_) { }
+                    curCtrl.abortController = null;
+                    curCtrl.dirRequestToken = (curCtrl.dirRequestToken || 0) + 1;
+                    if (!curCtrl.isDisconnected) {
+                        curCtrl.setLoading?.(false, 'dir');
+                    }
+                }
                 curCtrl.fetchRecursiveSearch();
             } else if (curCtrl.isServerPaginatedDirectory?.()) {
                 curCtrl.fetchServerPage(1);
@@ -186,7 +207,7 @@ function renderFolderInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, di
     }
     if (caps.editMetadata) {
         const pinLabel = ctrl.t(activeItem.pinned ? 'actions.unpin' : 'actions.pin');
-        folderActions.push(`<button type="button" class="liveux-fm-ctx-action-btn ${activeItem.pinned ? 'is-active' : ''}" data-insp-pin title="${ctrl.escapeAttr(pinLabel)}" aria-label="${ctrl.escapeAttr(pinLabel)}"><svg width="15" height="15" fill="${activeItem.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg></button>`);
+        folderActions.push(`<button type="button" class="liveux-fm-ctx-action-btn ${activeItem.pinned ? 'is-active' : ''}" aria-pressed="${activeItem.pinned ? 'true' : 'false'}" data-insp-pin title="${ctrl.escapeAttr(pinLabel)}" aria-label="${ctrl.escapeAttr(pinLabel)}"><svg width="15" height="15" fill="${activeItem.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg></button>`);
         folderActions.push(`<button type="button" class="liveux-fm-ctx-action-btn" data-insp-color title="${ctrl.escapeAttr(ctrl.t('actions.customize'))}" aria-label="${ctrl.escapeAttr(ctrl.t('actions.customize'))}">${ctrl.ctxIcon('color', 15)}</button>`);
     }
     if (caps.delete) {

@@ -277,6 +277,11 @@ final readonly class ProfileFileScanner
         }
     }
 
+    public function buildCanonicalVolumeRoot(ProfileConfig $profile, VolumeConfig $volume): string
+    {
+        return $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath);
+    }
+
     public function formatBytes(int $bytes): string
     {
         return ByteSizeParser::format($bytes);

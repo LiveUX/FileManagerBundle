@@ -154,10 +154,11 @@ final class ThumbnailClearCommand extends Command
         }
 
         if ($wholeDirCandidates !== []) {
-            uksort($wholeDirCandidates, static fn (string $a, string $b): int => strlen($a) <=> strlen($b));
+            uksort($wholeDirCandidates, static fn (int|string $a, int|string $b): int => strlen((string) $a) <=> strlen((string) $b));
             foreach ($wholeDirCandidates as $normalizedDir => $cacheDir) {
-                if (!isset($clearedDirs[$normalizedDir]) && !$this->isCoveredByClearedDir($normalizedDir, $clearedDirs)) {
-                    $clearedDirs[$normalizedDir] = true;
+                $normalizedDirStr = (string) $normalizedDir;
+                if (!isset($clearedDirs[$normalizedDirStr]) && !$this->isCoveredByClearedDir($normalizedDirStr, $clearedDirs)) {
+                    $clearedDirs[$normalizedDirStr] = true;
                     $deleted += $this->thumbnailManager->clearCacheDir($cacheDir, $dryRun);
                 }
             }
@@ -217,13 +218,14 @@ final class ThumbnailClearCommand extends Command
             return 0;
         }
 
-        uksort($rawTargetDirs, static fn (string $a, string $b): int => strlen($a) <=> strlen($b));
+        uksort($rawTargetDirs, static fn (int|string $a, int|string $b): int => strlen((string) $a) <=> strlen((string) $b));
         $targetDirs = [];
         $keptTargetKeys = [];
         foreach ($rawTargetDirs as $dirKey => $cacheDir) {
-            if (!$this->isCoveredByClearedDir($dirKey, $keptTargetKeys)) {
-                $targetDirs[$dirKey] = $cacheDir;
-                $keptTargetKeys[$dirKey] = true;
+            $dirKeyStr = (string) $dirKey;
+            if (!$this->isCoveredByClearedDir($dirKeyStr, $keptTargetKeys)) {
+                $targetDirs[$dirKeyStr] = $cacheDir;
+                $keptTargetKeys[$dirKeyStr] = true;
             }
         }
 
@@ -346,7 +348,7 @@ final class ThumbnailClearCommand extends Command
     private function buildOrphanVolumeScanKey(ProfileConfig $profile, VolumeConfig $volume): string
     {
         $endpoint = is_string($volume->driverOptions['endpoint'] ?? null)
-            ? strtolower(rtrim(trim($volume->driverOptions['endpoint']), '/'))
+            ? PathNormalizer::normalizeS3Endpoint($volume->driverOptions['endpoint'])
             : '';
         $service = is_string($volume->driverOptions['service'] ?? null)
             ? trim($volume->driverOptions['service'])
@@ -456,7 +458,9 @@ final class ThumbnailClearCommand extends Command
         $real = realpath($dir);
         $normalized = str_replace('\\', '/', rtrim($real !== false ? $real : $dir, '/\\'));
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($normalized, 'UTF-8') : $normalized;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')
+            ? mb_strtolower($normalized, 'UTF-8')
+            : $normalized;
     }
 
     /**
@@ -469,7 +473,8 @@ final class ThumbnailClearCommand extends Command
         }
 
         foreach (array_keys($dirShareCounts) as $otherDir) {
-            if ($otherDir !== $normalizedDir && $this->dirsOverlap($normalizedDir, $otherDir)) {
+            $otherDirStr = (string) $otherDir;
+            if ($otherDirStr !== $normalizedDir && $this->dirsOverlap($normalizedDir, $otherDirStr)) {
                 return true;
             }
         }
@@ -483,7 +488,8 @@ final class ThumbnailClearCommand extends Command
     private function isCoveredByClearedDir(string $normalizedDir, array $clearedDirs): bool
     {
         foreach (array_keys($clearedDirs) as $cleared) {
-            if ($cleared !== '' && str_starts_with($normalizedDir . '/', $cleared . '/')) {
+            $clearedStr = (string) $cleared;
+            if ($clearedStr !== '' && str_starts_with($normalizedDir . '/', $clearedStr . '/')) {
                 return true;
             }
         }
@@ -500,8 +506,9 @@ final class ThumbnailClearCommand extends Command
     {
         $matches = [];
         foreach (array_keys($targetDirs) as $targetKey) {
-            if ($targetKey === $dirKey || $this->dirsOverlap($dirKey, $targetKey)) {
-                $matches[] = $targetKey;
+            $targetKeyStr = (string) $targetKey;
+            if ($targetKeyStr === $dirKey || $this->dirsOverlap($dirKey, $targetKeyStr)) {
+                $matches[] = $targetKeyStr;
             }
         }
 

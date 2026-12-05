@@ -407,7 +407,7 @@ export function isCoreCssLoaded() {
         }
         // Standard split-CSS builds link browser.css / picker.css / dialog.css without core.css:
         // return false immediately to avoid forcing a synchronous getComputedStyle() recalc on mount.
-        if (document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"], link[rel="stylesheet"][href*="file-manager-bundle/styles/dialog"]')) {
+        if (document.querySelector('link[href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[href*="file-manager-bundle/styles/picker"], link[href*="file-manager-bundle/styles/dialog"]')) {
             return false;
         }
     }

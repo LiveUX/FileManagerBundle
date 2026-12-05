@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Metadata;
 
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Util\UnicodeHelper;
 use Normalizer;
 use RuntimeException;
 use Symfony\Contracts\Service\ResetInterface;
@@ -27,6 +28,8 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     private bool $allHydrated = false;
 
+    private bool $rawHasNonAsciiKeys = false;
+
     public function __construct(
         private readonly string $filePath,
     ) {
@@ -37,17 +40,28 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         $this->rawCache = null;
         $this->hydratedCache = [];
         $this->allHydrated = false;
+        $this->rawHasNonAsciiKeys = false;
     }
 
     public function get(string $canonicalKey): FolderMetadata
     {
-        $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
         $raw = $this->loadRawCache();
-        if (!isset($raw[$canonicalKey])) {
-            return new FolderMetadata();
+        if ($raw === []) {
+            return FolderMetadata::empty();
+        }
+        if (isset($raw[$canonicalKey])) {
+            return $this->hydratedCache[$canonicalKey] ??= FolderMetadata::fromArray($raw[$canonicalKey]);
+        }
+        if (!$this->rawHasNonAsciiKeys || UnicodeHelper::isPrintableAscii($canonicalKey)) {
+            return FolderMetadata::empty();
         }
 
-        return $this->hydratedCache[$canonicalKey] ??= FolderMetadata::fromArray($raw[$canonicalKey]);
+        $nfcKey = UnicodeHelper::toNfc($canonicalKey);
+        if ($nfcKey === $canonicalKey || !isset($raw[$nfcKey])) {
+            return FolderMetadata::empty();
+        }
+
+        return $this->hydratedCache[$nfcKey] ??= FolderMetadata::fromArray($raw[$nfcKey]);
     }
 
     /**
@@ -55,13 +69,14 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
      */
     public function getByPrefix(string $canonicalPrefix): array
     {
-        $canonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalPrefix);
+        $canonicalPrefix = UnicodeHelper::toNfc($canonicalPrefix);
         $childPrefix = self::buildChildPrefix($canonicalPrefix);
         $raw = $this->loadRawCache();
         $result = [];
         foreach ($raw as $key => $entry) {
-            if ($key === $canonicalPrefix || str_starts_with($key, $childPrefix)) {
-                $result[$key] = $this->hydratedCache[$key] ??= FolderMetadata::fromArray($entry);
+            $keyStr = (string) $key;
+            if ($keyStr === $canonicalPrefix || str_starts_with($keyStr, $childPrefix)) {
+                $result[$keyStr] = $this->hydratedCache[$keyStr] ??= FolderMetadata::fromArray($entry);
             }
         }
 
@@ -88,7 +103,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         if ($metadata->isEmpty() && $this->hasNoPersistedMetadataFiles()) {
             return;
         }
-        $canonicalKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
+        $canonicalKey = UnicodeHelper::toNfc($canonicalKey);
         $this->mutateLocked(static function (array $all) use ($canonicalKey, $metadata): ?array {
             if ($metadata->isEmpty()) {
                 if (!isset($all[$canonicalKey])) {
@@ -118,8 +133,16 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         }
 
         $normalized = [];
+        $allEmpty = true;
         foreach ($entries as $rawKey => $meta) {
-            $normalized[\LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey)] = $meta;
+            $normalized[UnicodeHelper::toNfc((string) $rawKey)] = $meta;
+            if (!$meta->isEmpty()) {
+                $allEmpty = false;
+            }
+        }
+
+        if ($allEmpty && $this->hasNoPersistedMetadataFiles()) {
+            return;
         }
 
         $this->mutateLocked(static function (array $all) use ($normalized): ?array {
@@ -156,14 +179,14 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     {
         $targets = [];
         foreach ($canonicalKeys as $rawKey) {
-            $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            $nfc = UnicodeHelper::toNfc($rawKey);
             if ($nfc !== '') {
                 $targets[$nfc] = self::buildChildPrefix($nfc);
             }
         }
         $exactTargets = [];
         foreach ($exactCanonicalKeys as $rawKey) {
-            $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawKey);
+            $nfc = UnicodeHelper::toNfc($rawKey);
             if ($nfc !== '' && !isset($targets[$nfc])) {
                 $exactTargets[$nfc] = true;
             }
@@ -179,14 +202,16 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             $changed = false;
 
             foreach (array_keys($all) as $key) {
-                if (isset($exactTargets[$key])) {
-                    unset($all[$key]);
+                $keyStr = (string) $key;
+                if (isset($exactTargets[$keyStr])) {
+                    unset($all[$keyStr]);
                     $changed = true;
                     continue;
                 }
                 foreach ($targets as $targetKey => $prefix) {
-                    if ($key === $targetKey || str_starts_with($key, $prefix)) {
-                        unset($all[$key]);
+                    $targetKeyStr = (string) $targetKey;
+                    if ($keyStr === $targetKeyStr || str_starts_with($keyStr, $prefix)) {
+                        unset($all[$keyStr]);
                         $changed = true;
                         break;
                     }
@@ -199,8 +224,8 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     public function relocatePrefix(string $oldCanonicalPrefix, string $newCanonicalPrefix): void
     {
-        $oldCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($oldCanonicalPrefix);
-        $newCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($newCanonicalPrefix);
+        $oldCanonicalPrefix = UnicodeHelper::toNfc($oldCanonicalPrefix);
+        $newCanonicalPrefix = UnicodeHelper::toNfc($newCanonicalPrefix);
         if ($oldCanonicalPrefix === $newCanonicalPrefix || $this->hasNoPersistedMetadataFiles()) {
             return;
         }
@@ -212,17 +237,18 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             $changed = false;
 
             foreach ($all as $key => $meta) {
-                if ($key === $oldCanonicalPrefix) {
+                $keyStr = (string) $key;
+                if ($keyStr === $oldCanonicalPrefix) {
                     $updated[$newCanonicalPrefix] = $meta;
                     $changed = true;
-                } elseif (str_starts_with($key, $oldChildPrefix)) {
-                    $relSuffix = substr($key, strlen($oldChildPrefix));
+                } elseif (str_starts_with($keyStr, $oldChildPrefix)) {
+                    $relSuffix = substr($keyStr, strlen($oldChildPrefix));
                     $updated[$newChildPrefix . $relSuffix] = $meta;
                     $changed = true;
-                } elseif ($key === $newCanonicalPrefix || str_starts_with($key, $newChildPrefix)) {
+                } elseif ($keyStr === $newCanonicalPrefix || str_starts_with($keyStr, $newChildPrefix)) {
                     $changed = true;
                 } else {
-                    $updated[$key] = $meta;
+                    $updated[$keyStr] = $meta;
                 }
             }
 
@@ -242,8 +268,8 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         foreach ($oldToNewPrefixes as $pair) {
             $rawOld = (string) ($pair['old'] ?? $pair[0] ?? '');
             $rawNew = (string) ($pair['new'] ?? $pair[1] ?? '');
-            $old = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawOld);
-            $new = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($rawNew);
+            $old = UnicodeHelper::toNfc($rawOld);
+            $new = UnicodeHelper::toNfc($rawNew);
             if ($old !== '' && $new !== '' && $old !== $new) {
                 $normalized[] = [
                     'old' => $old,
@@ -278,17 +304,18 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
                 $next = [];
                 $ruleChanged = false;
                 foreach ($state as $key => $meta) {
-                    if ($key === $rule['old']) {
+                    $keyStr = (string) $key;
+                    if ($keyStr === $rule['old']) {
                         $next[$rule['new']] = $meta;
                         $ruleChanged = true;
-                    } elseif (str_starts_with($key, $rule['oldChild'])) {
-                        $relSuffix = substr($key, strlen($rule['oldChild']));
+                    } elseif (str_starts_with($keyStr, $rule['oldChild'])) {
+                        $relSuffix = substr($keyStr, strlen($rule['oldChild']));
                         $next[$rule['newChild'] . $relSuffix] = $meta;
                         $ruleChanged = true;
-                    } elseif ($key === $rule['new'] || str_starts_with($key, $rule['newChild'])) {
+                    } elseif ($keyStr === $rule['new'] || str_starts_with($keyStr, $rule['newChild'])) {
                         $ruleChanged = true;
                     } else {
-                        $next[$key] = $meta;
+                        $next[$keyStr] = $meta;
                     }
                 }
                 if ($ruleChanged) {
@@ -303,8 +330,8 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
     public function copyPrefix(string $sourceCanonicalPrefix, string $targetCanonicalPrefix): void
     {
-        $sourceCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($sourceCanonicalPrefix);
-        $targetCanonicalPrefix = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($targetCanonicalPrefix);
+        $sourceCanonicalPrefix = UnicodeHelper::toNfc($sourceCanonicalPrefix);
+        $targetCanonicalPrefix = UnicodeHelper::toNfc($targetCanonicalPrefix);
         if ($sourceCanonicalPrefix === $targetCanonicalPrefix || $this->hasNoPersistedMetadataFiles()) {
             return;
         }
@@ -317,17 +344,18 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             $changed = false;
 
             foreach ($all as $key => $meta) {
-                if ($key === $targetCanonicalPrefix || str_starts_with($key, $targetChildPrefix)) {
+                $keyStr = (string) $key;
+                if ($keyStr === $targetCanonicalPrefix || str_starts_with($keyStr, $targetChildPrefix)) {
                     $changed = true;
                 } else {
-                    $updated[$key] = $meta;
+                    $updated[$keyStr] = $meta;
                 }
 
-                if ($key === $sourceCanonicalPrefix) {
+                if ($keyStr === $sourceCanonicalPrefix) {
                     $copied[$targetCanonicalPrefix] = $meta;
                     $changed = true;
-                } elseif (str_starts_with($key, $sourceChildPrefix)) {
-                    $relSuffix = substr($key, strlen($sourceChildPrefix));
+                } elseif (str_starts_with($keyStr, $sourceChildPrefix)) {
+                    $relSuffix = substr($keyStr, strlen($sourceChildPrefix));
                     $copied[$targetChildPrefix . $relSuffix] = $meta;
                     $changed = true;
                 }
@@ -338,7 +366,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             }
 
             foreach ($copied as $dstKey => $meta) {
-                $updated[$dstKey] = $meta;
+                $updated[(string) $dstKey] = $meta;
             }
 
             return $updated;
@@ -354,6 +382,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             return $this->rawCache;
         }
 
+        $this->rawHasNonAsciiKeys = false;
         $this->rawCache = $this->readRawFromDisk();
         $this->hydratedCache = [];
         $this->allHydrated = false;
@@ -407,9 +436,9 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         $canCheckNfc = class_exists(Normalizer::class);
         $result = [];
         foreach ($decoded as $key => $entry) {
-            if (is_string($key) && is_array($entry)) {
+            if (is_array($entry)) {
                 /** @var array<string, mixed> $entry */
-                $result[$this->normalizeStoredKey($key, $canCheckNfc)] = $entry;
+                $result[$this->normalizeStoredKey((string) $key, $canCheckNfc)] = $entry;
             }
         }
 
@@ -422,14 +451,15 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
      */
     private function normalizeStoredKey(string $key, bool $canCheckNfc): string
     {
-        if (\LiveUX\FileManagerBundle\Util\UnicodeHelper::isPrintableAscii($key)) {
+        if (UnicodeHelper::isPrintableAscii($key)) {
             return $key;
         }
+        $this->rawHasNonAsciiKeys = true;
         if ($canCheckNfc && Normalizer::isNormalized($key, Normalizer::FORM_C)) {
             return $key;
         }
 
-        return \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($key);
+        return UnicodeHelper::toNfc($key);
     }
 
     /**
@@ -458,6 +488,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             $next = $mutator($current);
             if ($next === null) {
                 if ($this->rawCache !== $current) {
+                    $this->rawHasNonAsciiKeys = self::hasNonAsciiKeys($current);
                     $this->rawCache = $current;
                     $this->hydratedCache = [];
                     $this->allHydrated = false;
@@ -473,6 +504,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             }
             $this->writeAtomically($json);
 
+            $this->rawHasNonAsciiKeys = self::hasNonAsciiKeys($next);
             $this->rawCache = $next;
             $this->hydratedCache = [];
             $this->allHydrated = false;
@@ -482,9 +514,24 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         }
     }
 
+    /**
+     * @param array<string, mixed> $entries
+     */
+    private static function hasNonAsciiKeys(array $entries): bool
+    {
+        foreach (array_keys($entries) as $key) {
+            if (!UnicodeHelper::isPrintableAscii((string) $key)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function hasNoPersistedMetadataFiles(): bool
     {
         if (!is_file($this->filePath) && !is_file($this->filePath . '.lock')) {
+            $this->rawHasNonAsciiKeys = false;
             $this->rawCache = [];
             $this->hydratedCache = [];
             $this->allHydrated = false;

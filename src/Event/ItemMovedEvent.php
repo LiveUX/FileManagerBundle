@@ -23,6 +23,7 @@ final class ItemMovedEvent extends AbstractFileManagerEvent
         public readonly bool $isFolder,
         public readonly bool $isCopy = false,
         public readonly array $childPaths = [],
+        public readonly bool $childPathsScanned = false,
     ) {
         parent::__construct($profile, $sourceVolume, $sourcePath, $sourceCanonicalPath);
     }

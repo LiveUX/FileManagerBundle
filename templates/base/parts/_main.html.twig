@@ -2,6 +2,7 @@
 {% set caps = caps ?? this.capabilities %}
 {% set perPageOpts = perPageOpts ?? this.perPageOptions %}
 {% set ctrl = 'liveux--file-manager-bundle--browser' %}
+{% set fmUid = fmUid ?? ('lfm-' ~ random(100000, 999999)) %}
 {% set iconSetName = iconSetName ?? this.resolvedIconSet %}
 {% set t = fmT ?? this.chromeLabels %}
 {% set tCancel = t['actions.cancel'] %}
@@ -34,7 +35,7 @@
 <div class="liveux-fm-row-sm liveux-fm-minw-0">{% if caps.showFooter %}<span class="liveux-fm-muted liveux-fm-truncate liveux-fm-pag-status" role="status" data-{{ ctrl }}-target="footerStatus"></span>{% endif %}</div>
 {% if caps.showPagination %}
 <div class="liveux-fm-row-sm liveux-fm-shrink-0">
-{% if caps.showPerPageSelector %}{% set tLimit = t['sort.limit'] %}<select class="liveux-fm-select liveux-fm-select-xs liveux-fm-hidden" title="{{ tLimit }}" aria-label="{{ tLimit }}" data-{{ ctrl }}-target="perPageSelect" data-action="change->{{ ctrl }}#setPerPage">{% for opt in perPageOpts %}<option value="{{ opt }}"{{ this.perPage == opt ? ' selected' : '' }}>{{ opt }}</option>{% endfor %}</select>{% endif %}
+{% if caps.showPerPageSelector %}{% set tLimit = t['sort.limit'] %}<select id="{{ fmUid }}-per-page" class="liveux-fm-select liveux-fm-select-xs liveux-fm-hidden" title="{{ tLimit }}" aria-label="{{ tLimit }}" data-{{ ctrl }}-target="perPageSelect" data-action="change->{{ ctrl }}#setPerPage">{% for opt in perPageOpts %}<option value="{{ opt }}"{{ this.perPage == opt ? ' selected' : '' }}>{{ opt }}</option>{% endfor %}</select>{% endif %}
 <div class="liveux-fm-row-sm liveux-fm-shrink-0" data-{{ ctrl }}-target="pagerGroup"></div>
 </div>
 {% endif %}

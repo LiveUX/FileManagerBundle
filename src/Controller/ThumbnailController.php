@@ -35,6 +35,7 @@ use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
+use Symfony\Component\Mime\MimeTypes;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Throwable;
@@ -313,14 +314,22 @@ final readonly class ThumbnailController
                         $fallbackFile = $result['loadedFile'];
                         $fallbackIsTemp = $tempToCleanup !== null && $fallbackFile === $tempToCleanup;
                         if ($fallbackFile === null) {
-                            $resolvedFallback = $this->resolveOrStreamBoundedSourceFile(
-                                $volume,
-                                $localReal !== null ? null : ($filesystem ??= $getFilesystem()),
-                                $cleanPath,
-                                self::MAX_THUMBNAIL_SOURCE_BYTES,
-                                $localReal,
-                                $localStat !== null ? (int) $localStat['size'] : null,
-                            );
+                            try {
+                                $resolvedFallback = $this->resolveOrStreamBoundedSourceFile(
+                                    $volume,
+                                    $localReal !== null ? null : ($filesystem ??= $getFilesystem()),
+                                    $cleanPath,
+                                    self::MAX_THUMBNAIL_SOURCE_BYTES,
+                                    $localReal,
+                                    $localStat !== null ? (int) $localStat['size'] : null,
+                                );
+                            } catch (FileManagerException $e) {
+                                throw new ServiceUnavailableHttpException(null, $this->messageTranslator->trans('errors.action_failed', [], $locale, 'Storage unavailable.'), $e);
+                            } catch (FilesystemException|RuntimeException $e) {
+                                $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'thumbnail', $volume->name, $volume->driver);
+
+                                throw new ServiceUnavailableHttpException(null, $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']), $e);
+                            }
                             if ($resolvedFallback['status'] === 'too_large') {
                                 return $this->emptyStatusResponse(Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
                             }
@@ -336,8 +345,6 @@ final readonly class ThumbnailController
                         if (is_string($fallbackFile) && is_file($fallbackFile)) {
                             $response = $this->serveValidatedOriginalFileFallback(
                                 $request,
-                                $filesystem,
-                                $getFilesystem,
                                 $profile,
                                 $volume->name,
                                 $cleanPath,
@@ -397,8 +404,6 @@ final readonly class ThumbnailController
 
                     $response = $this->serveValidatedOriginalFileFallback(
                         $request,
-                        $filesystem,
-                        $getFilesystem,
                         $profile,
                         $volume->name,
                         $cleanPath,
@@ -665,13 +670,8 @@ final readonly class ThumbnailController
         }
     }
 
-    /**
-     * @param callable(): FilesystemOperator $getFilesystem
-     */
     private function serveValidatedOriginalFileFallback(
         Request $request,
-        ?FilesystemOperator $filesystem,
-        callable $getFilesystem,
         ProfileConfig $profile,
         string $volumeName,
         string $cleanPath,
@@ -691,12 +691,8 @@ final readonly class ThumbnailController
         if (is_array($info)) {
             $detectedMime = strtolower(trim($info['mime']));
         } else {
-            try {
-                $rawMime = ($filesystem ?? $getFilesystem())->mimeType($cleanPath);
-                $detectedMime = trim(explode(';', strtolower($rawMime), 2)[0]);
-            } catch (Throwable) {
-                $detectedMime = '';
-            }
+            $guessed = MimeTypes::getDefault()->guessMimeType($localFilePath);
+            $detectedMime = is_string($guessed) ? trim(explode(';', strtolower($guessed), 2)[0]) : '';
         }
 
         if (!in_array($detectedMime, self::SAFE_FALLBACK_MIMES, true)) {

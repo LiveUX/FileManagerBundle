@@ -68,7 +68,12 @@ final readonly class SvgSanitizer
             return true;
         }
 
-        $head = substr($svgContent, 0, 4096);
+        $withoutBom = str_starts_with($svgContent, "\xEF\xBB\xBF") ? substr($svgContent, 3) : $svgContent;
+        $trimmed = ltrim($withoutBom, " \t\r\n\f\x0B");
+        $head = substr($trimmed, 0, 4096);
+        if (preg_match('/^<\?xml\b/i', $head) === 1 && !str_contains($head, '?>')) {
+            return true;
+        }
         if (
             preg_match('/<\?xml\b[^>]*\bencoding\s*=\s*(?:(["\'])([^"\']*)\1|([^\s?>]+))/i', $head, $encMatch) === 1
         ) {
@@ -78,8 +83,16 @@ final readonly class SvgSanitizer
             }
         }
 
-        if (preg_match('/^\s*(?:\xEF\xBB\xBF)?(?:\+v[89+\/]|<\?xml\b[^>]*\?>\s*\+ADw-|\+ADw-)/i', $head) === 1) {
+        if (preg_match('/^(?:\+v[89+\/]|<\?xml\b[^>]*\?>\s*\+ADw-|\+ADw-)/i', $head) === 1) {
             return true;
+        }
+
+        $xmlEnd = strpos($head, '?>');
+        if ($xmlEnd !== false && preg_match('/^<\?xml\b/i', $head) === 1) {
+            $afterOffset = $xmlEnd + 2 + strspn($trimmed, " \t\r\n\f\x0B", $xmlEnd + 2);
+            if (preg_match('/^(?:\+v[89+\/]|\+ADw-)/i', substr($trimmed, $afterOffset, 8)) === 1) {
+                return true;
+            }
         }
 
         return preg_match('/<!(?:DOCTYPE|ENTITY)\b/i', $svgContent) === 1;

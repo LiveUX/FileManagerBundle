@@ -144,6 +144,7 @@ final class OptimizeImagesCommand extends Command
                     continue;
                 }
                 $seenPhysicalVolumes[$physKey] = true;
+                $volumeOptimizedCount = 0;
                 try {
                     $stats = $this->optimizeVolume(
                         $io,
@@ -154,11 +155,21 @@ final class OptimizeImagesCommand extends Command
                         $dryRun,
                         $limit,
                         $processedGlobal,
+                        $volumeOptimizedCount,
                     );
                 } catch (FileManagerException|FilesystemException $e) {
+                    if (!$dryRun && $volumeOptimizedCount > 0) {
+                        $this->invalidateVolumeAndOverlaps($profile, $volume);
+                    }
                     $io->error((new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage()));
 
                     return Command::FAILURE;
+                } catch (Throwable $e) {
+                    if (!$dryRun && $volumeOptimizedCount > 0) {
+                        $this->invalidateVolumeAndOverlaps($profile, $volume);
+                    }
+
+                    throw $e;
                 }
                 $rows[] = [
                     $profile->name,
@@ -215,6 +226,7 @@ final class OptimizeImagesCommand extends Command
         bool $dryRun,
         int $limit,
         int &$processedGlobal,
+        int &$volumeOptimizedCount = 0,
     ): array {
         $volume = $this->volumeRegistry->getVolumeForProfile($originalProfile, $volumeName);
         $filesystem = $this->volumeRegistry->getFilesystem($originalProfile, $volume->name);
@@ -230,75 +242,97 @@ final class OptimizeImagesCommand extends Command
         $allowRename = ($effectiveProfile->imageOptimization['convert_to_webp'] ?? false) === true;
 
         $writtenPaths = [];
+        /** @var list<array{old: string, new: string, exact?: bool}> $pendingLocalRelocations */
+        $pendingLocalRelocations = [];
         /** @var list<array{path: string, canonical: string, extension: string, size: int}> $cloudChunk */
         $cloudChunk = [];
-        foreach ($this->scanner->iterateRasterImages($originalProfile, $volume, $subPath, self::OPTIMIZABLE_EXTENSIONS) as $img) {
-            if ($limit > 0 && $processedGlobal >= $limit) {
-                break;
-            }
-            if (isset($writtenPaths[$img['path']])) {
-                continue;
-            }
-
-            if ($img['size'] > self::MAX_SOURCE_BYTES) {
-                ++$stats['skipped'];
-                $bar->advance();
-                continue;
-            }
-
-            if ($canBatchCloud) {
-                $cloudChunk[] = $img;
-                $maxChunkSize = $limit > 0 ? min(12, max(1, $limit - $processedGlobal)) : 12;
-                if (count($cloudChunk) >= $maxChunkSize) {
-                    $this->processCloudOptimizeChunk(
-                        $filesystem,
-                        $storageFactory,
-                        $originalProfile,
-                        $effectiveProfile,
-                        $volume,
-                        $cloudChunk,
-                        $dryRun,
-                        $allowRename,
-                        $writtenPaths,
-                        $allTargetProfiles,
-                        $limit,
-                        $processedGlobal,
-                        $stats,
-                        $bar,
-                    );
-                    $cloudChunk = [];
+        $primaryException = null;
+        try {
+            foreach ($this->scanner->iterateRasterImages($originalProfile, $volume, $subPath, self::OPTIMIZABLE_EXTENSIONS) as $img) {
+                if ($limit > 0 && $processedGlobal >= $limit) {
+                    break;
                 }
-                continue;
+                if (isset($writtenPaths[$img['path']])) {
+                    continue;
+                }
+
+                if ($img['size'] > self::MAX_SOURCE_BYTES) {
+                    ++$stats['skipped'];
+                    $bar->advance();
+                    continue;
+                }
+
+                if ($canBatchCloud) {
+                    $cloudChunk[] = $img;
+                    $maxChunkSize = $limit > 0 ? min(12, max(1, $limit - $processedGlobal)) : 12;
+                    if (count($cloudChunk) >= $maxChunkSize) {
+                        $this->processCloudOptimizeChunk(
+                            $filesystem,
+                            $storageFactory,
+                            $originalProfile,
+                            $effectiveProfile,
+                            $volume,
+                            $cloudChunk,
+                            $dryRun,
+                            $allowRename,
+                            $writtenPaths,
+                            $allTargetProfiles,
+                            $limit,
+                            $processedGlobal,
+                            $stats,
+                            $bar,
+                        );
+                        $cloudChunk = [];
+                    }
+                    continue;
+                }
+
+                $saved = $this->optimizeSingleImage($filesystem, $originalProfile, $effectiveProfile, $volume, $img, $dryRun, $allowRename, $writtenPaths, $allTargetProfiles, $pendingLocalRelocations);
+                if (count($pendingLocalRelocations) >= 50) {
+                    $this->flushLocalMetadataRelocations($pendingLocalRelocations);
+                }
+                if ($saved !== null) {
+                    ++$processedGlobal;
+                    ++$stats['optimized'];
+                    $stats['savedBytes'] += max(0, $saved);
+                } else {
+                    ++$stats['skipped'];
+                }
+                $bar->advance();
             }
 
-            $saved = $this->optimizeSingleImage($filesystem, $originalProfile, $effectiveProfile, $volume, $img, $dryRun, $allowRename, $writtenPaths, $allTargetProfiles);
-            if ($saved !== null) {
-                ++$processedGlobal;
-                ++$stats['optimized'];
-                $stats['savedBytes'] += max(0, $saved);
-            } else {
-                ++$stats['skipped'];
+            if ($cloudChunk !== [] && ($limit <= 0 || $processedGlobal < $limit) && $storageFactory instanceof FlysystemStorageFactory) {
+                $this->processCloudOptimizeChunk(
+                    $filesystem,
+                    $storageFactory,
+                    $originalProfile,
+                    $effectiveProfile,
+                    $volume,
+                    $cloudChunk,
+                    $dryRun,
+                    $allowRename,
+                    $writtenPaths,
+                    $allTargetProfiles,
+                    $limit,
+                    $processedGlobal,
+                    $stats,
+                    $bar,
+                );
             }
-            $bar->advance();
-        }
+        } catch (Throwable $e) {
+            $primaryException = $e;
 
-        if ($cloudChunk !== [] && ($limit <= 0 || $processedGlobal < $limit) && $storageFactory instanceof FlysystemStorageFactory) {
-            $this->processCloudOptimizeChunk(
-                $filesystem,
-                $storageFactory,
-                $originalProfile,
-                $effectiveProfile,
-                $volume,
-                $cloudChunk,
-                $dryRun,
-                $allowRename,
-                $writtenPaths,
-                $allTargetProfiles,
-                $limit,
-                $processedGlobal,
-                $stats,
-                $bar,
-            );
+            throw $e;
+        } finally {
+            $volumeOptimizedCount = $stats['optimized'];
+            try {
+                $this->flushLocalMetadataRelocations($pendingLocalRelocations);
+            } catch (Throwable $flushError) {
+                $io->warning((new CloudErrorClassifier())->sanitizeDiagnosticText($flushError->getMessage()));
+                if ($primaryException === null) {
+                    throw $flushError;
+                }
+            }
         }
 
         $bar->finish();
@@ -348,7 +382,9 @@ final class OptimizeImagesCommand extends Command
         $ready = [];
         /** @var array<string, true> $plannedTargets */
         $plannedTargets = [];
-        $prefetchedWebpHeads = $allowRename ? $this->prefetchChunkWebpTargetHeads($storageFactory, $volume, $filesystem, $chunk) : [];
+        $prefetchedWebpProbes = $allowRename ? $this->prefetchChunkWebpTargetHeads($storageFactory, $volume, $filesystem, $chunk) : ['heads' => [], 'dirs' => []];
+        $prefetchedWebpHeads = $prefetchedWebpProbes['heads'];
+        $prefetchedWebpDirs = $prefetchedWebpProbes['dirs'];
         try {
             $batch = count($targets) >= 2
                 ? $storageFactory->batchDownloadS3ObjectsToTemp($volume, $targets, $filesystem, 6)
@@ -391,6 +427,7 @@ final class OptimizeImagesCommand extends Command
                     $plannedTargets,
                     $writtenPaths,
                     $prefetchedWebpHeads,
+                    $prefetchedWebpDirs,
                 );
                 if ($prepared === null) {
                     ++$stats['skipped'];
@@ -400,7 +437,9 @@ final class OptimizeImagesCommand extends Command
 
                 $plannedTargets[$prepared['targetPath']] = true;
                 if ($dryRun) {
-                    $writtenPaths[$prepared['targetPath']] = true;
+                    if ($allowRename && $prepared['renamed'] && $prepared['targetPath'] !== $img['path']) {
+                        $writtenPaths[$prepared['targetPath']] = true;
+                    }
                     ++$processedGlobal;
                     ++$stats['optimized'];
                     $stats['savedBytes'] += $prepared['savedBytes'];
@@ -427,7 +466,7 @@ final class OptimizeImagesCommand extends Command
     /**
      * @param list<array{path: string, canonical: string, extension: string, size: int}> $chunk
      *
-     * @return array<string, array{exists: bool, size: int, lastModified: int}>
+     * @return array{heads: array<string, array{exists: bool, size: int, lastModified: int}>, dirs: array<string, bool>}
      */
     private function prefetchChunkWebpTargetHeads(
         FlysystemStorageFactory $storageFactory,
@@ -451,10 +490,22 @@ final class OptimizeImagesCommand extends Command
             $candidateTargets[$target] = $target;
         }
         if (count($candidateTargets) < 2) {
-            return [];
+            return ['heads' => [], 'dirs' => []];
         }
 
-        return $storageFactory->batchHeadS3Objects($volume, array_values($candidateTargets), $filesystem, 6);
+        $targetList = array_values($candidateTargets);
+        $heads = $storageFactory->batchHeadS3Objects($volume, $targetList, $filesystem, 6);
+        $missingHeadDirs = [];
+        foreach ($targetList as $candidate) {
+            if (!isset($heads[$candidate]) || !$heads[$candidate]['exists']) {
+                $missingHeadDirs[] = $candidate;
+            }
+        }
+        $dirs = count($missingHeadDirs) >= 2
+            ? $storageFactory->batchCheckS3DirectoriesExist($volume, $missingHeadDirs, $filesystem, 6)
+            : [];
+
+        return ['heads' => $heads, 'dirs' => $dirs];
     }
 
     /**
@@ -506,14 +557,14 @@ final class OptimizeImagesCommand extends Command
                 ++$stats['skipped'];
                 continue;
             }
-            $writtenPaths[$entry['targetPath']] = true;
+            if ($entry['renamed'] && $entry['targetPath'] !== $entry['img']['path']) {
+                $writtenPaths[$entry['targetPath']] = true;
+                $sourcesToDelete[] = $entry['img']['path'];
+            }
             ++$processedGlobal;
             ++$stats['optimized'];
             $stats['savedBytes'] += $entry['savedBytes'];
             $persisted[] = $entry;
-            if ($entry['renamed'] && $entry['targetPath'] !== $entry['img']['path']) {
-                $sourcesToDelete[] = $entry['img']['path'];
-            }
         }
 
         $deletedMap = count($sourcesToDelete) >= 2
@@ -553,6 +604,7 @@ final class OptimizeImagesCommand extends Command
      * @param array<string, true>                                                  $plannedTargets
      * @param array<string, bool>                                                  $writtenPaths
      * @param array<string, array{exists: bool, size: int, lastModified: int}>     $prefetchedTargetHeads
+     * @param array<string, bool>                                                  $prefetchedTargetDirs
      *
      * @return array{targetPath: string, resultPath: string, contentType: string, renamed: bool, savedBytes: int}|null
      */
@@ -567,6 +619,7 @@ final class OptimizeImagesCommand extends Command
         array $plannedTargets = [],
         array $writtenPaths = [],
         array $prefetchedTargetHeads = [],
+        array $prefetchedTargetDirs = [],
     ): ?array {
         try {
             $origInfo = @getimagesize($tempFile);
@@ -626,11 +679,12 @@ final class OptimizeImagesCommand extends Command
                     return null;
                 }
                 $prefetchedHead = $prefetchedTargetHeads[$targetPath] ?? null;
+                $prefetchedDir = $prefetchedTargetDirs[$targetPath] ?? null;
                 if ($prefetchedHead !== null) {
-                    if ($prefetchedHead['exists']) {
+                    if ($prefetchedHead['exists'] || ($prefetchedDir ?? $filesystem->directoryExists($targetPath))) {
                         return null;
                     }
-                } elseif ($filesystem->fileExists($targetPath) || $filesystem->directoryExists($targetPath)) {
+                } elseif ($filesystem->fileExists($targetPath) || ($prefetchedDir ?? $filesystem->directoryExists($targetPath))) {
                     return null;
                 }
             }
@@ -651,6 +705,7 @@ final class OptimizeImagesCommand extends Command
      * @param array{path: string, canonical: string, extension: string, size: int} $img
      * @param array<string, bool>                                                  $writtenPaths
      * @param list<ProfileConfig>|null                                             $allTargetProfiles
+     * @param list<array{old: string, new: string, exact?: bool}>                  $pendingLocalRelocations
      */
     private function optimizeSingleImage(
         \League\Flysystem\FilesystemOperator $filesystem,
@@ -662,6 +717,7 @@ final class OptimizeImagesCommand extends Command
         bool $allowRename = false,
         array &$writtenPaths = [],
         ?array $allTargetProfiles = null,
+        array &$pendingLocalRelocations = [],
     ): ?int {
         $tempFile = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_opt_');
         if ($tempFile === false) {
@@ -689,7 +745,9 @@ final class OptimizeImagesCommand extends Command
             }
 
             if ($dryRun) {
-                $writtenPaths[$prepared['targetPath']] = true;
+                if ($allowRename && $prepared['renamed'] && $prepared['targetPath'] !== $img['path']) {
+                    $writtenPaths[$prepared['targetPath']] = true;
+                }
             } else {
                 $outStream = fopen($prepared['resultPath'], 'rb');
                 if ($outStream === false) {
@@ -702,19 +760,15 @@ final class OptimizeImagesCommand extends Command
                         fclose($outStream);
                     }
                 }
-                $writtenPaths[$prepared['targetPath']] = true;
+                if ($allowRename && $prepared['renamed'] && $prepared['targetPath'] !== $img['path']) {
+                    $writtenPaths[$prepared['targetPath']] = true;
+                }
 
                 if ($prepared['renamed'] && $prepared['targetPath'] !== $img['path']) {
                     $filesystem->delete($img['path']);
                     $newCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $prepared['targetPath'], $originalProfile->basePath);
                     if ($this->metadataStorage !== null) {
-                        if (method_exists($this->metadataStorage, 'relocatePrefixes')) {
-                            $this->metadataStorage->relocatePrefixes([
-                                ['old' => $img['canonical'], 'new' => $newCanonical, 'exact' => true],
-                            ]);
-                        } else {
-                            $this->metadataStorage->relocatePrefix($img['canonical'], $newCanonical);
-                        }
+                        $pendingLocalRelocations[] = ['old' => $img['canonical'], 'new' => $newCanonical, 'exact' => true];
                     }
                     $this->deleteThumbnailAcrossProfiles($originalProfile, $newCanonical, $volume, $prepared['targetPath'], $allTargetProfiles);
                 }
@@ -728,6 +782,28 @@ final class OptimizeImagesCommand extends Command
         } finally {
             @unlink($tempFile);
         }
+    }
+
+    /**
+     * @param list<array{old: string, new: string, exact?: bool}> $pendingLocalRelocations
+     */
+    private function flushLocalMetadataRelocations(array &$pendingLocalRelocations): void
+    {
+        if ($pendingLocalRelocations === [] || $this->metadataStorage === null) {
+            $pendingLocalRelocations = [];
+
+            return;
+        }
+
+        if (method_exists($this->metadataStorage, 'relocatePrefixes')) {
+            $this->metadataStorage->relocatePrefixes($pendingLocalRelocations);
+        } else {
+            foreach ($pendingLocalRelocations as $reloc) {
+                $this->metadataStorage->relocatePrefix($reloc['old'], $reloc['new']);
+            }
+        }
+
+        $pendingLocalRelocations = [];
     }
 
     private function invalidateVolumeAndOverlaps(ProfileConfig $profile, VolumeConfig $mutatedVolume): void
@@ -793,7 +869,7 @@ final class OptimizeImagesCommand extends Command
                 return;
             }
             $mutEp = PathNormalizer::normalizeS3Endpoint((string) ($mutatedVolume->driverOptions['endpoint'] ?? ''));
-            $mutPref = trim((string) ($mutatedVolume->driverOptions['prefix'] ?? ''), '/');
+            $mutPref = trim(str_replace('\\', '/', (string) ($mutatedVolume->driverOptions['prefix'] ?? '')), '/');
             foreach ($rawVolumes as $rawVol) {
                 if (strtolower($rawVol->driver) !== 'awss3') {
                     continue;
@@ -804,7 +880,7 @@ final class OptimizeImagesCommand extends Command
                 if ($candBucket !== $mutBucket || $candEp !== $mutEp || !str_contains($rawPref, '{')) {
                     continue;
                 }
-                $rawBeforeToken = explode('{', $rawPref, 2)[0];
+                $rawBeforeToken = str_replace('\\', '/', explode('{', $rawPref, 2)[0]);
                 $endsWithSlash = str_ends_with($rawBeforeToken, '/');
                 $staticPref = trim($rawBeforeToken, '/');
                 if (
@@ -848,17 +924,20 @@ final class OptimizeImagesCommand extends Command
 
     private function buildPhysicalVolumeDedupKey(VolumeConfig $volume): string
     {
-        $canonicalPath = $volume->path !== null ? $this->normalizeComparablePath($volume->path) : '';
-        $endpoint = PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? ''));
+        $driver = strtolower($volume->driver);
+        $serviceId = trim((string) ($volume->driverOptions['service'] ?? ''));
 
-        return implode('|', [
-            strtolower($volume->driver),
-            $canonicalPath,
-            $endpoint,
-            trim((string) ($volume->driverOptions['bucket'] ?? '')),
-            trim((string) ($volume->driverOptions['prefix'] ?? ''), '/'),
-            trim((string) ($volume->driverOptions['service'] ?? '')),
-        ]);
+        return match ($driver) {
+            'localfilesystem' => 'local|' . ($volume->path !== null ? $this->normalizeComparablePath($volume->path) : ''),
+            'awss3' => implode('|', [
+                'awss3',
+                PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? '')),
+                trim((string) ($volume->driverOptions['bucket'] ?? '')),
+                trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
+            ]),
+            'flysystemservice' => 'flysystemservice|' . ($serviceId !== '' ? $serviceId : $volume->name),
+            default => $driver . '|' . $volume->name,
+        };
     }
 
     private function volumesOverlap(VolumeConfig $a, VolumeConfig $b): bool
@@ -879,8 +958,8 @@ final class OptimizeImagesCommand extends Command
             if ($bucketA === '' || $bucketA !== $bucketB || $epA !== $epB) {
                 return false;
             }
-            $prefA = trim((string) ($a->driverOptions['prefix'] ?? ''), '/');
-            $prefB = trim((string) ($b->driverOptions['prefix'] ?? ''), '/');
+            $prefA = trim(str_replace('\\', '/', (string) ($a->driverOptions['prefix'] ?? '')), '/');
+            $prefB = trim(str_replace('\\', '/', (string) ($b->driverOptions['prefix'] ?? '')), '/');
 
             return $prefA === '' || $prefB === '' || $prefA === $prefB
                 || str_starts_with($prefB, $prefA . '/')
@@ -912,7 +991,7 @@ final class OptimizeImagesCommand extends Command
                 if ($parent === $cursor) {
                     break;
                 }
-                $tail[] = basename($cursor);
+                $tail[] = PathNormalizer::basenameUtf8($cursor);
                 $cursor = $parent;
                 $parentReal = @realpath($cursor);
                 if (is_string($parentReal)) {
@@ -996,11 +1075,15 @@ final class OptimizeImagesCommand extends Command
         ?string $relativePath = null,
         ?array $allTargetProfiles = null,
     ): void {
-        $this->thumbnailManager->deleteCachedThumbnail($triggerProfile, $canonical);
+        $this->deleteLocalOrCanonicalThumbnails($triggerProfile, $canonical, $volume, $relativePath, true);
         try {
             $profiles = $allTargetProfiles ?? $this->scanner->resolveTargetProfiles(null);
             foreach ($profiles as $other) {
                 if ($other->name === $triggerProfile->name) {
+                    continue;
+                }
+                if ($volume !== null && $relativePath !== null && ($volume->isLocalFilesystem() || strtolower($volume->driver) === 'flysystemservice')) {
+                    $this->deleteLocalOrCanonicalThumbnails($other, $canonical, $volume, $relativePath, false);
                     continue;
                 }
                 $targetCanonical = ($volume !== null && $relativePath !== null && $other->basePath !== $triggerProfile->basePath)
@@ -1009,6 +1092,45 @@ final class OptimizeImagesCommand extends Command
                 $this->thumbnailManager->deleteCachedThumbnail($other, $targetCanonical);
             }
         } catch (Throwable) {
+        }
+    }
+
+    private function deleteLocalOrCanonicalThumbnails(
+        ProfileConfig $profile,
+        string $fallbackCanonical,
+        ?VolumeConfig $volume,
+        ?string $relativePath,
+        bool $includeFallback,
+    ): void {
+        $isLocal = $volume !== null && $relativePath !== null && $volume->isLocalFilesystem();
+        $isSharedService = $volume !== null && $relativePath !== null && strtolower($volume->driver) === 'flysystemservice';
+        if (!$isLocal && !$isSharedService) {
+            $this->thumbnailManager->deleteCachedThumbnail($profile, $fallbackCanonical);
+
+            return;
+        }
+
+        $profileVolumes = $this->resolveProfileVolumesSafely($profile);
+        $keys = $isLocal
+            ? $this->pathNormalizer->resolveLocalCanonicalKeysForTarget($volume, $relativePath, $profile->basePath, $profileVolumes)
+            : $this->pathNormalizer->resolveFlysystemServiceCanonicalKeysForTarget($volume, $relativePath, $profile->basePath, $profileVolumes);
+        if ($includeFallback && !in_array($fallbackCanonical, $keys, true)) {
+            $keys[] = $fallbackCanonical;
+        }
+        foreach ($keys as $key) {
+            $this->thumbnailManager->deleteCachedThumbnail($profile, $key);
+        }
+    }
+
+    /**
+     * @return list<VolumeConfig>
+     */
+    private function resolveProfileVolumesSafely(ProfileConfig $profile): array
+    {
+        try {
+            return $this->volumeRegistry->getVolumesForProfile($profile);
+        } catch (Throwable) {
+            return [];
         }
     }
 

@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use finfo;
 use League\Flysystem\FilesystemOperator;
+use League\Flysystem\UnableToReadFile;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
@@ -123,13 +125,13 @@ final readonly class PresignedUploadService
         }
 
         $baseDir = $this->pathNormalizer->normalize($targetDirectory);
+        $this->securityGuard->assertSafeDirectoryPath($baseDir, $profile);
+        $this->assertUploadAuthorized($profile, $baseDir, $volume->name);
         $cleanDir = $this->resolveTargetDirectory($profile, $baseDir);
-        if ($baseDir !== '') {
-            $this->securityGuard->assertAccessiblePath($baseDir, $profile);
-            $this->assertUploadAuthorized($profile, $baseDir, $volume->name);
+        if ($cleanDir !== $baseDir) {
+            $this->securityGuard->assertSafeDirectoryPath($cleanDir, $profile);
+            $this->assertUploadAuthorized($profile, $cleanDir, $volume->name);
         }
-        $this->securityGuard->assertAccessiblePath($cleanDir, $profile);
-        $this->assertUploadAuthorized($profile, $cleanDir, $volume->name);
 
         $maxBytes = $this->resolveMaxSizeBytes($profile, $volume);
         if ($fileSize <= 0) {
@@ -159,7 +161,7 @@ final readonly class PresignedUploadService
 
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $this->assertSubfolderCreationAllowed($profile, $volume, $filesystem, $baseDir);
-        $this->assertNoAncestorFileCollision($volume, $filesystem, $cleanDir);
+        $this->assertNoAncestorFileCollision($profile, $volume, $filesystem, $cleanDir);
 
         $ttl = $this->resolveTtlSeconds($profile);
         $resolvedTarget = $this->resolveUniqueTargetPath($profile, $volume, $filesystem, $cleanDir, $safeFilename, $ttl);
@@ -191,7 +193,7 @@ final readonly class PresignedUploadService
             $useMultipart = $multipartEnabled && !is_callable($this->presigner) && ($fileSize >= $multipartThreshold || $fileSize > self::MAX_SINGLE_PUT_BYTES) && $fileSize > $partSize;
 
             if ($useMultipart) {
-                return $this->initiateMultipart($profile, $volume, $relativePath, $fileSize, $resolvedMime, $partSize, $ttl, $expiresAt, $userScope, $resolvedTarget['overwritesExisting']);
+                return $this->initiateMultipart($profile, $volume, $relativePath, $fileSize, $resolvedMime, $partSize, $ttl, $expiresAt, $userScope, $resolvedTarget['overwritesExisting'], $baseDir, $resolvedTarget['existingEtag'], $resolvedTarget['existedBefore']);
             }
 
             $presigned = $this->generatePresignedPut($volume, $relativePath, $fileSize, $resolvedMime, $ttl, !$resolvedTarget['overwritesExisting']);
@@ -206,6 +208,10 @@ final readonly class PresignedUploadService
                 $resolvedMime,
                 $expiresAt,
                 $resolvedTarget['overwritesExisting'],
+                0,
+                $baseDir,
+                $resolvedTarget['existingEtag'],
+                $resolvedTarget['existedBefore'],
             ));
 
             return [
@@ -256,6 +262,9 @@ final readonly class PresignedUploadService
         $relativePath = $this->pathNormalizer->normalize($claims['path']);
         $this->securityGuard->assertAccessiblePath($relativePath, $profile);
         $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
+        if ($claims['dir'] === '') {
+            $this->assertUploadAuthorized($profile, '', $volume->name);
+        }
 
         if ($claims['ow'] === true) {
             if (!$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $relativePath, $volume->name)) {
@@ -302,8 +311,8 @@ final readonly class PresignedUploadService
      * Finalizes multipart uploads, verifies the uploaded object's existence and size (only rolling back
      * objects provably written after token issuance) and enforces the post-upload quota.
      *
-     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool} $claims
-     * @param list<array<string, mixed>>|null                                                                                                                     $parts
+     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool} $claims
+     * @param list<array<string, mixed>>|null                                                                                                                                                                           $parts
      */
     private function finalizeAndVerifyUploadedObject(
         ProfileConfig $profile,
@@ -315,9 +324,26 @@ final readonly class PresignedUploadService
     ): int {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $maxAllowedSize = $this->resolveMaxSizeBytes($profile, $volume);
+        $claimDir = $this->pathNormalizer->normalize($claims['dir']);
+        $targetDir = PathNormalizer::dirnameUtf8($relativePath);
 
         try {
             if ($claims['mode'] === 'multipart') {
+                try {
+                    $this->assertSubfolderCreationAllowed($profile, $volume, $filesystem, $claimDir);
+                    $this->assertNoAncestorFileCollision($profile, $volume, $filesystem, $targetDir);
+                    if ($this->directoryExistsSafe($filesystem, $relativePath)) {
+                        $basename = PathNormalizer::basenameUtf8($relativePath);
+
+                        throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $basename), 'errors.folder_exists', ['%name%' => $basename]);
+                    }
+                } catch (FileManagerException $e) {
+                    $irreversible = true;
+                    $this->abortMultipartUploadBestEffort($volume, $relativePath, $claims['uid']);
+
+                    throw $e;
+                }
+
                 if (!$claims['ow']) {
                     $s3Head = $this->storageFactory->headS3Object($volume, $relativePath, $filesystem);
                     $alreadyExists = $s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($relativePath);
@@ -329,14 +355,31 @@ final readonly class PresignedUploadService
                     }
                 }
 
-                $this->finalizeMultipartUpload($volume, $relativePath, $claims['uid'], $parts ?? [], !$claims['ow'], $irreversible);
+                $this->finalizeMultipartUpload($volume, $relativePath, $claims['uid'], $parts ?? [], !$claims['ow'], $claims['parts'], $irreversible);
                 $irreversible = true;
             }
 
             $knownLastModified = 0;
-            $actualSize = $this->verifyUploadedObject($profile, $volume, $filesystem, $relativePath, $claims, $maxAllowedSize, $knownLastModified, $irreversible);
+            $allowOverwriteRollback = false;
+            $actualSize = $this->verifyUploadedObject($profile, $volume, $filesystem, $relativePath, $claims, $maxAllowedSize, $knownLastModified, $irreversible, $allowOverwriteRollback);
+            if ($claims['mode'] !== 'multipart') {
+                try {
+                    $this->assertSingleModeSubfolderCreationAllowed($profile, $volume, $filesystem, $claimDir, $relativePath, $claims['existed']);
+                    $this->assertNoAncestorFileCollision($profile, $volume, $filesystem, $targetDir);
+                    if ($this->directoryExistsSafe($filesystem, $relativePath)) {
+                        $basename = PathNormalizer::basenameUtf8($relativePath);
+
+                        throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $basename), 'errors.folder_exists', ['%name%' => $basename]);
+                    }
+                } catch (FileManagerException $e) {
+                    $irreversible = true;
+                    $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], $allowOverwriteRollback);
+
+                    throw $e;
+                }
+            }
             $irreversible = true;
-            $this->enforcePostUploadQuota($profile, $volume, $filesystem, $relativePath, $claims['ow'], $claims['iat'], $knownLastModified);
+            $this->enforcePostUploadQuota($profile, $volume, $filesystem, $relativePath, $claims['existed'], $claims['iat'], $knownLastModified, $actualSize, $claims['mime']);
         } finally {
             // Only the token that created the in-flight reservation (`ow === false`) may release it,
             // and keep it alive on retryable failures until retry succeeds, abort() runs, or TTL expires.
@@ -349,7 +392,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool} $claims
+     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool} $claims
      */
     private function verifyUploadedObject(
         ProfileConfig $profile,
@@ -360,6 +403,7 @@ final readonly class PresignedUploadService
         int $maxAllowedSize,
         int &$knownLastModified = 0,
         bool &$irreversible = false,
+        bool &$allowOverwriteRollback = false,
     ): int {
         $s3Head = $this->storageFactory->headS3Object($volume, $relativePath, $filesystem);
         if ($s3Head !== null) {
@@ -373,8 +417,11 @@ final readonly class PresignedUploadService
                 throw new UploadValidationException('Target file already exists and cannot be overwritten.', 'errors.file_exists');
             }
 
-            $actualSize = $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $s3Head['size'], $claims['size'], $maxAllowedSize, $claims['iat'], $s3Head['lastModified'], $claims['ow'], $irreversible);
-            $this->assertUploadedObjectMimeMatches($profile, $filesystem, $relativePath, $s3Head['mimeType'], $claims['mime'], $claims['iat'], $s3Head['lastModified'], $claims['ow'], true, $irreversible);
+            $allowOverwriteRollback = $this->shouldAllowOverwriteRollback($claims, $s3Head, $knownLastModified);
+
+            $actualSize = $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $s3Head['size'], $claims['size'], $maxAllowedSize, $claims['iat'], $s3Head['lastModified'], $claims['ow'], $irreversible, $allowOverwriteRollback);
+            $this->assertUploadedObjectMimeMatches($profile, $filesystem, $relativePath, $s3Head['mimeType'], $claims['mime'], $claims['iat'], $s3Head['lastModified'], $claims['ow'], true, $irreversible, $allowOverwriteRollback);
+            $this->assertUploadedObjectContentSafe($profile, $volume, $filesystem, $relativePath, $claims, $s3Head['lastModified'], $irreversible, $allowOverwriteRollback);
 
             return $actualSize;
         }
@@ -389,11 +436,14 @@ final readonly class PresignedUploadService
             throw new UploadValidationException('Target file already exists and cannot be overwritten.', 'errors.file_exists');
         }
 
-        $actualSize = $this->verifyUploadedObjectSize($filesystem, $relativePath, $claims['size'], $maxAllowedSize, $claims['iat'], $claims['ow'], $irreversible);
+        $allowOverwriteRollback = $this->shouldAllowOverwriteRollback($claims, null, $knownLastModified);
+
+        $actualSize = $this->verifyUploadedObjectSize($filesystem, $relativePath, $claims['size'], $maxAllowedSize, $claims['iat'], $claims['ow'], $irreversible, $allowOverwriteRollback);
         $detectedMime = $this->readMimeTypeSafe($filesystem, $relativePath);
         if ($detectedMime !== '') {
-            $this->assertUploadedObjectMimeMatches($profile, $filesystem, $relativePath, $detectedMime, $claims['mime'], $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], false, $irreversible);
+            $this->assertUploadedObjectMimeMatches($profile, $filesystem, $relativePath, $detectedMime, $claims['mime'], $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], false, $irreversible, $allowOverwriteRollback);
         }
+        $this->assertUploadedObjectContentSafe($profile, $volume, $filesystem, $relativePath, $claims, $knownLastModified, $irreversible, $allowOverwriteRollback);
 
         return $actualSize;
     }
@@ -418,6 +468,9 @@ final readonly class PresignedUploadService
         $relativePath = $this->pathNormalizer->normalize($claims['path']);
         $this->securityGuard->assertAccessiblePath($relativePath, $profile);
         $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
+        if ($claims['dir'] === '') {
+            $this->assertUploadAuthorized($profile, '', $volume->name);
+        }
         $this->claimCompletionTokenId($claims);
         if (!$claims['ow']) {
             $this->releaseInFlightReservation($profile, $volume, $relativePath);
@@ -536,6 +589,9 @@ final readonly class PresignedUploadService
         int $expiresAt,
         string $userScope,
         bool $overwritesExisting = false,
+        string $baseDir = '',
+        string $existingEtag = '',
+        bool $existedBefore = false,
     ): array {
         $ctx = $this->storageFactory->createS3PresignContext($volume);
         $objectKey = $ctx['prefix'] !== '' ? $ctx['prefix'] . '/' . $relativePath : $relativePath;
@@ -587,6 +643,10 @@ final readonly class PresignedUploadService
                 $resolvedMime,
                 $expiresAt,
                 $overwritesExisting,
+                $totalParts,
+                $baseDir,
+                $existingEtag,
+                $existedBefore,
             ));
         } catch (Throwable $e) {
             try {
@@ -629,6 +689,7 @@ final readonly class PresignedUploadService
         string $uploadId,
         array $rawParts,
         bool $createOnly = false,
+        int $expectedParts = 0,
         bool &$irreversible = false,
     ): void {
         if ($uploadId === '' || $rawParts === []) {
@@ -644,6 +705,9 @@ final readonly class PresignedUploadService
             if ($num < 1 || $num > self::MAX_MULTIPART_PARTS || !is_string($rawTag) || trim($rawTag) === '') {
                 throw new UploadValidationException('Invalid multipart part number or ETag.', 'errors.upload_failed');
             }
+            if (isset($normalized[$num])) {
+                throw new UploadValidationException('Duplicate multipart part number.', 'errors.upload_failed');
+            }
             $cleanTag = trim($rawTag, " \t\n\r\0\x0B\"");
             if (preg_match('/^[a-zA-Z0-9._-]{1,128}$/', $cleanTag) !== 1) {
                 throw new UploadValidationException('Invalid multipart part ETag format.', 'errors.upload_failed');
@@ -655,6 +719,9 @@ final readonly class PresignedUploadService
         }
 
         ksort($normalized);
+        if ($expectedParts < 1 || count($normalized) !== $expectedParts || array_keys($normalized) !== range(1, $expectedParts)) {
+            throw new UploadValidationException('Multipart upload parts do not match authorized part count.', 'errors.upload_failed');
+        }
         $ctx = $this->storageFactory->createS3PresignContext($volume);
         $objectKey = $ctx['prefix'] !== '' ? $ctx['prefix'] . '/' . $relativePath : $relativePath;
         $params = [
@@ -709,13 +776,13 @@ final readonly class PresignedUploadService
             return;
         }
 
-        if ($this->directoryExistsSafe($filesystem, $baseDir)) {
+        if ($filesystem->directoryExists($baseDir)) {
             return;
         }
 
         $immediateParent = PathNormalizer::dirnameUtf8($baseDir);
         $existingAncestor = $immediateParent;
-        while ($existingAncestor !== '' && !$this->directoryExistsSafe($filesystem, $existingAncestor)) {
+        while ($existingAncestor !== '' && !$filesystem->directoryExists($existingAncestor)) {
             $existingAncestor = PathNormalizer::dirnameUtf8($existingAncestor);
         }
 
@@ -725,10 +792,84 @@ final readonly class PresignedUploadService
         }
     }
 
+    private function assertSingleModeSubfolderCreationAllowed(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $baseDir,
+        string $uploadedRelativePath,
+        bool $existedBefore,
+    ): void {
+        if ($baseDir === '' || $existedBefore) {
+            return;
+        }
+
+        if (
+            $this->authorizer->isGranted($profile, FileManagerPermissions::CREATE_FOLDER, '', $volume->name)
+            && $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $baseDir, $volume->name)
+        ) {
+            return;
+        }
+
+        if ($this->directoryExistsExcludingUploadedFile($volume, $filesystem, $baseDir, $uploadedRelativePath)) {
+            return;
+        }
+
+        $immediateParent = PathNormalizer::dirnameUtf8($baseDir);
+        $existingAncestor = $immediateParent;
+        while (
+            $existingAncestor !== ''
+            && !$this->directoryExistsExcludingUploadedFile($volume, $filesystem, $existingAncestor, $uploadedRelativePath)
+        ) {
+            $existingAncestor = PathNormalizer::dirnameUtf8($existingAncestor);
+        }
+
+        $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $existingAncestor, $volume->name);
+        if ($immediateParent !== $existingAncestor) {
+            $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::CREATE_FOLDER, $immediateParent, $volume->name);
+        }
+    }
+
+    private function directoryExistsExcludingUploadedFile(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $dirPath,
+        string $uploadedRelativePath,
+    ): bool {
+        if ($dirPath === '') {
+            return true;
+        }
+
+        $markerHead = $this->storageFactory->headS3Object($volume, $dirPath . '/', $filesystem);
+        if ($markerHead !== null && $markerHead['exists']) {
+            return true;
+        }
+
+        foreach ($filesystem->listContents($dirPath, true) as $entry) {
+            $entryPath = ltrim($entry->path(), '/');
+            if ($entryPath === '' || $entryPath === $uploadedRelativePath) {
+                continue;
+            }
+            if ($entry->isDir() && str_starts_with($uploadedRelativePath, $entryPath . '/')) {
+                $subMarkerHead = $this->storageFactory->headS3Object($volume, $entryPath . '/', $filesystem);
+                if ($subMarkerHead !== null && $subMarkerHead['exists']) {
+                    return true;
+                }
+
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
     /**
      * Prevents creating S3 object keys beneath an existing file key (e.g. uploading into "docs/report.pdf").
      */
     private function assertNoAncestorFileCollision(
+        ProfileConfig $profile,
         VolumeConfig $volume,
         FilesystemOperator $filesystem,
         string $dirPath,
@@ -764,7 +905,16 @@ final readonly class PresignedUploadService
                 $isFile = $this->fileExistsSafe($filesystem, $ancPrefix);
             }
 
-            if ($isFile) {
+            if (
+                $isFile
+                || (
+                    !$volume->isLocalFilesystem()
+                    && CloudPathReservationStore::isFileReserved(
+                        $this->pathNormalizer->buildCanonicalKey($volume, PathNormalizer::dirnameUtf8($ancPrefix), $profile->basePath),
+                        $ancPrefix,
+                    )
+                )
+            ) {
                 $basename = PathNormalizer::basenameUtf8($ancPrefix);
 
                 throw new FileManagerException(sprintf('Target "%s" already exists.', $basename), 'errors.target_exists', ['%name%' => $basename]);
@@ -814,7 +964,7 @@ final readonly class PresignedUploadService
     private function prepareSafeFilename(ProfileConfig $profile, string $filename, string $folderName = ''): string
     {
         $rawBase = PathNormalizer::basenameUtf8(str_replace('\\', '/', $filename));
-        $this->securityGuard->assertSafeFilename($rawBase);
+        $this->securityGuard->assertSafeFilename($rawBase, strictOsChars: false);
 
         $normalized = $this->filenameNormalizer->normalizeForUpload($rawBase, $profile, $folderName);
         $this->securityGuard->assertSafeFilename($normalized);
@@ -830,16 +980,19 @@ final readonly class PresignedUploadService
     private function resolveAndValidateMime(ProfileConfig $profile, string $filename, ?string $clientMime): string
     {
         $ext = PathNormalizer::extensionUtf8($filename);
-        if ($ext === '' && FileSecurityGuard::isSvgFilename($filename)) {
-            $ext = 'svg';
+        if ($ext === '') {
+            $ext = FileSecurityGuard::isSvgFilename($filename)
+                ? 'svg'
+                : FileSecurityGuard::resolveLeadingDotExtension($filename);
         }
         $guessed = $ext !== '' ? MimeTypes::getDefault()->getMimeTypes($ext) : [];
+        $fallback = $this->pickDefaultMimeForExtension($guessed, $profile);
         $candidate = is_string($clientMime) && trim($clientMime) !== ''
             ? strtolower(trim(explode(';', $clientMime)[0]))
-            : ($guessed[0] ?? 'application/octet-stream');
+            : $fallback;
 
         if (!preg_match('/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/', $candidate)) {
-            $candidate = $guessed[0] ?? 'application/octet-stream';
+            $candidate = $fallback;
         }
 
         if ($candidate === 'image/svg+xml' || $candidate === 'image/svg') {
@@ -848,17 +1001,47 @@ final readonly class PresignedUploadService
 
         $this->securityGuard->assertMimeMatchesExtension($filename, $candidate);
 
-        $mimesToCheck = array_values(array_unique(array_filter([$candidate, $guessed[0] ?? null])));
-        foreach ($mimesToCheck as $mime) {
-            if ($this->securityGuard->matchesMimeList($mime, $profile->uploadDeny)) {
-                throw new UploadValidationException(sprintf('File type "%s" is denied.', $mime), 'errors.upload_mime_denied', ['%mime%' => $mime]);
-            }
-            if ($profile->uploadAllow !== [] && !$this->securityGuard->matchesMimeList($mime, $profile->uploadAllow)) {
-                throw new UploadValidationException(sprintf('File type "%s" is not allowed.', $mime), 'errors.upload_mime_not_allowed', ['%mime%' => $mime]);
-            }
+        if ($this->securityGuard->matchesMimeList($candidate, $profile->uploadDeny)) {
+            throw new UploadValidationException(sprintf('File type "%s" is denied.', $candidate), 'errors.upload_mime_denied', ['%mime%' => $candidate]);
+        }
+        $this->securityGuard->assertNotDeniedByExtensionFallback($filename, $candidate, $profile);
+        if ($profile->uploadAllow !== [] && !$this->securityGuard->matchesMimeList($candidate, $profile->uploadAllow)) {
+            throw new UploadValidationException(sprintf('File type "%s" is not allowed.', $candidate), 'errors.upload_mime_not_allowed', ['%mime%' => $candidate]);
         }
 
         return $candidate;
+    }
+
+    /**
+     * @param array<int|string, string> $guessed
+     */
+    private function pickDefaultMimeForExtension(array $guessed, ProfileConfig $profile): string
+    {
+        if ($guessed === []) {
+            return 'application/octet-stream';
+        }
+
+        if ($profile->uploadAllow !== []) {
+            foreach ($guessed as $raw) {
+                $clean = strtolower(trim(explode(';', $raw, 2)[0]));
+                if ($clean === '' || $this->isBlockedActiveMime($clean) || $this->securityGuard->matchesMimeList($clean, $profile->uploadDeny)) {
+                    continue;
+                }
+                if ($this->securityGuard->matchesMimeList($clean, $profile->uploadAllow)) {
+                    return $clean;
+                }
+            }
+        }
+
+        return strtolower(trim(explode(';', $guessed[0], 2)[0]));
+    }
+
+    private function isBlockedActiveMime(string $cleanMime): bool
+    {
+        return $cleanMime === 'image/svg+xml'
+            || $cleanMime === 'image/svg'
+            || str_ends_with($cleanMime, '+xml')
+            || in_array($cleanMime, FileSecurityGuard::BLOCKED_ACTIVE_MIMES, true);
     }
 
     /**
@@ -874,15 +1057,19 @@ final readonly class PresignedUploadService
         VolumeConfig $volume,
         FilesystemOperator $filesystem,
         string $relativePath,
-        bool $overwritesExisting = false,
+        bool $existedBefore = false,
         int $issuedAt = 0,
         int $knownLastModified = 0,
+        int $actualSize = 0,
+        string $mimeType = 'application/octet-stream',
     ): void {
         if ($this->quotaChecker === null || $profile->storageQuota === null || trim($profile->storageQuota) === '') {
             return;
         }
 
-        $this->quotaChecker->withQuotaLock($profile, $volume->name, function () use ($profile, $volume, $filesystem, $relativePath, $overwritesExisting, $issuedAt, $knownLastModified): void {
+        $quotaException = null;
+        $keptCanonical = null;
+        $this->quotaChecker->withQuotaLock($profile, $volume->name, function () use ($profile, $volume, $filesystem, $relativePath, $existedBefore, $issuedAt, $knownLastModified, &$quotaException, &$keptCanonical): void {
             $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $relativePath, $profile->basePath);
             // Direct-to-S3 uploads land out-of-band concurrently, so always run a single authoritative
             // bucket quota check under the exclusive volume lock to close the parallel TOCTOU window.
@@ -891,12 +1078,35 @@ final readonly class PresignedUploadService
                 $this->quotaChecker->assertHasQuota($profile, $volume->name, 0);
                 $this->quotaChecker->markQuotaAdjusted($canonical);
             } catch (UploadValidationException $e) {
-                $this->rollbackOverQuotaObject($filesystem, $volume, $relativePath, $overwritesExisting, $issuedAt, $knownLastModified);
+                $this->rollbackOverQuotaObject($filesystem, $volume, $relativePath, $existedBefore, $issuedAt, $knownLastModified);
                 $this->quotaChecker->invalidateQuotaCache($profile, $volume->name);
+                if ($existedBefore) {
+                    $quotaException = $e;
+                    $keptCanonical = $canonical;
+
+                    return;
+                }
 
                 throw $e;
             }
         });
+
+        if ($quotaException !== null && $keptCanonical !== null) {
+            try {
+                $this->eventDispatcher->dispatch(new FileUploadedEvent(
+                    profile: $profile,
+                    volume: $volume,
+                    path: $relativePath,
+                    canonicalPath: $keptCanonical,
+                    size: $actualSize,
+                    mimeType: $mimeType,
+                ));
+            } catch (Throwable) {
+                // Best-effort cache/thumbnail invalidation for kept overwritten object.
+            }
+
+            throw $quotaException;
+        }
     }
 
     private function rollbackOverQuotaObject(
@@ -929,7 +1139,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, existingEtag: string, reserved: bool, existedBefore: bool}
      */
     private function resolveUniqueTargetPath(
         ProfileConfig $profile,
@@ -956,7 +1166,7 @@ final readonly class PresignedUploadService
      * (bypassing `DELETE` authorization), while treating an already-reserved key as an overwrite candidate
      * so callers WITH `DELETE` permission can still overwrite/retry cleanly.
      *
-     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, existingEtag: string, reserved: bool, existedBefore: bool}
      */
     private function resolveOverwriteTargetPathLocked(
         ProfileConfig $profile,
@@ -968,8 +1178,13 @@ final readonly class PresignedUploadService
     ): array {
         $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
 
-        return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
+        return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now, array $dirLeases = []) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
             $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
+            $candidateKey = CloudPathReservationStore::normalizeEntryKey($candidate);
+            if (isset($dirLeases[$candidateKey])) {
+                throw new UploadValidationException(sprintf('A folder named "%s" already exists.', $filename), 'errors.folder_exists', ['%name%' => $filename]);
+            }
+
             $head = $this->storageFactory->headS3Object($volume, $candidate, $filesystem);
             $fileExists = $head !== null ? $head['exists'] : $filesystem->fileExists($candidate);
             $dirExists = !$fileExists && $this->directoryExistsSafe($filesystem, $candidate);
@@ -987,18 +1202,18 @@ final readonly class PresignedUploadService
                         $existingSize = 0;
                     }
                 }
+                $existingEtag = $head !== null ? trim((string) ($head['etag'] ?? '')) : '';
 
-                return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => $existingSize, 'reserved' => false];
+                return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => $existingSize, 'existingEtag' => $existingEtag, 'reserved' => false, 'existedBefore' => true];
             }
 
-            $candidateKey = mb_strtolower($candidate, 'UTF-8');
             if (isset($reserved[$candidateKey])) {
-                return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => 0, 'reserved' => false];
+                return ['path' => $candidate, 'overwritesExisting' => true, 'existingSize' => 0, 'existingEtag' => '', 'reserved' => false, 'existedBefore' => false];
             }
 
             $reserved[$candidateKey] = $now + max(30, $ttlSeconds) + 120;
 
-            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0, 'reserved' => true];
+            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0, 'existingEtag' => '', 'reserved' => true, 'existedBefore' => false];
         });
     }
 
@@ -1006,7 +1221,7 @@ final readonly class PresignedUploadService
      * Atomically reserves `$candidate` under `overwrite_policy: reject` so concurrent presigned
      * or server-side uploads cannot both pass existence checks for the same key.
      *
-     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, existingEtag: string, reserved: bool, existedBefore: bool}
      */
     private function resolveRejectTargetPathLocked(
         ProfileConfig $profile,
@@ -1020,7 +1235,7 @@ final readonly class PresignedUploadService
 
         return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
             $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
-            $candidateKey = mb_strtolower($candidate, 'UTF-8');
+            $candidateKey = CloudPathReservationStore::normalizeEntryKey($candidate);
             if (isset($reserved[$candidateKey])) {
                 throw new UploadValidationException(sprintf('File "%s" already exists.', $filename), 'errors.upload_file_exists', ['%name%' => $filename]);
             }
@@ -1038,7 +1253,7 @@ final readonly class PresignedUploadService
 
             $reserved[$candidateKey] = $now + max(30, $ttlSeconds) + 120;
 
-            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0, 'reserved' => true];
+            return ['path' => $candidate, 'overwritesExisting' => false, 'existingSize' => 0, 'existingEtag' => '', 'reserved' => true, 'existedBefore' => false];
         });
     }
 
@@ -1047,7 +1262,7 @@ final readonly class PresignedUploadService
      * existing files, existing folders, 255-byte UTF-8 filename overflow, and concurrent presigned
      * or server-side uploads targeting the exact same key.
      *
-     * @return array{path: string, overwritesExisting: bool, existingSize: int, reserved: bool}
+     * @return array{path: string, overwritesExisting: bool, existingSize: int, existingEtag: string, reserved: bool, existedBefore: bool}
      */
     private function resolveRenameTargetPathLocked(
         ProfileConfig $profile,
@@ -1061,7 +1276,7 @@ final readonly class PresignedUploadService
 
         return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($volume, $filesystem, $cleanDir, $filename, $ttlSeconds): array {
             $candidate = $cleanDir !== '' ? $cleanDir . '/' . $filename : $filename;
-            $candidateKey = mb_strtolower($candidate, 'UTF-8');
+            $candidateKey = CloudPathReservationStore::normalizeEntryKey($candidate);
 
             $isTaken = isset($reserved[$candidateKey]);
             if (!$isTaken) {
@@ -1074,9 +1289,9 @@ final readonly class PresignedUploadService
                 ? $candidate
                 : $this->pickNextAvailableRenamePath($filesystem, $cleanDir, $filename, $reserved);
 
-            $reserved[mb_strtolower($chosenPath, 'UTF-8')] = $now + max(30, $ttlSeconds) + 120;
+            $reserved[CloudPathReservationStore::normalizeEntryKey($chosenPath)] = $now + max(30, $ttlSeconds) + 120;
 
-            return ['path' => $chosenPath, 'overwritesExisting' => false, 'existingSize' => 0, 'reserved' => true];
+            return ['path' => $chosenPath, 'overwritesExisting' => false, 'existingSize' => 0, 'existingEtag' => '', 'reserved' => true, 'existedBefore' => false];
         });
     }
 
@@ -1101,7 +1316,7 @@ final readonly class PresignedUploadService
             $scanned = 0;
             $listingComplete = true;
             foreach ($filesystem->listContents($cleanDir, false) as $attr) {
-                $existing[mb_strtolower(PathNormalizer::basenameUtf8($attr->path()), 'UTF-8')] = true;
+                $existing[mb_strtolower(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8($attr->path())), 'UTF-8')] = true;
                 if (++$scanned >= 5000) {
                     $listingComplete = false;
                     break;
@@ -1112,8 +1327,8 @@ final readonly class PresignedUploadService
                     $nextName = $this->buildSuffixedFilename($stem, $ext, (string) $i);
                     $nextPath = $prefix . $nextName;
                     if (
-                        !isset($existing[mb_strtolower($nextName, 'UTF-8')])
-                        && !isset($reserved[mb_strtolower($nextPath, 'UTF-8')])
+                        !isset($existing[mb_strtolower(UnicodeHelper::toNfc($nextName), 'UTF-8')])
+                        && !isset($reserved[CloudPathReservationStore::normalizeEntryKey($nextPath)])
                     ) {
                         return $nextPath;
                     }
@@ -1127,7 +1342,7 @@ final readonly class PresignedUploadService
             $nextName = $this->buildSuffixedFilename($stem, $ext, (string) $i);
             $nextPath = $prefix . $nextName;
             if (
-                !isset($reserved[mb_strtolower($nextPath, 'UTF-8')])
+                !isset($reserved[CloudPathReservationStore::normalizeEntryKey($nextPath)])
                 && !$filesystem->fileExists($nextPath)
                 && !$this->directoryExistsSafe($filesystem, $nextPath)
             ) {
@@ -1256,6 +1471,7 @@ final readonly class PresignedUploadService
         int $issuedAt,
         bool $overwritesExisting,
         bool &$irreversible = false,
+        bool $allowOverwriteRollback = false,
     ): int {
         try {
             $actualSize = $filesystem->fileSize($relativePath);
@@ -1263,13 +1479,12 @@ final readonly class PresignedUploadService
             throw new UploadValidationException('Unable to verify uploaded object size.', 'errors.upload_failed');
         }
 
-        return $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $actualSize, $expectedSize, $maxAllowedSize, $issuedAt, null, $overwritesExisting, $irreversible);
+        return $this->assertUploadedObjectSizeMatches($filesystem, $relativePath, $actualSize, $expectedSize, $maxAllowedSize, $issuedAt, null, $overwritesExisting, $irreversible, $allowOverwriteRollback);
     }
 
     /**
-     * Rejects size mismatches, but only deletes the object when it was provably written after the
-     * completion token was issued (`lastModified >= iat`) and is not an overwrite target, so a
-     * forged/early completion or same-second timestamp tie can never delete a pre-existing object.
+     * Rejects size mismatches, rolling back newly created objects (when provably written after
+     * token issuance) or newly overwritten objects when proven by multipart commit or changed ETag.
      */
     private function assertUploadedObjectSizeMatches(
         FilesystemOperator $filesystem,
@@ -1281,23 +1496,14 @@ final readonly class PresignedUploadService
         ?int $knownLastModified,
         bool $overwritesExisting,
         bool &$irreversible = false,
+        bool $allowOverwriteRollback = false,
     ): int {
         if ($actualSize > 0 && $actualSize <= $maxAllowedSize && $actualSize === $expectedSize) {
             return $actualSize;
         }
 
         $irreversible = true;
-
-        if (!$overwritesExisting) {
-            $lastModified = $knownLastModified ?? $this->readLastModifiedSafe($filesystem, $relativePath);
-            if ($lastModified > 0 && $lastModified >= ($issuedAt - self::CLOCK_SKEW_LEEWAY_SECONDS)) {
-                try {
-                    $filesystem->delete($relativePath);
-                } catch (Throwable) {
-                    // Best-effort rollback of the mismatched object written by this upload.
-                }
-            }
-        }
+        $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $issuedAt, $knownLastModified, $overwritesExisting, $allowOverwriteRollback);
 
         throw new UploadValidationException('Uploaded object size does not match authorized presigned upload.', 'errors.upload_failed');
     }
@@ -1313,6 +1519,7 @@ final readonly class PresignedUploadService
         bool $overwritesExisting,
         bool $strictMatch,
         bool &$irreversible = false,
+        bool $allowOverwriteRollback = false,
     ): void {
         $storedMime = strtolower(trim(explode(';', $rawStoredMime, 2)[0]));
         $claimedMime = strtolower(trim(explode(';', $expectedMime, 2)[0]));
@@ -1339,9 +1546,265 @@ final readonly class PresignedUploadService
         }
 
         $irreversible = true;
-        $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $issuedAt, $knownLastModified, $overwritesExisting);
+        $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $issuedAt, $knownLastModified, $overwritesExisting, $allowOverwriteRollback);
 
         throw new UploadValidationException(sprintf('Uploaded object Content-Type "%s" does not match authorized MIME type.', $storedMime), 'errors.upload_mime_denied', ['%mime%' => $storedMime]);
+    }
+
+    /**
+     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool} $claims
+     */
+    private function assertUploadedObjectContentSafe(
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $relativePath,
+        array $claims,
+        int $knownLastModified,
+        bool &$irreversible,
+        bool $allowOverwriteRollback = false,
+    ): void {
+        $prefix = $this->readUploadedObjectPrefix($volume, $filesystem, $relativePath);
+        if ($prefix === null) {
+            $irreversible = true;
+            $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], $allowOverwriteRollback);
+
+            throw new UploadValidationException('Unable to inspect uploaded object content.', 'errors.upload_failed');
+        }
+
+        $sniffedMime = $this->sniffBufferMime($prefix);
+        if (strlen($prefix) === 262_144 && $claims['size'] > 262_144) {
+            $refinedMime = $this->refineTruncatedPrefixMime($volume, $filesystem, $relativePath, $claims, $prefix, $sniffedMime);
+            if ($refinedMime === null) {
+                $irreversible = true;
+                $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], $allowOverwriteRollback);
+
+                throw new UploadValidationException('Unable to inspect uploaded object content.', 'errors.upload_failed');
+            }
+            $sniffedMime = $refinedMime;
+        }
+        try {
+            $this->validateSniffedContentPolicy($profile, $relativePath, $sniffedMime);
+        } catch (UploadValidationException $e) {
+            $irreversible = true;
+            $this->rollbackNewlyCreatedObject($filesystem, $relativePath, $claims['iat'], $knownLastModified > 0 ? $knownLastModified : null, $claims['ow'], $allowOverwriteRollback);
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Handles legitimate >256 KiB uploads whose magic/structural bytes appear past the 256 KiB prefix window
+     * (large ID3v2 cover art in MP3s and >256 KiB JSON files) using strictly bounded follow-up checks.
+     *
+     * @param array{size: int} $claims
+     */
+    private function refineTruncatedPrefixMime(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $relativePath,
+        array $claims,
+        string $prefix,
+        string $sniffedMime,
+    ): ?string {
+        $ext = PathNormalizer::extensionUtf8($relativePath);
+
+        if (
+            $ext === 'mp3'
+            && $sniffedMime === 'application/octet-stream'
+            && strlen($prefix) >= 10
+            && str_starts_with($prefix, 'ID3')
+        ) {
+            $version = ord($prefix[3]);
+            $synchsafeValid = ((ord($prefix[6]) | ord($prefix[7]) | ord($prefix[8]) | ord($prefix[9])) & 0x80) === 0;
+            if ($version >= 2 && $version <= 4 && $synchsafeValid) {
+                $id3Size = 10 + (
+                    ((ord($prefix[6]) & 0x7F) << 21)
+                    | ((ord($prefix[7]) & 0x7F) << 14)
+                    | ((ord($prefix[8]) & 0x7F) << 7)
+                    | (ord($prefix[9]) & 0x7F)
+                );
+                if ($version === 4 && (ord($prefix[5]) & 0x10) !== 0) {
+                    $id3Size += 10;
+                }
+                if ($id3Size >= 262_140 && $id3Size <= 16_777_216 && $id3Size < $claims['size']) {
+                    $audioSlice = $this->readUploadedObjectPrefix($volume, $filesystem, $relativePath, 4096, $id3Size);
+                    if ($audioSlice === null) {
+                        return null;
+                    }
+                    if ($audioSlice !== '') {
+                        $refined = $this->sniffBufferMime($audioSlice);
+                        if ($refined !== '') {
+                            return $refined;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($ext === 'json' && $sniffedMime === 'text/plain' && $claims['size'] <= 4_194_304) {
+            $head = str_starts_with($prefix, "\xEF\xBB\xBF") ? substr($prefix, 3) : $prefix;
+            $firstChar = ltrim($head)[0] ?? '';
+            if ($firstChar === '{' || $firstChar === '[') {
+                $prefixLen = strlen($prefix);
+                $tailLen = max(1, $claims['size'] - $prefixLen);
+                $tail = $this->readUploadedObjectPrefix($volume, $filesystem, $relativePath, $tailLen, $prefixLen);
+                if ($tail === null) {
+                    return null;
+                }
+                $fullJson = $prefix . $tail;
+                if ($fullJson !== '') {
+                    $cleanJson = str_starts_with($fullJson, "\xEF\xBB\xBF") ? substr($fullJson, 3) : $fullJson;
+                    if (json_validate($cleanJson)) {
+                        return 'application/json';
+                    }
+                }
+            }
+        }
+
+        return $sniffedMime;
+    }
+
+    private function readUploadedObjectPrefix(
+        VolumeConfig $volume,
+        FilesystemOperator $filesystem,
+        string $relativePath,
+        int $maxBytes = 262_144,
+        int $offset = 0,
+    ): ?string {
+        $safeMax = max(1, $maxBytes);
+        $safeOffset = max(0, $offset);
+        $range = $this->storageFactory->readS3ObjectRange($volume, $relativePath, $safeMax, $filesystem, $safeOffset);
+        if ($range !== null) {
+            return $range['exists'] ? $range['content'] : null;
+        }
+
+        try {
+            $stream = $filesystem->readStream($relativePath);
+        } catch (UnableToReadFile $e) {
+            if (!$filesystem->fileExists($relativePath)) {
+                return null;
+            }
+
+            throw $e;
+        }
+        if (!is_resource($stream)) {
+            return null;
+        }
+
+        try {
+            if ($safeOffset > 0) {
+                $seeked = @fseek($stream, $safeOffset) === 0;
+                if (!$seeked) {
+                    $remainingSkip = $safeOffset;
+                    while ($remainingSkip > 0 && !feof($stream)) {
+                        $discardLen = max(1, min(65536, $remainingSkip));
+                        $discarded = fread($stream, $discardLen);
+                        if ($discarded === false) {
+                            throw new FileManagerException('Failed to seek uploaded object stream.', 'errors.action_failed');
+                        }
+                        if ($discarded === '') {
+                            break;
+                        }
+                        $remainingSkip -= strlen($discarded);
+                    }
+                }
+            }
+
+            $buffer = '';
+            while (!feof($stream) && ($remaining = $safeMax - strlen($buffer)) > 0) {
+                $chunk = fread($stream, $remaining);
+                if ($chunk === false) {
+                    throw new FileManagerException('Failed to read uploaded object stream.', 'errors.action_failed');
+                }
+                if ($chunk === '') {
+                    break;
+                }
+                $buffer .= $chunk;
+            }
+
+            return $buffer;
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    private function sniffBufferMime(string $prefix): string
+    {
+        $raw = (new finfo(FILEINFO_MIME_TYPE))->buffer($prefix);
+        $sniffed = is_string($raw) ? strtolower(trim(explode(';', $raw, 2)[0])) : '';
+        if ($sniffed === 'image/svg') {
+            return 'image/svg+xml';
+        }
+        if (
+            in_array($sniffed, ['', 'text/plain', 'text/xml', 'application/xml', 'application/octet-stream'], true)
+            && FileSecurityGuard::looksLikeSvgBuffer($prefix)
+        ) {
+            return 'image/svg+xml';
+        }
+
+        return $sniffed;
+    }
+
+    private function validateSniffedContentPolicy(ProfileConfig $profile, string $relativePath, string $sniffedMime): void
+    {
+        if (
+            $sniffedMime === 'image/svg+xml'
+            || $sniffedMime === 'image/svg'
+            || str_ends_with($sniffedMime, '+xml')
+            || in_array($sniffedMime, FileSecurityGuard::BLOCKED_ACTIVE_MIMES, true)
+        ) {
+            throw new UploadValidationException(sprintf('Uploaded object content type "%s" is denied by security policy.', $sniffedMime), 'errors.upload_mime_denied', ['%mime%' => $sniffedMime]);
+        }
+
+        $this->securityGuard->assertMimeMatchesExtension($relativePath, $sniffedMime);
+
+        if ($sniffedMime !== '' && $profile->uploadDeny !== [] && $this->securityGuard->matchesMimeList($sniffedMime, $profile->uploadDeny)) {
+            throw new UploadValidationException(sprintf('Uploaded object content type "%s" is denied by upload_deny policy.', $sniffedMime), 'errors.upload_mime_denied', ['%mime%' => $sniffedMime]);
+        }
+        $this->securityGuard->assertNotDeniedByExtensionFallback($relativePath, $sniffedMime, $profile);
+
+        if (
+            $profile->uploadAllow !== []
+            && (
+                $sniffedMime === ''
+                || (
+                    !$this->securityGuard->matchesMimeList($sniffedMime, $profile->uploadAllow)
+                    && !$this->securityGuard->isZipContainerFallbackAllowed($relativePath, $sniffedMime, $profile)
+                )
+            )
+        ) {
+            $reportedMime = $sniffedMime !== '' ? $sniffedMime : 'application/octet-stream';
+
+            throw new UploadValidationException(sprintf('Uploaded object content type "%s" is not in upload_allow list.', $reportedMime), 'errors.upload_mime_not_allowed', ['%mime%' => $reportedMime]);
+        }
+    }
+
+    /**
+     * @param array{mode: string, ow: bool, etag: string, existed: bool, iat: int}                   $claims
+     * @param array{exists: bool, size: int, mimeType: string, lastModified: int, etag: string}|null $s3Head
+     */
+    private function shouldAllowOverwriteRollback(array $claims, ?array $s3Head, int $knownLastModified): bool
+    {
+        if ($claims['mode'] === 'multipart') {
+            return true;
+        }
+
+        if (!$claims['ow']) {
+            return false;
+        }
+
+        if (!$claims['existed']) {
+            return $knownLastModified > 0 && $knownLastModified >= ($claims['iat'] - self::CLOCK_SKEW_LEEWAY_SECONDS);
+        }
+
+        if ($s3Head !== null && $claims['etag'] !== '') {
+            $currentEtag = trim($s3Head['etag']);
+
+            return $currentEtag !== '' && $currentEtag !== $claims['etag'];
+        }
+
+        return false;
     }
 
     private function rollbackNewlyCreatedObject(
@@ -1350,8 +1813,19 @@ final readonly class PresignedUploadService
         int $issuedAt,
         ?int $knownLastModified,
         bool $overwritesExisting,
+        bool $allowOverwriteRollback = false,
     ): void {
         if ($overwritesExisting) {
+            if (!$allowOverwriteRollback) {
+                return;
+            }
+
+            try {
+                $filesystem->delete($relativePath);
+            } catch (Throwable) {
+                // Best-effort rollback of the invalid overwritten object written by this upload.
+            }
+
             return;
         }
 
@@ -1384,7 +1858,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @return array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool}
+     * @return array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool}
      */
     private function buildCompletionClaims(
         string $mode,
@@ -1397,6 +1871,10 @@ final readonly class PresignedUploadService
         string $mime,
         int $expiresAt,
         bool $overwritesExisting,
+        int $totalParts = 0,
+        string $baseDir = '',
+        string $existingEtag = '',
+        bool $existedBefore = false,
     ): array {
         return [
             'mode' => $mode,
@@ -1405,12 +1883,16 @@ final readonly class PresignedUploadService
             'v' => $volume->name,
             'u' => $userScope,
             'path' => $relativePath,
+            'dir' => $baseDir,
             'size' => $fileSize,
             'mime' => $mime,
             'exp' => $expiresAt + 120,
             'iat' => time(),
             'jti' => bin2hex(random_bytes(16)),
             'ow' => $overwritesExisting,
+            'parts' => $totalParts,
+            'etag' => $existingEtag,
+            'existed' => $existedBefore,
         ];
     }
 
@@ -1551,7 +2033,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool} $claims
+     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag?: string, existed?: bool} $claims
      */
     private function signCompletionToken(array $claims): string
     {
@@ -1562,7 +2044,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @return array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool}
+     * @return array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool}
      */
     private function verifyCompletionToken(string $token, string $expectedProfile): array
     {
@@ -1571,7 +2053,7 @@ final readonly class PresignedUploadService
             throw new AccessDeniedException('Malformed direct upload completion claims.', 'errors.access_denied');
         }
 
-        /** @var array{mode: string, uid: string, p: string, v: string, u: string, path: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool} $claims */
+        /** @var array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir?: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts?: int, etag?: string, existed?: bool} $claims */
         if ($claims['p'] !== $expectedProfile) {
             throw new AccessDeniedException('Direct upload profile mismatch.', 'errors.access_denied');
         }
@@ -1591,12 +2073,16 @@ final readonly class PresignedUploadService
             'v' => $claims['v'],
             'u' => $claims['u'],
             'path' => $claims['path'],
+            'dir' => $claims['dir'] ?? PathNormalizer::dirnameUtf8($claims['path']),
             'size' => $claims['size'],
             'mime' => $claims['mime'],
             'exp' => $claims['exp'],
             'iat' => $claims['iat'],
             'jti' => $claims['jti'],
             'ow' => $claims['ow'],
+            'parts' => $claims['parts'] ?? 0,
+            'etag' => $claims['etag'] ?? '',
+            'existed' => $claims['existed'] ?? $claims['ow'],
         ];
     }
 
@@ -1629,13 +2115,17 @@ final readonly class PresignedUploadService
             && is_string($claims['v'] ?? null)
             && is_string($claims['u'] ?? null)
             && is_string($claims['path'] ?? null)
+            && (!array_key_exists('dir', $claims) || is_string($claims['dir']))
             && is_int($claims['size'] ?? null)
             && is_string($claims['mime'] ?? null)
             && is_int($claims['exp'] ?? null)
             && is_int($claims['iat'] ?? null)
             && is_string($claims['jti'] ?? null)
             && preg_match('/^[a-f0-9]{32}$/', $claims['jti']) === 1
-            && is_bool($claims['ow'] ?? null);
+            && is_bool($claims['ow'] ?? null)
+            && (!array_key_exists('parts', $claims) || (is_int($claims['parts']) && $claims['parts'] >= 0 && $claims['parts'] <= self::MAX_MULTIPART_PARTS))
+            && (!array_key_exists('etag', $claims) || is_string($claims['etag']))
+            && (!array_key_exists('existed', $claims) || is_bool($claims['existed']));
     }
 
     private function resolveCurrentUserScope(): string

@@ -852,7 +852,12 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                 }
                 continue;
             }
-            if ($trimmedSeg === '.' || $trimmedSeg === '..' || preg_match('/[\x{FF0F}\x{2215}\x{2044}\x{FF3C}]/u', $trimmedSeg) === 1) {
+            if (
+                !mb_check_encoding($trimmedSeg, 'UTF-8')
+                || $trimmedSeg === '.'
+                || $trimmedSeg === '..'
+                || preg_match('/[\x{FF0F}\x{2215}\x{2044}\x{FF3C}]/u', $trimmedSeg) !== 0
+            ) {
                 return false;
             }
             $foldedSeg = mb_strtolower(UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton(UnicodeHelper::toNfkc($trimmedSeg))), 'UTF-8');

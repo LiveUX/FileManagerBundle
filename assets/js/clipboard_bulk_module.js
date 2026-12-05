@@ -32,6 +32,7 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
     }
 
     const viewVolume = ctrl.volumeValue;
+    const pastedClipboard = ctrl.clipboard;
     ctrl.isPasting = true;
     if (ctrl.hasClipboardPasteBtnTarget) {
         ctrl.clipboardPasteBtnTarget.disabled = true;
@@ -55,9 +56,13 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
         });
         if (ok) {
             if (!isCopy) {
-                ctrl.clipboard = null;
+                if (ctrl.clipboard === pastedClipboard) {
+                    ctrl.clipboard = null;
+                } else {
+                    pruneClipboardPaths(ctrl, validPaths, sourceVolume);
+                }
             }
-            if (!ctrl.isDisconnected) {
+            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
                 ctrl.clearSelection();
             }
             const needsTree = involvesFolder || caps.showFolderItemCount === true;
@@ -78,6 +83,8 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
             }
             if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
                 await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
+            } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === viewVolume && needsTree) {
+                await ctrl.refreshFullTree(true);
             }
         }
     } finally {
@@ -270,7 +277,7 @@ export async function toggleFolderPin(ctrl, path) {
                     } else {
                         ctrl.renderSidebarTree(false);
                     }
-                    if (!ctrl.trashMode) {
+                    if (!ctrl.trashMode && !ctrl.navRollbackBase) {
                         const isVisibleInCurrentView = Boolean(
                             ctrl.recursiveItems
                             || parentDir === (ctrl.pathValue || '')

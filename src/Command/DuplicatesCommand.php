@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Command;
 
 use League\Flysystem\FilesystemException;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\DuplicateDetector;
 use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
@@ -90,9 +92,7 @@ final class DuplicatesCommand extends Command
                 if ($this->scanner->volumeUsesDateTokens($profile, $volume->name) && !$asJson) {
                     $io->note(sprintf('Volume "%s" on profile "%s" uses date tokens ({Y}/{m}/{d}): scanning current period only.', $volume->name, $profile->name));
                 }
-                $canonicalPath = $this->normalizePhysicalPath($volume->path);
-                $endpoint = \LiveUX\FileManagerBundle\Security\PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? ''));
-                $volKey = $volume->driver . '|' . $canonicalPath . '|' . $endpoint . '|' . (string) ($volume->driverOptions['bucket'] ?? '') . '|' . (string) ($volume->driverOptions['prefix'] ?? '') . '|' . (string) ($volume->driverOptions['service'] ?? '');
+                $volKey = $this->buildPhysicalVolumeKey($volume);
                 if ($profileName === null && isset($seenPhysicalVolumes[$volKey])) {
                     continue;
                 }
@@ -185,5 +185,23 @@ final class DuplicatesCommand extends Command
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
         return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+    }
+
+    private function buildPhysicalVolumeKey(VolumeConfig $volume): string
+    {
+        $driver = strtolower($volume->driver);
+        $serviceId = trim((string) ($volume->driverOptions['service'] ?? ''));
+
+        return match ($driver) {
+            'localfilesystem' => 'local|' . $this->normalizePhysicalPath($volume->path),
+            'awss3' => implode('|', [
+                'awss3',
+                PathNormalizer::normalizeS3Endpoint((string) ($volume->driverOptions['endpoint'] ?? '')),
+                trim((string) ($volume->driverOptions['bucket'] ?? '')),
+                trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
+            ]),
+            'flysystemservice' => 'flysystemservice|' . ($serviceId !== '' ? $serviceId : $volume->name),
+            default => $driver . '|' . $volume->name,
+        };
     }
 }

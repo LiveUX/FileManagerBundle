@@ -111,9 +111,12 @@ final class PerformanceOptimizationPaket2Test extends TestCase
         $unlimitedRegistry = new VolumeRegistry($unlimitedProvider, new FlysystemStorageFactory(new DynamicPathResolver()), new DynamicPathResolver());
         $unlimitedChecker = new StorageQuotaChecker($unlimitedRegistry, $normalizer, new DirectoryCacheManager(new ArrayAdapter()));
 
-        $lockDirA = $unlimitedChecker->withQuotaLock($unlimitedProfile, 'local', $captureLockPath, true, 'folder/a');
-        $lockDirB = $unlimitedChecker->withQuotaLock($unlimitedProfile, 'local', $captureLockPath, true, 'folder/b');
-        self::assertNotSame($lockDirA, $lockDirB, 'Distinct directories should lock independently when quota is disabled.');
+        $dirLocks = [];
+        foreach (['folder/a', 'folder/b', 'folder/c', 'folder/d'] as $dirScope) {
+            $dirLocks[] = $unlimitedChecker->withQuotaLock($unlimitedProfile, 'local', $captureLockPath, true, $dirScope);
+        }
+        self::assertStringStartsWith('dir_', $dirLocks[0]);
+        self::assertGreaterThan(1, count(array_unique($dirLocks)), 'Distinct directories should lock independently when quota is disabled.');
 
         // Quota enabled + collisionScope -> still uses whole-volume OS lock file for TOCTOU safety
         $quotaProvider = $this->createConfigProvider('10M');
