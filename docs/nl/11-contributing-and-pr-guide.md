@@ -109,8 +109,8 @@ composer assets:check
 2. Clone je fork lokaal, voeg de hoofdrepository toe als `upstream` en installeer de PHP- en Node-ontwikkeltools:
 
 ```bash
-git clone https://github.com/<JOUW-GEBRUIKERSNAAM>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<JOUW-GEBRUIKERSNAAM>/FileManagerBundle.git
+cd FileManagerBundle
 
 # Volg de hoofdrepository als upstream (goede gewoonte om up-to-date te blijven)
 git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
@@ -179,8 +179,8 @@ git push -u origin fix/folder-counter-cache
 
 ### Stap 6: Open de Pull Request op GitHub en zie CI op groen springen
 
-1. Ga naar je fork op GitHub (`https://github.com/<JOUW-GEBRUIKERSNAAM>/file-manager-bundle`) en klik op de banner **"Compare & pull request"**.
-2. Controleer de doelen: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<JOUW-GEBRUIKERSNAAM>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
+1. Ga naar je fork op GitHub (`https://github.com/<JOUW-GEBRUIKERSNAAM>/FileManagerBundle`) en klik op de banner **"Compare & pull request"**.
+2. Controleer de doelen: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<JOUW-GEBRUIKERSNAAM>/FileManagerBundle` (`compare: fix/folder-counter-cache`).
 3. Vul de automatisch geladen **PR-template**-tabel in (`Bug fix? yes`, `BC breaks? no`, `Tests pass? yes`) en vink de checklist-items af (`[x]`). Voeg bij UI-wijzigingen een screenshot of GIF toe.
 4. Klik op **"Create pull request"**.
 5. Wacht tot alle GitHub Actions-controles (`PHP 8.3/8.4`, `Node 20/22`, `PHPStan & CS-Fixer`) onderaan de PR-pagina een **groen vinkje (✓)** tonen.

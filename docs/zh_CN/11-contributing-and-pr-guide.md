@@ -109,8 +109,8 @@ composer assets:check
 2. 将你的 Fork 克隆到本地，添加主仓库作为 `upstream`，并安装 PHP 与 Node 开发工具：
 
 ```bash
-git clone https://github.com/<YOUR-USERNAME>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<YOUR-USERNAME>/FileManagerBundle.git
+cd FileManagerBundle
 
 # 将主仓库添加为 upstream（便于随时同步最新代码的好习惯）
 git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
@@ -179,8 +179,8 @@ git push -u origin fix/folder-counter-cache
 
 ### 第 6 步：在 GitHub 上打开 Pull Request 并等待 CI 全部变绿
 
-1. 访问你在 GitHub 上的 Fork（`https://github.com/<YOUR-USERNAME>/file-manager-bundle`），点击顶部的 **"Compare & pull request"** 横幅按钮。
-2. 确认合并目标：**Base repository:** `LiveUX/FileManagerBundle`（`base: main`）← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle`（`compare: fix/folder-counter-cache`）。
+1. 访问你在 GitHub 上的 Fork（`https://github.com/<YOUR-USERNAME>/FileManagerBundle`），点击顶部的 **"Compare & pull request"** 横幅按钮。
+2. 确认合并目标：**Base repository:** `LiveUX/FileManagerBundle`（`base: main`）← **Head repository:** `<YOUR-USERNAME>/FileManagerBundle`（`compare: fix/folder-counter-cache`）。
 3. 填写自动生成的 **PR 模板**表格（`Bug fix? yes`、`BC breaks? no`、`Tests pass? yes`）并勾选清单项（`[x]`）。如果变更涉及 UI，请附上截图或 GIF 动图。
 4. 点击 **"Create pull request"**。
 5. 等待 PR 页面底部的全部 GitHub Actions 检查（`PHP 8.3/8.4`、`Node 20/22`、`PHPStan & CS-Fixer`）显示**绿色对勾（✓）**。

@@ -100,8 +100,8 @@ composer assets:check
 1. GitHub'da [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle) sayfasının sağ üstündeki **Fork** butonuna tıkla (kendi GitHub hesabında bir kopyası oluşur).
 2. Kendi kopyanı bilgisayarına indir, ana depoyu `upstream` olarak ekle ve PHP + Node geliştirme araçlarını kur:
 ```bash
-git clone https://github.com/<KULLANICI-ADIN>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<KULLANICI-ADIN>/FileManagerBundle.git
+cd FileManagerBundle
 
 # Ana repoyu takip etmek için upstream ekle (güncel kalmak için iyi alışkanlık)
 git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
@@ -164,8 +164,8 @@ git push -u origin fix/klasor-sayaci-cache
 *(Commit mesajında kısa ve anlaşılır önek kullanın: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`.)*
 
 ### Adım 6: GitHub Üzerinden Pull Request (PR) Aç ve CI Tiklerini Kontrol Et
-1. Tarayıcıda kendi fork sayfana (`https://github.com/<KULLANICI-ADIN>/file-manager-bundle`) gir — üstte sarı kutuda çıkan **"Compare & pull request"** butonuna tıkla.
-2. **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<KULLANICI-ADIN>/file-manager-bundle` (`compare: fix/klasor-sayaci-cache`) olduğundan emin ol.
+1. Tarayıcıda kendi fork sayfana (`https://github.com/<KULLANICI-ADIN>/FileManagerBundle`) gir — üstte sarı kutuda çıkan **"Compare & pull request"** butonuna tıkla.
+2. **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<KULLANICI-ADIN>/FileManagerBundle` (`compare: fix/klasor-sayaci-cache`) olduğundan emin ol.
 3. Otomatik açılan **PR şablonundaki** tabloyu (`Bug fix? yes`, `BC breaks? no`, `Tests pass? yes`) ve kontrol kutularını `[x]` şeklinde doldur; görsel bir değişiklik yaptıysan ekran görüntüsü veya GIF ekle.
 4. **"Create pull request"** butonuna tıkla.
 5. PR sayfasının en altında GitHub Actions robotlarının (`PHP 8.3/8.4`, `Node 20/22`, `PHPStan & CS-Fixer`) tamamının **yeşil tik (✓)** almasını bekle.

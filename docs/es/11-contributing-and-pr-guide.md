@@ -109,8 +109,8 @@ composer assets:check
 2. Clona tu fork en local, añade el repositorio principal como `upstream` e instala las herramientas de desarrollo de PHP y Node:
 
 ```bash
-git clone https://github.com/<TU-USUARIO>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<TU-USUARIO>/FileManagerBundle.git
+cd FileManagerBundle
 
 # Registra el repositorio principal como upstream (buena práctica para mantenerte al día)
 git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
@@ -179,8 +179,8 @@ git push -u origin fix/folder-counter-cache
 
 ### Paso 6: Abre el Pull Request en GitHub y comprueba que la CI pase en verde
 
-1. Abre tu fork en GitHub (`https://github.com/<TU-USUARIO>/file-manager-bundle`) y haz clic en el botón **"Compare & pull request"**.
-2. Confirma las ramas de destino y origen: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<TU-USUARIO>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
+1. Abre tu fork en GitHub (`https://github.com/<TU-USUARIO>/FileManagerBundle`) y haz clic en el botón **"Compare & pull request"**.
+2. Confirma las ramas de destino y origen: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<TU-USUARIO>/FileManagerBundle` (`compare: fix/folder-counter-cache`).
 3. Completa la tabla de la **plantilla de PR** precargada (`Bug fix? yes`, `BC breaks? no`, `Tests pass? yes`) y marca las casillas de la lista de comprobación (`[x]`). Si tu cambio afecta a la interfaz, adjunta una captura de pantalla o un GIF.
 4. Haz clic en **"Create pull request"**.
 5. Espera a que todas las comprobaciones de GitHub Actions (`PHP 8.3/8.4`, `Node 20/22`, `PHPStan & CS-Fixer`) en la parte inferior del PR muestren una **marca de verificación verde (✓)**.

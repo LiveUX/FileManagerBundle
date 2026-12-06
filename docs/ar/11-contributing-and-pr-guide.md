@@ -109,8 +109,8 @@ composer assets:check
 2. اجلب نسختك محلياً، وأضف المستودع الرئيسي كـ `upstream`، ثم ثبّت أدوات تطوير PHP وNode:
 
 ```bash
-git clone https://github.com/<YOUR-USERNAME>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<YOUR-USERNAME>/FileManagerBundle.git
+cd FileManagerBundle
 
 # ربط المستودع الرئيسي باسم upstream (عادة ممتازة للبقاء محدّثاً دائماً)
 git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
@@ -179,8 +179,8 @@ git push -u origin fix/folder-counter-cache
 
 ### الخطوة 6: فتح طلب الدمج على GitHub ومراقبة تحوّل CI إلى الأخضر
 
-1. زُر نسختك على GitHub (`https://github.com/<YOUR-USERNAME>/file-manager-bundle`) وانقر على شريط **"Compare & pull request"**.
-2. تأكد من المستودعين المستهدفين: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
+1. زُر نسختك على GitHub (`https://github.com/<YOUR-USERNAME>/FileManagerBundle`) وانقر على شريط **"Compare & pull request"**.
+2. تأكد من المستودعين المستهدفين: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<YOUR-USERNAME>/FileManagerBundle` (`compare: fix/folder-counter-cache`).
 3. املأ جدول **قالب طلب الدمج** المُضاف تلقائياً (`Bug fix? yes`، `BC breaks? no`، `Tests pass? yes`) وحدد عناصر قائمة التحقق (`[x]`). وإذا كان تعديلك يؤثر في الواجهة، أرفق لقطة شاشة أو ملف GIF.
 4. انقر على **"Create pull request"**.
 5. انتظر حتى تعرض جميع فحوصات GitHub Actions (`PHP 8.3/8.4`، `Node 20/22`، `PHPStan & CS-Fixer`) أسفل صفحة طلب الدمج **علامة صح خضراء (✓)**.

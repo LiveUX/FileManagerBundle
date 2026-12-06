@@ -27,8 +27,8 @@ Before writing code, please keep these 5 non-negotiable bundle principles in min
 
 ### 1. Fork & Clone
 ```bash
-git clone https://github.com/<your-username>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<your-username>/FileManagerBundle.git
+cd FileManagerBundle
 composer install
 ```
 

@@ -109,8 +109,8 @@ composer assets:check
 2. 自分のフォークをローカルにクローンし、メインリポジトリを `upstream` として登録したうえで、PHP と Node の開発ツールをインストールします。
 
 ```bash
-git clone https://github.com/<YOUR-USERNAME>/file-manager-bundle.git
-cd file-manager-bundle
+git clone https://github.com/<YOUR-USERNAME>/FileManagerBundle.git
+cd FileManagerBundle
 
 # メインリポジトリを upstream として登録（最新状態に追従するための良い習慣です）
 git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
@@ -179,8 +179,8 @@ git push -u origin fix/folder-counter-cache
 
 ### ステップ 6：GitHub でプルリクエストを作成し、CI がグリーンになるのを確認する
 
-1. GitHub 上の自分のフォーク（`https://github.com/<YOUR-USERNAME>/file-manager-bundle`）を開き、**"Compare & pull request"** バナーをクリックします。
-2. マージ先とマージ元を確認します：**Base repository:** `LiveUX/FileManagerBundle`（`base: main`） ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle`（`compare: fix/folder-counter-cache`）。
+1. GitHub 上の自分のフォーク（`https://github.com/<YOUR-USERNAME>/FileManagerBundle`）を開き、**"Compare & pull request"** バナーをクリックします。
+2. マージ先とマージ元を確認します：**Base repository:** `LiveUX/FileManagerBundle`（`base: main`） ← **Head repository:** `<YOUR-USERNAME>/FileManagerBundle`（`compare: fix/folder-counter-cache`）。
 3. 自動入力された **PR テンプレート**の表（`Bug fix? yes`、`BC breaks? no`、`Tests pass? yes`）を記入し、チェックリスト（`[x]`）を確認します。UI に影響する変更の場合は、スクリーンショットや GIF を添付してください。
 4. **"Create pull request"** をクリックします。
 5. PR ページ下部で、すべての GitHub Actions チェック（`PHP 8.3/8.4`、`Node 20/22`、`PHPStan & CS-Fixer`）に **緑色のチェックマーク（✓）** が付くまで待ちます。
