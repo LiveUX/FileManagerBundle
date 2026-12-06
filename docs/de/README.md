@@ -128,5 +128,5 @@ Sie wissen nicht genau, wo Sie anfangen sollen? Springen Sie direkt zu dem Leitf
 
 ---
 
-**Organisation:** [LiveUX auf GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/file-manager-bundle)  
+**Organisation:** [LiveUX auf GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/FileManagerBundle)  
 **Lizenz:** MIT

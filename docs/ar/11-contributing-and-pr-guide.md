@@ -105,7 +105,7 @@ composer assets:check
 
 ### الخطوة 1: الاستنساخ (Fork) والجلب (Clone) وتثبيت الاعتماديات
 
-1. افتح [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle) على GitHub وانقر على **Fork** في الزاوية العلوية لإنشاء نسخة تحت حسابك على GitHub.
+1. افتح [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) على GitHub وانقر على **Fork** في الزاوية العلوية لإنشاء نسخة تحت حسابك على GitHub.
 2. اجلب نسختك محلياً، وأضف المستودع الرئيسي كـ `upstream`، ثم ثبّت أدوات تطوير PHP وNode:
 
 ```bash
@@ -113,7 +113,7 @@ git clone https://github.com/<YOUR-USERNAME>/file-manager-bundle.git
 cd file-manager-bundle
 
 # ربط المستودع الرئيسي باسم upstream (عادة ممتازة للبقاء محدّثاً دائماً)
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # تثبيت اعتماديات اختبارات PHP والتحليل الساكن
 composer install
@@ -225,7 +225,7 @@ git push -u origin fix/folder-counter-cache
 2. ادفع محتويات `bundles/liveux-file-manager-bundle/` كأول commit (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
 3. تحقق من تبويب **GitHub Actions** أن جميع مهام CI الست نجحت بعلامات صح خضراء.
 4. فعّل إعدادات **Ruleset** الموضحة في **القسم 4** أعلاه.
-5. أنشئ وسم الإصدار `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) ثم سجّل الرابط `https://github.com/LiveUX/file-manager-bundle` في [Packagist.org](https://packagist.org).
+5. أنشئ وسم الإصدار `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) ثم سجّل الرابط `https://github.com/LiveUX/FileManagerBundle` في [Packagist.org](https://packagist.org).
 6. سيتمكن أي مطور بعد ذلك من تثبيت الحزمة بأمر واحد: `composer require liveux/file-manager-bundle`.
 
 ---

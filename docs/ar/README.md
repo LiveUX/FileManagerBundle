@@ -128,5 +128,5 @@
 
 ---
 
-**المنظمة:** [LiveUX على GitHub](https://github.com/LiveUX) · [المستودع](https://github.com/LiveUX/file-manager-bundle)  
+**المنظمة:** [LiveUX على GitHub](https://github.com/LiveUX) · [المستودع](https://github.com/LiveUX/FileManagerBundle)  
 **الرخصة:** MIT

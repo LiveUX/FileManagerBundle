@@ -105,7 +105,7 @@ composer assets:check
 
 ### Krok 1: Fork, klonowanie i instalacja zależności
 
-1. Otwórz repozytorium [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle) na GitHubie i kliknij **Fork** w prawym górnym rogu, aby utworzyć kopię na własnym koncie GitHub.
+1. Otwórz repozytorium [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) na GitHubie i kliknij **Fork** w prawym górnym rogu, aby utworzyć kopię na własnym koncie GitHub.
 2. Sklonuj swojego forka lokalnie, dodaj główne repozytorium jako `upstream` i zainstaluj narzędzia deweloperskie PHP oraz Node:
 
 ```bash
@@ -113,7 +113,7 @@ git clone https://github.com/<TWOJA-NAZWA-UZYTKOWNIKA>/file-manager-bundle.git
 cd file-manager-bundle
 
 # Śledź główne repozytorium jako upstream (dobry nawyk, by być na bieżąco ze zmianami)
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # Zainstaluj zależności PHP do testów i analizy statycznej
 composer install
@@ -225,7 +225,7 @@ Aby opublikować bundle jako `LiveUX/file-manager-bundle` na GitHubie i Packagis
 2. Wypchnij zawartość katalogu `bundles/liveux-file-manager-bundle/` jako pierwszy commit (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
 3. Sprawdź w zakładce **GitHub Actions**, czy wszystkie 6 zadań CI przeszło z zielonym znacznikiem.
 4. Włącz ustawienia **Ruleset** opisane powyżej w **Sekcji 4**.
-5. Utwórz tag `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) i zgłoś repozytorium `https://github.com/LiveUX/file-manager-bundle` w serwisie [Packagist.org](https://packagist.org).
+5. Utwórz tag `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) i zgłoś repozytorium `https://github.com/LiveUX/FileManagerBundle` w serwisie [Packagist.org](https://packagist.org).
 6. Od tej chwili każdy może zainstalować bundle jednym poleceniem: `composer require liveux/file-manager-bundle`.
 
 ---

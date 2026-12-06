@@ -128,5 +128,5 @@
 
 ---
 
-**Organization:** [LiveUX on GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/file-manager-bundle)  
+**Organization:** [LiveUX on GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/FileManagerBundle)  
 **License:** MIT

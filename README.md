@@ -1,18 +1,18 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LiveUX/file-manager-bundle/main/docs/images/banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/LiveUX/file-manager-bundle/main/docs/images/banner-light.png">
-    <img alt="LiveUX FileManagerBundle — Zero-Dependency File Manager & DAM for Symfony UX" src="https://raw.githubusercontent.com/LiveUX/file-manager-bundle/main/docs/images/banner-light.png" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LiveUX/FileManagerBundle/main/docs/images/banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/LiveUX/FileManagerBundle/main/docs/images/banner-light.png">
+    <img alt="LiveUX FileManagerBundle — Zero-Dependency File Manager & DAM for Symfony UX" src="https://raw.githubusercontent.com/LiveUX/FileManagerBundle/main/docs/images/banner-light.png" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/LiveUX/file-manager-bundle/actions/workflows/ci.yml"><img src="https://github.com/LiveUX/file-manager-bundle/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
+  <a href="https://github.com/LiveUX/FileManagerBundle/actions/workflows/ci.yml"><img src="https://github.com/LiveUX/FileManagerBundle/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
   <a href="https://packagist.org/packages/liveux/file-manager-bundle"><img src="https://img.shields.io/packagist/v/liveux/file-manager-bundle?style=flat-square&color=0EA5E9" alt="Latest Version"></a>
   <a href="https://packagist.org/packages/liveux/file-manager-bundle"><img src="https://img.shields.io/packagist/dt/liveux/file-manager-bundle?style=flat-square&color=6366F1" alt="Total Downloads"></a>
   <a href="https://symfony.com"><img src="https://img.shields.io/badge/Symfony-6.4%20LTS%20%7C%207.x%20%7C%208.x-000000?style=flat-square&logo=symfony" alt="Symfony 6.4 LTS | 7.x | 8.x"></a>
   <a href="https://www.php.net"><img src="https://img.shields.io/badge/PHP-8.3%2B-777BB4?style=flat-square&logo=php&logoColor=white" alt="PHP 8.3+"></a>
-  <a href="https://github.com/LiveUX/file-manager-bundle/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License"></a>
+  <a href="https://github.com/LiveUX/FileManagerBundle/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License"></a>
 </p>
 
 # LiveUX FileManagerBundle
@@ -20,7 +20,7 @@
 Modern, high-performance **Symfony UX File Manager & Digital Asset Manager (DAM)** for **Symfony 6.4 LTS, 7.2+ and 8.x** (PHP 8.3+) — with **zero external CSS framework dependencies**, **9 built-in themes**, **6 SVG icon sets**, **12 native languages (including Arabic RTL)**, **EasyAdmin 4/5**, and **9 built-in WYSIWYG, block & page-builder adapters**.
 
 **Documentation (12 Languages):**
-[English](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/en/README.md) · [Türkçe](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/tr/README.md) · [Français](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/fr/README.md) · [Deutsch](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/de/README.md) · [Español](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/es/README.md) · [العربية](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/ar/README.md) · [Italiano](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/it/README.md) · [Português](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/pt/README.md) · [Nederlands](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/nl/README.md) · [Polski](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/pl/README.md) · [日本語](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/ja/README.md) · [简体中文](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/zh_CN/README.md) · [Changelog](https://github.com/LiveUX/file-manager-bundle/blob/main/CHANGELOG.md)
+[English](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/README.md) · [Türkçe](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/tr/README.md) · [Français](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/fr/README.md) · [Deutsch](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/de/README.md) · [Español](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/es/README.md) · [العربية](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/ar/README.md) · [Italiano](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/it/README.md) · [Português](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/pt/README.md) · [Nederlands](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/nl/README.md) · [Polski](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/pl/README.md) · [日本語](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/ja/README.md) · [简体中文](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/zh_CN/README.md) · [Changelog](https://github.com/LiveUX/FileManagerBundle/blob/main/CHANGELOG.md)
 
 ---
 
@@ -39,7 +39,7 @@ Modern, high-performance **Symfony UX File Manager & Digital Asset Manager (DAM)
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/LiveUX/file-manager-bundle/main/docs/images/demo-showcase.gif" alt="LiveUX FileManagerBundle Interactive Demo" width="100%">
+  <img src="https://raw.githubusercontent.com/LiveUX/FileManagerBundle/main/docs/images/demo-showcase.gif" alt="LiveUX FileManagerBundle Interactive Demo" width="100%">
 </p>
 
 > **Full 14-Chapter 1080p Walkthrough:** [Watch on YouTube](https://www.youtube.com/watch?v=H2CAf0RiDd8)
@@ -109,7 +109,7 @@ $builder->add('coverImage', FileManagerPickerType::class, [
 ]);
 ```
 
-See the complete [Installation Guide](https://github.com/LiveUX/file-manager-bundle/blob/main/docs/en/01-requirements-and-installation.md) for AssetMapper, Webpack Encore, Cloud S3/R2, RBAC Voter, and Editor integrations.
+See the complete [Installation Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/01-requirements-and-installation.md) for AssetMapper, Webpack Encore, Cloud S3/R2, RBAC Voter, and Editor integrations.
 
 ---
 
@@ -147,5 +147,5 @@ Also auto-discovered by `symfony/ai-mate` (`extra.ai-mate.skills`) and `npx skil
 
 ## Organization & License
 
-- **Organization:** [LiveUX on GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/file-manager-bundle) · [Demo Apps](https://github.com/LiveUX/file-manager-demo)
-- **License:** MIT License. See [LICENSE](https://github.com/LiveUX/file-manager-bundle/blob/main/LICENSE).
+- **Organization:** [LiveUX on GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/FileManagerBundle) · [Demo Apps](https://github.com/LiveUX/file-manager-demo)
+- **License:** MIT License. See [LICENSE](https://github.com/LiveUX/FileManagerBundle/blob/main/LICENSE).

@@ -105,7 +105,7 @@ composer assets:check
 
 ### 第 1 步：Fork、克隆仓库并安装依赖
 
-1. 在 GitHub 上打开 [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle)，点击右上角的 **Fork**，在你的 GitHub 账号下创建一份副本。
+1. 在 GitHub 上打开 [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle)，点击右上角的 **Fork**，在你的 GitHub 账号下创建一份副本。
 2. 将你的 Fork 克隆到本地，添加主仓库作为 `upstream`，并安装 PHP 与 Node 开发工具：
 
 ```bash
@@ -113,7 +113,7 @@ git clone https://github.com/<YOUR-USERNAME>/file-manager-bundle.git
 cd file-manager-bundle
 
 # 将主仓库添加为 upstream（便于随时同步最新代码的好习惯）
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # 安装 PHP 测试与静态分析依赖
 composer install
@@ -225,7 +225,7 @@ Workflow 文件入库后，CI 会自动运行——但为了确保**任何人（
 2. 将 `bundles/liveux-file-manager-bundle/` 中的内容作为初始提交推送上去（`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`）。
 3. 在 **GitHub Actions** 标签页确认全部 6 个 CI 任务均显示绿色对勾通过。
 4. 按上文 **第 4 节** 的步骤启用 **Ruleset** 分支保护配置。
-5. 打上 `v0.1.0` 标签（`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`），并在 [Packagist.org](https://packagist.org) 提交 `https://github.com/LiveUX/file-manager-bundle`。
+5. 打上 `v0.1.0` 标签（`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`），并在 [Packagist.org](https://packagist.org) 提交 `https://github.com/LiveUX/FileManagerBundle`。
 6. 至此，任何开发者都可以通过一条命令安装本 Bundle：`composer require liveux/file-manager-bundle`。
 
 ---

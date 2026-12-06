@@ -105,7 +105,7 @@ composer assets:check
 
 ### Paso 1: Haz fork, clona e instala las dependencias
 
-1. Abre [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle) en GitHub y haz clic en **Fork** en la esquina superior derecha para crear una copia en tu propia cuenta de GitHub.
+1. Abre [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) en GitHub y haz clic en **Fork** en la esquina superior derecha para crear una copia en tu propia cuenta de GitHub.
 2. Clona tu fork en local, añade el repositorio principal como `upstream` e instala las herramientas de desarrollo de PHP y Node:
 
 ```bash
@@ -113,7 +113,7 @@ git clone https://github.com/<TU-USUARIO>/file-manager-bundle.git
 cd file-manager-bundle
 
 # Registra el repositorio principal como upstream (buena práctica para mantenerte al día)
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # Instala las dependencias de tests y análisis estático de PHP
 composer install
@@ -225,7 +225,7 @@ Para publicar el bundle como `LiveUX/file-manager-bundle` en GitHub y Packagist:
 2. Sube el contenido de `bundles/liveux-file-manager-bundle/` como commit inicial (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
 3. Comprueba en la pestaña **GitHub Actions** que los 6 trabajos de CI pasan con marca verde.
 4. Activa la configuración del **Ruleset** de la **Sección 4** anterior.
-5. Crea la etiqueta `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) y registra `https://github.com/LiveUX/file-manager-bundle` en [Packagist.org](https://packagist.org).
+5. Crea la etiqueta `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) y registra `https://github.com/LiveUX/FileManagerBundle` en [Packagist.org](https://packagist.org).
 6. A partir de ese momento, cualquiera podrá instalar el bundle con un único comando: `composer require liveux/file-manager-bundle`.
 
 ---

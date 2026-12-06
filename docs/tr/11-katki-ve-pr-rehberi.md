@@ -97,14 +97,14 @@ composer assets:check
 > **Hiç daha önce PR göndermediyseniz bile** aşağıdaki 6 adımı sırayla uygulayarak hatasız bir Pull Request açabilirsiniz.
 
 ### Adım 1: Projeyi Fork'la, İndir ve Bağımlılıkları Kur
-1. GitHub'da [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle) sayfasının sağ üstündeki **Fork** butonuna tıkla (kendi GitHub hesabında bir kopyası oluşur).
+1. GitHub'da [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) sayfasının sağ üstündeki **Fork** butonuna tıkla (kendi GitHub hesabında bir kopyası oluşur).
 2. Kendi kopyanı bilgisayarına indir, ana depoyu `upstream` olarak ekle ve PHP + Node geliştirme araçlarını kur:
 ```bash
 git clone https://github.com/<KULLANICI-ADIN>/file-manager-bundle.git
 cd file-manager-bundle
 
 # Ana repoyu takip etmek için upstream ekle (güncel kalmak için iyi alışkanlık)
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # PHP test & analiz araçlarını kur
 composer install
@@ -211,7 +211,7 @@ Bundle'ı `LiveUX/file-manager-bundle` olarak GitHub + Packagist üzerinde yayı
 2. `bundles/liveux-file-manager-bundle/` klasörünün içeriğini o repoya ilk commit olarak gönder (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
 3. GitHub Actions sekmesinden ilk CI koşusunun 7 yeşil tiki de aldığını doğrula.
 4. Yukarıdaki **4. Bölüm (Ruleset)** ayarlarını aç.
-5. `v0.1.0` sürüm etiketi (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) oluştur ve [Packagist.org](https://packagist.org) üzerine `https://github.com/LiveUX/file-manager-bundle` adresini kaydet.
+5. `v0.1.0` sürüm etiketi (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) oluştur ve [Packagist.org](https://packagist.org) üzerine `https://github.com/LiveUX/FileManagerBundle` adresini kaydet.
 6. Artık herkes tek komutla kurabilir: `composer require liveux/file-manager-bundle`!
 
 ---

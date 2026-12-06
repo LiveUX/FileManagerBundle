@@ -128,5 +128,5 @@ Not sure where to begin? Jump straight to the guide that matches your goal:
 
 ---
 
-**Organization:** [LiveUX on GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/file-manager-bundle)  
+**Organization:** [LiveUX on GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/FileManagerBundle)  
 **License:** MIT

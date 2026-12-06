@@ -161,6 +161,6 @@ final class PerformanceOptimizationPaketDTest extends TestCase
         self::assertStringNotContainsString('aboutTemplate', $overlays);
 
         $crudModule = (string) file_get_contents($root . '/assets/js/crud_modals_module.js');
-        self::assertStringContainsString('https://github.com/LiveUX/file-manager-bundle', $crudModule);
+        self::assertStringContainsString('https://github.com/LiveUX/FileManagerBundle', $crudModule);
     }
 }

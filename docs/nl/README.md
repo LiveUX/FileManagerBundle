@@ -128,5 +128,5 @@ Weet je nog niet waar je moet beginnen? Spring direct naar de gids die bij jouw 
 
 ---
 
-**Organisatie:** [LiveUX op GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/file-manager-bundle)  
+**Organisatie:** [LiveUX op GitHub](https://github.com/LiveUX) · [Repository](https://github.com/LiveUX/FileManagerBundle)  
 **Licentie:** MIT

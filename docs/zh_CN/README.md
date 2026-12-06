@@ -128,5 +128,5 @@
 
 ---
 
-**组织：** [LiveUX on GitHub](https://github.com/LiveUX) · [代码仓库](https://github.com/LiveUX/file-manager-bundle)  
+**组织：** [LiveUX on GitHub](https://github.com/LiveUX) · [代码仓库](https://github.com/LiveUX/FileManagerBundle)  
 **许可证：** MIT

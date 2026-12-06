@@ -436,7 +436,7 @@ function buildAboutHtml(ctrl) {
                     <div style="font-size: 0.98rem; font-weight: 700; letter-spacing: -0.01em;">LiveUX FileManagerBundle</div>
                     <span class="liveux-fm-badge is-pill liveux-fm-mono" style="background: rgba(255,255,255,0.2); color: #ffffff; font-size: 0.7rem; flex-shrink: 0;">v${version}</span>
                 </div>
-                <a href="https://github.com/LiveUX/file-manager-bundle" target="_blank" rel="noopener noreferrer" class="liveux-fm-mono liveux-fm-about-repo">github.com/LiveUX/file-manager-bundle ↗</a>
+                <a href="https://github.com/LiveUX/FileManagerBundle" target="_blank" rel="noopener noreferrer" class="liveux-fm-mono liveux-fm-about-repo">github.com/LiveUX/FileManagerBundle ↗</a>
                 <p class="liveux-fm-about-tagline">${esc(ctrl.t('modals.about_tagline'))}</p>
             </div>
         </div>
@@ -580,7 +580,7 @@ export function populateSettingsPopover(ctrl) {
     ${shortcutsSection}
     <div class="liveux-fm-ctx-sep"></div>
     <div class="liveux-fm-row" style="margin-top:8px;">
-        <a href="https://github.com/LiveUX/file-manager-bundle" target="_blank" rel="noopener noreferrer" class="liveux-fm-btn liveux-fm-grow" style="font-size:0.72rem;padding:4px 8px;">${esc(ctrl.t('settings.github'))} ↗</a>
+        <a href="https://github.com/LiveUX/FileManagerBundle" target="_blank" rel="noopener noreferrer" class="liveux-fm-btn liveux-fm-grow" style="font-size:0.72rem;padding:4px 8px;">${esc(ctrl.t('settings.github'))} ↗</a>
         <button type="button" class="liveux-fm-btn liveux-fm-grow" style="font-size:0.72rem;padding:4px 8px;" data-action="${C}#openAbout">${esc(ctrl.t('settings.about'))}</button>
     </div>`;
     if (pop.dataset) {

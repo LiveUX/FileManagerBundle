@@ -105,7 +105,7 @@ composer assets:check
 
 ### ステップ 1：Fork、Clone、依存関係のインストール
 
-1. GitHub で [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle) を開き、右上の **Fork** をクリックして自分の GitHub アカウントにコピーを作成します。
+1. GitHub で [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) を開き、右上の **Fork** をクリックして自分の GitHub アカウントにコピーを作成します。
 2. 自分のフォークをローカルにクローンし、メインリポジトリを `upstream` として登録したうえで、PHP と Node の開発ツールをインストールします。
 
 ```bash
@@ -113,7 +113,7 @@ git clone https://github.com/<YOUR-USERNAME>/file-manager-bundle.git
 cd file-manager-bundle
 
 # メインリポジトリを upstream として登録（最新状態に追従するための良い習慣です）
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # PHP のテスト・静的解析ツールをインストール
 composer install
@@ -225,7 +225,7 @@ git push -u origin fix/folder-counter-cache
 2. `bundles/liveux-file-manager-bundle/` の内容を初回コミットとしてプッシュします（`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`）。
 3. **GitHub Actions** タブで 6 つの CI ジョブすべてが緑色のチェックマークで通過することを確認します。
 4. 上記 **セクション 4** の **Ruleset** 設定を有効にします。
-5. `v0.1.0` タグを作成してプッシュし（`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`）、[Packagist.org](https://packagist.org) に `https://github.com/LiveUX/file-manager-bundle` を登録します。
+5. `v0.1.0` タグを作成してプッシュし（`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`）、[Packagist.org](https://packagist.org) に `https://github.com/LiveUX/FileManagerBundle` を登録します。
 6. これで誰でも `composer require liveux/file-manager-bundle` の 1 コマンドだけでバンドルをインストールできるようになります。
 
 ---

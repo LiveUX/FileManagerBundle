@@ -128,5 +128,5 @@ Nie wiesz, od czego zacząć? Przejdź od razu do przewodnika odpowiadającego T
 
 ---
 
-**Organizacja:** [LiveUX na GitHubie](https://github.com/LiveUX) · [Repozytorium](https://github.com/LiveUX/file-manager-bundle)  
+**Organizacja:** [LiveUX na GitHubie](https://github.com/LiveUX) · [Repozytorium](https://github.com/LiveUX/FileManagerBundle)  
 **Licencja:** MIT

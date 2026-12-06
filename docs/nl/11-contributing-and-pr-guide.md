@@ -105,7 +105,7 @@ composer assets:check
 
 ### Stap 1: Fork, clone en installeer dependencies
 
-1. Open [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/file-manager-bundle) op GitHub en klik rechtsboven op **Fork** om een kopie onder je eigen GitHub-account aan te maken.
+1. Open [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) op GitHub en klik rechtsboven op **Fork** om een kopie onder je eigen GitHub-account aan te maken.
 2. Clone je fork lokaal, voeg de hoofdrepository toe als `upstream` en installeer de PHP- en Node-ontwikkeltools:
 
 ```bash
@@ -113,7 +113,7 @@ git clone https://github.com/<JOUW-GEBRUIKERSNAAM>/file-manager-bundle.git
 cd file-manager-bundle
 
 # Volg de hoofdrepository als upstream (goede gewoonte om up-to-date te blijven)
-git remote add upstream https://github.com/LiveUX/file-manager-bundle.git
+git remote add upstream https://github.com/LiveUX/FileManagerBundle.git
 
 # Installeer dependencies voor PHP-tests en statische analyse
 composer install
@@ -225,7 +225,7 @@ Om de bundle als `LiveUX/file-manager-bundle` op GitHub en Packagist te publicer
 2. Push de inhoud van `bundles/liveux-file-manager-bundle/` als initiële commit (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).
 3. Controleer op het tabblad **GitHub Actions** of alle 6 CI-jobs slagen met een groen vinkje.
 4. Schakel de **Ruleset**-instellingen uit **Sectie 4** hierboven in.
-5. Tag `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) en meld `https://github.com/LiveUX/file-manager-bundle` aan op [Packagist.org](https://packagist.org).
+5. Tag `v0.1.0` (`git tag -a v0.1.0 -m "v0.1.0" && git push origin v0.1.0`) en meld `https://github.com/LiveUX/FileManagerBundle` aan op [Packagist.org](https://packagist.org).
 6. Iedereen kan de bundle nu met één commando installeren: `composer require liveux/file-manager-bundle`.
 
 ---

@@ -128,5 +128,5 @@
 
 ---
 
-**Organizasyon:** [LiveUX GitHub](https://github.com/LiveUX) · [Depo](https://github.com/LiveUX/file-manager-bundle)  
+**Organizasyon:** [LiveUX GitHub](https://github.com/LiveUX) · [Depo](https://github.com/LiveUX/FileManagerBundle)  
 **Lisans:** MIT

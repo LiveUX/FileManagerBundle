@@ -3,11 +3,11 @@
     "description": "Zero-dependency Symfony UX File Manager & DAM (TwigComponent, Stimulus, Flysystem, AssetMapper & Encore) with 9 themes, 6 icon sets, 12 languages, 9 editors, EasyAdmin 4/5, S3 & AI Skills.",
     "type": "symfony-bundle",
     "license": "MIT",
-    "homepage": "https://github.com/LiveUX/file-manager-bundle",
+    "homepage": "https://github.com/LiveUX/FileManagerBundle",
     "support": {
-        "issues": "https://github.com/LiveUX/file-manager-bundle/issues",
-        "source": "https://github.com/LiveUX/file-manager-bundle",
-        "docs": "https://github.com/LiveUX/file-manager-bundle/tree/main/docs/en"
+        "issues": "https://github.com/LiveUX/FileManagerBundle/issues",
+        "source": "https://github.com/LiveUX/FileManagerBundle",
+        "docs": "https://github.com/LiveUX/FileManagerBundle/tree/main/docs/en"
     },
     "keywords": [
         "symfony",
