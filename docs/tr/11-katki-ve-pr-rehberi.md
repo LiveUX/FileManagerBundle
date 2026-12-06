@@ -97,7 +97,7 @@ composer assets:check
 > **Hiç daha önce PR göndermediyseniz bile** aşağıdaki 6 adımı sırayla uygulayarak hatasız bir Pull Request açabilirsiniz.
 
 ### Adım 1: Projeyi Fork'la, İndir ve Bağımlılıkları Kur
-1. GitHub'da [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) sayfasının sağ üstündeki **Fork** butonuna tıkla (kendi GitHub hesabında bir kopyası oluşur).
+1. GitHub'da [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle) sayfasının sağ üstündeki **Fork** butonuna tıkla (kendi GitHub hesabında bir kopyası oluşur).
 2. Kendi kopyanı bilgisayarına indir, ana depoyu `upstream` olarak ekle ve PHP + Node geliştirme araçlarını kur:
 ```bash
 git clone https://github.com/<KULLANICI-ADIN>/file-manager-bundle.git
@@ -165,7 +165,7 @@ git push -u origin fix/klasor-sayaci-cache
 
 ### Adım 6: GitHub Üzerinden Pull Request (PR) Aç ve CI Tiklerini Kontrol Et
 1. Tarayıcıda kendi fork sayfana (`https://github.com/<KULLANICI-ADIN>/file-manager-bundle`) gir — üstte sarı kutuda çıkan **"Compare & pull request"** butonuna tıkla.
-2. **Base repository:** `LiveUX/file-manager-bundle` (`base: main`) ← **Head repository:** `<KULLANICI-ADIN>/file-manager-bundle` (`compare: fix/klasor-sayaci-cache`) olduğundan emin ol.
+2. **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<KULLANICI-ADIN>/file-manager-bundle` (`compare: fix/klasor-sayaci-cache`) olduğundan emin ol.
 3. Otomatik açılan **PR şablonundaki** tabloyu (`Bug fix? yes`, `BC breaks? no`, `Tests pass? yes`) ve kontrol kutularını `[x]` şeklinde doldur; görsel bir değişiklik yaptıysan ekran görüntüsü veya GIF ekle.
 4. **"Create pull request"** butonuna tıkla.
 5. PR sayfasının en altında GitHub Actions robotlarının (`PHP 8.3/8.4`, `Node 20/22`, `PHPStan & CS-Fixer`) tamamının **yeşil tik (✓)** almasını bekle.
@@ -205,7 +205,7 @@ Yukarıdaki dosyalar repoya eklendiğinde CI robotları otomatik çalışır; am
 
 ## 5. Bundle'ı Ayrı Açık Kaynak GitHub Reposu Olarak Yayınlama Kontrol Listesi
 
-Bundle'ı `LiveUX/file-manager-bundle` olarak GitHub + Packagist üzerinde yayınlamak için:
+Bundle'ı `LiveUX/FileManagerBundle` olarak GitHub + Packagist üzerinde yayınlamak için:
 
 1. GitHub `LiveUX` organizasyonunda `file-manager-bundle` adında yeni, boş bir **Public** repo aç.
 2. `bundles/liveux-file-manager-bundle/` klasörünün içeriğini o repoya ilk commit olarak gönder (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).

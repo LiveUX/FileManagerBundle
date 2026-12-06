@@ -79,7 +79,7 @@ vendor/bin/mate discover
 
 GitHub reposu üzerinden herhangi bir projeye kurmak için:
 ```bash
-npx skills add LiveUX/file-manager-bundle
+npx skills add LiveUX/FileManagerBundle
 ```
 
 ---

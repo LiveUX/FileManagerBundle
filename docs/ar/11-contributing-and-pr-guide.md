@@ -105,7 +105,7 @@ composer assets:check
 
 ### الخطوة 1: الاستنساخ (Fork) والجلب (Clone) وتثبيت الاعتماديات
 
-1. افتح [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) على GitHub وانقر على **Fork** في الزاوية العلوية لإنشاء نسخة تحت حسابك على GitHub.
+1. افتح [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle) على GitHub وانقر على **Fork** في الزاوية العلوية لإنشاء نسخة تحت حسابك على GitHub.
 2. اجلب نسختك محلياً، وأضف المستودع الرئيسي كـ `upstream`، ثم ثبّت أدوات تطوير PHP وNode:
 
 ```bash
@@ -180,7 +180,7 @@ git push -u origin fix/folder-counter-cache
 ### الخطوة 6: فتح طلب الدمج على GitHub ومراقبة تحوّل CI إلى الأخضر
 
 1. زُر نسختك على GitHub (`https://github.com/<YOUR-USERNAME>/file-manager-bundle`) وانقر على شريط **"Compare & pull request"**.
-2. تأكد من المستودعين المستهدفين: **Base repository:** `LiveUX/file-manager-bundle` (`base: main`) ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
+2. تأكد من المستودعين المستهدفين: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
 3. املأ جدول **قالب طلب الدمج** المُضاف تلقائياً (`Bug fix? yes`، `BC breaks? no`، `Tests pass? yes`) وحدد عناصر قائمة التحقق (`[x]`). وإذا كان تعديلك يؤثر في الواجهة، أرفق لقطة شاشة أو ملف GIF.
 4. انقر على **"Create pull request"**.
 5. انتظر حتى تعرض جميع فحوصات GitHub Actions (`PHP 8.3/8.4`، `Node 20/22`، `PHPStan & CS-Fixer`) أسفل صفحة طلب الدمج **علامة صح خضراء (✓)**.
@@ -219,7 +219,7 @@ git push -u origin fix/folder-counter-cache
 
 ## 5. قائمة التحقق لنشر الحزمة كمستودع مفتوح المصدر مستقل
 
-لنشر الحزمة باسم `LiveUX/file-manager-bundle` على GitHub وPackagist:
+لنشر الحزمة باسم `LiveUX/FileManagerBundle` على GitHub وPackagist:
 
 1. أنشئ مستودعاً عاماً (**Public**) فارغاً جديداً باسم `file-manager-bundle` تحت منظمة `LiveUX` على GitHub.
 2. ادفع محتويات `bundles/liveux-file-manager-bundle/` كأول commit (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).

@@ -105,7 +105,7 @@ composer assets:check
 
 ### Step 1: Fork, Clone, and Install Dependencies
 
-1. Open [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) on GitHub and click **Fork** in the top-right corner to create a copy under your own GitHub account.
+1. Open [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle) on GitHub and click **Fork** in the top-right corner to create a copy under your own GitHub account.
 2. Clone your fork locally, add the main repository as `upstream`, and install the PHP and Node dev tools:
 
 ```bash
@@ -180,7 +180,7 @@ git push -u origin fix/folder-counter-cache
 ### Step 6: Open the Pull Request on GitHub and Watch CI Turn Green
 
 1. Visit your fork on GitHub (`https://github.com/<YOUR-USERNAME>/file-manager-bundle`) and click the **"Compare & pull request"** banner.
-2. Confirm the targets: **Base repository:** `LiveUX/file-manager-bundle` (`base: main`) ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
+2. Confirm the targets: **Base repository:** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
 3. Fill out the auto-populated **PR template** table (`Bug fix? yes`, `BC breaks? no`, `Tests pass? yes`) and check off the checklist items (`[x]`). If your change affects the UI, attach a screenshot or GIF.
 4. Click **"Create pull request"**.
 5. Wait for all GitHub Actions checks (`PHP 8.3/8.4`, `Node 20/22`, `PHPStan & CS-Fixer`) at the bottom of the PR page to display a **green checkmark (✓)**.
@@ -220,7 +220,7 @@ Once the workflow files are in the repository, CI runs automatically — but to 
 
 ## 5. Checklist for Publishing the Bundle as a Standalone Open-Source Repository
 
-To publish the bundle as `LiveUX/file-manager-bundle` on GitHub and Packagist:
+To publish the bundle as `LiveUX/FileManagerBundle` on GitHub and Packagist:
 
 1. Create a new empty **Public** repository named `file-manager-bundle` under the `LiveUX` GitHub organization.
 2. Push the contents of `bundles/liveux-file-manager-bundle/` as the initial commit (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).

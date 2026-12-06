@@ -141,7 +141,7 @@ Install the 6 bundled Agent Skills (`setup`, `forms-and-editors`, `theming-and-i
 php bin/console file-manager:skills:install              # .agents/skills/ (Antigravity, Codex, Windsurf)
 php bin/console file-manager:skills:install --target=all # .agents, .claude, .cursor, .github
 ```
-Also auto-discovered by `symfony/ai-mate` (`extra.ai-mate.skills`) and `npx skills add LiveUX/file-manager-bundle`.
+Also auto-discovered by `symfony/ai-mate` (`extra.ai-mate.skills`) and `npx skills add LiveUX/FileManagerBundle`.
 
 ---
 

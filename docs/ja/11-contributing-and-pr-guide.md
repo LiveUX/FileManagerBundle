@@ -105,7 +105,7 @@ composer assets:check
 
 ### ステップ 1：Fork、Clone、依存関係のインストール
 
-1. GitHub で [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) を開き、右上の **Fork** をクリックして自分の GitHub アカウントにコピーを作成します。
+1. GitHub で [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle) を開き、右上の **Fork** をクリックして自分の GitHub アカウントにコピーを作成します。
 2. 自分のフォークをローカルにクローンし、メインリポジトリを `upstream` として登録したうえで、PHP と Node の開発ツールをインストールします。
 
 ```bash
@@ -180,7 +180,7 @@ git push -u origin fix/folder-counter-cache
 ### ステップ 6：GitHub でプルリクエストを作成し、CI がグリーンになるのを確認する
 
 1. GitHub 上の自分のフォーク（`https://github.com/<YOUR-USERNAME>/file-manager-bundle`）を開き、**"Compare & pull request"** バナーをクリックします。
-2. マージ先とマージ元を確認します：**Base repository:** `LiveUX/file-manager-bundle`（`base: main`） ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle`（`compare: fix/folder-counter-cache`）。
+2. マージ先とマージ元を確認します：**Base repository:** `LiveUX/FileManagerBundle`（`base: main`） ← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle`（`compare: fix/folder-counter-cache`）。
 3. 自動入力された **PR テンプレート**の表（`Bug fix? yes`、`BC breaks? no`、`Tests pass? yes`）を記入し、チェックリスト（`[x]`）を確認します。UI に影響する変更の場合は、スクリーンショットや GIF を添付してください。
 4. **"Create pull request"** をクリックします。
 5. PR ページ下部で、すべての GitHub Actions チェック（`PHP 8.3/8.4`、`Node 20/22`、`PHPStan & CS-Fixer`）に **緑色のチェックマーク（✓）** が付くまで待ちます。
@@ -219,7 +219,7 @@ git push -u origin fix/folder-counter-cache
 
 ## 5. バンドルを独立したオープンソースリポジトリとして公開するためのチェックリスト
 
-本バンドルを GitHub および Packagist に `LiveUX/file-manager-bundle` として公開する手順は次のとおりです。
+本バンドルを GitHub および Packagist に `LiveUX/FileManagerBundle` として公開する手順は次のとおりです。
 
 1. GitHub の `LiveUX` オーガニゼーション配下に、空の **Public** リポジトリ `file-manager-bundle` を新規作成します。
 2. `bundles/liveux-file-manager-bundle/` の内容を初回コミットとしてプッシュします（`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`）。

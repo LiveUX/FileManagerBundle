@@ -82,7 +82,7 @@ vendor/bin/mate discover
 Instala directamente desde GitHub en cualquier proyecto:
 
 ```bash
-npx skills add LiveUX/file-manager-bundle
+npx skills add LiveUX/FileManagerBundle
 ```
 
 ---

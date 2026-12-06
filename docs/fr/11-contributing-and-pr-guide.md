@@ -105,7 +105,7 @@ composer assets:check
 
 ### Étape 1 : Forker, cloner et installer les dépendances
 
-1. Ouvrez [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle) sur GitHub et cliquez sur **Fork** en haut à droite pour créer une copie sur votre propre compte GitHub.
+1. Ouvrez [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle) sur GitHub et cliquez sur **Fork** en haut à droite pour créer une copie sur votre propre compte GitHub.
 2. Clonez votre fork en local, ajoutez le dépôt principal comme `upstream`, puis installez les outils de développement PHP et Node :
 
 ```bash
@@ -180,7 +180,7 @@ git push -u origin fix/folder-counter-cache
 ### Étape 6 : Ouvrir la Pull Request sur GitHub et vérifier que la CI passe au vert
 
 1. Rendez-vous sur votre fork sur GitHub (`https://github.com/<YOUR-USERNAME>/file-manager-bundle`) et cliquez sur la bannière **« Compare & pull request »**.
-2. Vérifiez les branches cibles : **Base repository :** `LiveUX/file-manager-bundle` (`base: main`) ← **Head repository :** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
+2. Vérifiez les branches cibles : **Base repository :** `LiveUX/FileManagerBundle` (`base: main`) ← **Head repository :** `<YOUR-USERNAME>/file-manager-bundle` (`compare: fix/folder-counter-cache`).
 3. Remplissez le tableau du **modèle de PR** prérempli (`Bug fix? yes`, `BC breaks? no`, `Tests pass? yes`) et cochez les éléments de la checklist (`[x]`). Si votre modification impacte l'interface utilisateur, joignez une capture d'écran ou un GIF.
 4. Cliquez sur **« Create pull request »**.
 5. Attendez que tous les contrôles GitHub Actions (`PHP 8.3/8.4`, `Node 20/22`, `PHPStan & CS-Fixer`) en bas de la page de PR affichent une **coche verte (✓)**.
@@ -219,7 +219,7 @@ Une fois les fichiers de workflow présents dans le dépôt, la CI tourne automa
 
 ## 5. Checklist de publication du bundle en dépôt open-source autonome
 
-Pour publier le bundle en tant que `LiveUX/file-manager-bundle` sur GitHub et Packagist :
+Pour publier le bundle en tant que `LiveUX/FileManagerBundle` sur GitHub et Packagist :
 
 1. Créez un nouveau dépôt **Public** vide nommé `file-manager-bundle` dans l'organisation GitHub `LiveUX`.
 2. Poussez le contenu de `bundles/liveux-file-manager-bundle/` comme commit initial (`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`).

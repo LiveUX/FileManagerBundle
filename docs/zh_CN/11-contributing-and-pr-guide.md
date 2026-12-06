@@ -105,7 +105,7 @@ composer assets:check
 
 ### 第 1 步：Fork、克隆仓库并安装依赖
 
-1. 在 GitHub 上打开 [`LiveUX/file-manager-bundle`](https://github.com/LiveUX/FileManagerBundle)，点击右上角的 **Fork**，在你的 GitHub 账号下创建一份副本。
+1. 在 GitHub 上打开 [`LiveUX/FileManagerBundle`](https://github.com/LiveUX/FileManagerBundle)，点击右上角的 **Fork**，在你的 GitHub 账号下创建一份副本。
 2. 将你的 Fork 克隆到本地，添加主仓库作为 `upstream`，并安装 PHP 与 Node 开发工具：
 
 ```bash
@@ -180,7 +180,7 @@ git push -u origin fix/folder-counter-cache
 ### 第 6 步：在 GitHub 上打开 Pull Request 并等待 CI 全部变绿
 
 1. 访问你在 GitHub 上的 Fork（`https://github.com/<YOUR-USERNAME>/file-manager-bundle`），点击顶部的 **"Compare & pull request"** 横幅按钮。
-2. 确认合并目标：**Base repository:** `LiveUX/file-manager-bundle`（`base: main`）← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle`（`compare: fix/folder-counter-cache`）。
+2. 确认合并目标：**Base repository:** `LiveUX/FileManagerBundle`（`base: main`）← **Head repository:** `<YOUR-USERNAME>/file-manager-bundle`（`compare: fix/folder-counter-cache`）。
 3. 填写自动生成的 **PR 模板**表格（`Bug fix? yes`、`BC breaks? no`、`Tests pass? yes`）并勾选清单项（`[x]`）。如果变更涉及 UI，请附上截图或 GIF 动图。
 4. 点击 **"Create pull request"**。
 5. 等待 PR 页面底部的全部 GitHub Actions 检查（`PHP 8.3/8.4`、`Node 20/22`、`PHPStan & CS-Fixer`）显示**绿色对勾（✓）**。
@@ -219,7 +219,7 @@ Workflow 文件入库后，CI 会自动运行——但为了确保**任何人（
 
 ## 5. 将本 Bundle 发布为独立开源仓库的检查清单
 
-若要将本 Bundle 以 `LiveUX/file-manager-bundle` 的名义发布至 GitHub 与 Packagist：
+若要将本 Bundle 以 `LiveUX/FileManagerBundle` 的名义发布至 GitHub 与 Packagist：
 
 1. 在 `LiveUX` GitHub 组织下新建一个名为 `file-manager-bundle` 的空 **Public** 仓库。
 2. 将 `bundles/liveux-file-manager-bundle/` 中的内容作为初始提交推送上去（`git init && git add . && git commit -m "chore: initial v0.1.0 release" && git push -u origin main`）。
