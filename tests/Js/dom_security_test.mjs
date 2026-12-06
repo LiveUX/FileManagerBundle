@@ -2701,7 +2701,7 @@ test('Paket D optimizations: shared security modules, lazy CRUD/About/Shortcuts/
     ctrl.modalBodyTarget = createFakeElement('div');
     ctrl.closeSettingsPopover = () => { };
     await ctrl.openAbout();
-    assert.match(ctrl.modalBodyTarget.innerHTML, /https:\/\/github\.com\/LiveUX\/file-manager-bundle/, 'Lazy About modal must preserve GitHub repository link');
+    assert.match(ctrl.modalBodyTarget.innerHTML, /https:\/\/github\.com\/LiveUX\/FileManagerBundle/, 'Lazy About modal must preserve GitHub repository link');
     assert.match(ctrl.modalBodyTarget.innerHTML, /v0\.2\.0/);
     await ctrl.openShortcutsModal();
     assert.match(ctrl.modalBodyTarget.innerHTML, /liveux-fm-shortcuts-grid/);
