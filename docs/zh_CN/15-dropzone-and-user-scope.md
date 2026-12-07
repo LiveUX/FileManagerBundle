@@ -1,0 +1,88 @@
+# 15 — 无弹窗 Dropzone 组件与多租户用户目录隔离 (`user_scope`)
+
+> **引入版本：** `v0.3.0`（`<twig:LiveUX:FileManager:Dropzone />` 与 `user_scope`）
+
+本新手入门指南分步介绍 **`v0.3.0`** 新增的两大核心能力：
+1. 自动将每位已登录的 Symfony 用户锁定在其专属私有子目录中（**`user_scope`**），而管理员（`ROLE_ADMIN`）可从根目录查看所有用户目录。
+2. 将轻量级、无弹窗的 **`<twig:LiveUX:FileManager:Dropzone />`** 直接嵌入表单与 Symfony UX LiveComponent 中，无需打开文件夹树或 `<dialog>` 弹窗，并支持 **“我的文件”** 一键复用已上传文件。
+
+<p align="center">
+  <img src="../images/dropzone-showcase.png" alt="LiveUX FileManagerBundle v0.3.0 — Modal-less Dropzone Component (Light & Dark Mode)" width="100%">
+</p>
+
+---
+
+## 步骤 1：在配置中启用 `user_scope`
+
+打开 `config/packages/liveux_file_manager.yaml`：
+
+```yaml
+liveux_file_manager:
+    volumes:
+        prints:
+            label: '客户印制文件'
+            driver: LocalFileSystem # 或 AwsS3 (MinIO / Cloudflare R2 / Backblaze B2)
+            path: '%kernel.project_dir%/public/uploads/prints'
+            url_prefix: '/uploads/prints'
+
+    profiles:
+        customer_prints:
+            volumes: ['prints']
+            upload_allow: ['image/png', 'image/jpeg', 'image/svg+xml', 'application/pdf']
+            upload_max_size: '15M'
+            storage_quota: '250M'
+            naming:
+                slugger: true
+            security:
+                sanitize_svg: true
+                csrf_protection: true
+                voter_enabled: true
+            user_scope:
+                enabled: true
+                prefix: 'customers'
+                segment_prefix: 'user-'      # => customers/user-42/
+                strategy: 'id'               # 'id' | 'identifier' | 'hash'
+                bypass_roles: ['ROLE_ADMIN'] # 管理员绕过隔离并查看完整根目录
+                allow_anonymous: false       # 未登录用户默认返回 403
+```
+
+---
+
+## 步骤 2：在 Twig 中嵌入 `<twig:LiveUX:FileManager:Dropzone />`
+
+无需手动引入 JS/CSS — Symfony UX `autoimport` 会按需懒加载 `dropzone_controller.js`（`6.4 KB` gzip）与 `dropzone.css`（`1.7 KB` gzip）：
+
+```twig
+<form method="post" action="{{ path('order_save_artwork') }}">
+    <twig:LiveUX:FileManager:Dropzone
+        profile="customer_prints"
+        name="box_logo"
+        id="box_logo"
+        :showLibrary="true"
+        :multiple="false"
+        libraryLabel="我保存的 Logo"
+    />
+    <button type="submit">保存</button>
+</form>
+```
+
+---
+
+## 步骤 3：JavaScript 与 LiveComponent 事件
+
+每次上传或选择都会自动同步隐藏的 `<input>`（触发原生 `input` + `change` 事件），并派发冒泡事件 `liveux-fm:dropzone-select`：
+
+```javascript
+document.addEventListener('liveux-fm:dropzone-select', (event) => {
+    const { value, values, item, items, name, source } = event.detail;
+    console.log({ name, value, source, thumb: item?.thumbUrl });
+});
+```
+
+---
+
+## 步骤 4：管理员全局视图 (`ROLE_ADMIN`)
+
+```twig
+<twig:LiveUX:FileManager:Browser profile="customer_prints" height="700px" />
+```

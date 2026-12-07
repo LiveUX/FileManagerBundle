@@ -101,6 +101,7 @@ Weet je nog niet waar je moet beginnen? Spring direct naar de gids die bij jouw 
 | **12** | [AI Agent Skills-gids (`SKILL.md` & `AGENTS.md`)](12-ai-agent-skills-guide.md) | 6 modulaire `SKILL.md`-pakketten voor Antigravity, Claude Code, Cursor, GitHub Copilot, Codex en Symfony AI Mate, één-commando `file-manager:skills:install` en CI-validatie |
 | **13** | [Doctrine ORM- & DBAL-integratie](13-doctrine-integration.md) | Ingebouwde `metadata.driver: 'doctrine'` (`DoctrineDbalMetadataStorage` — atomaire UPSERT, PostgreSQL `text_pattern_ops`-index, batch `saveMany()`), platformonafhankelijke migraties, Entity + `FileManagerPickerType`, eigen `ResetInterface`-bewuste ORM-opslag en DB-synchronisatie via `ItemRenamedEvent` |
 | **14** | [Beveiligingsaudit, logicabeoordeling & wijzigingsrapport](../tr/14-guvenlik-denetim-ve-degisiklik-raporu.md) *(alleen in het Turks)* | Regel-voor-regel beveiligingsaudit (rondes 1–18), disjuncte multi-tenant `{user_id}`-isolatie, DI/Voter/Parser/SVG `<use>`-stapbudget- & CDN/origin-spoofing-hardening, symlink-afscherming, PostgreSQL `text_pattern_ops` & atomaire UPSERT, WCAG 2.1 AA contrast-/focusaudit voor 9 thema's, mobiele dialogen en i18n-auditlog |
+| **15** | [Modalloze Dropzone & gebruikersisolatie (`user_scope`)](15-dropzone-and-user-scope.md) *(`v0.3.0`)* | Stapsgewijze gids voor mapisolatie per gebruiker (`user_scope`, `ROLE_ADMIN`-bypass) en `<twig:LiveUX:FileManager:Dropzone />` met 1-klik «Mijn bestanden»-bibliotheek en LiveComponent-events |
 
 ---
 

@@ -101,6 +101,7 @@
 | **12** | [AI エージェントスキルガイド（`SKILL.md` & `AGENTS.md`）](12-ai-agent-skills-guide.md) | Antigravity、Claude Code、Cursor、GitHub Copilot、Codex、Symfony AI Mate 向けの 6 つのモジュラー `SKILL.md` パック、ワンコマンドの `file-manager:skills:install`、CI バリデーション |
 | **13** | [Doctrine ORM & DBAL 連携](13-doctrine-integration.md) | 組み込み `metadata.driver: 'doctrine'`（`DoctrineDbalMetadataStorage` — アトミック UPSERT、PostgreSQL `text_pattern_ops` インデックス、一括 `saveMany()`）、クロスプラットフォームマイグレーション、Entity + `FileManagerPickerType`、`ResetInterface` 対応カスタム ORM ストレージ、`ItemRenamedEvent` DB 同期 |
 | **14** | [セキュリティ監査・ロジックレビュー・変更履歴レポート](../tr/14-guvenlik-denetim-ve-degisiklik-raporu.md) *(トルコ語のみ)* | 行単位のセキュリティ監査（第 1〜18 ラウンド）、衝突のないマルチテナント `{user_id}` 分離、DI / Voter / Parser / SVG `<use>` ステップ予算・CDN / Origin 偽装対策、シンボリックリンク閉じ込め、PostgreSQL `text_pattern_ops` & アトミック UPSERT、WCAG 2.1 AA 全 9 テーマコントラスト・フォーカス監査、モバイルダイアログ、i18n 監査ログ |
+| **15** | [モーダル不要 Dropzone & ユーザー分離 (`user_scope`)](15-dropzone-and-user-scope.md) *(`v0.3.0`)* | ユーザー別フォルダ分離（`user_scope`・`ROLE_ADMIN` バイパス）と、ワンクリック「マイファイル」付き `<twig:LiveUX:FileManager:Dropzone />` の初心者向け導入ガイド |
 
 ---
 

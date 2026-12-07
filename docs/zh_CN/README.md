@@ -101,6 +101,7 @@
 | **12** | [AI 编程助手技能指南（`SKILL.md` 与 `AGENTS.md`）](12-ai-agent-skills-guide.md) | 面向 Antigravity、Claude Code、Cursor、GitHub Copilot、Codex 与 Symfony AI Mate 的 6 套模块化 `SKILL.md` 技能包、一键安装命令 `file-manager:skills:install` 以及 CI 校验 |
 | **13** | [Doctrine ORM 与 DBAL 集成](13-doctrine-integration.md) | 内置 `metadata.driver: 'doctrine'`（`DoctrineDbalMetadataStorage` — 原子化 UPSERT、PostgreSQL `text_pattern_ops` 索引、批量 `saveMany()`）、跨数据库迁移、Entity + `FileManagerPickerType`、支持 `ResetInterface` 的自定义 ORM 存储以及基于 `ItemRenamedEvent` 的数据库同步 |
 | **14** | [安全审计、逻辑评审与变更报告](../tr/14-guvenlik-denetim-ve-degisiklik-raporu.md) *(仅土耳其语)* | 逐行安全审计（第 1–18 轮）、防冲突多租户 `{user_id}` 隔离、DI/Voter/解析器/SVG `<use>` 步数预算与 CDN/源站伪造加固、符号链接隔离、PostgreSQL `text_pattern_ops` 与原子 UPSERT、WCAG 2.1 AA 9 主题对比度/焦点审计、移动端弹窗与国际化审计日志 |
+| **15** | [无弹窗 Dropzone 与用户隔离 (`user_scope`)](15-dropzone-and-user-scope.md) *(`v0.3.0`)* | 面向新手的多租户用户目录隔离（`user_scope`、`ROLE_ADMIN` 绕过）与无弹窗 `<twig:LiveUX:FileManager:Dropzone />`（含一键“我的文件”库及 LiveComponent 事件）分步指南 |
 
 ---
 

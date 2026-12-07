@@ -101,6 +101,7 @@
 | **12** | [دليل مهارات وكلاء الذكاء الاصطناعي (`SKILL.md` و`AGENTS.md`)](12-ai-agent-skills-guide.md) | 6 حزم `SKILL.md` معيارية لكل من Antigravity وClaude Code وCursor وGitHub Copilot وCodex وSymfony AI Mate، والتثبيت بأمر واحد `file-manager:skills:install`، والتحقق عبر CI |
 | **13** | [تكامل Doctrine ORM وDBAL](13-doctrine-integration.md) | المحرّك المدمج `metadata.driver: 'doctrine'` (`DoctrineDbalMetadataStorage` — عمليات UPSERT ذرّية، فهرس `text_pattern_ops` لـ PostgreSQL، وحفظ دفعي `saveMany()`)، وتهجير الجداول العابر لقواعد البيانات، وربط الكيانات مع `FileManagerPickerType`، ومخزّن ORM مخصّص متوافق مع `ResetInterface`، ومزامنة قاعدة البيانات عند `ItemRenamedEvent` |
 | **14** | [تقرير التدقيق الأمني ومراجعة المنطق وسجل التغييرات](../tr/14-guvenlik-denetim-ve-degisiklik-raporu.md) *(بالتركية فقط)* | تدقيق أمني سطراً بسطر (الجولات 1–18)، وعزل `{user_id}` متعدد المستأجرين بلا تعارض، وتحصين DI وVoter وParser وميزانية خطوات `<use>` في SVG وحماية CDN/انتحال المصدر، وعزل الروابط الرمزية، وفهرس `text_pattern_ops` وUPSERT الذرّي في PostgreSQL، وتدقيق التباين والتركيز لـ WCAG 2.1 AA في 9 سمات، ونوافذ الجوال، وسجل تدقيق الترجمة |
+| **15** | [مكوّن Dropzone بدون نافذة منبثقة وعزل المستخدمين (`user_scope`)](15-dropzone-and-user-scope.md) *(`v0.3.0`)* | دليل مبسط لعزل مجلدات المستخدمين (`user_scope` مع تجاوز `ROLE_ADMIN`) ومكوّن السحب والإفلات الخفيف `<twig:LiveUX:FileManager:Dropzone />` مع تبويب «ملفاتي» بنقرة واحدة وأحداث LiveComponent |
 
 ---
 
