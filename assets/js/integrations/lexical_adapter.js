@@ -41,6 +41,32 @@ export async function openFileManagerForLexical(editor, options = {}) {
 
     const effectiveFiles = options.multiple ? files : files.slice(0, 1);
     const inserted = [];
+    const pendingCustomItems = [];
+    const flushPendingCustomItems = () => {
+        if (pendingCustomItems.length === 0) {
+            return;
+        }
+        const batch = pendingCustomItems.splice(0, pendingCustomItems.length);
+        const TextKlass = editor._nodes instanceof Map ? editor._nodes.get('text')?.klass : null;
+        editor.update(() => {
+            const nodesToInsert = [];
+            for (const entry of batch) {
+                const node = options.createNode(entry.payload);
+                if (node) {
+                    if (nodesToInsert.length > 0 && !entry.payload.isImage && typeof TextKlass === 'function') {
+                        try {
+                            nodesToInsert.push(new TextKlass(' '));
+                        } catch (_) { }
+                    }
+                    nodesToInsert.push(node);
+                    inserted.push(entry.file);
+                }
+            }
+            if (nodesToInsert.length > 0 && typeof options.insertNodes === 'function') {
+                options.insertNodes(nodesToInsert);
+            }
+        });
+    };
 
     for (const file of effectiveFiles) {
         const rawUrl = file?.url || file?.path || '';
@@ -53,12 +79,14 @@ export async function openFileManagerForLexical(editor, options = {}) {
         const isImg = isImageUrl(url) || Boolean(file.isImage);
 
         if (typeof options.onInsert === 'function') {
+            flushPendingCustomItems();
             options.onInsert({ file, url, alt, title, isImage: isImg, editor });
             inserted.push(file);
             continue;
         }
 
         if (isImg && options.insertImageCommand) {
+            flushPendingCustomItems();
             editor.dispatchCommand(options.insertImageCommand, {
                 src: url,
                 altText: alt,
@@ -69,25 +97,52 @@ export async function openFileManagerForLexical(editor, options = {}) {
         }
 
         if (!isImg && options.insertLinkCommand) {
-            editor.dispatchCommand(options.insertLinkCommand, {
-                url,
-                title,
-                rel: 'noopener noreferrer',
-            });
+            flushPendingCustomItems();
+            let insertedViaLinkNodes = false;
+            if (typeof editor.update === 'function' && editor._nodes instanceof Map) {
+                const LinkKlass = editor._nodes.get('link')?.klass;
+                const TextKlass = editor._nodes.get('text')?.klass;
+                const currentSel = editor.getEditorState?.()?._selection;
+                const needsDirectLinkNode = inserted.length > 0
+                    || !currentSel
+                    || (typeof currentSel.isCollapsed === 'function' ? currentSel.isCollapsed() : true);
+                if (needsDirectLinkNode && typeof LinkKlass === 'function' && typeof TextKlass === 'function') {
+                    try {
+                        editor.update(() => {
+                            const activeSel = editor._pendingEditorState?._selection || editor.getEditorState?.()?._selection;
+                            if (activeSel && typeof activeSel.insertNodes === 'function') {
+                                const linkNode = new LinkKlass(url, { rel: 'noopener noreferrer', title });
+                                if (typeof linkNode.append === 'function') {
+                                    linkNode.append(new TextKlass(title));
+                                    activeSel.insertNodes([linkNode, new TextKlass(' ')]);
+                                    insertedViaLinkNodes = true;
+                                }
+                            }
+                        });
+                    } catch (_) {
+                        insertedViaLinkNodes = false;
+                    }
+                }
+            }
+            if (!insertedViaLinkNodes) {
+                editor.dispatchCommand(options.insertLinkCommand, {
+                    url,
+                    title,
+                    rel: 'noopener noreferrer',
+                });
+            }
             inserted.push(file);
             continue;
         }
 
         if (typeof editor.update === 'function' && typeof options.createNode === 'function') {
-            editor.update(() => {
-                const node = options.createNode({ file, url, alt, title, isImage: isImg });
-                if (node && typeof options.insertNodes === 'function') {
-                    options.insertNodes([node]);
-                }
+            pendingCustomItems.push({
+                file,
+                payload: { file, url, alt, title, isImage: isImg },
             });
-            inserted.push(file);
         }
     }
+    flushPendingCustomItems();
 
     return inserted;
 }

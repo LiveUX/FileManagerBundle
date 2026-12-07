@@ -4,12 +4,12 @@
  * or clicking Expand All / Collapse All.
  */
 
-export async function refreshFullTree(ctrl, force = false, serverRefresh = false, allowHidden = false, expectedVol = null, loadToken = null) {
+export async function refreshFullTree(ctrl, force = false, serverRefresh = false, allowHidden = false, expectedVol = null, loadToken = null, allowOtherVolume = false) {
     const requestedVol = expectedVol ?? ctrl.volumeValue;
     if (
         ctrl.isDisconnected
         || (loadToken !== null && ctrl._treeLoadToken !== loadToken)
-        || ctrl.volumeValue !== requestedVol
+        || (!allowOtherVolume && ctrl.volumeValue !== requestedVol)
     ) {
         return;
     }
@@ -20,7 +20,9 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
         return;
     }
     if (!force && !serverRefresh && ctrl.treeCache.has(requestedVol)) {
-        ctrl.renderSidebarTree();
+        if (ctrl.volumeValue === requestedVol) {
+            ctrl.renderSidebarTree();
+        }
         return;
     }
     const treeUrl = ctrl._getApiUrl?.('treeUrlValue') ?? ctrl.treeUrlValue;
@@ -52,17 +54,19 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
             headers: treeHeaders,
         });
         if (res.status === 304) {
-            if (ctrl.isDisconnected || controller.signal.aborted || ctrl.treeAbortController !== controller || ctrl.volumeValue !== requestedVol) {
+            if (ctrl.isDisconnected || controller.signal.aborted || ctrl.treeAbortController !== controller || (!allowOtherVolume && ctrl.volumeValue !== requestedVol)) {
                 return;
             }
             if (ctrl.treeCache.has(requestedVol)) {
-                ctrl.renderSidebarTree();
+                if (ctrl.volumeValue === requestedVol) {
+                    ctrl.renderSidebarTree();
+                }
                 return;
             }
             ctrl.treeEtags?.delete?.(requestedVol);
             ctrl.treeAbortController = null;
             if (!serverRefresh) {
-                return refreshFullTree(ctrl, true, true, allowHidden, requestedVol, loadToken);
+                return refreshFullTree(ctrl, true, true, allowHidden, requestedVol, loadToken, allowOtherVolume);
             }
             return;
         }

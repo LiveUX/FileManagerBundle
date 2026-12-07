@@ -34,7 +34,7 @@ use Throwable;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.2.6';
+    public const string VERSION = '0.3.0';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -78,11 +78,11 @@ final class FileManagerBundle extends AbstractBundle
         $rawIncludePaths = is_array($config['defaults']['auto_inject_paths'] ?? null) ? $config['defaults']['auto_inject_paths'] : [];
         $rawExcludePaths = is_array($config['defaults']['auto_inject_exclude_paths'] ?? null) ? $config['defaults']['auto_inject_exclude_paths'] : [];
         $autoInjectPaths = array_values(array_filter(
-            array_map(static fn (mixed $p): string => is_scalar($p) ? trim((string) $p) : '', $rawIncludePaths),
+            array_map(static fn (mixed $p): string => is_string($p) ? trim($p) : '', $rawIncludePaths),
             static fn (string $p): bool => $p !== '',
         ));
         $autoInjectExcludePaths = array_values(array_filter(
-            array_map(static fn (mixed $p): string => is_scalar($p) ? trim((string) $p) : '', $rawExcludePaths),
+            array_map(static fn (mixed $p): string => is_string($p) ? trim($p) : '', $rawExcludePaths),
             static fn (string $p): bool => $p !== '',
         ));
         $container->parameters()->set('liveux_file_manager.auto_inject_paths', $autoInjectPaths);

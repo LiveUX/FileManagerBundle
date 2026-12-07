@@ -23,7 +23,10 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
     }
 
     const hadConfiguration = Boolean(editor.configuration);
-    const holder = editor.configuration?.holder;
+    const rawHolder = editor.configuration?.holder;
+    const holder = (hadConfiguration && (rawHolder === undefined || rawHolder === null || rawHolder === ''))
+        ? 'editorjs'
+        : rawHolder;
     const hadStringHolder = typeof holder === 'string' && holder !== ''
         && typeof document !== 'undefined' && typeof document.getElementById === 'function'
         && Boolean(document.getElementById(holder));
@@ -35,7 +38,10 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
     if (!editor.blocks || typeof editor.blocks.insert !== 'function' || (hadConfiguration && !editor.configuration)) {
         return [];
     }
-    const currentHolder = editor.configuration?.holder ?? holder;
+    const rawCurrentHolder = editor.configuration?.holder;
+    const currentHolder = (hadConfiguration && (rawCurrentHolder === undefined || rawCurrentHolder === null || rawCurrentHolder === ''))
+        ? holder
+        : (rawCurrentHolder ?? holder);
     const holderEl = typeof currentHolder === 'string' && typeof document !== 'undefined' && typeof document.getElementById === 'function'
         ? document.getElementById(currentHolder)
         : (currentHolder && typeof currentHolder === 'object' ? currentHolder : null);
@@ -47,6 +53,21 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
     const imageBlockType = typeof options.imageBlockType === 'string' && options.imageBlockType !== ''
         ? options.imageBlockType
         : 'image';
+    const hasBlockCount = typeof editor.blocks.getBlocksCount === 'function';
+    const curBlockIdx = typeof editor.blocks.getCurrentBlockIndex === 'function'
+        ? editor.blocks.getCurrentBlockIndex()
+        : -1;
+    let explicitInsertIdx = (hasBlockCount && (typeof curBlockIdx !== 'number' || curBlockIdx < 0))
+        ? Math.max(0, Number(editor.blocks.getBlocksCount()) || 0)
+        : null;
+    const insertBlock = (blockType, payload) => {
+        if (explicitInsertIdx !== null) {
+            editor.blocks.insert(blockType, payload, {}, explicitInsertIdx, true);
+            explicitInsertIdx += 1;
+        } else {
+            editor.blocks.insert(blockType, payload);
+        }
+    };
     const inserted = [];
 
     for (const file of effectiveFiles) {
@@ -63,10 +84,10 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
             const payload = imageBlockType === 'simpleImage'
                 ? { url, caption: safeCaption, withBorder: false, withBackground: false, stretched: false }
                 : { file: { url }, caption: safeCaption, withBorder: false, withBackground: false, stretched: false };
-            editor.blocks.insert(imageBlockType, payload);
+            insertBlock(imageBlockType, payload);
             inserted.push(file);
         } else {
-            editor.blocks.insert('paragraph', {
+            insertBlock('paragraph', {
                 text: `<a href="${escapeHtml(url)}" rel="noopener noreferrer">${escapeHtml(name)}</a>`,
             });
             inserted.push(file);

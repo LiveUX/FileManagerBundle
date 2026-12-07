@@ -10,6 +10,7 @@ use League\Flysystem\SymbolicLinkEncountered;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
+use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
@@ -102,7 +103,9 @@ final readonly class ThumbnailController
         try {
             $volStr = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
             $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volStr);
-            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume);
+            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume, $profile);
+        } catch (AccessDeniedException $e) {
+            throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
         } catch (FileManagerException $e) {
             throw new BadRequestHttpException($this->messageTranslator->translateException($e, $locale), $e);
         }
@@ -135,13 +138,16 @@ final readonly class ThumbnailController
         // even when the browser carries a host session cookie, while Authorization headers always stay private.
         $isPrivateContext = $volume->private
             || $profile->isVoterEnabled()
-            || ShareLinkService::volumeUsesUserIdToken($rawVolume)
+            || ShareLinkService::volumeUsesUserIdToken($rawVolume, $profile)
             || $request->headers->has('Authorization');
+        $usesDateTokens = ShareLinkService::volumeUsesDateTokens($rawVolume);
+        $emitLastModified = !$isPrivateContext && !$usesDateTokens;
 
-        $privateMaxAge = max(0, min(86400, (int) ($profile->thumbnail['private_max_age'] ?? 0)));
+        $privateMaxAge = $usesDateTokens ? 0 : max(0, min(86400, (int) ($profile->thumbnail['private_max_age'] ?? 0)));
 
         $canonicalPath = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
         $cacheEnabled = ($profile->cache['enabled'] ?? true) === true;
+        $browserFreshnessCacheEnabled = $cacheEnabled && !$usesDateTokens;
         $effectiveTtl = $cacheEnabled
             ? ($volume->cacheTtl ?? (int) ($profile->cache['ttl'] ?? 0))
             : 0;
@@ -150,7 +156,7 @@ final readonly class ThumbnailController
 
         if ($ext === 'svg') {
             try {
-                return $this->serveSanitizedSvgResponse($request, $volume, $getFilesystem, $profile, $cleanPath, $canonicalPath, $locale, $isPrivateContext, $cacheEnabled, $effectiveTtl, $privateMaxAge, $thumbnailEnabled);
+                return $this->serveSanitizedSvgResponse($request, $volume, $getFilesystem, $profile, $cleanPath, $canonicalPath, $locale, $isPrivateContext, $browserFreshnessCacheEnabled, $effectiveTtl, $privateMaxAge, $thumbnailEnabled, $emitLastModified);
             } catch (HttpExceptionInterface $e) {
                 throw $e;
             } catch (SymbolicLinkEncountered) {
@@ -354,6 +360,8 @@ final readonly class ThumbnailController
                                 $privateMaxAge,
                                 $fallbackIsTemp,
                                 true,
+                                $emitLastModified,
+                                $usesDateTokens,
                             );
                             if ($fallbackIsTemp) {
                                 // Ownership transferred to BinaryFileResponse::deleteFileAfterSend(true).
@@ -413,6 +421,8 @@ final readonly class ThumbnailController
                         $privateMaxAge,
                         $resolvedFallback['isTemp'],
                         true,
+                        $emitLastModified,
+                        $usesDateTokens,
                     );
                     if ($resolvedFallback['isTemp']) {
                         $missingDriverTemp = null;
@@ -430,8 +440,8 @@ final readonly class ThumbnailController
         $etagMtime = is_array($cachedStat) ? (string) $cachedStat['mtime'] : (string) @filemtime($cachedFile);
         $etagSize = is_array($cachedStat) ? (string) $cachedStat['size'] : (string) @filesize($cachedFile);
         $etag = md5($cachedFile . ':' . $etagMtime . ':' . $etagSize);
-        $response = new BinaryFileResponse($cachedFile);
-        $this->applyBrowserCacheHeaders($response, $etag, $isPrivateContext, $cacheEnabled, $this->hasCacheBustingVersion($request), $privateMaxAge);
+        $response = new BinaryFileResponse($cachedFile, Response::HTTP_OK, [], false, null, false, $emitLastModified);
+        $this->applyBrowserCacheHeaders($response, $etag, $isPrivateContext, $browserFreshnessCacheEnabled, $this->hasCacheBustingVersion($request), $privateMaxAge);
         $response->isNotModified($request);
 
         return $response;
@@ -453,6 +463,7 @@ final readonly class ThumbnailController
         int $effectiveTtl,
         int $privateMaxAge = 0,
         bool $thumbnailEnabled = true,
+        bool $emitLastModified = false,
     ): Response {
         $sanitizeSvg = ($profile->security['sanitize_svg'] ?? true) === true;
         $maxSvgBytes = $sanitizeSvg ? SvgSanitizer::MAX_SVG_BYTES : self::MAX_THUMBNAIL_SOURCE_BYTES;
@@ -517,7 +528,7 @@ final readonly class ThumbnailController
         }
 
         if ($hasCachedSvg && !$isStale) {
-            return $this->buildCachedSvgResponse($request, $cachedSvgFile, $isPrivateContext, $cacheEnabled, $privateMaxAge, is_array($cachedSvgStat) ? $cachedSvgStat : null);
+            return $this->buildCachedSvgResponse($request, $cachedSvgFile, $isPrivateContext, $cacheEnabled, $privateMaxAge, is_array($cachedSvgStat) ? $cachedSvgStat : null, $emitLastModified);
         }
 
         if ($localStat !== null) {
@@ -597,7 +608,7 @@ final readonly class ThumbnailController
                 throw new NotFoundHttpException($this->messageTranslator->trans('errors.image_not_found', [], $locale, 'Image not found.'));
             }
             if ($svgResult['path'] !== null && is_file($svgResult['path'])) {
-                return $this->buildCachedSvgResponse($request, $svgResult['path'], $isPrivateContext, $cacheEnabled, $privateMaxAge);
+                return $this->buildCachedSvgResponse($request, $svgResult['path'], $isPrivateContext, $cacheEnabled, $privateMaxAge, null, $emitLastModified);
             }
             $cleanSvg = $svgResult['svg'] ?? '';
         } else {
@@ -632,12 +643,13 @@ final readonly class ThumbnailController
         bool $cacheEnabled,
         int $privateMaxAge = 0,
         ?array $precomputedStat = null,
+        bool $emitLastModified = false,
     ): Response {
         $st = $precomputedStat ?? @stat($cachedSvgFile);
         $mtime = is_array($st) ? (string) $st['mtime'] : (string) @filemtime($cachedSvgFile);
         $size = is_array($st) ? (string) $st['size'] : (string) @filesize($cachedSvgFile);
         $etag = md5($cachedSvgFile . ':' . $mtime . ':' . $size);
-        $response = new BinaryFileResponse($cachedSvgFile);
+        $response = new BinaryFileResponse($cachedSvgFile, Response::HTTP_OK, [], false, null, false, $emitLastModified);
         $response->headers->set('Content-Type', 'image/svg+xml');
         $this->applyBrowserCacheHeaders($response, $etag, $isPrivateContext, $cacheEnabled, $this->hasCacheBustingVersion($request), $privateMaxAge);
         $response->isNotModified($request);
@@ -681,6 +693,8 @@ final readonly class ThumbnailController
         int $privateMaxAge = 0,
         bool $deleteAfterSend = false,
         bool $downloadAlreadyChecked = false,
+        bool $emitLastModified = false,
+        bool $usesDateTokens = false,
     ): Response {
         if (!$downloadAlreadyChecked) {
             $this->assertOriginalFallbackAllowed($profile, $volumeName, $cleanPath, $locale);
@@ -709,12 +723,13 @@ final readonly class ThumbnailController
             $etag = md5($localFilePath . ':' . $etagMtime . ':' . $etagSize);
         }
 
-        $response = new BinaryFileResponse($localFilePath);
+        $response = new BinaryFileResponse($localFilePath, Response::HTTP_OK, [], false, null, false, $emitLastModified && !$deleteAfterSend);
         if ($deleteAfterSend) {
             $response->deleteFileAfterSend(true);
         }
         $response->headers->set('Content-Type', $detectedMime);
-        $this->applyBrowserCacheHeaders($response, $etag, $isPrivateContext, ($profile->cache['enabled'] ?? true) === true, $this->hasCacheBustingVersion($request), $privateMaxAge);
+        $fallbackCacheEnabled = (($profile->cache['enabled'] ?? true) === true) && !$usesDateTokens;
+        $this->applyBrowserCacheHeaders($response, $etag, $isPrivateContext, $fallbackCacheEnabled, $this->hasCacheBustingVersion($request), $privateMaxAge);
         $response->isNotModified($request);
 
         return $response;

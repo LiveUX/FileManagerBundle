@@ -216,21 +216,22 @@ export async function copyTextToClipboard(ctrl, text) {
     return false;
 }
 
-export async function toggleFolderPin(ctrl, path) {
+export async function toggleFolderPin(ctrl, path, targetVolume = null) {
     const key = String(path ?? '');
-    if (!key || ctrl.isTogglingPin || (ctrl.togglingPinPaths && ctrl.togglingPinPaths.has(key))) {
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const pinKey = `${sourceVolume || ''}::${key}`;
+    if (!key || ctrl.isTogglingPin || (ctrl.togglingPinPaths && ctrl.togglingPinPaths.has(pinKey))) {
         return;
     }
     if (!ctrl.togglingPinPaths) {
         ctrl.togglingPinPaths = new Set();
     }
     ctrl.isTogglingPin = true;
-    ctrl.togglingPinPaths.add(key);
+    ctrl.togglingPinPaths.add(pinKey);
     const pinBtn = ctrl.hasInspectorTarget ? ctrl.inspectorTarget.querySelector?.('[data-insp-pin]') : null;
     if (pinBtn) {
         pinBtn.disabled = true;
     }
-    const sourceVolume = ctrl.volumeValue;
     try {
         if (await ctrl.callAction('togglePin', { path: key, volume: sourceVolume })) {
             const parentDir = key.includes('/') ? key.slice(0, key.lastIndexOf('/')) : '';
@@ -302,7 +303,7 @@ export async function toggleFolderPin(ctrl, path) {
             }
         }
     } finally {
-        ctrl.togglingPinPaths.delete(key);
+        ctrl.togglingPinPaths.delete(pinKey);
         ctrl.isTogglingPin = ctrl.togglingPinPaths.size > 0;
         if (pinBtn && pinBtn.isConnected !== false) {
             pinBtn.disabled = false;
@@ -331,7 +332,7 @@ export async function clearCache(ctrl, eventOrScope) {
     }
 }
 
-export function copyToClipboard(ctrl, mode, explicitPaths = null, snapshot = null) {
+export function copyToClipboard(ctrl, mode, explicitPaths = null, snapshot = null, targetVolume = null) {
     const caps = ctrl.getCapabilities();
     if (mode === 'copy' && !caps.copy) {
         return;
@@ -345,17 +346,21 @@ export function copyToClipboard(ctrl, mode, explicitPaths = null, snapshot = nul
     if (paths.length === 0) {
         return;
     }
-    const sourceVolume = snapshot?.volume !== undefined ? snapshot.volume : ctrl.volumeValue;
+    const sourceVolume = snapshot?.volume !== undefined
+        ? snapshot.volume
+        : ((typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue);
     let kinds;
     if (snapshot?.kinds && typeof snapshot.kinds === 'object') {
         kinds = snapshot.kinds;
     } else {
-        const activeMap = ctrl.getActiveItemsByPathMap();
+        const activeMap = sourceVolume === ctrl.volumeValue ? ctrl.getActiveItemsByPathMap() : null;
         kinds = Object.create(null);
         for (const p of paths) {
-            const item = activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p);
+            const item = sourceVolume === ctrl.volumeValue ? (activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p)) : null;
             if (item?.kind) {
                 kinds[p] = item.kind;
+            } else if (sourceVolume !== ctrl.volumeValue) {
+                kinds[p] = 'folder';
             }
         }
     }

@@ -291,7 +291,7 @@ export default class extends Controller {
             isTogglingPin: false, needsPostUploadRefresh: false,
             activeUploads: 0, externalDragDepth: 0, historyIndex: 0, totalPages: 1, navToken: 0,
             dirRequestToken: 0, searchRequestToken: 0, lightboxIndex: 0, lightboxZoom: 1,
-            _lightboxOpenToken: 0, _statusBannerToken: 0, _filterActionToken: 0, _trashToggleToken: 0,
+            _lightboxOpenToken: 0, _statusBannerToken: 0, _filterActionToken: 0, _trashToggleToken: 0, _refreshToken: 0,
             _modalOpenToken: 0, _fsToken: 0, _nativeFsToken: 0,
             searchQuery: '', rawSearchQuery: '', treeSearchQuery: '',
             renderedPaths: [], currentDisplayedItems: [], uploadJobs: [], lightboxItems: [],
@@ -959,7 +959,7 @@ export default class extends Controller {
         this.needsPostUploadRefresh = false;
         this._pendingTrashEnter = false;
         this._pendingFullscreen = false;
-        for (const tk of '_dialogOpenToken _trashToggleToken _filterActionToken _modalOpenToken _lightboxOpenToken _statusBannerToken _fsToken _nativeFsToken _pinnedRenderToken _settingsToken _clipboardToken'.split(' ')) {
+        for (const tk of '_dialogOpenToken _trashToggleToken _filterActionToken _refreshToken _modalOpenToken _lightboxOpenToken _statusBannerToken _fsToken _nativeFsToken _pinnedRenderToken _settingsToken _clipboardToken'.split(' ')) {
             this[tk] = (this[tk] || 0) + 1;
         }
         this._flushPendingSessionTrees();
@@ -1301,6 +1301,7 @@ export default class extends Controller {
         const openToken = (this._dialogOpenToken = (this._dialogOpenToken || 0) + 1);
         this._filterActionToken = (this._filterActionToken || 0) + 1;
         this._trashToggleToken = (this._trashToggleToken || 0) + 1;
+        this._refreshToken = (this._refreshToken || 0) + 1;
         this._pendingTrashEnter = false;
         if (this.trashAbortController) {
             try {
@@ -2839,8 +2840,8 @@ export default class extends Controller {
         return this._loadLazy('_clipboardBulkModulePromise', () => import('../js/clipboard_bulk_module.js'), '_clipboardBulkModule', { overlayCss: false });
     }
 
-    toggleFolderPin(path) {
-        return this._callLazy('loadClipboardBulkModule', 'toggleFolderPin', path);
+    toggleFolderPin(path, targetVolume = null) {
+        return this._callLazy('loadClipboardBulkModule', 'toggleFolderPin', path, targetVolume);
     }
 
     renderQuota(quota) {
@@ -2900,7 +2901,7 @@ export default class extends Controller {
         return this._callLazyModal('loadSecondaryModals', 'openQuotaDetailsModal');
     }
 
-    buildTreeUl(parentPath, byParent, preSorted = false, collator = null) {
+    buildTreeUl(parentPath, byParent, preSorted = false, collator = null, volume = this.volumeValue) {
         const rawList = byParent.get(parentPath) || [];
         if (rawList.length === 0) {
             return '';
@@ -2913,21 +2914,22 @@ export default class extends Controller {
         }
         const list = rawList;
 
-        const safeVol = this.escapeAttr(this.volumeValue);
+        const targetVol = volume || this.volumeValue;
+        const safeVol = this.escapeAttr(targetVol);
         const rows = list.map((f) => {
             const hasChildren = (byParent.get(f.path) || []).length > 0;
-            const isExpanded = this.expandedFolders.has(`${this.volumeValue}::${f.path}`);
+            const isExpanded = this.expandedFolders.has(`${targetVol}::${f.path}`);
             const safePath = this.escapeAttr(f.path);
             const safeName = this.escapeHtml(f.name);
             const safeNameAttr = this.escapeAttr(f.name);
-            const activeClass = !this.trashMode && this.pathValue === f.path ? 'is-active' : '';
+            const activeClass = !this.trashMode && targetVol === this.volumeValue && this.pathValue === f.path ? 'is-active' : '';
             const folderSvg = this.renderFolderSvg(15, f.color, false, f.icon || null);
 
             const chevron = hasChildren
                 ? `<button type="button" class="liveux-fm-tree-chevron" tabindex="-1" aria-expanded="${isExpanded ? 'true' : 'false'}" aria-label="${safeNameAttr}" data-folder-path="${safePath}">${isExpanded ? '▾' : '▸'}</button>`
                 : '<span class="liveux-fm-tree-spacer" aria-hidden="true"></span>';
 
-            const childrenHtml = hasChildren && isExpanded ? this.buildTreeUl(f.path, byParent, preSorted, activeCollator) : '';
+            const childrenHtml = hasChildren && isExpanded ? this.buildTreeUl(f.path, byParent, preSorted, activeCollator, targetVol) : '';
 
             return `<li role="none">
                 <div class="liveux-fm-tree-row ${activeClass}"
@@ -2961,7 +2963,10 @@ export default class extends Controller {
         this._invalidateTreeRowsCache();
         const btn = event.currentTarget;
         const folderPath = btn?.dataset?.folderPath || '';
-        const key = `${this.volumeValue}::${folderPath}`;
+        const rowVol = btn?.closest?.('[data-tree-node]')?.dataset?.volume
+            || btn?.closest?.('[data-volume-tree-container]')?.dataset?.volumeTreeContainer
+            || this.volumeValue;
+        const key = `${rowVol}::${folderPath}`;
         let nowExpanded;
         if (this.expandedFolders.has(key)) {
             this.expandedFolders.delete(key);
@@ -2984,13 +2989,13 @@ export default class extends Controller {
                 }
                 existingUl?.remove?.();
             } else {
-                const allFolders = this.treeCache.get(this.volumeValue) || [];
-                const byParent = this.getCachedTreeByParent(this.volumeValue, allFolders);
+                const allFolders = this.treeCache.get(rowVol) || [];
+                const byParent = this.getCachedTreeByParent(rowVol, allFolders);
                 const prevTreeCtx = this._treeRenderCtx;
                 this._treeRenderCtx = { caps: this.getCapabilities(), iconSet: this.getIconSet() };
                 let subHtml;
                 try {
-                    subHtml = this.buildTreeUl(folderPath, byParent, false);
+                    subHtml = this.buildTreeUl(folderPath, byParent, false, null, rowVol);
                 } finally {
                     this._treeRenderCtx = prevTreeCtx || null;
                 }
@@ -2998,7 +3003,7 @@ export default class extends Controller {
                 if (subHtml) {
                     li.insertAdjacentHTML('beforeend', subHtml);
                 }
-                if (!this.trashMode && this.pathValue && (this.pathValue === folderPath || this.pathValue.startsWith(`${folderPath}/`))) {
+                if (!this.trashMode && rowVol === this.volumeValue && this.pathValue && (this.pathValue === folderPath || this.pathValue.startsWith(`${folderPath}/`))) {
                     this.syncActiveTreeNode(false);
                 }
             }
@@ -3010,7 +3015,8 @@ export default class extends Controller {
         if (this.hasTreeTarget) {
             const chevrons = this.treeTarget.querySelectorAll('.liveux-fm-tree-chevron');
             for (const chev of chevrons) {
-                if ((chev.dataset?.folderPath || '') === folderPath) {
+                const chevVol = chev.closest?.('[data-tree-node]')?.dataset?.volume || this.volumeValue;
+                if ((chev.dataset?.folderPath || '') === folderPath && chevVol === rowVol) {
                     (chev.closest?.('[role="treeitem"]') || chev).focus?.();
                     break;
                 }
@@ -3082,12 +3088,13 @@ export default class extends Controller {
         }
     }
 
-    async refreshFullTree(force = false, serverRefresh = false, allowHidden = false) {
+    async refreshFullTree(force = false, serverRefresh = false, allowHidden = false, targetVolume = null) {
         if (this.isDisconnected) {
             this.treeAbortController = null;
             return;
         }
-        const requestedVol = this.volumeValue;
+        const hasExplicitTargetVol = typeof targetVolume === 'string' && targetVolume !== '';
+        const requestedVol = hasExplicitTargetVol ? targetVolume : this.volumeValue;
         const loadToken = (this._treeLoadToken = (this._treeLoadToken || 0) + 1);
         if (!allowHidden && (this.showTreeValue === false || this.hasSidebarTarget === false)) {
             if (force || serverRefresh) {
@@ -3096,17 +3103,19 @@ export default class extends Controller {
             return;
         }
         if (!force && !serverRefresh && this.treeCache.has(requestedVol)) {
-            this.renderSidebarTree();
+            if (requestedVol === this.volumeValue) {
+                this.renderSidebarTree();
+            }
             return;
         }
         if (!this._getApiUrl('treeUrlValue')) {
             return;
         }
         const mod = await this._tryLoad('loadSidebarAsyncModule', true);
-        if (!mod || this.isDisconnected || this._treeLoadToken !== loadToken || this.volumeValue !== requestedVol) {
+        if (!mod || this.isDisconnected || this._treeLoadToken !== loadToken || (!hasExplicitTargetVol && this.volumeValue !== requestedVol)) {
             return;
         }
-        return mod.refreshFullTree(this, force, serverRefresh, allowHidden, requestedVol, loadToken);
+        return mod.refreshFullTree(this, force, serverRefresh, allowHidden, requestedVol, loadToken, hasExplicitTargetVol);
     }
 
     // =========================================================================
@@ -3352,10 +3361,23 @@ export default class extends Controller {
                 }
 
     async refreshCurrent() {
+        this._cancelPendingTrashEnter();
+        const refreshToken = (this._refreshToken = (this._refreshToken || 0) + 1);
+        const startNav = this.navToken;
+        const startTrash = Boolean(this.trashMode);
+        const startTrashToken = this._trashToggleToken || 0;
         const mod = this._navigationAsyncModule || await this._tryLoad('loadNavigationAsyncModule');
-        if (mod && !this.isDisconnected) {
-            return mod.refreshCurrent(this);
+        if (
+            !mod
+            || this.isDisconnected
+            || this._refreshToken !== refreshToken
+            || this.navToken !== startNav
+            || Boolean(this.trashMode) !== startTrash
+            || (this._trashToggleToken || 0) !== startTrashToken
+        ) {
+            return;
         }
+        return mod.refreshCurrent(this);
     }
 
     async refreshDirectoryAndTree(opts = {}) {
@@ -3464,6 +3486,13 @@ export default class extends Controller {
         const controller = new AbortController();
         this.abortController = controller;
         const expectedCacheKey = this.cacheKey(volume || '', path || '');
+        const inFlightPrefetch = this._prefetchControllers?.get?.(expectedCacheKey);
+        if (inFlightPrefetch) {
+            try { inFlightPrefetch.abort(); } catch (_) { }
+            this._prefetchControllers.delete(expectedCacheKey);
+        }
+        this._prefetchInFlight?.delete?.(expectedCacheKey);
+        this._prefetchMeta?.delete?.(expectedCacheKey);
         this._activeDirFetchKey = expectedCacheKey;
         const requestToken = (this.dirRequestToken = (this.dirRequestToken || 0) + 1);
         this.setLoading(true, 'dir');
@@ -3814,7 +3843,7 @@ export default class extends Controller {
                             filtered = isServerPaginated
                                 ? [...rawItems]
                                 : rawItems.filter((item) => {
-                                    if (!isRecursiveActive && query && !this.itemMatchesSearch(item, query, true)) {
+                                    if (query && !this.itemMatchesSearch(item, query, true)) {
                                         return false;
                                     }
                                     if (typeFilter === 'all') {
@@ -4819,6 +4848,7 @@ export default class extends Controller {
 
                     _resetModalState() {
                         this.uploadTargetDir = null;
+                        this.uploadTargetVolume = null;
                         if (this._modalActionAbortController) {
                             try { this._modalActionAbortController.abort(); } catch (_) { }
                             this._modalActionAbortController = null;
@@ -4928,9 +4958,9 @@ export default class extends Controller {
                         }
                     }
 
-                    openUploadModal(targetOverride = null) {
+                    openUploadModal(targetOverride = null, targetVolume = null) {
                         void this.loadUploadEngine().catch(() => {});
-                        return this._callLazyModal('loadUploadModalModule', 'openUploadModal', targetOverride);
+                        return this._callLazyModal('loadUploadModalModule', 'openUploadModal', targetOverride, targetVolume);
                     }
 
                     loadImageEditorModule() {
@@ -4953,29 +4983,29 @@ export default class extends Controller {
                         return this._loadLazy('_crudModalsModulePromise', () => import('../js/crud_modals_module.js'), '_crudModalsModule');
                     }
 
-                    openNewFolderModal(parentOverride = null) {
-                        return this._callLazyModal('loadCrudModalsModule', 'openNewFolderModal', parentOverride);
+                    openNewFolderModal(parentOverride = null, targetVolume = null) {
+                        return this._callLazyModal('loadCrudModalsModule', 'openNewFolderModal', parentOverride, targetVolume);
                     }
 
                     loadMoveModal() {
                         return this._loadLazy('_moveModalPromise', () => import('../js/move_modal_module.js'));
                     }
 
-                    openMoveModal(sourcePathsInput, name, isFolder) {
-                        return this._callLazyModal('loadMoveModal', 'openMoveModal', sourcePathsInput, name, isFolder);
+                    openMoveModal(sourcePathsInput, name, isFolder, targetVolume = null) {
+                        return this._callLazyModal('loadMoveModal', 'openMoveModal', sourcePathsInput, name, isFolder, targetVolume);
                     }
 
-                    openRenameModal(path, currentName) {
-                        return this._callLazyModal('loadCrudModalsModule', 'openRenameModal', path, currentName);
+                    openRenameModal(path, currentName, targetVolume = null) {
+                        return this._callLazyModal('loadCrudModalsModule', 'openRenameModal', path, currentName, targetVolume);
                     }
 
                     openCloneModal(path, currentName) {
                         return this._callLazyModal('loadCrudModalsModule', 'openCloneModal', path, currentName);
                     }
 
-                    async openFolderColorModal(path, name, currentColor, currentIcon = '') {
+                    async openFolderColorModal(path, name, currentColor, currentIcon = '', targetVolume = null) {
                         void this.ensureBuiltinFolderBadgesLoaded();
-                        return this._callLazyModal('loadSecondaryModals', 'openFolderColorModal', path, name, currentColor, currentIcon);
+                        return this._callLazyModal('loadSecondaryModals', 'openFolderColorModal', path, name, currentColor, currentIcon, targetVolume);
                     }
 
                     openFileMetadataModal(item) {
@@ -4990,8 +5020,8 @@ export default class extends Controller {
                         return this._callLazyModal('loadSecondaryModals', 'openShareLinkModal', item);
                     }
 
-                    openDeleteModal(paths, label) {
-                        return this._callLazyModal('loadCrudModalsModule', 'openDeleteModal', paths, label);
+                    openDeleteModal(paths, label, targetVolume = null) {
+                        return this._callLazyModal('loadCrudModalsModule', 'openDeleteModal', paths, label, targetVolume);
                     }
 
                     openShortcutsModal() {
@@ -5710,6 +5740,23 @@ export default class extends Controller {
                     }
 
                     onTurboBeforeCache() {
+                        this.navToken = (this.navToken || 0) + 1;
+                        this.dirRequestToken = (this.dirRequestToken || 0) + 1;
+                        this._refreshToken = (this._refreshToken || 0) + 1;
+                        for (const k of ['abortController', 'treeAbortController', 'trashAbortController']) {
+                            if (this[k]) {
+                                try { this[k].abort(); } catch (_) { }
+                                this[k] = null;
+                            }
+                        }
+                        clearTimeout(this._hoverPrefetchTimer);
+                        this._hoverPrefetchTimer = null;
+                        this._prefetchControllers?.forEach?.((c) => { try { c.abort(); } catch (_) { } });
+                        this._prefetchControllers?.clear?.();
+                        this._prefetchInFlight?.clear?.();
+                        if (this.navRollbackBase) {
+                            this._restoreNavRollbackBase?.(false, false);
+                        }
                         this._loadingScopes?.clear?.();
                         if (this.hasSpinnerTarget) {
                             this.spinnerTarget.classList.add('liveux-fm-hidden');
@@ -5774,6 +5821,12 @@ export default class extends Controller {
                             this.recursiveSearchBtnTarget.classList?.remove?.('is-active');
                             this.recursiveSearchBtnTarget.setAttribute?.('aria-pressed', 'false');
                         }
+                        const hadActiveSearch = Boolean(
+                            this.searchQuery || this.rawSearchQuery || this.recursiveSearch || this.recursiveItems !== null,
+                        );
+                        const hadTreeSearch = Boolean(
+                            this.treeSearchQuery || (this.hasTreeSearchWrapTarget && this.treeSearchWrapTarget?.value),
+                        );
                         this.cancelSearchTimers?.();
                         this.cancelRecursiveSearch?.();
                         clearTimeout(this._treeSearchTimer);
@@ -5791,7 +5844,8 @@ export default class extends Controller {
                         }
                         this._pendingTrashEnter = false;
                         this._trashToggleToken = (this._trashToggleToken || 0) + 1;
-                        if (this.trashMode) {
+                        const wasTrash = Boolean(this.trashMode);
+                        if (wasTrash) {
                             this.trashMode = false;
                             this.syncTrashButton();
                             this.syncTrashToolbarState();
@@ -5801,6 +5855,15 @@ export default class extends Controller {
                             } else if (this.hasContentAreaTarget) {
                                 this.contentAreaTarget.innerHTML = '';
                             }
+                        } else if (hadActiveSearch && !this.isServerPaginatedDirectory?.()) {
+                            const curKey = this.cacheKey?.(this.volumeValue, this.pathValue);
+                            if (curKey && this.dirCache?.has?.(curKey) && this.hasContentAreaTarget) {
+                                this.applyClientView?.();
+                            }
+                        }
+                        if (hadTreeSearch && this.treeCache?.has?.(this.volumeValue) && this.hasTreeTarget) {
+                            this._sidebarTreeRendered = false;
+                            this.renderSidebarTree?.(false);
                         }
                         this.element?.querySelector?.('[data-fm-restore-banner]')?.remove?.();
                         if (this._pendingFullscreen) {
@@ -5833,13 +5896,20 @@ export default class extends Controller {
                         if (openTopDialog && openTopDialog !== dialog) {
                             return false;
                         }
+                        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+                        if (!dialog && activeEl && typeof activeEl.closest === 'function') {
+                            const activeBrowser = activeEl.closest('[data-controller~="liveux--file-manager-bundle--browser"]');
+                            if (activeBrowser && activeBrowser !== this.element) {
+                                return false;
+                            }
+                        }
                         if (this.isFullscreen === true || this.isLightboxOpen() || this.isModalOpen() || this.isContextMenuOpen()) {
                             return true;
                         }
                         if (dialog) {
                             return dialog.open === true;
                         }
-                        return Boolean(this.element && typeof document !== 'undefined' && this.element.contains(document.activeElement));
+                        return Boolean(this.element && activeEl && this.element.contains?.(activeEl));
                     }
 
                     isModalOpen() {
@@ -5977,7 +6047,11 @@ export default class extends Controller {
                         const files = Array.from(event.clipboardData?.files || []);
                         if (files.length > 0 && this.getCapabilities().upload) {
                             event.preventDefault();
-                            this.enqueueFiles(files, isUploadModal && typeof this.uploadTargetDir === 'string' ? this.uploadTargetDir : this.pathValue, this.volumeValue);
+                            const pasteDir = isUploadModal && typeof this.uploadTargetDir === 'string' ? this.uploadTargetDir : this.pathValue;
+                            const pasteVol = isUploadModal && typeof this.uploadTargetVolume === 'string' && this.uploadTargetVolume !== ''
+                                ? this.uploadTargetVolume
+                                : this.volumeValue;
+                            this.enqueueFiles(files, pasteDir, pasteVol);
                         } else if (!isUploadModal && this.clipboard?.paths?.length > 0) {
                             event.preventDefault();
                             this.pasteClipboard();
@@ -6027,24 +6101,27 @@ export default class extends Controller {
                         this.syncSelectionUi();
                     }
 
-                    copyToClipboard(mode, explicitPaths = null) {
+                    copyToClipboard(mode, explicitPaths = null, targetVolume = null) {
                         const token = (this._clipboardToken = (this._clipboardToken || 0) + 1);
                         if (this._clipboardBulkModule) {
-                            return this._clipboardBulkModule.copyToClipboard(this, mode, explicitPaths);
+                            return this._clipboardBulkModule.copyToClipboard(this, mode, explicitPaths, null, targetVolume);
                         }
+                        const vol = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : this.volumeValue;
                         const pathsSnapshot = Array.isArray(explicitPaths) ? explicitPaths.slice() : Array.from(this.selectedMap?.keys?.() || []);
-                        const activeMap = this.getActiveItemsByPathMap?.();
+                        const activeMap = vol === this.volumeValue ? this.getActiveItemsByPathMap?.() : null;
                         const kindsSnapshot = Object.create(null);
                         for (const p of pathsSnapshot) {
-                            const item = activeMap?.get?.(p) || this.selectedMap?.get?.(p);
+                            const item = vol === this.volumeValue ? (activeMap?.get?.(p) || this.selectedMap?.get?.(p)) : null;
                             if (item?.kind) {
                                 kindsSnapshot[p] = item.kind;
+                            } else if (vol !== this.volumeValue) {
+                                kindsSnapshot[p] = 'folder';
                             }
                         }
-                        const snapshot = { volume: this.volumeValue, paths: pathsSnapshot, kinds: kindsSnapshot };
+                        const snapshot = { volume: vol, paths: pathsSnapshot, kinds: kindsSnapshot };
                         return this.loadClipboardBulkModule().then((mod) => {
                             if (!this.isDisconnected && this._clipboardToken === token) {
-                                mod.copyToClipboard(this, mode, pathsSnapshot, snapshot);
+                                mod.copyToClipboard(this, mode, pathsSnapshot, snapshot, vol);
                             }
                         }).catch(() => {});
                     }
@@ -6494,10 +6571,14 @@ export default class extends Controller {
                         const files = Array.from(event.target.files || []);
                         if (files.length > 0) {
                             const target = typeof this.uploadTargetDir === 'string' ? this.uploadTargetDir : this.pathValue;
+                            const targetVol = (typeof this.uploadTargetVolume === 'string' && this.uploadTargetVolume !== '')
+                                ? this.uploadTargetVolume
+                                : this.volumeValue;
                             if (!this.isModalOpen()) {
                                 this.uploadTargetDir = null;
+                                this.uploadTargetVolume = null;
                             }
-                            this.enqueueFiles(files, target);
+                            this.enqueueFiles(files, target, targetVol);
                             event.target.value = '';
                         }
                     }
@@ -6676,7 +6757,8 @@ export default class extends Controller {
                             if (typeof fetch !== 'function') {
                                 continue;
                             }
-                            if (job.directMultipart?.completionToken && presignAbortUrl) {
+                            const directToken = job.directMultipart?.completionToken || job.directSingle?.completionToken;
+                            if (directToken && presignAbortUrl) {
                                 fetch(presignAbortUrl, {
                                     method: 'POST',
                                     keepalive: true,
@@ -6684,7 +6766,7 @@ export default class extends Controller {
                                     body: JSON.stringify({
                                         profile: this.profileValue,
                                         volume: job.volume || this.volumeValue || '',
-                                        completionToken: job.directMultipart.completionToken,
+                                        completionToken: directToken,
                                     }),
                                 }).catch(() => {});
                             }

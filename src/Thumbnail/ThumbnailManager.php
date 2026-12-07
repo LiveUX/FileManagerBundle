@@ -15,10 +15,14 @@ use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use SplFileInfo;
 use Symfony\Contracts\Service\ResetInterface;
+use WeakMap;
 
 final class ThumbnailManager implements ResetInterface
 {
     private bool $missingDriverWarned = false;
+
+    /** @var WeakMap<ProfileConfig, array{cacheDir: string, format: string, baseScope: string, suffix: string}>|null */
+    private ?WeakMap $profilePathSpecCache = null;
 
     public function __construct(
         private readonly ImagickThumbnailDriver $imagickDriver,
@@ -31,6 +35,7 @@ final class ThumbnailManager implements ResetInterface
     public function reset(): void
     {
         $this->missingDriverWarned = false;
+        $this->profilePathSpecCache = null;
     }
 
     public function resolveDriver(ProfileConfig $profile): ?ThumbnailDriverInterface
@@ -84,9 +89,37 @@ final class ThumbnailManager implements ResetInterface
     public function getCachedPath(ProfileConfig $profile, string $canonicalPath): string
     {
         $canonicalPath = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalPath);
+        $spec = $this->resolveProfilePathSpec($profile);
+        if ($spec['cacheDir'] === '') {
+            return '';
+        }
+
+        $baseScope = ($spec['baseScope'] !== '' && str_starts_with($canonicalPath, 'local::'))
+            ? $spec['baseScope']
+            : '';
+        $material = $canonicalPath . $baseScope . $spec['suffix'];
+        // When a secret is configured the file name is not guessable, so a publicly served cache dir cannot be probed.
+        $hash = $this->cacheSecret !== '' ? hash_hmac('sha256', $material, $this->cacheSecret) : md5($material);
+
+        return $spec['cacheDir'] . DIRECTORY_SEPARATOR . substr($hash, 0, 2) . DIRECTORY_SEPARATOR . $hash . '.' . $spec['format'];
+    }
+
+    /**
+     * @return array{cacheDir: string, format: string, baseScope: string, suffix: string}
+     */
+    private function resolveProfilePathSpec(ProfileConfig $profile): array
+    {
+        $this->profilePathSpecCache ??= new WeakMap();
+        if (isset($this->profilePathSpecCache[$profile])) {
+            return $this->profilePathSpecCache[$profile];
+        }
+
         $cacheDir = rtrim(trim((string) ($profile->thumbnail['cache_dir'] ?? '')), '/\\');
         if ($cacheDir === '') {
-            return '';
+            $spec = ['cacheDir' => '', 'format' => '', 'baseScope' => '', 'suffix' => ''];
+            $this->profilePathSpecCache[$profile] = $spec;
+
+            return $spec;
         }
 
         $format = $this->resolveEffectiveFormat($profile);
@@ -94,14 +127,19 @@ final class ThumbnailManager implements ResetInterface
         $height = max(1, (int) ($profile->thumbnail['height'] ?? 240));
         $quality = min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80)));
         $fit = (string) ($profile->thumbnail['fit'] ?? 'contain');
-        $baseScope = ($profile->basePath !== '' && str_starts_with($canonicalPath, 'local::'))
+        $baseScope = $profile->basePath !== ''
             ? '|b:' . substr(md5(strtolower(rtrim(str_replace('\\', '/', $profile->basePath), '/'))), 0, 8)
             : '';
-        $material = $canonicalPath . $baseScope . '|' . $width . 'x' . $height . '|' . $fit . '|q' . $quality;
-        // When a secret is configured the file name is not guessable, so a publicly served cache dir cannot be probed.
-        $hash = $this->cacheSecret !== '' ? hash_hmac('sha256', $material, $this->cacheSecret) : md5($material);
 
-        return $cacheDir . DIRECTORY_SEPARATOR . substr($hash, 0, 2) . DIRECTORY_SEPARATOR . $hash . '.' . $format;
+        $spec = [
+            'cacheDir' => $cacheDir,
+            'format' => $format,
+            'baseScope' => $baseScope,
+            'suffix' => '|' . $width . 'x' . $height . '|' . $fit . '|q' . $quality,
+        ];
+        $this->profilePathSpecCache[$profile] = $spec;
+
+        return $spec;
     }
 
     public function generateIfMissing(ProfileConfig $profile, string $canonicalPath, string $sourceBinary): ?string

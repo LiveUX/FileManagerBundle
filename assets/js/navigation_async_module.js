@@ -426,13 +426,32 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
     }
     ctrl.syncLocaleAttributes();
     ctrl.syncSortDirButton();
+    const ds = ctrl.element?.dataset;
     if (typeof detail.explicitVolume === 'boolean') {
         ctrl.explicitVolumeRequested = detail.explicitVolume;
     } else if (detail.volume) {
         ctrl.explicitVolumeRequested = true;
     }
+    if (typeof detail.volume === 'string') {
+        ctrl.initialVolume = detail.volume || ctrl.defaultVolume || ctrl.volumeValue || '';
+        if (ds) {
+            ds.explicitVolume = detail.volume !== '' ? '1' : '0';
+            ds.requestedVolume = detail.volume;
+        }
+    } else if (ds && typeof detail.explicitVolume === 'boolean') {
+        ds.explicitVolume = detail.explicitVolume ? '1' : '0';
+    }
     if (typeof detail.path === 'string') {
         ctrl.initialPath = detail.path;
+        if (ds) {
+            ds.requestedPath = detail.path;
+        }
+    }
+    if (typeof detail.type === 'string' && detail.type !== '') {
+        ctrl.initialTypeFilter = detail.type;
+        if (ds) {
+            ds.requestedType = detail.type;
+        }
     }
 
     const requestedType = detail.type || ctrl.initialTypeFilter || 'all';
@@ -1464,7 +1483,7 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
                 ctrl.setLoading(false, 'dir');
             }
         }
-        if (ctrl.isDisconnected || ctrl.navToken !== navToken) {
+        if (ctrl.isDisconnected || ctrl.navToken !== navToken || ctrl.dirRequestToken !== waitRequestToken) {
             return null;
         }
     }
@@ -1707,9 +1726,21 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
                 if (persistLocation !== false) {
                     ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
                 }
-                ctrl.applyClientView();
-                if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady() && ctrl.recursiveItems === null && !ctrl.searchAbortController) {
-                    ctrl.fetchRecursiveSearch();
+                if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady() && ctrl.recursiveItems === null) {
+                    if (!ctrl.searchAbortController) {
+                        await ctrl.fetchRecursiveSearch();
+                        if (
+                            !ctrl.isDisconnected
+                            && !ctrl.trashMode
+                            && ctrl.navToken === startNavToken
+                            && ctrl.recursiveItems === null
+                            && !ctrl.searchAbortController
+                        ) {
+                            ctrl.applyClientView();
+                        }
+                    }
+                } else {
+                    ctrl.applyClientView();
                 }
                 return true;
             }
@@ -1784,12 +1815,27 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
         if (persistLocation !== false) {
             ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
         }
-        ctrl.applyClientView();
-        if (ctrl.lastFetchFallbackApplied) {
-            ctrl.syncActiveTreeNode(false);
-        }
-        if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady() && ctrl.recursiveItems === null && !ctrl.searchAbortController) {
-            ctrl.fetchRecursiveSearch();
+        if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady() && ctrl.recursiveItems === null) {
+            if (ctrl.lastFetchFallbackApplied) {
+                ctrl.syncActiveTreeNode(false);
+            }
+            if (!ctrl.searchAbortController) {
+                await ctrl.fetchRecursiveSearch();
+                if (
+                    !ctrl.isDisconnected
+                    && !ctrl.trashMode
+                    && ctrl.navToken === startNavToken
+                    && ctrl.recursiveItems === null
+                    && !ctrl.searchAbortController
+                ) {
+                    ctrl.applyClientView();
+                }
+            }
+        } else {
+            ctrl.applyClientView();
+            if (ctrl.lastFetchFallbackApplied) {
+                ctrl.syncActiveTreeNode(false);
+            }
         }
         return true;
     } catch (err) {

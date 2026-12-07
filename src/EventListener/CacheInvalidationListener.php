@@ -221,6 +221,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         if (!$this->hasAnyCacheEnabledForEvent($event)) {
+            $this->drainAdjustedEventFlags($event);
             $this->cacheManager->bumpInRequestEpoch();
 
             return;
@@ -240,6 +241,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         if (!$this->hasAnyCacheEnabledForEvent($event)) {
+            $this->drainAdjustedEventFlags($event);
             $this->cacheManager->bumpInRequestEpoch();
 
             return;
@@ -297,6 +299,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         foreach ($events as $event) {
             if ($this->hasAnyCacheEnabledForEvent($event)) {
                 $activeEvents[] = $event;
+            } else {
+                $this->drainAdjustedEventFlags($event);
             }
         }
         if ($activeEvents === []) {
@@ -354,6 +358,13 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     foreach ($entry['targetCanonicals'] as $targetCanonical) {
                         if (!($quotaChecker?->consumeAdjustedFlag($targetCanonical) ?? false)) {
                             $allTargetQuotaAdjusted = false;
+                        }
+                    }
+                } elseif ($entry['targetCanonicals'] !== []) {
+                    $quotaChecker = $this->resolveExistingOrActiveQuotaCheckerForProfiles($entry['profiles']);
+                    if ($quotaChecker !== null) {
+                        foreach ($entry['targetCanonicals'] as $targetCanonical) {
+                            $quotaChecker->consumeAdjustedFlag($targetCanonical);
                         }
                     }
                 }
@@ -486,6 +497,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 $targetQuotaKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, StorageQuotaChecker::QUOTA_CACHE_KEY, $basePath);
                 $this->invalidateDirectoryKey($targetQuotaKey);
             }
+        } elseif ($adjustedTargetCanonical !== null) {
+            $this->resolveExistingOrActiveQuotaCheckerForProfiles($triggerProfiles)?->consumeAdjustedFlag($adjustedTargetCanonical);
         }
         if ($flags['quotaDetail']) {
             $targetQuotaDetailKey = $this->pathNormalizer->buildCanonicalKey($targetVolume, StorageQuotaChecker::QUOTA_DETAIL_CACHE_KEY, $basePath);
@@ -633,6 +646,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 if (!$eventQuotaAccounted) {
                     $allQuotaAccounted = false;
                 }
+            } else {
+                $this->drainQuotaFlagForEvent($event, false);
             }
 
             if ($flags['quotaDetail'] && (!$isZeroByteMutation || $event instanceof FolderCreatedEvent || ($event instanceof ItemMovedEvent && (!$event->isCopy || $samePhysicalRoot)) || $event instanceof ItemRenamedEvent)) {
@@ -649,6 +664,8 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 } else {
                     $allSizeIndexAdjusted = false;
                 }
+            } else {
+                $this->drainDuplicateFlagForEvent($event);
             }
         }
 
@@ -1024,7 +1041,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         $real = @realpath($path);
         $resolved = is_string($real) ? $real : $this->resolveNearestExistingPhysicalPath($path);
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
-        $normalized = (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+        $normalized = (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? PathNormalizer::foldCaseInsensitivePath($forward) : $forward;
 
         if (count($this->normalizedPhysicalPathCache) >= 256) {
             $this->normalizedPhysicalPathCache = [];
@@ -1159,7 +1176,7 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 $dirPart = $lastSlash !== false ? substr($slashed, 0, $lastSlash) : '';
                 $leafPrefix = $lastSlash !== false ? substr($slashed, $lastSlash + 1) : $slashed;
                 if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
-                    $leafPrefix = mb_strtolower($leafPrefix, 'UTF-8');
+                    $leafPrefix = PathNormalizer::foldCaseInsensitivePath($leafPrefix);
                 }
                 $normDir = $dirPart !== '' ? $this->normalizePhysicalPath($dirPart) : '';
                 if (
@@ -1332,5 +1349,64 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         }
 
         return $prefix . substr($rest, 0, $lastSlash);
+    }
+
+    /**
+     * @param iterable<ProfileConfig> $profiles
+     */
+    private function resolveExistingOrActiveQuotaCheckerForProfiles(iterable $profiles): ?StorageQuotaChecker
+    {
+        if ($this->quotaChecker !== null) {
+            return $this->quotaChecker;
+        }
+        if ($this->quotaCheckerResolved) {
+            return $this->resolvedQuotaChecker;
+        }
+        foreach ($profiles as $profile) {
+            if ($profile->storageQuota !== null && trim($profile->storageQuota) !== '') {
+                return $this->getQuotaChecker();
+            }
+        }
+
+        return null;
+    }
+
+    private function drainAdjustedEventFlags(AbstractFileManagerEvent $event): void
+    {
+        $this->drainQuotaFlagForEvent($event, true);
+        $this->drainDuplicateFlagForEvent($event);
+    }
+
+    private function drainQuotaFlagForEvent(AbstractFileManagerEvent $event, bool $includeCrossVolumeTarget = true): void
+    {
+        $quotaChecker = $this->resolveExistingOrActiveQuotaCheckerForProfiles([$event->profile]);
+        if ($quotaChecker === null) {
+            return;
+        }
+        if ($event instanceof FileUploadedEvent && !$event->fromArchiveExtraction) {
+            $quotaChecker->consumeAdjustedFlag($event->canonicalPath);
+        } elseif ($event instanceof FileDeletedEvent || $event instanceof FolderDeletedEvent) {
+            $quotaChecker->consumeAdjustedFlag($event->canonicalPath);
+        } elseif ($event instanceof ItemClonedEvent) {
+            $quotaChecker->consumeAdjustedFlag($event->clonedCanonicalPath);
+        } elseif ($event instanceof ItemMovedEvent) {
+            if (!$event->isCopy) {
+                $quotaChecker->consumeAdjustedFlag($event->canonicalPath);
+            }
+            if ($event->isCopy || ($includeCrossVolumeTarget && $event->targetCanonicalPath !== $event->canonicalPath)) {
+                $quotaChecker->consumeAdjustedFlag($event->targetCanonicalPath);
+            }
+        }
+    }
+
+    private function drainDuplicateFlagForEvent(AbstractFileManagerEvent $event): void
+    {
+        if (!$event instanceof FileUploadedEvent || $event->fromArchiveExtraction) {
+            return;
+        }
+        $duplicateDetector = ($this->duplicateDetector !== null || $this->duplicateDetectorResolved || (($event->profile->duplicateDetection['enabled'] ?? false) === true))
+            ? $this->getDuplicateDetector()
+            : null;
+        $duplicateDetector?->consumeSizeIndexAdjustedFlag($event->canonicalPath);
     }
 }

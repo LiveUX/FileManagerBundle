@@ -702,35 +702,77 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             });
         });
 
-        foreach (array_keys($this->itemCache) as $cachedKey) {
-            $cachedKeyStr = (string) $cachedKey;
-            if (isset($exactTargets[$cachedKeyStr])) {
-                unset($this->itemCache[$cachedKeyStr]);
-                continue;
-            }
-            foreach ($targets as $canonicalKey => $prefix) {
-                if ($cachedKeyStr === (string) $canonicalKey || str_starts_with($cachedKeyStr, $prefix)) {
-                    unset($this->itemCache[$cachedKeyStr]);
-                    break;
-                }
+        $this->evictDeletedKeysFromCache($this->itemCache, $exactTargets, $targets);
+        if ($this->memoryCache !== null) {
+            $this->evictDeletedKeysFromCache($this->memoryCache, $exactTargets, $targets);
+        }
+    }
+
+    /**
+     * @param array<string, FolderMetadata> $cache
+     * @param array<string, string>         $exactTargets
+     * @param array<string, string>         $targets
+     */
+    private function evictDeletedKeysFromCache(array &$cache, array $exactTargets, array $targets): void
+    {
+        if ($cache === []) {
+            return;
+        }
+
+        foreach (array_keys($exactTargets) as $exactKey) {
+            unset($cache[(string) $exactKey]);
+        }
+
+        if ($targets === [] || $cache === []) {
+            return;
+        }
+
+        $slashTargets = [];
+        $specialTargets = [];
+        foreach ($targets as $canonicalKey => $prefix) {
+            $keyStr = (string) $canonicalKey;
+            if (!str_ends_with($keyStr, '/') && !str_ends_with($keyStr, '::')) {
+                $slashTargets[$keyStr] = true;
+            } else {
+                $specialTargets[$keyStr] = $prefix;
             }
         }
 
-        if ($this->memoryCache !== null) {
-            foreach (array_keys($this->memoryCache) as $key) {
-                $keyStr = (string) $key;
-                if (isset($exactTargets[$keyStr])) {
-                    unset($this->memoryCache[$keyStr]);
-                    continue;
-                }
-                foreach ($targets as $canonicalKey => $prefix) {
-                    if ($keyStr === (string) $canonicalKey || str_starts_with($keyStr, $prefix)) {
-                        unset($this->memoryCache[$keyStr]);
-                        break;
-                    }
-                }
+        foreach (array_keys($cache) as $cachedKey) {
+            $cachedKeyStr = (string) $cachedKey;
+            if ($this->matchesAnyPrefixTarget($cachedKeyStr, $slashTargets, $specialTargets)) {
+                unset($cache[$cachedKeyStr]);
             }
         }
+    }
+
+    /**
+     * @param array<string, true>   $slashTargets
+     * @param array<string, string> $specialTargets
+     */
+    private function matchesAnyPrefixTarget(string $keyStr, array $slashTargets, array $specialTargets): bool
+    {
+        if ($slashTargets !== []) {
+            $cursor = $keyStr;
+            while (true) {
+                if (isset($slashTargets[$cursor])) {
+                    return true;
+                }
+                $pos = strrpos($cursor, '/');
+                if ($pos === false) {
+                    break;
+                }
+                $cursor = substr($cursor, 0, $pos);
+            }
+        }
+
+        foreach ($specialTargets as $canonicalKey => $prefix) {
+            if ($keyStr === (string) $canonicalKey || str_starts_with($keyStr, $prefix)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function relocatePrefix(string $oldCanonicalPrefix, string $newCanonicalPrefix): void
@@ -784,9 +826,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($normalizedPairs, $prefixQueries, $exactHashQueries, $quotedTable, $now): void {
-            // Fast-path bailout so metadata-free moves skip BEGIN/COMMIT; inside tx we re-fetch
-            // to avoid acting on a stale pre-transaction snapshot under concurrent writes.
-            if ($this->fetchRelocationRows($c, $quotedTable, $exactHashQueries, $prefixQueries) === []) {
+            // Fast-path existence probe (SELECT 1 LIMIT 1) avoids transferring full JSON payloads twice
+            // and skips BEGIN/COMMIT completely on metadata-free moves.
+            if (!$this->hasAnyRelocationRows($c, $quotedTable, $exactHashQueries, $prefixQueries)) {
                 return;
             }
 
@@ -820,48 +862,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 }
 
                 $hashesToDelete = [];
-                $changed = false;
-
-                foreach ($normalizedPairs as $pair) {
-                    $oldPrefix = $pair['old'];
-                    $oldSlash = $pair['oldSlash'];
-                    $newPrefix = $pair['new'];
-                    $newSlash = $pair['newSlash'];
-                    $isExact = $pair['exact'];
-
-                    $next = [];
-                    $pairChanged = false;
-                    foreach ($state as $entry) {
-                        $nfcKeyStr = $entry['nfcKey'];
-                        if ($nfcKeyStr === $oldPrefix || (!$isExact && str_starts_with($nfcKeyStr, $oldSlash))) {
-                            foreach ($entry['originalHashes'] as $origHash) {
-                                $hashesToDelete[] = $origHash;
-                            }
-                            $newKey = $nfcKeyStr === $oldPrefix
-                                ? $newPrefix
-                                : $newSlash . substr($nfcKeyStr, strlen($oldSlash));
-                            $next[$newKey] = [
-                                'nfcKey' => $newKey,
-                                'payload' => $entry['payload'],
-                                'isExactNfc' => true,
-                                'mutated' => true,
-                                'originalHashes' => [],
-                            ];
-                            $pairChanged = true;
-                        } elseif ($nfcKeyStr === $newPrefix || (!$isExact && str_starts_with($nfcKeyStr, $newSlash))) {
-                            foreach ($entry['originalHashes'] as $origHash) {
-                                $hashesToDelete[] = $origHash;
-                            }
-                            $pairChanged = true;
-                        } elseif (!isset($next[$nfcKeyStr])) {
-                            $next[$nfcKeyStr] = $entry;
-                        }
-                    }
-                    if ($pairChanged) {
-                        $state = $next;
-                        $changed = true;
-                    }
-                }
+                $changed = $this->applyRelocationPairsToState($state, $normalizedPairs, $hashesToDelete);
 
                 if (!$changed) {
                     return;
@@ -908,8 +909,8 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
-            // Fast-path bailout on 0 rows; re-fetch inside tx so concurrent metadata edits are never lost.
-            if ($this->fetchCopyPrefixRows($c, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix) === []) {
+            // Fast-path existence probe (SELECT 1 LIMIT 1) avoids transferring full JSON payloads twice.
+            if (!$this->hasAnyCopyPrefixRows($c, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix)) {
                 return;
             }
 
@@ -1071,6 +1072,301 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
     }
 
     /**
+     * Applies normalized relocation pairs in exact order using O(1) hash lookups for exact file pairs
+     * and O(M × depth) single-pass batching for consecutive disjoint folder prefix pairs.
+     *
+     * @param array<string, array{nfcKey: string, payload: string, isExactNfc: bool, mutated: bool, originalHashes: list<string>}> $state
+     * @param list<array{old: string, oldSlash: string, new: string, newSlash: string, exact: bool}>                               $normalizedPairs
+     * @param list<string>                                                                                                         $hashesToDelete
+     */
+    private function applyRelocationPairsToState(array &$state, array $normalizedPairs, array &$hashesToDelete): bool
+    {
+        $changed = false;
+        /** @var array<string, array{old: string, oldSlash: string, new: string, newSlash: string}> $batchOldMap */
+        $batchOldMap = [];
+        /** @var array<string, true> $batchNewSet */
+        $batchNewSet = [];
+        /** @var array<string, true> $batchPrefixes */
+        $batchPrefixes = [];
+        /** @var array<string, true> $batchAncestors */
+        $batchAncestors = [];
+
+        $flushPrefixBatch = function () use (&$state, &$hashesToDelete, &$changed, &$batchOldMap, &$batchNewSet, &$batchPrefixes, &$batchAncestors): void {
+            if ($batchOldMap === []) {
+                return;
+            }
+            if ($this->applyDisjointPrefixBatchToState($state, $batchOldMap, $batchNewSet, $hashesToDelete)) {
+                $changed = true;
+            }
+            $batchOldMap = [];
+            $batchNewSet = [];
+            $batchPrefixes = [];
+            $batchAncestors = [];
+        };
+
+        foreach ($normalizedPairs as $pair) {
+            $oldPrefix = $pair['old'];
+            $newPrefix = $pair['new'];
+
+            if ($pair['exact']) {
+                $flushPrefixBatch();
+                if (isset($state[$newPrefix])) {
+                    foreach ($state[$newPrefix]['originalHashes'] as $origHash) {
+                        $hashesToDelete[] = $origHash;
+                    }
+                    unset($state[$newPrefix]);
+                    $changed = true;
+                }
+                if (isset($state[$oldPrefix])) {
+                    $oldEntry = $state[$oldPrefix];
+                    unset($state[$oldPrefix]);
+                    foreach ($oldEntry['originalHashes'] as $origHash) {
+                        $hashesToDelete[] = $origHash;
+                    }
+                    $state[$newPrefix] = [
+                        'nfcKey' => $newPrefix,
+                        'payload' => $oldEntry['payload'],
+                        'isExactNfc' => true,
+                        'mutated' => true,
+                        'originalHashes' => [],
+                    ];
+                    $changed = true;
+                }
+                continue;
+            }
+
+            $isSlashPrefix = !str_ends_with($oldPrefix, '/') && !str_ends_with($oldPrefix, '::')
+                && !str_ends_with($newPrefix, '/') && !str_ends_with($newPrefix, '::');
+            if (!$isSlashPrefix) {
+                $flushPrefixBatch();
+                if ($this->applySinglePrefixPairToState($state, $pair, $hashesToDelete)) {
+                    $changed = true;
+                }
+                continue;
+            }
+
+            if (
+                $this->prefixOverlapsBatch($oldPrefix, $batchPrefixes, $batchAncestors)
+                || $this->prefixOverlapsBatch($newPrefix, $batchPrefixes, $batchAncestors)
+                || str_starts_with($newPrefix, $pair['oldSlash'])
+                || str_starts_with($oldPrefix, $pair['newSlash'])
+            ) {
+                $flushPrefixBatch();
+            }
+
+            if (str_starts_with($newPrefix, $pair['oldSlash']) || str_starts_with($oldPrefix, $pair['newSlash'])) {
+                if ($this->applySinglePrefixPairToState($state, $pair, $hashesToDelete)) {
+                    $changed = true;
+                }
+                continue;
+            }
+
+            $batchOldMap[$oldPrefix] = [
+                'old' => $oldPrefix,
+                'oldSlash' => $pair['oldSlash'],
+                'new' => $newPrefix,
+                'newSlash' => $pair['newSlash'],
+            ];
+            $batchNewSet[$newPrefix] = true;
+            $this->registerPrefixInBatch($oldPrefix, $batchPrefixes, $batchAncestors);
+            $this->registerPrefixInBatch($newPrefix, $batchPrefixes, $batchAncestors);
+        }
+
+        $flushPrefixBatch();
+
+        return $changed;
+    }
+
+    /**
+     * @param array<string, array{nfcKey: string, payload: string, isExactNfc: bool, mutated: bool, originalHashes: list<string>}> $state
+     * @param array<string, array{old: string, oldSlash: string, new: string, newSlash: string}>                                   $batchOldMap
+     * @param array<string, true>                                                                                                  $batchNewSet
+     * @param list<string>                                                                                                         $hashesToDelete
+     */
+    private function applyDisjointPrefixBatchToState(array &$state, array $batchOldMap, array $batchNewSet, array &$hashesToDelete): bool
+    {
+        $next = [];
+        $batchChanged = false;
+
+        foreach ($state as $entry) {
+            $nfcKeyStr = $entry['nfcKey'];
+            $matchedOld = null;
+            $matchedNew = false;
+            $cursor = $nfcKeyStr;
+            while (true) {
+                if (isset($batchOldMap[$cursor])) {
+                    $matchedOld = $batchOldMap[$cursor];
+                    break;
+                }
+                if (isset($batchNewSet[$cursor])) {
+                    $matchedNew = true;
+                    break;
+                }
+                $pos = strrpos($cursor, '/');
+                if ($pos === false) {
+                    break;
+                }
+                $cursor = substr($cursor, 0, $pos);
+            }
+
+            if ($matchedOld !== null) {
+                foreach ($entry['originalHashes'] as $origHash) {
+                    $hashesToDelete[] = $origHash;
+                }
+                $newKey = $nfcKeyStr === $matchedOld['old']
+                    ? $matchedOld['new']
+                    : $matchedOld['newSlash'] . substr($nfcKeyStr, strlen($matchedOld['oldSlash']));
+                $next[$newKey] = [
+                    'nfcKey' => $newKey,
+                    'payload' => $entry['payload'],
+                    'isExactNfc' => true,
+                    'mutated' => true,
+                    'originalHashes' => [],
+                ];
+                $batchChanged = true;
+            } elseif ($matchedNew) {
+                foreach ($entry['originalHashes'] as $origHash) {
+                    $hashesToDelete[] = $origHash;
+                }
+                $batchChanged = true;
+            } elseif (!isset($next[$nfcKeyStr])) {
+                $next[$nfcKeyStr] = $entry;
+            }
+        }
+
+        if ($batchChanged) {
+            $state = $next;
+        }
+
+        return $batchChanged;
+    }
+
+    /**
+     * @param array<string, array{nfcKey: string, payload: string, isExactNfc: bool, mutated: bool, originalHashes: list<string>}> $state
+     * @param array{old: string, oldSlash: string, new: string, newSlash: string, exact: bool}                                     $pair
+     * @param list<string>                                                                                                         $hashesToDelete
+     */
+    private function applySinglePrefixPairToState(array &$state, array $pair, array &$hashesToDelete): bool
+    {
+        $oldPrefix = $pair['old'];
+        $oldSlash = $pair['oldSlash'];
+        $newPrefix = $pair['new'];
+        $newSlash = $pair['newSlash'];
+
+        $next = [];
+        $pairChanged = false;
+        foreach ($state as $entry) {
+            $nfcKeyStr = $entry['nfcKey'];
+            if ($nfcKeyStr === $oldPrefix || str_starts_with($nfcKeyStr, $oldSlash)) {
+                foreach ($entry['originalHashes'] as $origHash) {
+                    $hashesToDelete[] = $origHash;
+                }
+                $newKey = $nfcKeyStr === $oldPrefix
+                    ? $newPrefix
+                    : $newSlash . substr($nfcKeyStr, strlen($oldSlash));
+                $next[$newKey] = [
+                    'nfcKey' => $newKey,
+                    'payload' => $entry['payload'],
+                    'isExactNfc' => true,
+                    'mutated' => true,
+                    'originalHashes' => [],
+                ];
+                $pairChanged = true;
+            } elseif ($nfcKeyStr === $newPrefix || str_starts_with($nfcKeyStr, $newSlash)) {
+                foreach ($entry['originalHashes'] as $origHash) {
+                    $hashesToDelete[] = $origHash;
+                }
+                $pairChanged = true;
+            } elseif (!isset($next[$nfcKeyStr])) {
+                $next[$nfcKeyStr] = $entry;
+            }
+        }
+        if ($pairChanged) {
+            $state = $next;
+        }
+
+        return $pairChanged;
+    }
+
+    /**
+     * @param array<string, true> $batchPrefixes
+     * @param array<string, true> $batchAncestors
+     */
+    private function prefixOverlapsBatch(string $prefix, array $batchPrefixes, array $batchAncestors): bool
+    {
+        if (isset($batchAncestors[$prefix])) {
+            return true;
+        }
+        $cursor = $prefix;
+        while (true) {
+            if (isset($batchPrefixes[$cursor])) {
+                return true;
+            }
+            $pos = strrpos($cursor, '/');
+            if ($pos === false) {
+                break;
+            }
+            $cursor = substr($cursor, 0, $pos);
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<string, true> $batchPrefixes
+     * @param array<string, true> $batchAncestors
+     */
+    private function registerPrefixInBatch(string $prefix, array &$batchPrefixes, array &$batchAncestors): void
+    {
+        $batchPrefixes[$prefix] = true;
+        $cursor = $prefix;
+        while (($pos = strrpos($cursor, '/')) !== false) {
+            $cursor = substr($cursor, 0, $pos);
+            if ($cursor !== '') {
+                $batchAncestors[$cursor] = true;
+            }
+        }
+    }
+
+    /**
+     * @param array<string, true> $exactHashQueries
+     * @param array<string, true> $prefixQueries
+     */
+    private function hasAnyRelocationRows(
+        Connection $conn,
+        string $quotedTable,
+        array $exactHashQueries,
+        array $prefixQueries,
+    ): bool {
+        $platform = $conn->getDatabasePlatform();
+        if ($exactHashQueries !== []) {
+            foreach (array_chunk(array_keys($exactHashQueries), 200) as $hashChunk) {
+                $placeholders = implode(', ', array_fill(0, count($hashChunk), '?'));
+                $sql = $platform->modifyLimitQuery(
+                    sprintf('SELECT 1 FROM %s WHERE key_hash IN (%s)', $quotedTable, $placeholders),
+                    1,
+                );
+                if ($conn->fetchOne($sql, $hashChunk) !== false) {
+                    return true;
+                }
+            }
+        }
+
+        foreach (array_chunk(array_keys($prefixQueries), 25) as $chunk) {
+            [$where, $params] = $this->buildPrefixChunkWhere($conn, $chunk);
+            $sql = $platform->modifyLimitQuery(
+                sprintf('SELECT 1 FROM %s WHERE %s', $quotedTable, $where),
+                1,
+            );
+            if ($conn->fetchOne($sql, $params) !== false) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param array<string, true> $exactHashQueries
      * @param array<string, true> $prefixQueries
      *
@@ -1100,31 +1396,9 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         foreach (array_chunk(array_keys($prefixQueries), 25) as $chunk) {
-            $clauses = [];
-            $params = [];
-            foreach ($chunk as $idx => $prefix) {
-                [$clause, $cParams] = $this->buildPrefixWhere($conn, (string) $prefix);
-                $renamedClause = str_replace(
-                    [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
-                    [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
-                    $clause,
-                );
-                $clauses[] = '(' . $renamedClause . ')';
-                foreach ($cParams as $pk => $pv) {
-                    $newKey = match ($pk) {
-                        'hash' => 'h' . $idx,
-                        'prefix191' => 'p191_' . $idx,
-                        'rangeStart' => 'rs_' . $idx,
-                        'rangeEnd' => 're_' . $idx,
-                        'prefix' => 'p' . $idx,
-                        default => $pk . '_' . $idx,
-                    };
-                    $params[$newKey] = $pv;
-                }
-            }
-
+            [$where, $params] = $this->buildPrefixChunkWhere($conn, $chunk);
             $rows = $conn->fetchAllAssociative(
-                sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, implode(' OR ', $clauses)),
+                sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, $where),
                 $params,
             );
             foreach ($rows as $row) {
@@ -1139,11 +1413,75 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
     }
 
     /**
+     * @param list<int|string> $chunk
+     *
+     * @return array{0: string, 1: array<string, mixed>}
+     */
+    private function buildPrefixChunkWhere(Connection $conn, array $chunk): array
+    {
+        $clauses = [];
+        $params = [];
+        foreach ($chunk as $idx => $prefix) {
+            [$clause, $cParams] = $this->buildPrefixWhere($conn, (string) $prefix);
+            $renamedClause = str_replace(
+                [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
+                [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
+                $clause,
+            );
+            $clauses[] = '(' . $renamedClause . ')';
+            foreach ($cParams as $pk => $pv) {
+                $newKey = match ($pk) {
+                    'hash' => 'h' . $idx,
+                    'prefix191' => 'p191_' . $idx,
+                    'rangeStart' => 'rs_' . $idx,
+                    'rangeEnd' => 're_' . $idx,
+                    'prefix' => 'p' . $idx,
+                    default => $pk . '_' . $idx,
+                };
+                $params[$newKey] = $pv;
+            }
+        }
+
+        return [implode(' OR ', $clauses), $params];
+    }
+
+    private function hasAnyCopyPrefixRows(
+        Connection $conn,
+        string $quotedTable,
+        string $sourceCanonicalPrefix,
+        string $targetCanonicalPrefix,
+    ): bool {
+        [$where, $params] = $this->buildCopyPrefixWhere($conn, $sourceCanonicalPrefix, $targetCanonicalPrefix);
+        $sql = $conn->getDatabasePlatform()->modifyLimitQuery(
+            sprintf('SELECT 1 FROM %s WHERE %s', $quotedTable, $where),
+            1,
+        );
+
+        return $conn->fetchOne($sql, $params) !== false;
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     private function fetchCopyPrefixRows(
         Connection $conn,
         string $quotedTable,
+        string $sourceCanonicalPrefix,
+        string $targetCanonicalPrefix,
+    ): array {
+        [$where, $params] = $this->buildCopyPrefixWhere($conn, $sourceCanonicalPrefix, $targetCanonicalPrefix);
+
+        return $conn->fetchAllAssociative(
+            sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, $where),
+            $params,
+        );
+    }
+
+    /**
+     * @return array{0: string, 1: array<string, mixed>}
+     */
+    private function buildCopyPrefixWhere(
+        Connection $conn,
         string $sourceCanonicalPrefix,
         string $targetCanonicalPrefix,
     ): array {
@@ -1176,10 +1514,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             }
         }
 
-        return $conn->fetchAllAssociative(
-            sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE (%s) OR (%s)', $quotedTable, $renamedSrc, $renamedTgt),
-            $params,
-        );
+        return [sprintf('(%s) OR (%s)', $renamedSrc, $renamedTgt), $params];
     }
 
     /**

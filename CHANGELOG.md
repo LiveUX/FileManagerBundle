@@ -9,6 +9,23 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Multi-Tenant User Folder Isolation (`user_scope`):** Added per-profile `user_scope` configuration (`enabled`, `prefix`, `segment_prefix`, `strategy: 'id'|'identifier'|'hash'`, `bypass_roles`, `allow_anonymous`) across `Configuration`, `ProfileConfig`, `YamlConfigProvider`, `DynamicPathResolver`, `VolumeRegistry`, and `FlysystemStorageFactory`.
+  - Automatically confines authenticated Symfony `Security` users to their own isolated subfolder (e.g. `uyeler/uye-42/`) across **LocalFileSystem, AwsS3 (MinIO/R2/Backblaze), and FlysystemService** (`PrefixedFilesystemOperator`), blocking path traversal and cross-tenant access (`403` fail-closed when unauthenticated and `allow_anonymous: false`).
+  - Users with any role in `bypass_roles` (default `['ROLE_ADMIN']`) bypass isolation and see the full volume root via `<twig:LiveUX:FileManager:Browser />`, including HMAC-signed admin share links (`u=*`).
+  - Enforced `private` HTTP cache headers on `DownloadController` and `ThumbnailController` whenever `user_scope` is active.
+- **Modal-less `<twig:LiveUX:FileManager:Dropzone />` Component:** Added `DropzoneComponent`, `Dropzone.html.twig`, lazy Stimulus controller `dropzone_controller.js` (`6.4 KB` gzip), and standalone `shadcn`-tokenized light/dark/mobile stylesheet `dropzone.css` (`1.7 KB` gzip).
+  - Embeds directly inside forms and Symfony UX LiveComponents without opening a folder tree or `<dialog>` modal.
+  - Enforces 100% of profile rules: `volumes`, `direct_upload` (presigned S3 single-PUT & multipart + server/chunked fallback + `0–100%` progress bar + cancel/abort), `upload_allow`, `upload_deny`, `upload_max_size`, `storage_quota`, `naming.slugger`, `security.sanitize_svg`, `csrf_protection`, `voter_enabled`, and thumbnails.
+  - Optional `showLibrary: true` tab displays the user's previously uploaded files as a compact thumbnail strip for 1-click selection without re-uploading.
+  - Syncs selected/uploaded values to both the hidden `<input>` (`input` + `change` events for LiveComponent `data-model`) and a bubbling `liveux-fm:dropzone-select` custom event.
+- **12-Language Dropzone Translations & Beginner Guides:** Added `dropzone_widget.*` keys across all 12 locale catalogs (`en`, `tr`, `ar`, `de`, `es`, `fr`, `it`, `ja`, `nl`, `pl`, `pt`, `zh_CN`) and published beginner-friendly guides ([EN](docs/en/15-dropzone-and-user-scope.md) & [TR](docs/tr/15-dropzone-ve-kullanici-izolasyonu.md)) with `docs/images/dropzone-showcase.png`.
+
+### Security & Hardening
+- **Cumulative Deep Audit (Sweeps 82–97):** Hardened cross-volume sidebar & recursive-search transitions, multi-instance inline focus/lightbox scoping, readonly `PickerController` locks, direct-S3 policy/retry/abort guards, Turbo Drive before-cache restoration, and 6 WYSIWYG adapter edge cases (`636` PHPUnit tests / `12,446` assertions, `124/124` JS tests, `0` PHPStan errors, `0` PHP-CS-Fixer violations).
+
 ## [0.2.6] - 2026-12-05
 
 ### Fixed

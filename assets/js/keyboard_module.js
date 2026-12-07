@@ -387,9 +387,11 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         if (event.ctrlKey || event.metaKey || event.altKey) {
             return;
         }
-        const activeTag = (typeof document !== 'undefined' && document.activeElement?.tagName)
-            ? document.activeElement.tagName.toUpperCase()
-            : '';
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const activeTag = activeEl?.tagName ? activeEl.tagName.toUpperCase() : '';
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(activeTag) || Boolean(activeEl?.isContentEditable)) {
+            return;
+        }
         const onMedia = activeTag === 'VIDEO' || activeTag === 'AUDIO';
         const canNav = !onMedia && (!Array.isArray(ctrl.lightboxItems) || ctrl.lightboxItems.length > 1);
         const canZoom = !onMedia && (!ctrl.hasLightboxStageTarget || Boolean(ctrl.lightboxStageTarget?.querySelector?.('.liveux-fm-lightbox-img')));

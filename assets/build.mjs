@@ -24,6 +24,7 @@ const CHECK_ONLY = process.argv.includes('--check');
 const JS_FILES = [
     'controllers/browser_controller.js',
     'controllers/dialog_controller.js',
+    'controllers/dropzone_controller.js',
     'controllers/picker_controller.js',
     'js/action_runtime_module.js',
     'js/builtin_icons_module.js',
@@ -64,6 +65,7 @@ const JS_FILES = [
 
 const CSS_FILES = [
     'styles/core.css',
+    'styles/dropzone.css',
 ];
 
 function extractCssSlice(css, name) {

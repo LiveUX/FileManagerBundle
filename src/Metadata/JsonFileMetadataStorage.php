@@ -201,20 +201,57 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
         $this->mutateLocked(static function (array $all) use ($targets, $exactTargets): ?array {
             $changed = false;
 
+            foreach (array_keys($exactTargets) as $exactKey) {
+                $exactKeyStr = (string) $exactKey;
+                if (array_key_exists($exactKeyStr, $all)) {
+                    unset($all[$exactKeyStr]);
+                    $changed = true;
+                }
+            }
+
+            if ($targets === [] || $all === []) {
+                return $changed ? $all : null;
+            }
+
+            $slashTargets = [];
+            $specialTargets = [];
+            foreach ($targets as $targetKey => $prefix) {
+                $targetKeyStr = (string) $targetKey;
+                if (!str_ends_with($targetKeyStr, '/') && !str_ends_with($targetKeyStr, '::')) {
+                    $slashTargets[$targetKeyStr] = true;
+                } else {
+                    $specialTargets[$targetKeyStr] = $prefix;
+                }
+            }
+
             foreach (array_keys($all) as $key) {
                 $keyStr = (string) $key;
-                if (isset($exactTargets[$keyStr])) {
+                $matched = false;
+                if ($slashTargets !== []) {
+                    $cursor = $keyStr;
+                    while (true) {
+                        if (isset($slashTargets[$cursor])) {
+                            $matched = true;
+                            break;
+                        }
+                        $pos = strrpos($cursor, '/');
+                        if ($pos === false) {
+                            break;
+                        }
+                        $cursor = substr($cursor, 0, $pos);
+                    }
+                }
+                if (!$matched && $specialTargets !== []) {
+                    foreach ($specialTargets as $targetKey => $prefix) {
+                        if ($keyStr === (string) $targetKey || str_starts_with($keyStr, $prefix)) {
+                            $matched = true;
+                            break;
+                        }
+                    }
+                }
+                if ($matched) {
                     unset($all[$keyStr]);
                     $changed = true;
-                    continue;
-                }
-                foreach ($targets as $targetKey => $prefix) {
-                    $targetKeyStr = (string) $targetKey;
-                    if ($keyStr === $targetKeyStr || str_starts_with($keyStr, $prefix)) {
-                        unset($all[$keyStr]);
-                        $changed = true;
-                        break;
-                    }
                 }
             }
 
@@ -284,48 +321,220 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             return;
         }
 
-        $this->mutateLocked(static function (array $all) use ($normalized): ?array {
+        $this->mutateLocked(function (array $all) use ($normalized): ?array {
             $state = $all;
-            $changed = false;
-
-            foreach ($normalized as $rule) {
-                if ($rule['exact']) {
-                    if (array_key_exists($rule['old'], $state)) {
-                        $state[$rule['new']] = $state[$rule['old']];
-                        unset($state[$rule['old']]);
-                        $changed = true;
-                    } elseif (array_key_exists($rule['new'], $state)) {
-                        unset($state[$rule['new']]);
-                        $changed = true;
-                    }
-                    continue;
-                }
-
-                $next = [];
-                $ruleChanged = false;
-                foreach ($state as $key => $meta) {
-                    $keyStr = (string) $key;
-                    if ($keyStr === $rule['old']) {
-                        $next[$rule['new']] = $meta;
-                        $ruleChanged = true;
-                    } elseif (str_starts_with($keyStr, $rule['oldChild'])) {
-                        $relSuffix = substr($keyStr, strlen($rule['oldChild']));
-                        $next[$rule['newChild'] . $relSuffix] = $meta;
-                        $ruleChanged = true;
-                    } elseif ($keyStr === $rule['new'] || str_starts_with($keyStr, $rule['newChild'])) {
-                        $ruleChanged = true;
-                    } else {
-                        $next[$keyStr] = $meta;
-                    }
-                }
-                if ($ruleChanged) {
-                    $state = $next;
-                    $changed = true;
-                }
-            }
+            $changed = $this->applyRelocationRules($state, $normalized);
 
             return $changed ? $state : null;
         });
+    }
+
+    /**
+     * @param array<string, array<string, mixed>>                                                    $state
+     * @param list<array{old: string, oldChild: string, new: string, newChild: string, exact: bool}> $normalized
+     */
+    private function applyRelocationRules(array &$state, array $normalized): bool
+    {
+        $changed = false;
+        /** @var array<string, array{old: string, oldChild: string, new: string, newChild: string}> $batchOldMap */
+        $batchOldMap = [];
+        /** @var array<string, true> $batchNewSet */
+        $batchNewSet = [];
+        /** @var array<string, true> $batchPrefixes */
+        $batchPrefixes = [];
+        /** @var array<string, true> $batchAncestors */
+        $batchAncestors = [];
+
+        $flushPrefixBatch = function () use (&$state, &$changed, &$batchOldMap, &$batchNewSet, &$batchPrefixes, &$batchAncestors): void {
+            if ($batchOldMap === []) {
+                return;
+            }
+            if ($this->applyDisjointPrefixBatch($state, $batchOldMap, $batchNewSet)) {
+                $changed = true;
+            }
+            $batchOldMap = [];
+            $batchNewSet = [];
+            $batchPrefixes = [];
+            $batchAncestors = [];
+        };
+
+        foreach ($normalized as $rule) {
+            if ($rule['exact']) {
+                $flushPrefixBatch();
+                if (array_key_exists($rule['old'], $state)) {
+                    $state[$rule['new']] = $state[$rule['old']];
+                    unset($state[$rule['old']]);
+                    $changed = true;
+                } elseif (array_key_exists($rule['new'], $state)) {
+                    unset($state[$rule['new']]);
+                    $changed = true;
+                }
+                continue;
+            }
+
+            $oldPrefix = $rule['old'];
+            $newPrefix = $rule['new'];
+            $isSlashPrefix = !str_ends_with($oldPrefix, '/') && !str_ends_with($oldPrefix, '::')
+                && !str_ends_with($newPrefix, '/') && !str_ends_with($newPrefix, '::');
+            if (!$isSlashPrefix) {
+                $flushPrefixBatch();
+                if ($this->applySinglePrefixRule($state, $rule)) {
+                    $changed = true;
+                }
+                continue;
+            }
+
+            if (
+                $this->prefixOverlapsBatch($oldPrefix, $batchPrefixes, $batchAncestors)
+                || $this->prefixOverlapsBatch($newPrefix, $batchPrefixes, $batchAncestors)
+                || str_starts_with($newPrefix, $rule['oldChild'])
+                || str_starts_with($oldPrefix, $rule['newChild'])
+            ) {
+                $flushPrefixBatch();
+            }
+
+            if (str_starts_with($newPrefix, $rule['oldChild']) || str_starts_with($oldPrefix, $rule['newChild'])) {
+                if ($this->applySinglePrefixRule($state, $rule)) {
+                    $changed = true;
+                }
+                continue;
+            }
+
+            $batchOldMap[$oldPrefix] = [
+                'old' => $oldPrefix,
+                'oldChild' => $rule['oldChild'],
+                'new' => $newPrefix,
+                'newChild' => $rule['newChild'],
+            ];
+            $batchNewSet[$newPrefix] = true;
+            $this->registerPrefixInBatch($oldPrefix, $batchPrefixes, $batchAncestors);
+            $this->registerPrefixInBatch($newPrefix, $batchPrefixes, $batchAncestors);
+        }
+
+        $flushPrefixBatch();
+
+        return $changed;
+    }
+
+    /**
+     * @param array<string, array<string, mixed>>                                                $state
+     * @param array<string, array{old: string, oldChild: string, new: string, newChild: string}> $batchOldMap
+     * @param array<string, true>                                                                $batchNewSet
+     */
+    private function applyDisjointPrefixBatch(array &$state, array $batchOldMap, array $batchNewSet): bool
+    {
+        $next = [];
+        $batchChanged = false;
+
+        foreach ($state as $key => $meta) {
+            $keyStr = (string) $key;
+            $matchedOld = null;
+            $matchedNew = false;
+            $cursor = $keyStr;
+            while (true) {
+                if (isset($batchOldMap[$cursor])) {
+                    $matchedOld = $batchOldMap[$cursor];
+                    break;
+                }
+                if (isset($batchNewSet[$cursor])) {
+                    $matchedNew = true;
+                    break;
+                }
+                $pos = strrpos($cursor, '/');
+                if ($pos === false) {
+                    break;
+                }
+                $cursor = substr($cursor, 0, $pos);
+            }
+
+            if ($matchedOld !== null) {
+                $newKey = $keyStr === $matchedOld['old']
+                    ? $matchedOld['new']
+                    : $matchedOld['newChild'] . substr($keyStr, strlen($matchedOld['oldChild']));
+                $next[$newKey] = $meta;
+                $batchChanged = true;
+            } elseif ($matchedNew) {
+                $batchChanged = true;
+            } else {
+                $next[$keyStr] = $meta;
+            }
+        }
+
+        if ($batchChanged) {
+            $state = $next;
+        }
+
+        return $batchChanged;
+    }
+
+    /**
+     * @param array<string, array<string, mixed>>                                              $state
+     * @param array{old: string, oldChild: string, new: string, newChild: string, exact: bool} $rule
+     */
+    private function applySinglePrefixRule(array &$state, array $rule): bool
+    {
+        $next = [];
+        $ruleChanged = false;
+        foreach ($state as $key => $meta) {
+            $keyStr = (string) $key;
+            if ($keyStr === $rule['old']) {
+                $next[$rule['new']] = $meta;
+                $ruleChanged = true;
+            } elseif (str_starts_with($keyStr, $rule['oldChild'])) {
+                $relSuffix = substr($keyStr, strlen($rule['oldChild']));
+                $next[$rule['newChild'] . $relSuffix] = $meta;
+                $ruleChanged = true;
+            } elseif ($keyStr === $rule['new'] || str_starts_with($keyStr, $rule['newChild'])) {
+                $ruleChanged = true;
+            } else {
+                $next[$keyStr] = $meta;
+            }
+        }
+        if ($ruleChanged) {
+            $state = $next;
+        }
+
+        return $ruleChanged;
+    }
+
+    /**
+     * @param array<string, true> $batchPrefixes
+     * @param array<string, true> $batchAncestors
+     */
+    private function prefixOverlapsBatch(string $prefix, array $batchPrefixes, array $batchAncestors): bool
+    {
+        if (isset($batchAncestors[$prefix])) {
+            return true;
+        }
+        $cursor = $prefix;
+        while (true) {
+            if (isset($batchPrefixes[$cursor])) {
+                return true;
+            }
+            $pos = strrpos($cursor, '/');
+            if ($pos === false) {
+                break;
+            }
+            $cursor = substr($cursor, 0, $pos);
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<string, true> $batchPrefixes
+     * @param array<string, true> $batchAncestors
+     */
+    private function registerPrefixInBatch(string $prefix, array &$batchPrefixes, array &$batchAncestors): void
+    {
+        $batchPrefixes[$prefix] = true;
+        $cursor = $prefix;
+        while (($pos = strrpos($cursor, '/')) !== false) {
+            $cursor = substr($cursor, 0, $pos);
+            if ($cursor !== '') {
+                $batchAncestors[$cursor] = true;
+            }
+        }
     }
 
     public function copyPrefix(string $sourceCanonicalPrefix, string $targetCanonicalPrefix): void

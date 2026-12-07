@@ -248,7 +248,7 @@ final class ManagedLocalScanner
             $real = @realpath($childAbs);
             if (
                 !is_string($real)
-                || mb_strtolower(str_replace('/', '\\', $real), 'UTF-8') !== mb_strtolower(str_replace('/', '\\', $childAbs), 'UTF-8')
+                || PathNormalizer::foldCaseInsensitivePath(str_replace('/', '\\', $real)) !== PathNormalizer::foldCaseInsensitivePath(str_replace('/', '\\', $childAbs))
             ) {
                 return null;
             }

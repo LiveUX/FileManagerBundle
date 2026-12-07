@@ -71,12 +71,14 @@ export async function openFileManagerForGrapesJs(editor, options = {}) {
         return [];
     }
 
+    const hadContainer = typeof editor.getContainer === 'function' ? Boolean(editor.getContainer()) : false;
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
+    const em = editor.em || (typeof editor.getModel === 'function' ? editor.getModel() : null);
     const container = typeof editor.getContainer === 'function' ? editor.getContainer() : null;
-    if (container && container.isConnected === false) {
+    if (em?.destroyed || (hadContainer && !container) || (container && container.isConnected === false)) {
         return [];
     }
 
@@ -103,7 +105,7 @@ export async function openFileManagerForGrapesJs(editor, options = {}) {
                 if (typeof selected.set === 'function') {
                     selected.set('src', url);
                 }
-                if (alt && typeof selected.addAttributes === 'function') {
+                if (typeof selected.addAttributes === 'function') {
                     selected.addAttributes({ alt });
                 }
             } else if (typeof editor.addComponents === 'function') {

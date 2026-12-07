@@ -255,6 +255,72 @@ final class CloudPathReservationStore
     }
 
     /**
+     * Best-effort atomic batch removal of file reservations and directory leases in `$canonicalDirKey`,
+     * collapsing N per-entry lock/read/write disk cycles into a single shard flock operation.
+     *
+     * @param list<string>                               $relativePaths
+     * @param list<array{path: string, leaseId: string}> $dirLeases
+     */
+    public static function releaseBatch(string $canonicalDirKey, array $relativePaths = [], array $dirLeases = []): void
+    {
+        if ($relativePaths === [] && $dirLeases === []) {
+            return;
+        }
+
+        $file = self::resolveReservationFile($canonicalDirKey, false);
+        if ($file === null || !is_file($file)) {
+            return;
+        }
+
+        $fp = @fopen($file, 'c+');
+        if (!is_resource($fp)) {
+            return;
+        }
+
+        $locked = @flock($fp, LOCK_EX);
+        try {
+            if (!$locked) {
+                return;
+            }
+            $all = self::readFromHandle($fp, time());
+            $dirPrefix = $canonicalDirKey . self::DIR_LEASE_SEPARATOR;
+            $changed = false;
+
+            foreach ($relativePaths as $relativePath) {
+                foreach ([
+                    $canonicalDirKey . self::KEY_SEPARATOR . self::normalizeEntryKey($relativePath),
+                    $canonicalDirKey . self::KEY_SEPARATOR . mb_strtolower($relativePath, 'UTF-8'),
+                ] as $compositeKey) {
+                    if (isset($all[$compositeKey]) && !str_starts_with($compositeKey, $dirPrefix)) {
+                        unset($all[$compositeKey]);
+                        $changed = true;
+                    }
+                }
+            }
+
+            foreach ($dirLeases as $lease) {
+                if ($lease['leaseId'] === '') {
+                    continue;
+                }
+                $compositeKey = $dirPrefix . self::normalizeEntryKey($lease['path']) . self::KEY_SEPARATOR . $lease['leaseId'];
+                if (isset($all[$compositeKey])) {
+                    unset($all[$compositeKey]);
+                    $changed = true;
+                }
+            }
+
+            if ($changed) {
+                self::writeToHandle($fp, $all, self::MAX_ENTRIES_PER_SHARD);
+            }
+        } finally {
+            if ($locked) {
+                @flock($fp, LOCK_UN);
+            }
+            fclose($fp);
+        }
+    }
+
+    /**
      * Read-only snapshot of active reservations (file + directory leases) in `$canonicalDirKey`.
      *
      * @return array<string, int>

@@ -15,14 +15,15 @@
 import { escapeHtml, isImageUrl, isSafeUrl, openFromAdapter } from './_url_guard.js';
 
 export async function openFileManagerForTrix(trixElement, options = {}) {
-    const editor = trixElement?.editor;
-    if (!editor || typeof editor.insertHTML !== 'function') {
+    const initialEditor = trixElement?.editor;
+    if (!initialEditor || typeof initialEditor.insertHTML !== 'function') {
         console.error('[LiveUX FileManager] Invalid <trix-editor> element.');
         return [];
     }
 
     const files = await openFromAdapter(options);
-    if (!Array.isArray(files) || files.length === 0 || trixElement?.isConnected === false) {
+    const editor = trixElement?.editor;
+    if (!Array.isArray(files) || files.length === 0 || trixElement?.isConnected === false || !editor || typeof editor.insertHTML !== 'function') {
         return [];
     }
 

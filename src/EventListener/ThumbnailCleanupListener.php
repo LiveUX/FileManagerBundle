@@ -23,6 +23,7 @@ use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
+use WeakMap;
 
 final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetInterface
 {
@@ -30,6 +31,9 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
 
     /** @var array<string, list<ProfileConfig>> */
     private array $uniqueThumbnailProfilesCache = [];
+
+    /** @var WeakMap<ProfileConfig, array{scope: string, volumes: list<VolumeConfig>}>|null */
+    private ?WeakMap $targetProfileVolumesCache = null;
 
     public function __construct(
         private readonly ThumbnailManager $thumbnailManager,
@@ -42,6 +46,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
     public function reset(): void
     {
         $this->uniqueThumbnailProfilesCache = [];
+        $this->targetProfileVolumesCache = null;
     }
 
     public static function getSubscribedEvents(): array
@@ -358,19 +363,30 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
      */
     private function resolveTargetProfileVolumes(ProfileConfig $profile): array
     {
+        $scope = $this->volumeRegistry?->getDynamicScopeKey() ?? '';
+        $this->targetProfileVolumesCache ??= new WeakMap();
+        if (isset($this->targetProfileVolumesCache[$profile]) && $this->targetProfileVolumesCache[$profile]['scope'] === $scope) {
+            return $this->targetProfileVolumesCache[$profile]['volumes'];
+        }
+
         if ($this->volumeRegistry !== null) {
             try {
-                return $this->volumeRegistry->getVolumesForProfile($profile);
+                $resolved = $this->volumeRegistry->getVolumesForProfile($profile);
+                $this->targetProfileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $resolved];
+
+                return $resolved;
             } catch (Throwable) {
             }
         }
 
         if ($this->configProvider === null) {
+            $this->targetProfileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => []];
+
             return [];
         }
 
         if ($profile->volumes === []) {
-            return [new VolumeConfig(
+            $resolved = [new VolumeConfig(
                 name: $profile->name,
                 label: $profile->name,
                 group: $profile->driver === 'LocalFileSystem' ? 'local' : 'network',
@@ -380,6 +396,9 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
                 private: $profile->private,
                 driverOptions: $profile->driverOptions,
             )];
+            $this->targetProfileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $resolved];
+
+            return $resolved;
         }
 
         $volumes = [];
@@ -389,6 +408,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
             } catch (Throwable) {
             }
         }
+        $this->targetProfileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $volumes];
 
         return $volumes;
     }

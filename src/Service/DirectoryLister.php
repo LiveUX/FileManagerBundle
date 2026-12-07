@@ -799,8 +799,10 @@ final class DirectoryLister implements ResetInterface
             $nodeCount = 0;
             $countBudget = self::MAX_COUNT_DIRS;
             $fileNameBudget = $this->hasExternalVoters ? self::MAX_CACHED_TREE_FILE_NAMES : 0;
+            $nodes = [];
+            $this->scanFullFolderTree($profile, $volume, '', 0, self::MAX_GRAPH_DEPTH, $nodeCount, $countBudget, null, null, $fileNameBudget, $nodes);
 
-            return $this->scanFullFolderTree($profile, $volume, '', 0, self::MAX_GRAPH_DEPTH, $nodeCount, $countBudget, null, null, $fileNameBudget)['nodes'];
+            return $nodes;
         };
 
         try {
@@ -1204,6 +1206,28 @@ final class DirectoryLister implements ResetInterface
         $volumeScope = $this->resolveVolumeCacheScope($profile, $volume);
         $deepBudget = self::MAX_COUNT_DIRS;
 
+        $canonicalToPeek = [];
+        foreach ($visibleNodes as $raw) {
+            $path = $raw['path'];
+            if (
+                ($mode === 'items' && $scopedTargetPaths !== null && !isset($scopedTargetPaths[$path]))
+                || isset($deepBoundaryPaths[$path])
+                || $raw['directFileCount'] === null
+                || $raw['directFileCount'] === 0
+                || ($raw['directFileNames'] ?? null) !== null
+            ) {
+                continue;
+            }
+            $dirCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $path, $profile->basePath);
+            $memoKey = $this->buildRequestDirMemoKey($profile, $dirCanonical);
+            if (!isset($this->requestCloudDirEntries[$memoKey])) {
+                $canonicalToPeek[] = $dirCanonical;
+            }
+        }
+        $prefetchedDirEntries = $canonicalToPeek !== []
+            ? $this->cacheManager->peekMany($profile, $canonicalToPeek, $volumeScope, null, $volume->cacheTtl)
+            : [];
+
         foreach ($visibleNodes as $raw) {
             $path = $raw['path'];
             $parent = $raw['parent'];
@@ -1220,6 +1244,7 @@ final class DirectoryLister implements ResetInterface
                     $raw['directFileCount'],
                     $raw['directFileNames'] ?? null,
                     $volumeScope,
+                    $prefetchedDirEntries,
                 );
             } else {
                 $directFiles[$path] = $raw['directFileCount'];
@@ -1294,7 +1319,8 @@ final class DirectoryLister implements ResetInterface
      * raw tree file names (or a warm directory cache entry), preserving zero-I/O warm-cache hits
      * while never disclosing denied files inside visible folders.
      *
-     * @param list<string>|null $cachedFileNames
+     * @param list<string>|null         $cachedFileNames
+     * @param array<string, mixed>|null $prefetchedDirEntries
      */
     private function resolveVoterFilteredDirectFileCount(
         ProfileConfig $profile,
@@ -1303,6 +1329,7 @@ final class DirectoryLister implements ResetInterface
         ?int $rawDirectFileCount,
         ?array $cachedFileNames,
         string $volumeScope,
+        ?array $prefetchedDirEntries = null,
     ): ?int {
         if ($rawDirectFileCount === 0) {
             return 0;
@@ -1324,11 +1351,15 @@ final class DirectoryLister implements ResetInterface
         }
 
         $dirCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $dirPath, $profile->basePath);
-        $cached = $this->cacheManager->peek($profile, $dirCanonical, $volumeScope, null, $volume->cacheTtl);
         $memoKey = $this->buildRequestDirMemoKey($profile, $dirCanonical);
-        $entries = ($cached['hit'] && is_array($cached['data']))
-            ? $cached['data']
-            : ($this->requestCloudDirEntries[$memoKey] ?? null);
+        if (isset($this->requestCloudDirEntries[$memoKey])) {
+            $entries = $this->requestCloudDirEntries[$memoKey];
+        } elseif ($prefetchedDirEntries !== null) {
+            $entries = $prefetchedDirEntries[$dirCanonical] ?? null;
+        } else {
+            $cached = $this->cacheManager->peek($profile, $dirCanonical, $volumeScope, null, $volume->cacheTtl);
+            $entries = $cached['hit'] ? $cached['data'] : null;
+        }
         if (!is_array($entries)) {
             return null;
         }
@@ -1435,8 +1466,9 @@ final class DirectoryLister implements ResetInterface
     }
 
     /**
+     * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $out
+     *
      * @return array{
-     *     nodes: list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}>,
      *     directFiles: ?int,
      *     directFileNames: list<string>|null,
      *     directFolders: ?int,
@@ -1455,6 +1487,7 @@ final class DirectoryLister implements ResetInterface
         ?string $resolvedRootReal = null,
         ?string $currentDirAbs = null,
         int &$fileNameBudget = 0,
+        array &$out = [],
     ): array {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         if ($resolvedRootReal === null && $volume->isLocalFilesystem() && $volume->path !== null && $volume->path !== '') {
@@ -1545,7 +1578,6 @@ final class DirectoryLister implements ResetInterface
             }
 
             return [
-                'nodes' => [],
                 'directFiles' => null,
                 'directFileNames' => null,
                 'directFolders' => null,
@@ -1556,16 +1588,28 @@ final class DirectoryLister implements ResetInterface
 
         $this->sortNamedRowsNaturally($childFolders, $profile->locale);
 
-        $allNodes = [];
         $recursiveFiles = $directFiles;
         $localTruncated = $truncated;
         $subtreeTruncated = false;
         $hasNullSubtree = $localTruncated;
 
         foreach ($childFolders as $folder) {
+            $slot = count($out);
+            $nodeRow = [
+                'name' => $folder['name'],
+                'path' => $folder['path'],
+                'parent' => $folder['parent'],
+                'canonicalPath' => $folder['canonicalPath'],
+                'depth' => $depth,
+                'directFileCount' => null,
+                'directItemCount' => null,
+                'recursiveFileCount' => null,
+            ];
+            $out[] = $nodeRow;
+
             $childAbs = is_string($folder['abs'] ?? null) ? $folder['abs'] : null;
             if ($depth + 1 < $maxDepth) {
-                $sub = $this->scanFullFolderTree($profile, $volume, $folder['path'], $depth + 1, $maxDepth, $nodeCount, $countBudget, $resolvedRootReal, $childAbs, $fileNameBudget);
+                $sub = $this->scanFullFolderTree($profile, $volume, $folder['path'], $depth + 1, $maxDepth, $nodeCount, $countBudget, $resolvedRootReal, $childAbs, $fileNameBudget, $out);
             } else {
                 $sub = $this->countDeepSubtree($filesystem, $profile, $volume, $folder['path'], 0, $countBudget, $resolvedRootReal, $childAbs);
             }
@@ -1583,27 +1627,16 @@ final class DirectoryLister implements ResetInterface
                 ? ($sub['directFiles'] + $sub['directFolders'])
                 : null;
 
-            $nodeRow = [
-                'name' => $folder['name'],
-                'path' => $folder['path'],
-                'parent' => $folder['parent'],
-                'canonicalPath' => $folder['canonicalPath'],
-                'depth' => $depth,
-                'directFileCount' => $sub['directFiles'],
-                'directItemCount' => $dirItems,
-                'recursiveFileCount' => $nodeRec,
-            ];
+            $nodeRow['directFileCount'] = $sub['directFiles'];
+            $nodeRow['directItemCount'] = $dirItems;
+            $nodeRow['recursiveFileCount'] = $nodeRec;
             if (array_key_exists('directFileNames', $sub)) {
                 $nodeRow['directFileNames'] = $sub['directFileNames'];
             }
-            $allNodes[] = $nodeRow;
-            foreach ($sub['nodes'] ?? [] as $descendant) {
-                $allNodes[] = $descendant;
-            }
+            $out[$slot] = $nodeRow;
         }
 
         return [
-            'nodes' => $allNodes,
             'directFiles' => $directFiles,
             'directFileNames' => $directFileNames,
             'directFolders' => $localTruncated ? null : count($childFolders),
@@ -2255,10 +2288,9 @@ final class DirectoryLister implements ResetInterface
             }
         }
 
-        $recursiveTotals = [];
         $nodes = [];
         $nodeCount = 0;
-        $this->flattenSortedCloudNodes('', 0, $maxDepth, $profile->locale, $childrenByParent, $directFiles, $directFolders ?? [], $recursiveTotals, $nodes, $nodeCount, $truncated, $directFileNamesByDir);
+        $this->flattenSortedCloudNodes('', 0, $maxDepth, $profile->locale, $childrenByParent, $directFiles, $directFolders ?? [], $nodes, $nodeCount, $truncated, $directFileNamesByDir);
 
         return $nodes;
     }
@@ -2347,7 +2379,6 @@ final class DirectoryLister implements ResetInterface
      * @param array<string, list<array{name: string, path: string, parent: string, canonicalPath: string}>>                                                                                                           $childrenByParent
      * @param array<string, int>                                                                                                                                                                                      $directFiles
      * @param array<string, int>                                                                                                                                                                                      $directFolders
-     * @param array<string, int|null>                                                                                                                                                                                 $recursiveTotals
      * @param list<array{name: string, path: string, parent: string, canonicalPath: string, depth: int, directFileCount: ?int, directItemCount: ?int, recursiveFileCount: ?int, directFileNames?: list<string>|null}> $out
      * @param array<string, list<string>|null>                                                                                                                                                                        $directFileNamesByDir
      */
@@ -2359,7 +2390,6 @@ final class DirectoryLister implements ResetInterface
         array $childrenByParent,
         array $directFiles,
         array $directFolders,
-        array &$recursiveTotals,
         array &$out,
         int &$nodeCount,
         bool $cloudTruncated = false,
@@ -2373,17 +2403,11 @@ final class DirectoryLister implements ResetInterface
         foreach ($children as $folder) {
             $path = $folder['path'];
             $emitNode = $depth < $maxDepth && $nodeCount < self::MAX_GRAPH_NODES;
+            $slot = null;
+            $nodeRow = null;
             if ($emitNode) {
                 ++$nodeCount;
-            }
-            $childOut = [];
-            $childRec = $this->flattenSortedCloudNodes($path, $depth + 1, $maxDepth, $locale, $childrenByParent, $directFiles, $directFolders, $recursiveTotals, $childOut, $nodeCount, $cloudTruncated, $directFileNamesByDir);
-            if ($childRec === null) {
-                $sumRecursive = null;
-            } elseif ($sumRecursive !== null) {
-                $sumRecursive += $childRec;
-            }
-            if ($emitNode) {
+                $slot = count($out);
                 $nodeRow = [
                     'name' => $folder['name'],
                     'path' => $path,
@@ -2392,18 +2416,24 @@ final class DirectoryLister implements ResetInterface
                     'depth' => $depth,
                     'directFileCount' => $cloudTruncated ? null : ($directFiles[$path] ?? 0),
                     'directItemCount' => $cloudTruncated ? null : (($directFiles[$path] ?? 0) + ($directFolders[$path] ?? 0)),
-                    'recursiveFileCount' => $cloudTruncated ? null : $childRec,
+                    'recursiveFileCount' => null,
                 ];
                 if ($this->hasExternalVoters) {
                     $nodeRow['directFileNames'] = $cloudTruncated ? null : (array_key_exists($path, $directFileNamesByDir) ? $directFileNamesByDir[$path] : []);
                 }
                 $out[] = $nodeRow;
             }
-            foreach ($childOut as $descendant) {
-                $out[] = $descendant;
+            $childRec = $this->flattenSortedCloudNodes($path, $depth + 1, $maxDepth, $locale, $childrenByParent, $directFiles, $directFolders, $out, $nodeCount, $cloudTruncated, $directFileNamesByDir);
+            if ($childRec === null) {
+                $sumRecursive = null;
+            } elseif ($sumRecursive !== null) {
+                $sumRecursive += $childRec;
+            }
+            if ($slot !== null && $nodeRow !== null && !$cloudTruncated) {
+                $nodeRow['recursiveFileCount'] = $childRec;
+                $out[$slot] = $nodeRow;
             }
         }
-        $recursiveTotals[$parentPath] = $sumRecursive;
 
         return $sumRecursive;
     }
@@ -2685,19 +2715,7 @@ final class DirectoryLister implements ResetInterface
         }
 
         if ($pendingMeta !== []) {
-            if (method_exists($this->metadataStorage, 'preload')) {
-                $keys = [];
-                foreach ($pendingMeta as $raw) {
-                    $keys[] = (string) $raw['canonicalPath'];
-                }
-                $this->metadataStorage->preload($keys);
-            }
-            foreach ($pendingMeta as $raw) {
-                $meta = $this->metadataStorage->get((string) $raw['canonicalPath']);
-                if (!$meta->isEmpty() && $meta->matchesSearch($query)) {
-                    $filtered[] = $raw;
-                }
-            }
+            $this->filterPendingMetaMatches($pendingMeta, $query, $filtered);
         }
 
         return $filtered;
@@ -2736,22 +2754,37 @@ final class DirectoryLister implements ResetInterface
         }
 
         if ($pendingMeta !== []) {
-            if (method_exists($this->metadataStorage, 'preload')) {
+            $this->filterPendingMetaMatches($pendingMeta, $query, $filtered);
+        }
+
+        return $filtered;
+    }
+
+    /**
+     * Evaluates metadata search matches in 400-item chunks so each chunk stays resident inside
+     * bounded `DoctrineDbalMetadataStorage::$itemCache` (16,384 cap) without N+1 eviction thrashing.
+     *
+     * @param list<array<string, mixed>> $pendingMeta
+     * @param list<array<string, mixed>> $filtered
+     */
+    private function filterPendingMetaMatches(array $pendingMeta, string $query, array &$filtered): void
+    {
+        $canPreload = method_exists($this->metadataStorage, 'preload');
+        foreach (array_chunk($pendingMeta, 400) as $chunk) {
+            if ($canPreload) {
                 $keys = [];
-                foreach ($pendingMeta as $raw) {
+                foreach ($chunk as $raw) {
                     $keys[] = (string) $raw['canonicalPath'];
                 }
                 $this->metadataStorage->preload($keys);
             }
-            foreach ($pendingMeta as $raw) {
+            foreach ($chunk as $raw) {
                 $meta = $this->metadataStorage->get((string) $raw['canonicalPath']);
                 if (!$meta->isEmpty() && $meta->matchesSearch($query)) {
                     $filtered[] = $raw;
                 }
             }
         }
-
-        return $filtered;
     }
 
     /**

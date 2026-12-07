@@ -79,6 +79,7 @@ Not sure where to begin? Jump straight to the guide that matches your goal:
 - **Locking down security & RBAC for production:** [06 — Security & Authorization](06-security-and-authorization.md)
 - **Connecting Supabase, AWS S3, or Cloudflare R2:** [07 — Cloud Storage & Dynamic Config](07-cloud-storage-and-dynamic-config.md)
 - **Using Doctrine ORM / DBAL metadata storage:** [13 — Doctrine Integration](13-doctrine-integration.md)
+- **Per-user isolated folders + modal-less drag-and-drop (`v0.3.0+`):** [15 — Dropzone & User Scope (`user_scope`)](15-dropzone-and-user-scope.md)
 - **Preventing deletion or moving of assets referenced in your database:** [10 — Asset Usage Guard](10-asset-usage-guard.md)
 
 ---
@@ -101,6 +102,7 @@ Not sure where to begin? Jump straight to the guide that matches your goal:
 | **12** | [AI Agent Skills Guide (`SKILL.md` & `AGENTS.md`)](12-ai-agent-skills-guide.md) | 6 modular `SKILL.md` packs for Antigravity, Claude Code, Cursor, GitHub Copilot, Codex, and Symfony AI Mate, one-command `file-manager:skills:install`, and CI validation |
 | **13** | [Doctrine ORM & DBAL Integration](13-doctrine-integration.md) | Built-in `metadata.driver: 'doctrine'` (`DoctrineDbalMetadataStorage` — atomic UPSERT, PostgreSQL `text_pattern_ops` index, batch `saveMany()`), cross-platform migrations, Entity + `FileManagerPickerType`, custom `ResetInterface`-aware ORM storage, and `ItemRenamedEvent` DB sync |
 | **14** | [Security Audit, Logic Review & Changelog Report](../tr/14-guvenlik-denetim-ve-degisiklik-raporu.md) *(Turkish only)* | Line-by-line security audit (rounds 1–18), disjoint multi-tenant `{user_id}` isolation, DI/Voter/Parser/SVG `<use>` step-budget & CDN/origin-spoofing hardening, symlink confinement, PostgreSQL `text_pattern_ops` & atomic UPSERT, WCAG 2.1 AA 9-theme contrast/focus audit, mobile dialogs, and i18n audit log |
+| **15** | [Modal-less Dropzone & Multi-Tenant User Isolation (`user_scope`)](15-dropzone-and-user-scope.md) *(`v0.3.0`)* | Beginner-friendly step-by-step guide to `user_scope` per-user folder isolation (`id`/`identifier`/`hash`, `ROLE_ADMIN` bypass), modal-less `<twig:LiveUX:FileManager:Dropzone />`, 1-click "My Files" library (`showLibrary`), Direct-to-S3 uploads, and LiveComponent/`liveux-fm:dropzone-select` events |
 
 ---
 

@@ -62,6 +62,10 @@ final readonly class ProfileFileScanner
 
     public function volumeUsesUserIdToken(ProfileConfig $profile, string $volumeName): bool
     {
+        if ($profile->isUserScopeEnabled()) {
+            return true;
+        }
+
         $raw = $this->volumeRegistry->getRawVolumeForProfile($profile, $volumeName);
         if ($raw->path !== null && DynamicPathResolver::containsUserIdToken($raw->path)) {
             return true;
@@ -99,6 +103,7 @@ final readonly class ProfileFileScanner
         $this->fileSecurityGuard->assertAccessiblePath($cleanSubPath, $profile);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $allowedExtMap = array_fill_keys($allowedExtensions, true);
 
         $localGen = ManagedLocalScanner::iterate(
             $this->volumeRegistry,
@@ -113,7 +118,7 @@ final readonly class ProfileFileScanner
                 continue;
             }
             $ext = PathNormalizer::extensionUtf8($entry['name']);
-            if ($ext === '' || !in_array($ext, $allowedExtensions, true)) {
+            if ($ext === '' || !isset($allowedExtMap[$ext])) {
                 continue;
             }
 
@@ -134,7 +139,7 @@ final readonly class ProfileFileScanner
             }
 
             try {
-                $relPath = $this->pathNormalizer->normalize($attr->path());
+                $relPath = $this->pathNormalizer->normalizeFastCloudKey($attr->path());
             } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
                 continue;
             }
@@ -143,7 +148,7 @@ final readonly class ProfileFileScanner
             }
 
             $ext = PathNormalizer::extensionUtf8($relPath);
-            if ($ext === '' || !in_array($ext, $allowedExtensions, true)) {
+            if ($ext === '' || !isset($allowedExtMap[$ext])) {
                 continue;
             }
 
@@ -170,6 +175,7 @@ final readonly class ProfileFileScanner
     ): array {
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
+        $allowedExtMap = $onImage !== null ? array_fill_keys($allowedExtensions, true) : [];
         $files = 0;
         $localFolders = 0;
         $seenFolders = [];
@@ -187,7 +193,7 @@ final readonly class ProfileFileScanner
                 &$localFolders,
                 &$bytes,
                 $onImage,
-                $allowedExtensions,
+                $allowedExtMap,
                 $rootPrefix,
             ): bool {
                 if ($isDir) {
@@ -201,7 +207,7 @@ final readonly class ProfileFileScanner
                 $bytes += $size;
                 if ($onImage !== null) {
                     $ext = PathNormalizer::extensionUtf8($name);
-                    if ($ext !== '' && in_array($ext, $allowedExtensions, true)) {
+                    if ($ext !== '' && isset($allowedExtMap[$ext])) {
                         $onImage([
                             'path' => $relPath,
                             'canonical' => PathNormalizer::joinCanonicalRoot($rootPrefix, $relPath),
@@ -219,7 +225,7 @@ final readonly class ProfileFileScanner
         if (!$handledLocal) {
             foreach ($filesystem->listContents('', true) as $attr) {
                 try {
-                    $relPath = $this->pathNormalizer->normalize($attr->path());
+                    $relPath = $this->pathNormalizer->normalizeFastCloudKey($attr->path());
                 } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
                     continue;
                 }
@@ -241,7 +247,7 @@ final readonly class ProfileFileScanner
                     $this->registerVirtualAncestors($relPath, $seenFolders);
                     if ($onImage !== null) {
                         $ext = PathNormalizer::extensionUtf8($relPath);
-                        if ($ext !== '' && in_array($ext, $allowedExtensions, true)) {
+                        if ($ext !== '' && isset($allowedExtMap[$ext])) {
                             $onImage([
                                 'path' => $relPath,
                                 'canonical' => PathNormalizer::joinCanonicalRoot($rootPrefix, $relPath),

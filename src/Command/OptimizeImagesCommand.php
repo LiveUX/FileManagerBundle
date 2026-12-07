@@ -26,6 +26,7 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Throwable;
+use WeakMap;
 
 #[AsCommand(
     name: 'file-manager:images:optimize',
@@ -37,6 +38,9 @@ final class OptimizeImagesCommand extends Command
     private const array OPTIMIZABLE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp'];
 
     private readonly FileSecurityGuard $securityGuard;
+
+    /** @var WeakMap<ProfileConfig, array{scope: string, volumes: list<VolumeConfig>}>|null */
+    private ?WeakMap $profileVolumesCache = null;
 
     public function __construct(
         private readonly VolumeRegistry $volumeRegistry,
@@ -73,6 +77,7 @@ final class OptimizeImagesCommand extends Command
             return Command::SUCCESS;
         }
 
+        $this->profileVolumesCache = null;
         $profileArg = $input->getArgument('profile');
         $volumeOpt = $input->getOption('volume');
         $pathOpt = $input->getOption('path');
@@ -570,7 +575,7 @@ final class OptimizeImagesCommand extends Command
         $deletedMap = count($sourcesToDelete) >= 2
             ? $storageFactory->batchDeleteS3Objects($volume, $sourcesToDelete, $filesystem)
             : [];
-        /** @var list<array{old: string, new: string, exact: true}> $relocations */
+        /** @var list<array{old: string, new: string, exact?: bool}> $relocations */
         $relocations = [];
         foreach ($persisted as $entry) {
             $img = $entry['img'];
@@ -582,7 +587,7 @@ final class OptimizeImagesCommand extends Command
                     }
                 }
                 $newCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $entry['targetPath'], $originalProfile->basePath);
-                $relocations[] = ['old' => $img['canonical'], 'new' => $newCanonical, 'exact' => true];
+                $this->appendMetadataRelocationsAcrossProfiles($relocations, $originalProfile, $volume, $img['path'], $img['canonical'], $entry['targetPath'], $newCanonical, $allTargetProfiles);
                 $this->deleteThumbnailAcrossProfiles($originalProfile, $newCanonical, $volume, $entry['targetPath'], $allTargetProfiles);
             }
             $this->deleteThumbnailAcrossProfiles($originalProfile, $img['canonical'], $volume, $img['path'], $allTargetProfiles);
@@ -768,7 +773,16 @@ final class OptimizeImagesCommand extends Command
                     $filesystem->delete($img['path']);
                     $newCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $prepared['targetPath'], $originalProfile->basePath);
                     if ($this->metadataStorage !== null) {
-                        $pendingLocalRelocations[] = ['old' => $img['canonical'], 'new' => $newCanonical, 'exact' => true];
+                        $this->appendMetadataRelocationsAcrossProfiles(
+                            $pendingLocalRelocations,
+                            $originalProfile,
+                            $volume,
+                            $img['path'],
+                            $img['canonical'],
+                            $prepared['targetPath'],
+                            $newCanonical,
+                            $allTargetProfiles,
+                        );
                     }
                     $this->deleteThumbnailAcrossProfiles($originalProfile, $newCanonical, $volume, $prepared['targetPath'], $allTargetProfiles);
                 }
@@ -914,7 +928,7 @@ final class OptimizeImagesCommand extends Command
         $dirPart = $lastSlash !== false ? substr($slashed, 0, $lastSlash) : '';
         $leafPrefix = $lastSlash !== false ? substr($slashed, $lastSlash + 1) : $slashed;
         if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
-            $leafPrefix = mb_strtolower($leafPrefix, 'UTF-8');
+            $leafPrefix = PathNormalizer::foldCaseInsensitivePath($leafPrefix);
         }
         $normDir = $dirPart !== '' ? $this->normalizeComparablePath($dirPart) : '';
 
@@ -1002,7 +1016,7 @@ final class OptimizeImagesCommand extends Command
         }
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? PathNormalizer::foldCaseInsensitivePath($forward) : $forward;
     }
 
     private function copyBoundedStreamToTemp(
@@ -1062,6 +1076,63 @@ final class OptimizeImagesCommand extends Command
             return $this->scanner->resolveTargetProfiles(null);
         } catch (Throwable) {
             return [];
+        }
+    }
+
+    /**
+     * @param list<array{old: string, new: string, exact?: bool}> $relocations
+     * @param list<ProfileConfig>|null                            $allTargetProfiles
+     */
+    private function appendMetadataRelocationsAcrossProfiles(
+        array &$relocations,
+        ProfileConfig $triggerProfile,
+        VolumeConfig $volume,
+        string $oldRelativePath,
+        string $oldCanonical,
+        string $newRelativePath,
+        string $newCanonical,
+        ?array $allTargetProfiles = null,
+    ): void {
+        $seen = [];
+        foreach ($relocations as $existing) {
+            $seen[$existing['old'] . "\0" . $existing['new']] = true;
+        }
+        $addPair = static function (string $oldKey, string $newKey) use (&$relocations, &$seen): void {
+            if ($oldKey === '' || $newKey === '' || $oldKey === $newKey) {
+                return;
+            }
+            $sig = $oldKey . "\0" . $newKey;
+            if (!isset($seen[$sig])) {
+                $seen[$sig] = true;
+                $relocations[] = ['old' => $oldKey, 'new' => $newKey, 'exact' => true];
+            }
+        };
+
+        $addPair($oldCanonical, $newCanonical);
+        $isLocalOrSharedService = $volume->isLocalFilesystem() || strtolower($volume->driver) === 'flysystemservice';
+        try {
+            $profiles = $allTargetProfiles ?? $this->scanner->resolveTargetProfiles(null);
+            foreach ($profiles as $profile) {
+                if ($isLocalOrSharedService) {
+                    $pairs = $this->pathNormalizer->resolveEquivalentCanonicalRelocations(
+                        $volume,
+                        $oldRelativePath,
+                        $volume,
+                        $newRelativePath,
+                        $profile->basePath,
+                        $this->resolveProfileVolumesSafely($profile),
+                    );
+                    foreach ($pairs as $pair) {
+                        $addPair($pair['old'], $pair['new']);
+                    }
+                } elseif ($profile->basePath !== $triggerProfile->basePath) {
+                    $addPair(
+                        $this->pathNormalizer->buildCanonicalKey($volume, $oldRelativePath, $profile->basePath),
+                        $this->pathNormalizer->buildCanonicalKey($volume, $newRelativePath, $profile->basePath),
+                    );
+                }
+            }
+        } catch (Throwable) {
         }
     }
 
@@ -1127,8 +1198,17 @@ final class OptimizeImagesCommand extends Command
      */
     private function resolveProfileVolumesSafely(ProfileConfig $profile): array
     {
+        $scope = $this->volumeRegistry->getDynamicScopeKey();
+        $this->profileVolumesCache ??= new WeakMap();
+        if (isset($this->profileVolumesCache[$profile]) && $this->profileVolumesCache[$profile]['scope'] === $scope) {
+            return $this->profileVolumesCache[$profile]['volumes'];
+        }
+
         try {
-            return $this->volumeRegistry->getVolumesForProfile($profile);
+            $volumes = $this->volumeRegistry->getVolumesForProfile($profile);
+            $this->profileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $volumes];
+
+            return $volumes;
         } catch (Throwable) {
             return [];
         }

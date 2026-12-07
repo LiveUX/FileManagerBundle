@@ -241,7 +241,8 @@ export function renderQuotaDetailsHtml(ctrl, data) {
     `;
 }
 
-export async function openFolderColorModal(ctrl, path, name, currentColor, currentIcon = '') {
+export async function openFolderColorModal(ctrl, path, name, currentColor, currentIcon = '', targetVolume = null) {
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
     const modalToken = ctrl._modalOpenToken;
     const startNav = ctrl.navToken;
     let badgePaths = {};
@@ -434,7 +435,6 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
     ctrl.modalBodyTarget.querySelector('[data-color-reset]')?.addEventListener('click', () => syncPreview('', ''));
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-color-save]')?.addEventListener('click', async () => {
-        const sourceVolume = ctrl.volumeValue;
         ctrl.closeModal();
         const nextColor = pickedColor || null;
         const nextIcon = pickedIcon || null;

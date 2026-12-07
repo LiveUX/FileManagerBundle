@@ -78,7 +78,8 @@ final class StorageStatsCommand extends Command
                     }
                     $thumbFiles = 0;
                     $thumbBytes = 0;
-                    $thumbCallback = $profile->isThumbnailEnabled()
+                    $thumbCacheDir = rtrim(trim((string) ($profile->thumbnail['cache_dir'] ?? '')), '/\\');
+                    $thumbCallback = ($profile->isThumbnailEnabled() && $thumbCacheDir !== '' && is_dir($thumbCacheDir))
                         ? function (array $img) use ($profile, &$thumbFiles, &$thumbBytes): void {
                             foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
                                 if (is_file($cachedPath)) {

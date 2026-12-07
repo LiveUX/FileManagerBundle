@@ -175,7 +175,8 @@ final class DeepAuditHardening2Test extends TestCase
         self::assertFalse($staleDateResp->headers->has('Content-Range'));
 
         // 3) Matching ETag in If-Range must honor the byte range with 206 Partial Content.
-        $expectedEtag = md5('s3vol:sample.txt:12:' . (string) $lastModifiedTs);
+        $expectedEtag = trim((string) $staleEtagResp->getEtag(), '"');
+        self::assertNotSame('', $expectedEtag);
         $matchingReq = Request::create('/download', 'GET', [
             'profile' => $profile->name,
             'volume' => 's3vol',

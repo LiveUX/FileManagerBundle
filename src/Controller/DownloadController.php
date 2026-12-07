@@ -11,6 +11,7 @@ use League\Flysystem\SymbolicLinkEncountered;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
+use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
@@ -119,7 +120,9 @@ final readonly class DownloadController
         try {
             $volStr = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
             $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volStr);
-            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume);
+            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume, $profile);
+        } catch (AccessDeniedException $e) {
+            throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
         } catch (FileManagerException $e) {
             throw new BadRequestHttpException($this->messageTranslator->translateException($e, $locale), $e);
         }
@@ -261,14 +264,19 @@ final readonly class DownloadController
         $localFile = $isLocal
             ? ($resolvedLocalFile ?? $this->resolveSafeLocalFilePath($volume, $getFilesystem(), $cleanPath))
             : null;
+        $usesUserIdToken = ShareLinkService::volumeUsesUserIdToken($rawVolume, $profile);
+        $usesDateTokens = ShareLinkService::volumeUsesDateTokens($rawVolume);
         $isPrivateContext = $volume->private
             || $profile->isVoterEnabled()
-            || ShareLinkService::volumeUsesUserIdToken($rawVolume)
+            || $usesUserIdToken
             || ($this->security?->getUser() !== null)
             || $request->headers->has('Authorization')
             || $request->hasPreviousSession();
-        $allowInlineRevalidation = $disposition === HeaderUtils::DISPOSITION_INLINE && !$volume->private;
+        $allowInlineRevalidation = $disposition === HeaderUtils::DISPOSITION_INLINE
+            && !$volume->private
+            && !$usesUserIdToken;
         $isNoStore = $isPrivateContext && !$allowInlineRevalidation;
+        $emitLastModified = !$isNoStore && !$usesDateTokens;
 
         $etag = null;
         $localMtime = null;
@@ -280,7 +288,8 @@ final readonly class DownloadController
                 $etag = md5($localFile . ':' . (string) ($localMtime ?? '') . ':' . $sizeStr);
             }
         } elseif (!$isNoStore && $s3Head !== null) {
-            $etag = md5($volume->name . ':' . $cleanPath . ':' . (string) $s3Head['size'] . ':' . (string) $s3Head['lastModified']);
+            $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
+            $etag = md5($canonicalKey . ':' . (string) $s3Head['size'] . ':' . (string) $s3Head['lastModified'] . ':' . $s3Head['etag']);
         }
 
         $remoteMtime = ($s3Head !== null && $s3Head['lastModified'] > 0) ? $s3Head['lastModified'] : null;
@@ -288,23 +297,23 @@ final readonly class DownloadController
 
         // Per RFC 9110 §13.2.2, evaluate conditional GET/HEAD validators (If-None-Match / If-Modified-Since)
         // BEFORE Range for both local and remote files so conditional requests with Range return 304 (never 416/206).
-        if (!$isNoStore && ($etag !== null || $effectiveMtime !== null)) {
+        if (!$isNoStore && ($etag !== null || ($emitLastModified && $effectiveMtime !== null))) {
             $notModifiedProbe = new Response('', Response::HTTP_OK);
             if ($etag !== null) {
                 $notModifiedProbe->setEtag($etag);
             }
-            if ($effectiveMtime !== null) {
+            if ($emitLastModified && $effectiveMtime !== null) {
                 $notModifiedProbe->setLastModified((new DateTimeImmutable())->setTimestamp($effectiveMtime));
             }
             if ($notModifiedProbe->isNotModified($request)) {
-                $this->applyCommonSecurityAndCacheHeaders($notModifiedProbe, $isPrivateContext, $isNoStore);
+                $this->applyCommonSecurityAndCacheHeaders($notModifiedProbe, $isPrivateContext, $isNoStore, $usesDateTokens);
                 $notModifiedProbe->headers->set('Content-Security-Policy', "default-src 'none'");
 
                 return $notModifiedProbe;
             }
         }
 
-        $ignoreRange = $hasRangeHeader && !$this->matchesIfRange($request, $etag, $effectiveMtime);
+        $ignoreRange = $hasRangeHeader && !$this->matchesIfRange($request, $etag, $emitLastModified ? $effectiveMtime : null);
         $invalidLocalRange = false;
         $parsedLocalRange = null;
         if ($localFile !== null && $hasRangeHeader && !$ignoreRange && $fileSize > 0) {
@@ -326,10 +335,10 @@ final readonly class DownloadController
             $response->headers->set('Content-Length', '0');
         } else {
             $response = $localFile !== null
-                ? new BinaryFileResponse($localFile, Response::HTTP_OK, [], false, null, false, true)
+                ? new BinaryFileResponse($localFile, Response::HTTP_OK, [], false, null, false, $emitLastModified)
                 : $this->buildStreamResponse($request, $getFilesystem(), $volume, $cleanPath, $fileSize, $allowRange && !$ignoreRange, $canS3Range);
         }
-        $this->applyCommonSecurityAndCacheHeaders($response, $isPrivateContext, $isNoStore);
+        $this->applyCommonSecurityAndCacheHeaders($response, $isPrivateContext, $isNoStore, $usesDateTokens);
 
         if ($response->getStatusCode() === Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE) {
             $response->headers->set('Content-Security-Policy', "default-src 'none'");
@@ -353,7 +362,7 @@ final readonly class DownloadController
             if ($etag !== null) {
                 $response->setEtag($etag);
             }
-            if ($effectiveMtime !== null && !$response->headers->has('Last-Modified')) {
+            if ($emitLastModified && $effectiveMtime !== null && !$response->headers->has('Last-Modified')) {
                 $response->setLastModified((new DateTimeImmutable())->setTimestamp($effectiveMtime));
             }
         }
@@ -440,7 +449,7 @@ final readonly class DownloadController
         return $redirect;
     }
 
-    private function applyCommonSecurityAndCacheHeaders(Response $response, bool $isPrivateContext, bool $isNoStore): void
+    private function applyCommonSecurityAndCacheHeaders(Response $response, bool $isPrivateContext, bool $isNoStore, bool $usesDateTokens = false): void
     {
         $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
@@ -449,7 +458,7 @@ final readonly class DownloadController
             $response->headers->set('Cache-Control', $isNoStore ? 'private, no-store, max-age=0' : 'private, no-cache, must-revalidate');
             $response->headers->set('Vary', 'Cookie, Authorization');
         } else {
-            $response->headers->set('Cache-Control', 'public, max-age=3600, must-revalidate');
+            $response->headers->set('Cache-Control', $usesDateTokens ? 'public, no-cache, must-revalidate' : 'public, max-age=3600, must-revalidate');
         }
     }
 

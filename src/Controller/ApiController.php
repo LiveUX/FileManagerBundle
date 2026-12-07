@@ -368,7 +368,9 @@ final class ApiController implements ResetInterface
         $safeTheme = FileManagerThemes::sanitizeDynamic($rawTheme);
 
         // Materialize CSRF token in session before releasing the session lock ahead of SSR storage I/O.
-        $this->csrfValidator->getTokenValue();
+        if (($profile->security['csrf_protection'] ?? true) === true) {
+            $this->csrfValidator->getTokenValue();
+        }
         SessionLockReleaser::release($request, $this->tokenStorage);
 
         $html = $this->getTwig()->render('@LiveUXFileManager/components/DialogFrame.html.twig', [
@@ -1159,19 +1161,21 @@ final class ApiController implements ResetInterface
         usort($sorted, static fn (string $a, string $b): int => (substr_count($a, '/') <=> substr_count($b, '/')) ?: (strlen($a) <=> strlen($b)));
 
         $kept = [];
-        $keptPrefixes = [];
+        $keptKeySet = [];
         foreach ($sorted as $candidate) {
             $candidateKey = $caseInsensitive ? mb_strtolower($candidate, 'UTF-8') : $candidate;
             $covered = false;
-            foreach ($keptPrefixes as $ancestorPrefix) {
-                if (str_starts_with($candidateKey, $ancestorPrefix)) {
+            $cursor = $candidateKey;
+            while (($pos = strrpos($cursor, '/')) !== false) {
+                $cursor = substr($cursor, 0, $pos);
+                if ($cursor !== '' && isset($keptKeySet[$cursor])) {
                     $covered = true;
                     break;
                 }
             }
             if (!$covered) {
                 $kept[] = $candidate;
-                $keptPrefixes[] = $candidateKey . '/';
+                $keptKeySet[$candidateKey] = true;
             }
         }
 
@@ -1529,7 +1533,7 @@ final class ApiController implements ResetInterface
         if ($scope === 'profile') {
             $usesUserId = false;
             foreach ($this->volumeRegistry->getRawVolumesForProfile($profile) as $rawVol) {
-                if (ShareLinkService::volumeUsesUserIdToken($rawVol)) {
+                if (ShareLinkService::volumeUsesUserIdToken($rawVol, $profile)) {
                     $usesUserId = true;
                     break;
                 }
@@ -1597,7 +1601,7 @@ final class ApiController implements ResetInterface
     private function isThumbnailCacheDirShared(ProfileConfig $profile, string $cacheDir): bool
     {
         foreach ($this->volumeRegistry->getRawVolumesForProfile($profile) as $rawVol) {
-            if (ShareLinkService::volumeUsesUserIdToken($rawVol)) {
+            if (ShareLinkService::volumeUsesUserIdToken($rawVol, $profile)) {
                 return true;
             }
         }
@@ -1692,7 +1696,26 @@ final class ApiController implements ResetInterface
     private function resolveFastItemUrlBases(): array
     {
         $urlGen = $this->getUrlGenerator();
-        $baseKey = $urlGen->getContext()->getBaseUrl();
+        $ctx = $urlGen->getContext();
+        $params = $ctx->getParameters();
+        $paramsKey = '';
+        $cacheable = true;
+        if ($params !== []) {
+            ksort($params);
+            $encoded = json_encode($params, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if (is_string($encoded)) {
+                $paramsKey = $encoded;
+            } else {
+                $cacheable = false;
+            }
+        }
+        if (!$cacheable) {
+            return [
+                'download' => $this->probeStaticQueryRouteBase('liveux_file_manager_download'),
+                'thumb' => $this->probeStaticQueryRouteBase('liveux_file_manager_thumb'),
+            ];
+        }
+        $baseKey = $ctx->getScheme() . '|' . $ctx->getHost() . '|' . $ctx->getHttpPort() . '|' . $ctx->getHttpsPort() . '|' . $ctx->getBaseUrl() . '|' . $paramsKey;
         if (isset($this->fastUrlBasesCache[$baseKey])) {
             return $this->fastUrlBasesCache[$baseKey];
         }

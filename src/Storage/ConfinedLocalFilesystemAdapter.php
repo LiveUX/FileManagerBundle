@@ -356,6 +356,6 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
     {
         $forward = rtrim(str_replace('\\', '/', $path), '/');
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return DIRECTORY_SEPARATOR === '\\' ? mb_convert_case($forward, MB_CASE_LOWER_SIMPLE, 'UTF-8') : $forward;
     }
 }

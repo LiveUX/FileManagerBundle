@@ -81,9 +81,19 @@ final readonly class ShareLinkService
 
         $now = new DateTimeImmutable();
         $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volumeName);
-        $usesUserToken = self::volumeUsesUserIdToken($rawVolume);
+        $usesUserToken = self::volumeUsesUserIdToken($rawVolume, $profile);
         $usesDateToken = self::volumeUsesDateTokens($rawVolume);
-        $resolvedUserId = $usesUserToken ? $this->pathResolver->getCurrentUserId() : null;
+        $resolvedUserId = null;
+        if ($usesUserToken) {
+            if ($profile->isUserScopeEnabled()) {
+                $scopedKey = $this->pathResolver->getCurrentUserKeyForProfile($profile);
+                $resolvedUserId = $scopedKey ?? (self::volumeUsesUserIdToken($rawVolume, null)
+                    ? $this->pathResolver->getCurrentUserId()
+                    : DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL);
+            } else {
+                $resolvedUserId = $this->pathResolver->getCurrentUserId();
+            }
+        }
         $volume = ($usesUserToken || $usesDateToken)
             ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $rawVolume->name, $usesDateToken ? $now : null, $resolvedUserId)
             : $this->volumeRegistry->getVolumeForProfile($profile, $rawVolume->name);
@@ -233,8 +243,12 @@ final readonly class ShareLinkService
         return substr(hash('sha256', $size . ':' . $lastModified), 0, 16);
     }
 
-    public static function volumeUsesUserIdToken(VolumeConfig $rawVolume): bool
+    public static function volumeUsesUserIdToken(VolumeConfig $rawVolume, ?ProfileConfig $profile = null): bool
     {
+        if ($profile !== null && $profile->isUserScopeEnabled()) {
+            return true;
+        }
+
         $prefix = is_string($rawVolume->driverOptions['prefix'] ?? null) ? $rawVolume->driverOptions['prefix'] : '';
 
         return ($rawVolume->path !== null && DynamicPathResolver::containsUserIdToken($rawVolume->path))

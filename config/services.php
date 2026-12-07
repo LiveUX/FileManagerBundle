@@ -71,6 +71,7 @@ use LiveUX\FileManagerBundle\Thumbnail\Driver\GdThumbnailDriver;
 use LiveUX\FileManagerBundle\Thumbnail\Driver\ImagickThumbnailDriver;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
 use LiveUX\FileManagerBundle\Twig\Components\BrowserComponent;
+use LiveUX\FileManagerBundle\Twig\Components\DropzoneComponent;
 use LiveUX\FileManagerBundle\Twig\Extension\FileManagerTwigExtension;
 use LiveUX\FileManagerBundle\Twig\Extension\FileManagerTwigRuntime;
 
@@ -273,6 +274,7 @@ return static function (ContainerConfigurator $container): void {
                 'cloudErrorClassifier' => service(CloudErrorClassifier::class)->nullOnInvalid(),
             ]),
         ]);
+    $services->set(DropzoneComponent::class);
     $services->set(FileManagerTwigRuntime::class)
         ->args([
             '$iconSetRegistry' => null,
@@ -310,7 +312,9 @@ return static function (ContainerConfigurator $container): void {
         ->tag('kernel.reset', ['method' => 'reset']);
 
     // Security & Event Listeners
-    $services->set(FileManagerVoter::class)->tag('security.voter');
+    $services->set(FileManagerVoter::class)
+        ->tag('security.voter')
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(AutoInjectDialogHostSubscriber::class)
         ->args([
             '$twig' => null,
@@ -359,7 +363,9 @@ return static function (ContainerConfigurator $container): void {
                 'metadataStorage' => service(FolderMetadataStorageInterface::class),
                 'enrichmentService' => service(AssetEnrichmentService::class)->nullOnInvalid(),
                 'volumeRegistry' => service(VolumeRegistry::class)->nullOnInvalid(),
+                'configProvider' => service(ConfigProviderInterface::class)->nullOnInvalid(),
             ]),
+            '$configProvider' => null,
         ])
         ->tag('kernel.event_subscriber')
         ->tag('kernel.reset', ['method' => 'reset']);

@@ -9589,6 +9589,1210 @@ test('60. Live benchmark optimizations: navigateTo/prefetch deduplication, split
     assert.equal(/(?:^|\s)name="/.test(h1), false, '_fileCheckHtml must not emit name attribute that could leak into enclosing forms');
 });
 
+test('61. Sweep 82: fetchDirectory cancels same-key prefetch, navigateTo honors dirRequestToken across prefetch await, and overlay modalTitleId uses fmUid', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const navMod82 = await import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href);
+
+    // 1. fetchDirectory aborts in-flight prefetch for same expectedCacheKey and clears prefetch maps
+    const prevFetch = globalThis.fetch;
+    try {
+        let prefetchAborted = false;
+        const ctrl = new BrowserController();
+        ctrl.profileValue = 'default';
+        ctrl.volumeValue = 'local';
+        ctrl.pathValue = 'docs';
+        ctrl.localeValue = 'en';
+        ctrl.listUrlValue = '/fm/list';
+        ctrl.dirCache = new Map();
+        ctrl.dirEtags = new Map();
+        ctrl.dirMeta = new Map();
+        ctrl._prefetchControllers = new Map([['local::docs', { abort() { prefetchAborted = true; } }]]);
+        ctrl._prefetchInFlight = new Map([['local::docs', Promise.resolve()]]);
+        ctrl._prefetchMeta = new Map([['local::docs', { sortBy: 'name', sortDir: 'asc', perPage: 24, typeFilter: 'all', search: '' }]]);
+        ctrl.setLoading = () => { };
+        ctrl._navigationAsyncModule = {
+            completeFetchDirectory: async () => true,
+        };
+        globalThis.fetch = async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({ ok: true, items: [] }),
+        });
+
+        await ctrl.fetchDirectory('local', 'docs', false, true);
+        assert.equal(prefetchAborted, true, 'fetchDirectory must abort in-flight prefetch for the same cache key');
+        assert.equal(ctrl._prefetchControllers.has('local::docs'), false, '_prefetchControllers must be cleared for fetched key');
+        assert.equal(ctrl._prefetchInFlight.has('local::docs'), false, '_prefetchInFlight must be cleared for fetched key');
+        assert.equal(ctrl._prefetchMeta.has('local::docs'), false, '_prefetchMeta must be cleared for fetched key');
+
+        // 2. navigateTo returns null when dirRequestToken changes while awaiting _prefetchInFlight
+        const navCtrl = new BrowserController();
+        navCtrl.isDisconnected = false;
+        navCtrl.trashMode = false;
+        navCtrl.navToken = 5;
+        navCtrl.dirRequestToken = 10;
+        navCtrl.volumeValue = 'local';
+        navCtrl.volumeLabelValue = 'Local';
+        navCtrl.pathValue = '';
+        navCtrl.pageValue = 1;
+        navCtrl.perPageValue = 24;
+        navCtrl.sortByValue = 'name';
+        navCtrl.sortDirValue = 'asc';
+        navCtrl.typeFilterValue = 'all';
+        navCtrl.rawSearchQuery = '';
+        navCtrl.searchQuery = '';
+        navCtrl.recursiveSearch = false;
+        navCtrl.dirCache = new Map();
+        navCtrl.dirMeta = new Map();
+        navCtrl.cacheKey = (v, p) => `${v}::${p}`;
+        navCtrl.history = [{ volume: 'local', path: '' }];
+        navCtrl.historyIndex = 0;
+        navCtrl.selectedMap = new Map();
+        navCtrl._prevSelectedPaths = new Set();
+        navCtrl.expandedFolders = new Set();
+        navCtrl.hasSearchInputTarget = false;
+        navCtrl.hasVolumeSelectTarget = false;
+        navCtrl.hasSidebarTarget = false;
+        navCtrl.getCapabilities = () => ({ showFolderTree: false });
+        navCtrl.setLoading = () => { };
+        navCtrl.syncTrashButton = () => { };
+        navCtrl.syncTrashToolbarState = () => { };
+        navCtrl.syncNavButtons = () => { };
+        navCtrl.persistLastLocation = () => { };
+        navCtrl.buildBreadcrumbs = (p) => [{ label: p || 'Root', path: p }];
+        navCtrl.renderBreadcrumbs = () => { };
+        navCtrl.updatePerfBadge = () => { };
+        navCtrl.renderSidebarTree = () => { };
+        navCtrl.syncActiveTreeNode = () => { };
+        navCtrl.isRecursiveQueryReady = () => false;
+
+        let applyCalls = 0;
+        let fetchDirCalls = 0;
+        let newerAborted = false;
+        navCtrl.applyClientView = () => { applyCalls += 1; };
+        navCtrl.fetchDirectory = async () => { fetchDirCalls += 1; return true; };
+
+        let resolvePrefetch;
+        navCtrl._prefetchInFlight = new Map([['local::docs', new Promise((r) => { resolvePrefetch = r; })]]);
+
+        const navPromise = navMod82.navigateTo(navCtrl, 'docs', 'local', false, { persistLocation: false }, 5, false);
+        assert.equal(navCtrl.dirRequestToken, 11, 'navigateTo must allocate waitRequestToken before awaiting prefetch');
+        // Simulate an explicit refresh/fetch starting while navigateTo is awaiting prefetch
+        navCtrl.dirRequestToken += 1;
+        navCtrl.abortController = { abort() { newerAborted = true; } };
+        navCtrl.dirCache.set('local::docs', [{ name: 'stale.txt', path: 'docs/stale.txt', kind: 'file' }]);
+        navCtrl.dirMeta.set('local::docs', { serverPaginated: false });
+        resolvePrefetch();
+
+        const navResult = await navPromise;
+        assert.equal(navResult, null, 'navigateTo must return null when dirRequestToken changed during _prefetchInFlight await');
+        assert.equal(newerAborted, false, 'Superseded navigateTo must not abort the newer dir fetch');
+        assert.equal(applyCalls, 0, 'Superseded navigateTo must not render stale prefetched items');
+        assert.equal(fetchDirCalls, 0, 'Superseded navigateTo must not issue a second fetchDirectory');
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+
+    // 3. _overlays.html.twig modalTitleId uses per-render fmUid instead of request-scoped this.instanceId
+    const overlaysTwig = fs.readFileSync(path.resolve(assetsDir, '..', 'templates/base/parts/_overlays.html.twig'), 'utf8');
+    assert.match(overlaysTwig, /modalTitleId\s*=\s*'liveux-fm-modal-title-'\s*~\s*\(fmUid\b/, '_overlays.html.twig must derive modalTitleId from fmUid');
+    assert.doesNotMatch(overlaysTwig, /modalTitleId\s*=\s*'liveux-fm-modal-title-'\s*~\s*this\.instanceId/, '_overlays.html.twig must not use request-scoped this.instanceId for modalTitleId');
+});
+
+test('62. Sweep 88: pauseAllUploads pauses eligible jobs in O(N) without O(N^2) find() and direct multipart progress tracks running completedBytes', async () => {
+    const uploadMod = await import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href);
+
+    let renderCalls = 0;
+    const abortedIds = [];
+    const jobs = [];
+    for (let i = 0; i < 50; i += 1) {
+        jobs.push({
+            id: `queued-${i}`,
+            status: 'queued',
+            totalChunks: 1,
+            paused: false,
+            cancelled: false,
+            error: null,
+            completing: false,
+            abortController: { abort() { abortedIds.push(`queued-${i}`); } },
+        });
+    }
+    jobs.push({
+        id: 'chunked-active',
+        status: 'uploading',
+        totalChunks: 4,
+        paused: false,
+        cancelled: false,
+        error: null,
+        completing: false,
+        abortController: { abort() { abortedIds.push('chunked-active'); } },
+    });
+    jobs.push({
+        id: 'single-active',
+        status: 'uploading',
+        totalChunks: 1,
+        paused: false,
+        cancelled: false,
+        error: null,
+        completing: false,
+        abortController: { abort() { abortedIds.push('single-active'); } },
+    });
+    jobs.push({
+        id: 'completing-job',
+        status: 'uploading',
+        totalChunks: 4,
+        paused: false,
+        cancelled: false,
+        error: null,
+        completing: true,
+        abortController: { abort() { abortedIds.push('completing-job'); } },
+    });
+
+    const ctrl = {
+        uploadJobs: jobs,
+        renderUploadQueue() { renderCalls += 1; },
+    };
+
+    uploadMod.pauseAllUploads(ctrl);
+    assert.equal(renderCalls, 1, 'pauseAllUploads must render queue once after pausing batch');
+    assert.equal(abortedIds.length, 51, 'All 50 queued jobs + 1 chunked active job must be paused and aborted');
+    assert.equal(jobs.find((j) => j.id === 'chunked-active').paused, true);
+    assert.equal(jobs.find((j) => j.id === 'single-active').paused, false, 'Single-chunk active upload must not be paused');
+    assert.equal(jobs.find((j) => j.id === 'completing-job').paused, false, 'Completing job must not be paused');
+
+    // Static check that pauseAllUploads delegates to direct pauseJob() and updateProgress uses O(1) completedBytes + early throttle
+    const src = fs.readFileSync(path.join(assetsDir, 'js/upload_engine_module.js'), 'utf8');
+    assert.match(src, /function pauseJob\(job\)/, 'upload_engine_module.js must use direct pauseJob(job) helper');
+    assert.match(src, /if \(!force && now - lastPaint < 120\)/, 'processDirectMultipartJob updateProgress must check 120ms throttle before summing bytes');
+    assert.match(src, /let loaded = completedBytes;/, 'processDirectMultipartJob updateProgress must accumulate running completedBytes in O(1)');
+});
+
+test('63. Sweep 92: BrowserController.refreshCurrent cancels pending cold Trash enter and guards stale/duplicate async resolutions', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+
+    const makeCtrl = () => {
+        const ctrl = new BrowserController();
+        ctrl.isDisconnected = false;
+        ctrl.navToken = 1;
+        ctrl.trashMode = false;
+        ctrl._pendingTrashEnter = false;
+        ctrl._trashToggleToken = 2;
+        ctrl._refreshToken = 0;
+        ctrl.trashAbortController = null;
+        ctrl._navigationAsyncModule = null;
+        ctrl.setLoading = () => { };
+        return ctrl;
+    };
+
+    // 1. Refresh during pending cold Trash enter cancels pending Trash enter so Trash cannot hijack Refresh
+    let trashAborted = 0;
+    let modRefreshCalls1 = 0;
+    const ctrl1 = makeCtrl();
+    ctrl1._pendingTrashEnter = true;
+    ctrl1.trashAbortController = { abort() { trashAborted += 1; } };
+    ctrl1._tryLoad = async () => ({
+        refreshCurrent: async () => { modRefreshCalls1 += 1; },
+    });
+    await ctrl1.refreshCurrent();
+    assert.equal(ctrl1._pendingTrashEnter, false, 'refreshCurrent must clear _pendingTrashEnter');
+    assert.equal(trashAborted, 1, 'refreshCurrent must abort in-flight trashAbortController');
+    assert.equal(ctrl1._trashToggleToken, 3, 'refreshCurrent must bump _trashToggleToken via _cancelPendingTrashEnter');
+    assert.equal(modRefreshCalls1, 1, 'refreshCurrent must proceed after cancelling pending Trash enter');
+
+    // 2. Stale cold refreshCurrent skips execution when navToken advances before module resolves
+    let resolveNavMod2;
+    let modRefreshCalls2 = 0;
+    const ctrl2 = makeCtrl();
+    ctrl2._tryLoad = () => new Promise((r) => { resolveNavMod2 = r; });
+    const p2 = ctrl2.refreshCurrent();
+    ctrl2.navToken += 1;
+    resolveNavMod2({ refreshCurrent: async () => { modRefreshCalls2 += 1; } });
+    await p2;
+    assert.equal(modRefreshCalls2, 0, 'Stale refreshCurrent must bail out when navToken changed');
+
+    // 3. Stale cold refreshCurrent skips execution when Trash transition starts before module resolves
+    let resolveNavMod3;
+    let modRefreshCalls3 = 0;
+    const ctrl3 = makeCtrl();
+    ctrl3._tryLoad = () => new Promise((r) => { resolveNavMod3 = r; });
+    const p3 = ctrl3.refreshCurrent();
+    ctrl3._trashToggleToken += 1;
+    ctrl3.trashMode = true;
+    resolveNavMod3({ refreshCurrent: async () => { modRefreshCalls3 += 1; } });
+    await p3;
+    assert.equal(modRefreshCalls3, 0, 'Stale refreshCurrent must bail out when Trash state/token changed');
+
+    // 4. Double-clicking cold refreshCurrent deduplicates via _refreshToken so mod.refreshCurrent runs only once
+    const resolvers4 = [];
+    let modRefreshCalls4 = 0;
+    const ctrl4 = makeCtrl();
+    ctrl4._tryLoad = () => new Promise((r) => { resolvers4.push(r); });
+    const p4a = ctrl4.refreshCurrent();
+    const p4b = ctrl4.refreshCurrent();
+    const fakeMod4 = { refreshCurrent: async () => { modRefreshCalls4 += 1; } };
+    resolvers4.forEach((r) => r(fakeMod4));
+    await Promise.all([p4a, p4b]);
+    assert.equal(modRefreshCalls4, 1, 'Concurrent cold refreshCurrent calls must deduplicate via _refreshToken');
+
+    // 5. Refresh inside Trash mode still invokes mod.refreshCurrent without cancelling Trash
+    let modRefreshCalls5 = 0;
+    const ctrl5 = makeCtrl();
+    ctrl5.trashMode = true;
+    ctrl5._tryLoad = async () => ({
+        refreshCurrent: async () => { modRefreshCalls5 += 1; },
+    });
+    await ctrl5.refreshCurrent();
+    assert.equal(ctrl5.trashMode, true);
+    assert.equal(modRefreshCalls5, 1, 'refreshCurrent inside Trash mode must still execute normally');
+});
+
+test('64. Sweep 94: Tiptap multi-file NodeSelection advance, direct-S3 policy/single-PUT retry & abort, Turbo before-cache rollback/search restore, subfolder quota sync & cross-volume Upload modal', async () => {
+    const [BrowserController, tiptapMod, uploadEngineMod, uploadModalMod, ctxMenuMod] = await Promise.all([
+        loadStimulusController('controllers/browser_controller.js'),
+        import(pathToFileURL(path.join(assetsDir, 'js/integrations/tiptap_adapter.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/upload_engine_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/upload_modal_module.js')).href),
+        import(pathToFileURL(path.join(assetsDir, 'js/context_menu_module.js')).href),
+    ]);
+
+    // 1. Tiptap multi-file insertion advances past block-image NodeSelection at end of doc instead of overwriting first image
+    const prevWin = globalThis.window;
+    try {
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [
+                    { url: '/media/first.jpg', name: 'first.jpg', isImage: true },
+                    { url: '/media/second.jpg', name: 'second.jpg', isImage: true },
+                    { url: '/media/guide.pdf', name: 'guide.pdf', isImage: false },
+                ],
+            },
+        };
+        // Simulate ProseMirror doc array + selection [from, to]: inserting an image replaces [from, to] and leaves NodeSelection [idx, idx+1]
+        const docNodes = [];
+        class FakeSelection {
+            constructor(from, to) {
+                this.from = from;
+                this.to = to;
+                this.empty = from === to;
+            }
+
+            static near($pos) {
+                // Simulate ProseMirror Selection.near($end, 1) bouncing backward onto the block image when no paragraph trails it
+                const pos = $pos.pos;
+                if (pos >= docNodes.length && docNodes.length > 0 && docNodes[docNodes.length - 1]?.type === 'image') {
+                    return new FakeSelection(docNodes.length - 1, docNodes.length);
+                }
+                return new FakeSelection(pos, pos);
+            }
+        }
+        const tr = {
+            selection: new FakeSelection(0, 0),
+            doc: {
+                resolve: (pos) => ({
+                    pos,
+                    index: () => pos,
+                    parent: {
+                        contentMatchAt: () => ({
+                            defaultType: { createAndFill: () => ({ type: 'paragraph', content: [] }) },
+                        }),
+                    },
+                }),
+            },
+            setSelection(sel) { this.selection = sel; },
+            insert(pos, node) { docNodes.splice(pos, 0, node); },
+        };
+        const ops = [];
+        const chain = {
+            focus() { return this; },
+            command(fn) { ops.push(() => fn({ tr, state: { schema: { nodes: { paragraph: { createAndFill: () => ({ type: 'paragraph', content: [] }) } } } } })); return this; },
+            setImage(attrs) {
+                ops.push(() => {
+                    docNodes.splice(tr.selection.from, tr.selection.to - tr.selection.from, { type: 'image', attrs });
+                    tr.selection = new FakeSelection(tr.selection.from, tr.selection.from + 1);
+                });
+                return this;
+            },
+            insertContent(val) {
+                ops.push(() => {
+                    const node = typeof val === 'string' ? { type: 'text', text: val } : val;
+                    docNodes.splice(tr.selection.from, tr.selection.to - tr.selection.from, node);
+                    const isImg = node?.type === 'image';
+                    tr.selection = isImg
+                        ? new FakeSelection(tr.selection.from, tr.selection.from + 1)
+                        : new FakeSelection(tr.selection.from + 1, tr.selection.from + 1);
+                });
+                return this;
+            },
+            run() { ops.forEach((fn) => fn()); return true; },
+        };
+        const inserted = await tiptapMod.insertFromFileManager({ chain: () => chain, isDestroyed: false }, { multiple: true });
+        assert.equal(inserted.length, 3);
+        const insertedImages = docNodes.filter((n) => n.type === 'image');
+        const insertedLinks = docNodes.filter((n) => n.type === 'text' && Array.isArray(n.marks));
+        assert.equal(insertedImages.length, 2, 'Tiptap multi-file insert must preserve BOTH images without NodeSelection overwrite');
+        assert.equal(insertedImages[0].attrs.src, '/media/first.jpg');
+        assert.equal(insertedImages[1].attrs.src, '/media/second.jpg');
+        assert.equal(insertedLinks.length, 1, 'Tiptap multi-file insert must append trailing PDF link without overwriting second image');
+    } finally {
+        globalThis.window = prevWin;
+    }
+
+    // 2. shouldUseDirectUpload bypasses direct S3 for raster images when serverSideImages or imageConstraints are active, while keeping direct S3 for video
+    const directPolicyCtrl = {
+        volumeValue: 'r2',
+        presignUrlValue: '/presign',
+        presignCompleteUrlValue: '/presign/complete',
+        getDirectUpload: () => ({ enabled: true, minSize: 0, maxSize: 100_000_000, serverSideImages: true, volumeDrivers: { r2: 'AwsS3' } }),
+        getImageConstraints: () => ({}),
+        getEffectiveMaxUploadForVolume: () => ({ bytes: 100_000_000 }),
+    };
+    assert.equal(uploadEngineMod.shouldUseDirectUpload(directPolicyCtrl, { name: 'photo.jpg', size: 1024, type: 'image/jpeg' }, 'r2'), false);
+    assert.equal(uploadEngineMod.shouldUseDirectUpload(directPolicyCtrl, { name: 'movie.mp4', size: 1024, type: 'video/mp4' }, 'r2'), true);
+
+    const constraintCtrl = {
+        ...directPolicyCtrl,
+        getDirectUpload: () => ({ enabled: true, minSize: 0, maxSize: 100_000_000, volumeDrivers: { r2: 'AwsS3' } }),
+        getImageConstraints: () => ({ maxWidth: 1920 }),
+    };
+    assert.equal(uploadEngineMod.shouldUseDirectUpload(constraintCtrl, { name: 'hero.webp', size: 1024, type: 'image/webp' }, 'r2'), false);
+
+    // 3. Cancel & disconnect of single-PUT direct upload send /upload/presign/abort for job.directSingle.completionToken
+    const prevFetch = globalThis.fetch;
+    try {
+        const abortCalls = [];
+        globalThis.fetch = async (url, opts) => {
+            abortCalls.push({ url, body: JSON.parse(opts.body), keepalive: Boolean(opts.keepalive) });
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        };
+        const cancelCtrl = {
+            isDisconnected: false,
+            profileValue: 'default',
+            volumeValue: 'r2',
+            presignAbortUrlValue: '/presign/abort',
+            activeUploads: 0,
+            uploadJobs: [{
+                id: 'single-1',
+                volume: 'r2',
+                status: 'uploading',
+                directUpload: true,
+                totalChunks: 1,
+                chunkIndex: 0,
+                cancelled: false,
+                paused: false,
+                directSingle: { completionToken: 'tok-single-cancel', completedPut: false },
+            }],
+            csrfHeaders: () => ({ 'X-LiveUX-FM-CSRF': 'csrf1' }),
+            pumpUploadQueue: () => { },
+            renderUploadQueue: () => { },
+        };
+        uploadEngineMod.cancelUploadJob(cancelCtrl, 'single-1');
+        assert.equal(abortCalls.length, 1);
+        assert.equal(abortCalls[0].body.completionToken, 'tok-single-cancel');
+
+        const discCtrl = new BrowserController();
+        discCtrl.profileValue = 'default';
+        discCtrl.volumeValue = 'r2';
+        discCtrl.presignAbortUrlValue = '/presign/abort';
+        discCtrl.csrfHeaders = () => ({});
+        discCtrl._abortDisconnectedUploadJobs([{
+            id: 'single-2',
+            volume: 'r2',
+            status: 'uploading',
+            directUpload: true,
+            totalChunks: 1,
+            chunkIndex: 0,
+            directSingle: { completionToken: 'tok-single-disc', completedPut: true },
+        }]);
+        assert.equal(abortCalls.length, 2);
+        assert.equal(abortCalls[1].body.completionToken, 'tok-single-disc');
+        assert.equal(abortCalls[1].keepalive, true);
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+
+    // 4. maybeFlushPostUploadRefresh refreshes active directory (clearing cached ETag) when subfolder upload occurs with showFolderItemCount=false & active quota
+    let refreshedQuota = 0;
+    const dirEtags = new Map([['local::', '"etag-root"']]);
+    const quotaCtrl = {
+        isDisconnected: false,
+        trashMode: false,
+        recursiveSearch: false,
+        volumeValue: 'local',
+        pathValue: '',
+        activeUploads: 0,
+        uploadJobs: [],
+        needsPostUploadRefresh: true,
+        _postUploadCreatedDirs: false,
+        _postUploadScopes: new Map([['local', new Set(['banners'])]]),
+        _lastQuota: { enabled: true, used: 100, max: 1000, percent: 10 },
+        dirEtags,
+        cacheKey: (v, p) => `${v}::${p}`,
+        getCapabilities: () => ({ showFolderItemCount: false, showQuota: true }),
+        invalidateScope: () => { },
+        refreshDirectoryAndTree: async () => { refreshedQuota += 1; },
+    };
+    await uploadEngineMod.maybeFlushPostUploadRefresh(quotaCtrl);
+    assert.equal(refreshedQuota, 1, 'Subfolder upload on active volume with active quota must refresh /api/list to update quota bar');
+    assert.equal(dirEtags.has('local::'), false, 'Cached root ETag must be cleared so /api/list returns 200 with fresh quota instead of 304');
+
+    // 5. onTurboBeforeCache aborts active fetch, restores uncommitted navRollbackBase, and re-renders unfiltered directory & tree on active search
+    let navAborted = false;
+    let clientRendered = 0;
+    let treeRendered = 0;
+    let restoredRollback = 0;
+    const turboCtrl = new BrowserController();
+    turboCtrl.abortController = { abort() { navAborted = true; } };
+    turboCtrl.navRollbackBase = { volume: 'local', volumeLabel: 'Local', path: 'dirA', page: 1 };
+    turboCtrl._restoreNavRollbackBase = () => { restoredRollback += 1; turboCtrl.pathValue = 'dirA'; turboCtrl.navRollbackBase = null; };
+    turboCtrl.volumeValue = 'local';
+    turboCtrl.pathValue = 'dirB';
+    turboCtrl.trashMode = false;
+    turboCtrl.searchQuery = 'no_match';
+    turboCtrl.rawSearchQuery = 'no_match';
+    turboCtrl.treeSearchQuery = 'sub';
+    turboCtrl.dirCache = new Map([['local::dirA', []]]);
+    turboCtrl.treeCache = new Map([['local', []]]);
+    turboCtrl.hasContentAreaTarget = true;
+    turboCtrl.contentAreaTarget = createFakeEl('div');
+    turboCtrl.hasTreeTarget = true;
+    turboCtrl.treeTarget = createFakeEl('div');
+    turboCtrl.cacheKey = (v, p) => `${v}::${p}`;
+    turboCtrl.isServerPaginatedDirectory = () => false;
+    turboCtrl.hideDropOverlay = () => { };
+    turboCtrl.hideContextMenu = () => { };
+    turboCtrl.closeLightbox = () => { };
+    turboCtrl.closeModal = () => { };
+    turboCtrl.closeSettingsPopover = () => { };
+    turboCtrl.isMobileViewport = () => false;
+    turboCtrl.applyClientView = () => { clientRendered += 1; };
+    turboCtrl.renderSidebarTree = () => { treeRendered += 1; };
+    turboCtrl.onTurboBeforeCache();
+    assert.equal(navAborted, true, 'onTurboBeforeCache must abort in-flight directory fetch');
+    assert.equal(restoredRollback, 1, 'onTurboBeforeCache must restore uncommitted navRollbackBase');
+    assert.equal(clientRendered, 1, 'onTurboBeforeCache must re-render unfiltered directory when search was active');
+    assert.equal(treeRendered, 1, 'onTurboBeforeCache must re-render unfiltered sidebar tree when tree search was active');
+
+    // 6. Cross-volume sidebar context-menu uploadToFolder passes target volume through openUploadModal
+    let openedHtml = '';
+    const uploadModalCalls = [];
+    const menuEl = createFakeEl('div');
+    const crossRow = createFakeEl('div');
+    crossRow.dataset = { ctxKind: 'folder', path: 'banners', name: 'banners', volume: 's3_media' };
+    let capturedMenuClick = null;
+    menuEl.addEventListener = (ev, fn) => { if (ev === 'click') { capturedMenuClick = fn; } };
+    menuEl.contains = () => true;
+    const crossCtrl = {
+        hasContextMenuTarget: true,
+        contextMenuTarget: menuEl,
+        hasContentAreaTarget: true,
+        contentAreaTarget: { contains: () => false },
+        selectedMap: new Map(),
+        volumeValue: 'local',
+        volumeLabelValue: 'Local Disk',
+        pathValue: '',
+        chunkEnabledValue: true,
+        chunkSizeValue: 2097152,
+        hasModalBodyTarget: false,
+        hasVolumeSelectTarget: true,
+        volumeSelectTarget: { options: [{ value: 'local', textContent: 'Local Disk' }, { value: 's3_media', textContent: 'S3 Media' }] },
+        getCapabilities: () => ({ upload: true, remoteImport: false }),
+        getDirectUpload: () => ({ enabled: true, volumeDrivers: { local: 'LocalFileSystem', s3_media: 'AwsS3' } }),
+        presignUrlValue: '/presign',
+        presignCompleteUrlValue: '/presign/complete',
+        getEffectiveMaxUploadForVolume: (vol, isDirect) => ({
+            bytes: vol === 's3_media' && isDirect ? 5_000_000_000 : 10_000_000,
+            label: vol === 's3_media' && isDirect ? '5 GB' : '10 MB',
+        }),
+        getIconSet: () => ({ defaultFolderColor: '#2563eb' }),
+        sanitizeHexColor: (c) => c || '#2563eb',
+        renderFolderSvg: () => '<svg></svg>',
+        registerUiIconFallbacks: () => { },
+        closeSettingsPopover: () => { },
+        positionAndOpenContextMenu: () => { },
+        hideContextMenu: () => { },
+        ctxIcon: () => '',
+        uiIcon: () => '',
+        formatBytes: () => '2 MB',
+        escapeHtml: (s) => String(s ?? ''),
+        escapeAttr: (s) => String(s ?? ''),
+        t: (k, p) => (p?.size ? `${k}:${p.size}` : k),
+        isRtl: () => false,
+        openUploadModal(dir, vol) {
+            uploadModalCalls.push({ dir, vol });
+            uploadModalMod.openUploadModal(this, dir, vol);
+        },
+        openModal: (_t, html) => { openedHtml = html; },
+    };
+    ctxMenuMod.showContextMenuForElement(crossCtrl, crossRow, 10, 10);
+    const fakeUploadBtn = { dataset: { ctx: 'uploadToFolder' } };
+    await capturedMenuClick({
+        stopPropagation: () => { },
+        target: { closest: (sel) => (sel === '[data-ctx]' ? fakeUploadBtn : null) },
+    });
+    assert.deepEqual(uploadModalCalls, [{ dir: 'banners', vol: 's3_media' }]);
+    assert.equal(crossCtrl.uploadTargetDir, 'banners');
+    assert.equal(crossCtrl.uploadTargetVolume, 's3_media');
+    assert.equal(openedHtml.includes('S3 Media: /banners'), true, 'Upload modal location must display target volume label');
+    assert.equal(openedHtml.includes('modals.upload_max_size:5 GB'), true, 'Upload modal max-size hint must use target volume S3 direct limit');
+});
+
+test('65. Sweep 96: Cross-volume sidebar context menu & chevron, multi-instance inline focus/Lightbox guard, readonly PickerController, recursive-search flash & tag removal, warm dialog initialVolume sync, and 6 WYSIWYG adapter edge cases', async () => {
+    const BrowserController = await loadStimulusController('controllers/browser_controller.js');
+    const PickerController = await loadStimulusController('controllers/picker_controller.js');
+    const ctxMenuMod = await import(pathToFileURL(path.join(assetsDir, 'js/context_menu_module.js')).href);
+    const kbMod = await import(pathToFileURL(path.join(assetsDir, 'js/keyboard_module.js')).href);
+    const navMod = await import(pathToFileURL(path.join(assetsDir, 'js/navigation_async_module.js')).href);
+    const summernoteMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/summernote_adapter.js')).href);
+    const quillMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/quill_adapter.js')).href);
+    const lexicalMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/lexical_adapter.js')).href);
+    const grapesMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/grapesjs_adapter.js')).href);
+    const trixMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/trix_adapter.js')).href);
+    const editorJsMod = await import(pathToFileURL(path.join(assetsDir, 'js/integrations/editorjs_adapter.js')).href);
+
+    // 1. Cross-volume sidebar chevron toggle & context-menu folder actions target row's volume
+    const treeCtrl = new BrowserController();
+    treeCtrl.volumeValue = 'local';
+    treeCtrl.pathValue = 'docs';
+    treeCtrl.trashMode = false;
+    treeCtrl.treeSearchQuery = '';
+    treeCtrl.expandedFolders = new Set();
+    treeCtrl.treeCache = new Map([
+        ['s3_archive', [
+            { path: 'docs', name: 'docs', parent: '' },
+            { path: 'docs/2026', name: '2026', parent: 'docs' },
+        ]],
+    ]);
+    treeCtrl.treeByParentCache = new Map();
+    treeCtrl.getCapabilities = () => ({ showFolderItemCount: false });
+    treeCtrl.getIconSet = () => ({ icons: {}, ui: {}, badges: {} });
+    let insertedBranchHtml = '';
+    let syncActiveCalls = 0;
+    treeCtrl.syncActiveTreeNode = () => { syncActiveCalls += 1; };
+    const fakeLi = {
+        children: [],
+        insertAdjacentHTML(_pos, html) { insertedBranchHtml = html; },
+    };
+    const fakeTreeItem = createFakeEl('div');
+    fakeTreeItem.dataset = { volume: 's3_archive', path: 'docs' };
+    const fakeChevBtn = createFakeEl('button');
+    fakeChevBtn.dataset = { folderPath: 'docs' };
+    fakeChevBtn.closest = (sel) => {
+        if (sel === '[data-tree-node]' || sel === '[role="treeitem"]') { return fakeTreeItem; }
+        if (sel === 'li') { return fakeLi; }
+        return null;
+    };
+    treeCtrl.toggleTreeBranch({ stopPropagation() { }, currentTarget: fakeChevBtn });
+    assert.equal(treeCtrl.expandedFolders.has('s3_archive::docs'), true, 'Chevron toggle must key expandedFolders by row volume');
+    assert.equal(insertedBranchHtml.includes('data-volume="s3_archive"'), true, 'Expanded cross-volume child rows must carry target volume');
+    assert.equal(insertedBranchHtml.includes('is-active'), false, 'Cross-volume child row must not mark active when active volume differs');
+    assert.equal(syncActiveCalls, 0);
+
+    const ctxCalls = [];
+    const ctxMenuEl = createFakeEl('div');
+    let onCtxClick = null;
+    ctxMenuEl.addEventListener = (ev, fn) => { if (ev === 'click') { onCtxClick = fn; } };
+    ctxMenuEl.contains = () => true;
+    const crossRow = createFakeEl('div');
+    crossRow.dataset = { ctxKind: 'folder', path: 'reports', name: 'reports', color: '#2563eb', icon: 'star', volume: 's3_archive' };
+    const ctxCtrl = {
+        hasContextMenuTarget: true,
+        contextMenuTarget: ctxMenuEl,
+        hasContentAreaTarget: true,
+        contentAreaTarget: { contains: () => false },
+        selectedMap: new Map(),
+        volumeValue: 'local',
+        pathValue: '',
+        getCapabilities: () => ({
+            createFolder: true, rename: true, delete: true, move: true, copy: true,
+            pinFolders: true, folderColors: true,
+        }),
+        registerUiIconFallbacks: () => { },
+        closeSettingsPopover: () => { },
+        positionAndOpenContextMenu: () => { },
+        hideContextMenu: () => { },
+        ctxIcon: () => '',
+        uiIcon: () => '',
+        escapeHtml: (s) => String(s ?? ''),
+        escapeAttr: (s) => String(s ?? ''),
+        t: (k) => k,
+        isRtl: () => false,
+        openNewFolderModal: (p, v) => ctxCalls.push(['newSubfolder', p, v]),
+        toggleFolderPin: (p, v) => ctxCalls.push(['togglePin', p, v]),
+        copyToClipboard: (m, p, v) => ctxCalls.push([m, p, v]),
+        openMoveModal: (p, n, f, v) => ctxCalls.push(['moveModal', p, n, f, v]),
+        openRenameModal: (p, n, v) => ctxCalls.push(['rename', p, n, v]),
+        openFolderColorModal: (p, n, c, ic, v) => ctxCalls.push(['color', p, n, c, ic, v]),
+        openDeleteModal: (p, l, v) => ctxCalls.push(['delete', p, l, v]),
+    };
+    ctxMenuMod.showContextMenuForElement(ctxCtrl, crossRow, 5, 5);
+    for (const act of ['newSubfolder', 'togglePin', 'cut', 'copy', 'move', 'rename', 'color', 'delete']) {
+        const fakeBtn = { dataset: { ctx: act } };
+        await onCtxClick({
+            stopPropagation() { },
+            target: { closest: (sel) => (sel === '[data-ctx]' ? fakeBtn : null) },
+        });
+    }
+    assert.deepEqual(ctxCalls, [
+        ['newSubfolder', 'reports', 's3_archive'],
+        ['togglePin', 'reports', 's3_archive'],
+        ['move', ['reports'], 's3_archive'],
+        ['copy', ['reports'], 's3_archive'],
+        ['moveModal', 'reports', 'reports', true, 's3_archive'],
+        ['rename', 'reports', 'reports', 's3_archive'],
+        ['color', 'reports', 'reports', '#2563eb', 'star', 's3_archive'],
+        ['delete', ['reports'], 'reports', 's3_archive'],
+    ]);
+
+    // 2. Multi-instance inline isFileManagerActive yields to sibling Browser & host inputs, and Lightbox ignores text inputs
+    const prevDoc = globalThis.document;
+    try {
+        const rootA = createFakeEl('div');
+        const rootB = createFakeEl('div');
+        const inputInB = createFakeEl('input');
+        inputInB.closest = (sel) => (sel.includes('liveux--file-manager-bundle--browser') ? rootB : null);
+        const hostInput = createFakeEl('input');
+        const bodyEl = createFakeEl('body');
+
+        const ctrlA = new BrowserController();
+        ctrlA.element = rootA;
+        ctrlA.hasModalBackdropTarget = true;
+        ctrlA.modalBackdropTarget = createFakeEl('div');
+        ctrlA.modalBackdropTarget.classList.add('is-open');
+
+        globalThis.document = { body: bodyEl, documentElement: createFakeEl('html'), activeElement: bodyEl, querySelector: () => null };
+        assert.equal(ctrlA.isFileManagerActive(), true, 'Open modal keeps inline instance active when activeElement is document.body');
+
+        globalThis.document.activeElement = inputInB;
+        assert.equal(ctrlA.isFileManagerActive(), false, 'Inline instance with open modal must yield when focus is inside sibling Browser instance');
+
+        let zoomResetCalls = 0;
+        globalThis.document.activeElement = hostInput;
+        kbMod.handleKeydown({
+            isContextMenuOpen: () => false,
+            isModalOpen: () => false,
+            isSettingsPopoverOpen: () => false,
+            isMobileSidebarOpen: () => false,
+            isLightboxOpen: () => true,
+            keyboardShortcutsValue: true,
+            lightboxZoomReset: () => { zoomResetCalls += 1; },
+        }, { key: '0', code: 'Digit0', preventDefault() { throw new Error('Must not preventDefault on INPUT during Lightbox'); } });
+        assert.equal(zoomResetCalls, 0, 'Lightbox zoom/nav keys must not intercept typing inside an INPUT');
+    } finally {
+        globalThis.document = prevDoc;
+    }
+
+    // 3. PickerController readonly support (locks UI without requiring disabled on hidden/text inputs)
+    const roPicker = new PickerController();
+    roPicker.element = createFakeEl('div');
+    roPicker.hasInputTarget = true;
+    roPicker.inputTarget = createFakeEl('input');
+    roPicker.inputTarget.type = 'text';
+    roPicker.inputTarget.readOnly = true;
+    assert.equal(roPicker.isDisabled(), false, 'Standard compact/input text target with native readonly attribute must remain interactive');
+    roPicker.inputTarget.dataset.fmReadonly = '1';
+    assert.equal(roPicker.isDisabled(), true, 'data-fm-readonly="1" from form attr.readonly must lock PickerController');
+
+    const hiddenRoPicker = new PickerController();
+    hiddenRoPicker.element = createFakeEl('div');
+    hiddenRoPicker.hasInputTarget = true;
+    hiddenRoPicker.inputTarget = createFakeEl('input');
+    hiddenRoPicker.inputTarget.type = 'hidden';
+    hiddenRoPicker.inputTarget.setAttribute('readonly', '');
+    assert.equal(hiddenRoPicker.isDisabled(), true, 'Hidden input with readonly attribute must lock PickerController while remaining form-submittable');
+
+    // 4. Recursive search: applyClientView filters modified item.meta tags & completeFetchDirectory avoids empty-root flash
+    const recTagCtrl = new BrowserController();
+    recTagCtrl.hasContentAreaTarget = true;
+    recTagCtrl.contentAreaTarget = createFakeEl('div');
+    recTagCtrl.trashMode = false;
+    recTagCtrl.volumeValue = 'local';
+    recTagCtrl.pathValue = '';
+    recTagCtrl.recursiveSearch = true;
+    recTagCtrl.searchQuery = '#promo';
+    recTagCtrl.rawSearchQuery = '#promo';
+    recTagCtrl.typeFilterValue = 'all';
+    recTagCtrl.sortByValue = 'name';
+    recTagCtrl.sortDirValue = 'asc';
+    recTagCtrl.perPageValue = 24;
+    recTagCtrl.pageValue = 1;
+    const taggedItem = { kind: 'file', path: 'sub/banner.png', name: 'banner.png', category: 'image', isImage: true, meta: { tags: ['promo'] } };
+    recTagCtrl.recursiveItems = [taggedItem];
+    recTagCtrl.dirCache = new Map([['local::', []]]);
+    recTagCtrl.dirMeta = new Map();
+    recTagCtrl.selectedMap = new Map();
+    recTagCtrl.getCapabilities = () => ({ foldersFirst: true });
+    recTagCtrl.getIconSet = () => ({ icons: {}, ui: {}, badges: {} });
+    recTagCtrl.applyClientView();
+    assert.deepEqual(recTagCtrl.renderedPaths, ['sub/banner.png']);
+    // Simulate removing #promo tag via File Metadata modal save
+    taggedItem.meta = null;
+    recTagCtrl._itemSearchCache?.delete?.(taggedItem);
+    recTagCtrl._viewFilterCache = null;
+    recTagCtrl.applyClientView();
+    assert.deepEqual(recTagCtrl.renderedPaths, [], 'Item whose matching tag was removed must immediately filter out of recursive search view');
+
+    const prevFetch = globalThis.fetch;
+    try {
+        globalThis.fetch = async () => ({
+            status: 304,
+            ok: false,
+            headers: { get: () => null },
+        });
+        const callOrder = [];
+        const flashCtrl = {
+            isDisconnected: false,
+            trashMode: false,
+            navToken: 1,
+            dirRequestToken: 1,
+            listUrlValue: '/api/list',
+            profileValue: 'default',
+            volumeValue: 'local',
+            pathValue: '',
+            localeValue: 'en',
+            sortByValue: 'name',
+            sortDirValue: 'asc',
+            perPageValue: 24,
+            typeFilterValue: 'all',
+            searchQuery: 'hero',
+            rawSearchQuery: 'hero',
+            recursiveSearch: true,
+            recursiveItems: null,
+            searchAbortController: null,
+            dirCache: new Map([['local::', []]]),
+            dirMeta: new Map([['local::', { serverPaginated: false }]]),
+            dirEtags: new Map([['local::', '"etag-1"']]),
+            cacheKey: (v, p) => `${v}::${p}`,
+            isRecursiveQueryReady: () => true,
+            setLoading: () => { },
+            updatePerfBadge: () => { },
+            persistLastLocation: () => { },
+            buildBreadcrumbs: () => [],
+            renderBreadcrumbs: () => { },
+            applyClientView() { callOrder.push(['applyClientView', Array.isArray(this.recursiveItems)]); },
+            async fetchRecursiveSearch() {
+                callOrder.push(['fetchRecursiveSearch:start']);
+                this.recursiveItems = [{ kind: 'file', path: 'sub/hero.png', name: 'hero.png' }];
+                this.applyClientView();
+            },
+        };
+        const fakeFetch304 = Promise.resolve({ status: 304, ok: false, headers: { get: () => null } });
+        const ok304 = await navMod.completeFetchDirectory(flashCtrl, fakeFetch304, { signal: {} }, {
+            volume: 'local', path: '', silent: false, serverRefresh: false, allowFallback: false,
+            includeTree: false, persistLocation: false, requestToken: 1, expectedCacheKey: 'local::',
+        });
+        assert.equal(ok304, true);
+        assert.deepEqual(callOrder, [
+            ['fetchRecursiveSearch:start'],
+            ['applyClientView', true],
+        ], 'completeFetchDirectory must await fetchRecursiveSearch without flashing empty directory first');
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+
+    // 5. Warm dialog reuse syncs initialVolume, initialTypeFilter, and dataset.explicitVolume
+    const warmRoot = createFakeEl('div');
+    const warmCtrl = new BrowserController();
+    Object.assign(warmCtrl, {
+        _dialogOpenToken: 1,
+        isDisconnected: false,
+        element: warmRoot,
+        trashMode: false,
+        _pendingTrashEnter: false,
+        _trashToggleToken: 0,
+        _filterActionToken: 0,
+        navToken: 1,
+        multipleValue: false,
+        modeValue: 'modal',
+        localeValue: 'en',
+        volumeValue: 'public',
+        pathValue: '',
+        defaultVolume: 'public',
+        initialVolume: 'public',
+        initialPath: '',
+        initialTypeFilter: 'all',
+        explicitVolumeRequested: false,
+        rememberLastDirValue: false,
+        typeFilterValue: 'all',
+        rawSearchQuery: '',
+        searchQuery: '',
+        treeSearchQuery: '',
+        recursiveItems: null,
+        selectedMap: new Map(),
+        dirCache: new Map([['private::banners', []]]),
+        treeCache: new Map([['private', []]]),
+        hideContextMenu: () => { },
+        closeLightbox: () => { },
+        closeModal: () => { },
+        closeSettingsPopover: () => { },
+        syncFullscreenButton: () => { },
+        syncLocaleAttributes: () => { },
+        syncSortDirButton: () => { },
+        clearSelection: () => { },
+        navigateTo: async (p, v) => { warmCtrl.pathValue = p; warmCtrl.volumeValue = v; return true; },
+    });
+    await navMod.onDialogOpened(warmCtrl, {
+        detail: { volume: 'private', explicitVolume: true, path: 'banners', type: 'image' },
+    }, 1);
+    assert.equal(warmCtrl.initialVolume, 'private');
+    assert.equal(warmCtrl.initialTypeFilter, 'image');
+    assert.equal(warmRoot.dataset.explicitVolume, '1');
+    assert.equal(warmRoot.dataset.requestedVolume, 'private');
+    assert.equal(warmRoot.dataset.requestedPath, 'banners');
+    assert.equal(warmRoot.dataset.requestedType, 'image');
+
+    // 6. Six WYSIWYG adapter fixes (Summernote destroyed guard, Quill selection delete + new-img alt, Lexical batching + LinkNode, GrapesJS destroyed + empty alt, Trix re-read editor, Editor.js default holder + blur index)
+    const prevWin6 = globalThis.window;
+    const prevDoc6 = globalThis.document;
+    try {
+        // 6a. Summernote destroyed during modal open bails out
+        let snInstance = { alive: true };
+        const snCalls = [];
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => {
+                    snInstance = null;
+                    return [{ url: '/uploads/a.pdf', name: 'a.pdf', isImage: false }];
+                },
+            },
+        };
+        const snDestroyedRes = await summernoteMod.openFileManagerForSummernote({
+            data: (k) => (k === 'summernote' ? snInstance : null),
+            summernote: (cmd) => snCalls.push(cmd),
+        });
+        assert.deepEqual(snDestroyedRes, []);
+        assert.deepEqual(snCalls, ['saveRange'], 'Destroyed Summernote must not call restoreRange/insert after modal close');
+
+        // 6b. Quill deletes selected range once on valid insert and sets alt on the newly inserted duplicate-URL <img>
+        const existingImg = createFakeEl('img');
+        existingImg.setAttribute('src', '/uploads/dup.png');
+        existingImg.setAttribute('alt', 'First Alt');
+        const newImg = createFakeEl('img');
+        newImg.setAttribute('src', '/uploads/dup.png');
+        const qImgs = [existingImg];
+        const qLog = [];
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [{ url: '/uploads/dup.png', name: 'dup.png', isImage: true, meta: { alt: 'Second Alt' } }],
+            },
+        };
+        await quillMod.openFileManagerForQuill({
+            root: { isConnected: true, querySelectorAll: () => [...qImgs] },
+            getSelection: () => ({ index: 2, length: 5 }),
+            getLength: () => 20,
+            deleteText: (idx, len, src) => qLog.push(['del', idx, len, src]),
+            insertEmbed: (idx, type, val) => { qLog.push(['embed', idx, type, val]); qImgs.push(newImg); },
+            insertText: (idx, txt) => qLog.push(['txt', idx, txt]),
+            setSelection: () => { },
+        });
+        assert.deepEqual(qLog[0], ['del', 2, 5, 'user']);
+        assert.equal(existingImg.getAttribute('alt'), 'First Alt');
+        assert.equal(newImg.getAttribute('alt'), 'Second Alt');
+
+        // 6c. Lexical batches createNode items in one update() & inserts LinkNode+TextNode on collapsed selection
+        let lexUpdates = 0;
+        let lexInsertedNodes = null;
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [
+                    { url: '/uploads/1.png', name: '1.png', isImage: true },
+                    { url: '/uploads/2.png', name: '2.png', isImage: true },
+                ],
+            },
+        };
+        await lexicalMod.openFileManagerForLexical({
+            dispatchCommand: () => false,
+            update: (fn) => { lexUpdates += 1; fn(); },
+        }, {
+            multiple: true,
+            createNode: ({ url }) => ({ url }),
+            insertNodes: (nodes) => { lexInsertedNodes = nodes; },
+        });
+        assert.equal(lexUpdates, 1, 'Lexical createNode insertions must batch into a single editor.update() transaction');
+        assert.equal(lexInsertedNodes.length, 2);
+
+        class FakeTextNode { constructor(t) { this.text = t; } }
+        class FakeLinkNode { constructor(u, a) { this.url = u; this.attrs = a; this.kids = []; } append(n) { this.kids.push(n); } }
+        const collapsedInserted = [];
+        let fallbackCmdCalls = 0;
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [{ url: '/uploads/guide.pdf', name: 'Guide', isImage: false }],
+            },
+        };
+        const collapsedSel = { isCollapsed: () => true, insertNodes: (nodes) => collapsedInserted.push(...nodes) };
+        await lexicalMod.openFileManagerForLexical({
+            _nodes: new Map([['link', { klass: FakeLinkNode }], ['text', { klass: FakeTextNode }]]),
+            _pendingEditorState: { _selection: collapsedSel },
+            getEditorState: () => ({ _selection: collapsedSel }),
+            dispatchCommand: () => { fallbackCmdCalls += 1; return true; },
+            update: (fn) => fn(),
+        }, { insertLinkCommand: { type: 'TOGGLE_LINK_COMMAND' } });
+        assert.equal(fallbackCmdCalls, 0);
+        assert.equal(collapsedInserted.length, 2);
+        assert.equal(collapsedInserted[0].url, '/uploads/guide.pdf');
+        assert.equal(collapsedInserted[0].kids[0].text, 'Guide');
+
+        // 6d. GrapesJS bails when em.destroyed and overwrites stale alt when replacing image with empty alt
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [{ url: '/uploads/clean.png', name: '', isImage: true, meta: { alt: '' } }],
+            },
+        };
+        assert.deepEqual(await grapesMod.openFileManagerForGrapesJs({
+            em: { destroyed: true },
+            getSelected: () => null,
+        }), []);
+        let updatedAttrs = null;
+        await grapesMod.openFileManagerForGrapesJs({
+            getSelected: () => ({
+                is: (t) => t === 'image',
+                set: () => { },
+                addAttributes: (a) => { updatedAttrs = a; },
+            }),
+        });
+        assert.deepEqual(updatedAttrs, { alt: '' }, 'Replacing selected GrapesJS image with empty alt must clear stale alt attribute');
+
+        // 6e. Trix re-reads trixElement.editor after await openFromAdapter
+        const newTrixInserted = [];
+        const trixEl = {
+            isConnected: true,
+            editor: { insertHTML: () => { throw new Error('Stale pre-await Trix editor must not be used'); } },
+        };
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => {
+                    trixEl.editor = { insertHTML: (h) => newTrixInserted.push(h) };
+                    return [{ url: '/uploads/new.webp', name: 'new.webp', isImage: true }];
+                },
+            },
+        };
+        await trixMod.openFileManagerForTrix(trixEl);
+        assert.equal(newTrixInserted.length, 1);
+
+        // 6f. Editor.js defaults omitted configuration.holder to 'editorjs' & appends at getBlocksCount() when unfocused
+        let defaultHolderEl = { isConnected: true };
+        globalThis.document = { getElementById: (id) => (id === 'editorjs' ? defaultHolderEl : null) };
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => {
+                    defaultHolderEl = null;
+                    return [{ url: '/uploads/a.webp', name: 'a.webp', isImage: true }];
+                },
+            },
+        };
+        const ejsUnmounted = await editorJsMod.openFileManagerForEditorJs({
+            configuration: {},
+            blocks: { insert: () => { throw new Error('Unmounted default #editorjs holder must bail'); } },
+        });
+        assert.deepEqual(ejsUnmounted, []);
+
+        defaultHolderEl = { isConnected: true };
+        const ejsCalls = [];
+        globalThis.window = {
+            LiveUXFileManager: {
+                open: async () => [
+                    { url: '/uploads/1.webp', name: '1.webp', isImage: true },
+                    { url: '/uploads/2.pdf', name: '2.pdf', isImage: false },
+                ],
+            },
+        };
+        await editorJsMod.openFileManagerForEditorJs({
+            configuration: {},
+            blocks: {
+                getCurrentBlockIndex: () => -1,
+                getBlocksCount: () => 3,
+                insert: (...args) => ejsCalls.push(args),
+            },
+        }, { multiple: true });
+        assert.equal(ejsCalls[0][3], 3, 'Unfocused Editor.js must append first block at index === getBlocksCount()');
+        assert.equal(ejsCalls[1][3], 4, 'Unfocused Editor.js must increment explicit insert index per block');
+    } finally {
+        globalThis.window = prevWin6;
+        globalThis.document = prevDoc6;
+    }
+});
+
+test('124. DropzoneController: validation, direct S3 + fallback upload progress, library 1-click select, hidden input + event sync, XSS escape & disconnect abort', async () => {
+    const DropzoneController = await loadStimulusController('controllers/dropzone_controller.js');
+    const prevFetch = globalThis.fetch;
+    const prevXhr = globalThis.XMLHttpRequest;
+    const prevFormData = globalThis.FormData;
+
+    try {
+        class FakeFormData {
+            constructor() { this._entries = []; }
+            append(k, v) { this._entries.push([k, v]); }
+        }
+        globalThis.FormData = FakeFormData;
+
+        const dz = new DropzoneController();
+        const dispatchedEvents = [];
+        const inputEvents = [];
+        dz.element = {
+            ...createFakeEl('div'),
+            dispatchEvent: (ev) => { dispatchedEvents.push(ev); return true; },
+        };
+        dz.hasInputTarget = true;
+        dz.inputTarget = {
+            value: '',
+            disabled: false,
+            readOnly: false,
+            getAttribute: () => null,
+            setAttribute: () => {},
+            dispatchEvent: (ev) => { inputEvents.push(ev.type); return true; },
+        };
+        dz.hasDropAreaTarget = true;
+        dz.dropAreaTarget = createFakeEl('div');
+        dz.hasFileInputTarget = true;
+        dz.fileInputTarget = { disabled: false, value: '' };
+        dz.hasSelectedListTarget = true;
+        dz.selectedListTarget = createFakeEl('div');
+        dz.hasAlertTarget = true;
+        dz.alertTarget = createFakeEl('div');
+        dz.hasProgressBoxTarget = true;
+        dz.progressBoxTarget = createFakeEl('div');
+        dz.hasProgressNameTarget = true;
+        dz.progressNameTarget = createFakeEl('span');
+        dz.hasProgressPctTarget = true;
+        dz.progressPctTarget = createFakeEl('span');
+        dz.hasProgressBarTarget = true;
+        dz.progressBarTarget = createFakeEl('div');
+        dz.hasProgressTrackTarget = true;
+        dz.progressTrackTarget = createFakeEl('div');
+        dz.hasLibraryGridTarget = true;
+        dz.libraryGridTarget = createFakeEl('div');
+        dz.hasLibraryCountTarget = true;
+        dz.libraryCountTarget = createFakeEl('span');
+
+        dz.profileValue = 'uye_baski';
+        dz.volumeValue = 'baski';
+        dz.pathValue = '';
+        dz.nameValue = 'baski_dosya';
+        dz.multipleValue = false;
+        dz.maxFilesValue = 0;
+        dz.showLibraryValue = true;
+        dz.returnTypeValue = 'path';
+        dz.localeValue = 'tr';
+        dz.csrfTokenValue = 'tok123';
+        dz.endpointsValue = {
+            uploadUrl: '/_fm/upload',
+            listUrl: '/_fm/api/list',
+            thumbUrl: '/_fm/thumb',
+            downloadUrl: '/_fm/download',
+            presignUrl: '/_fm/presign',
+            presignCompleteUrl: '/_fm/presign/complete',
+            presignAbortUrl: '/_fm/presign/abort',
+        };
+        dz.directUploadValue = {
+            enabled: true,
+            minSize: 100,
+            maxSize: 10_000_000,
+            fallbackToServer: true,
+            serverSideImages: false,
+        };
+        dz.chunkConfigValue = { enabled: false, size: 2_097_152 };
+        dz.uploadAllowValue = ['image/png', 'application/pdf'];
+        dz.uploadDenyValue = ['text/html'];
+        dz.maxSizeValue = 5_000_000;
+        dz.maxSizeLabelValue = '5M';
+        dz.canUploadValue = true;
+        dz.disabledValue = false;
+        dz.readonlyValue = false;
+        dz.i18nValue = {
+            'errors.file_too_large': 'Max %max%',
+            'errors.file_type_denied': 'Denied',
+            'dropzone_widget.remove': 'Remove',
+        };
+
+        dz.connect();
+
+        // 1. Pre-flight validation
+        assert.equal(dz._validateFile({ name: 'bad.html', type: 'text/html', size: 10 }), 'Denied');
+        assert.equal(dz._validateFile({ name: 'huge.png', type: 'image/png', size: 9_000_000 }), 'Max 5M');
+        assert.equal(dz._validateFile({ name: 'logo.png', type: 'image/png', size: 500 }), null);
+
+        // 2. Library load + XSS escaping + 1-click select without re-uploading
+        globalThis.fetch = async (url) => {
+            if (String(url).includes('/_fm/api/list')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        files: [
+                            { p: 'logo-1.png', n: '<img src=x onerror=alert(1)>.png', e: 'png', img: true, s: 1200, sf: '1.2 KB' },
+                            { p: '../escape.png', n: 'escape.png', e: 'png', img: true },
+                        ],
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        };
+
+        await dz.loadLibrary();
+        assert.equal(dz._libraryItems.length, 1, 'Traversal path ../escape.png must be filtered out');
+        assert.equal(dz.libraryGridTarget.innerHTML.includes('<img src=x'), false, 'Filename must be HTML-escaped');
+        assert.equal(dz.libraryCountTarget.textContent, '1');
+
+        dz.selectFromLibrary({ currentTarget: { dataset: { index: '0' } } });
+        assert.equal(dz.inputTarget.value, 'logo-1.png');
+        assert.deepEqual(inputEvents.slice(-2), ['input', 'change']);
+        assert.equal(dispatchedEvents.at(-1).type, 'liveux-fm:dropzone-select');
+        assert.equal(dispatchedEvents.at(-1).detail.source, 'library');
+        assert.equal(dispatchedEvents.at(-1).detail.value, 'logo-1.png');
+
+        // 3. Direct S3 upload failure falls back to server upload with 0-100% progress
+        const progressUpdates = [];
+        const origUpdate = dz._updateProgress.bind(dz);
+        dz._updateProgress = (name, pct) => { progressUpdates.push(pct); origUpdate(name, pct); };
+
+        globalThis.fetch = async (url) => {
+            if (String(url).includes('/_fm/presign')) {
+                return { ok: false, status: 422, json: async () => ({ ok: false, error: 'Use server' }) };
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        };
+        globalThis.XMLHttpRequest = class FakeXhr {
+            constructor() { this.upload = {}; this.headers = {}; }
+            open(m, u) { this.method = m; this.url = u; }
+            setRequestHeader(k, v) { this.headers[k] = v; }
+            send() {
+                if (typeof this.upload.onprogress === 'function') {
+                    this.upload.onprogress({ lengthComputable: true, loaded: 50, total: 100 });
+                }
+                this.status = 200;
+                this.responseText = JSON.stringify({ ok: true, item: { path: 'uploaded-logo.png', name: 'uploaded-logo.png', extension: 'png', isImage: true, size: 500 } });
+                if (typeof this.onload === 'function') this.onload();
+            }
+            abort() {}
+        };
+
+        await dz._handleFiles([{ name: 'uploaded-logo.png', type: 'image/png', size: 500 }]);
+        assert.equal(dz.inputTarget.value, 'uploaded-logo.png');
+        assert.equal(dispatchedEvents.at(-1).detail.source, 'upload');
+        assert.equal(progressUpdates.includes(50), true);
+        assert.equal(progressUpdates.includes(100), true);
+
+        // 4. disconnect() aborts active XHR and sends keepalive presign abort
+        let xhrAborted = false;
+        let abortKeepalive = false;
+        dz._activeXhr = { abort: () => { xhrAborted = true; } };
+        dz._activePresignToken = 'tok-abort';
+        globalThis.fetch = async (url, opts) => {
+            if (String(url).includes('/_fm/presign/abort')) {
+                abortKeepalive = Boolean(opts?.keepalive);
+            }
+            return { ok: true, json: async () => ({ ok: true }) };
+        };
+        dz.disconnect();
+        assert.equal(xhrAborted, true);
+        assert.equal(abortKeepalive, true);
+    } finally {
+        globalThis.fetch = prevFetch;
+        globalThis.XMLHttpRequest = prevXhr;
+        globalThis.FormData = prevFormData;
+    }
+});
+
 
 
 

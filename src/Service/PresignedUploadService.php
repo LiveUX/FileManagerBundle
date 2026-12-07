@@ -158,6 +158,7 @@ final readonly class PresignedUploadService
         $folderName = $cleanDir !== '' ? PathNormalizer::basenameUtf8($cleanDir) : '';
         $safeFilename = $this->prepareSafeFilename($profile, $filename, $folderName);
         $resolvedMime = $this->resolveAndValidateMime($profile, $safeFilename, $clientMime);
+        $this->assertDirectUploadCompatibleWithProfilePolicies($profile, $resolvedMime);
 
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
         $this->assertSubfolderCreationAllowed($profile, $volume, $filesystem, $baseDir);
@@ -1012,6 +1013,46 @@ final readonly class PresignedUploadService
         return $candidate;
     }
 
+    private function assertDirectUploadCompatibleWithProfilePolicies(ProfileConfig $profile, string $mime): void
+    {
+        if ($this->requiresServerSideDeduplication($profile)) {
+            throw new UploadValidationException('Strict duplicate detection requires server-side upload processing.', 'errors.direct_upload_unsupported');
+        }
+        if (str_starts_with($mime, 'image/') && $this->requiresServerSideImagePipeline($profile)) {
+            throw new UploadValidationException('Image optimization and dimension constraints require server-side upload processing.', 'errors.direct_upload_unsupported');
+        }
+    }
+
+    private function requiresServerSideDeduplication(ProfileConfig $profile): bool
+    {
+        if (($profile->duplicateDetection['enabled'] ?? false) !== true) {
+            return false;
+        }
+        $policy = (string) ($profile->duplicateDetection['policy'] ?? 'warn');
+
+        return $policy === 'reject' || $policy === 'reuse';
+    }
+
+    private function requiresServerSideImagePipeline(ProfileConfig $profile): bool
+    {
+        if (($profile->imageOptimization['enabled'] ?? false) === true) {
+            return true;
+        }
+        $constraints = $profile->imageConstraints;
+        if ($constraints === []) {
+            return false;
+        }
+        foreach (['min_width', 'min_height', 'max_width', 'max_height'] as $dimKey) {
+            $val = $constraints[$dimKey] ?? null;
+            if ((is_int($val) && $val > 0) || (is_numeric($val) && (int) $val > 0)) {
+                return true;
+            }
+        }
+        $ratio = $constraints['aspect_ratio'] ?? null;
+
+        return is_string($ratio) && trim($ratio) !== '';
+    }
+
     /**
      * @param array<int|string, string> $guessed
      */
@@ -1757,6 +1798,8 @@ final readonly class PresignedUploadService
             throw new UploadValidationException(sprintf('Uploaded object content type "%s" is denied by security policy.', $sniffedMime), 'errors.upload_mime_denied', ['%mime%' => $sniffedMime]);
         }
 
+        $this->assertDirectUploadCompatibleWithProfilePolicies($profile, $sniffedMime);
+
         $this->securityGuard->assertMimeMatchesExtension($relativePath, $sniffedMime);
 
         if ($sniffedMime !== '' && $profile->uploadDeny !== [] && $this->securityGuard->matchesMimeList($sniffedMime, $profile->uploadDeny)) {
@@ -1912,11 +1955,17 @@ final readonly class PresignedUploadService
             return $nonce;
         }
 
-        $this->mutateConsumedTokenFile($claims['jti'], static function (array $consumed, string $jti, int $now) use ($ttl): array {
+        $this->mutateConsumedTokenFile($claims['jti'], static function (array $consumed, string $jti, int $now) use ($ttl, $nonce): array {
+            $prefix = $jti . ':';
             if (isset($consumed[$jti])) {
                 throw new FileManagerException('Direct upload completion token was already used.', 'errors.upload_failed');
             }
-            $consumed[$jti] = $now + $ttl;
+            foreach ($consumed as $existingKey => $_exp) {
+                if (str_starts_with((string) $existingKey, $prefix)) {
+                    throw new FileManagerException('Direct upload completion token was already used.', 'errors.upload_failed');
+                }
+            }
+            $consumed[$prefix . $nonce] = $now + $ttl;
 
             return $consumed;
         });
@@ -1997,8 +2046,20 @@ final readonly class PresignedUploadService
                 return;
             }
 
-            $this->mutateConsumedTokenFile($claims['jti'], static function (array $consumed, string $jti): array {
+            $this->mutateConsumedTokenFile($claims['jti'], static function (array $consumed, string $jti) use ($claimNonce): array {
+                if ($claimNonce !== '') {
+                    unset($consumed[$jti . ':' . $claimNonce]);
+
+                    return $consumed;
+                }
                 unset($consumed[$jti]);
+                $prefix = $jti . ':';
+                foreach (array_keys($consumed) as $existingKey) {
+                    $keyStr = (string) $existingKey;
+                    if (str_starts_with($keyStr, $prefix)) {
+                        unset($consumed[$keyStr]);
+                    }
+                }
 
                 return $consumed;
             });

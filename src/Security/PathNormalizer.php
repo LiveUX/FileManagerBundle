@@ -31,9 +31,13 @@ final class PathNormalizer implements ResetInterface
      */
     private array $volumeRootPrefixCache = [];
 
+    /** @var array<string, string> */
+    private array $canonicalPhysicalPathCache = [];
+
     public function reset(): void
     {
         $this->volumeRootPrefixCache = [];
+        $this->canonicalPhysicalPathCache = [];
     }
 
     /**
@@ -336,6 +340,101 @@ final class PathNormalizer implements ResetInterface
     }
 
     /**
+     * Resolves 1-to-1 `(oldCanonical => newCanonical)` relocation pairs across `$targetVolumes`
+     * for overlapping local directories / alternate `$targetBasePath`s and sibling `FlysystemService` volumes.
+     *
+     * @param iterable<VolumeConfig> $targetVolumes
+     *
+     * @return list<array{old: string, new: string}>
+     */
+    public function resolveEquivalentCanonicalRelocations(
+        VolumeConfig $sourceVolume,
+        string $oldRelativePath,
+        VolumeConfig $destVolume,
+        string $newRelativePath,
+        string $targetBasePath,
+        iterable $targetVolumes = [],
+    ): array {
+        $cleanOld = $this->normalize($oldRelativePath);
+        $cleanNew = $this->normalize($newRelativePath);
+        $pairs = [];
+        $seen = [];
+        $addPair = static function (string $oldKey, string $newKey) use (&$pairs, &$seen): void {
+            if ($oldKey === '' || $newKey === '' || $oldKey === $newKey) {
+                return;
+            }
+            $sig = $oldKey . "\0" . $newKey;
+            if (!isset($seen[$sig])) {
+                $seen[$sig] = true;
+                $pairs[] = ['old' => $oldKey, 'new' => $newKey];
+            }
+        };
+
+        $isSourceLocal = $sourceVolume->isLocalFilesystem() && $sourceVolume->path !== null && $sourceVolume->path !== '';
+        $isDestLocal = $destVolume->isLocalFilesystem() && $destVolume->path !== null && $destVolume->path !== '';
+        if ($isSourceLocal && $isDestLocal) {
+            $oldRoot = $this->canonicalizePhysicalPath((string) $sourceVolume->path);
+            $newRoot = $this->canonicalizePhysicalPath((string) $destVolume->path);
+            $oldPhys = $cleanOld === '' ? $oldRoot : ($oldRoot !== '' ? $oldRoot . '/' . $cleanOld : $cleanOld);
+            $newPhys = $cleanNew === '' ? $newRoot : ($newRoot !== '' ? $newRoot . '/' . $cleanNew : $cleanNew);
+
+            if ($targetBasePath !== '') {
+                $oldBaseRel = $this->relativePathInsideRoot($oldPhys, $targetBasePath);
+                $newBaseRel = $this->relativePathInsideRoot($newPhys, $targetBasePath);
+                if ($oldBaseRel !== null && $newBaseRel !== null) {
+                    $addPair('local::' . $oldBaseRel, 'local::' . $newBaseRel);
+                }
+            }
+            foreach ($targetVolumes as $targetVol) {
+                if (!$targetVol->isLocalFilesystem() || $targetVol->path === null || $targetVol->path === '') {
+                    continue;
+                }
+                $oldVolRel = $this->relativePathInsideRoot($oldPhys, $targetVol->path);
+                $newVolRel = $this->relativePathInsideRoot($newPhys, $targetVol->path);
+                if ($oldVolRel !== null && $newVolRel !== null) {
+                    $addPair(
+                        $this->buildCanonicalKey($targetVol, $oldVolRel, $targetBasePath),
+                        $this->buildCanonicalKey($targetVol, $newVolRel, $targetBasePath),
+                    );
+                }
+            }
+        } elseif (strtolower($sourceVolume->driver) === 'flysystemservice' && strtolower($destVolume->driver) === 'flysystemservice') {
+            $srcSvc = trim((string) ($sourceVolume->driverOptions['service'] ?? ''));
+            $dstSvc = trim((string) ($destVolume->driverOptions['service'] ?? ''));
+            if ($srcSvc !== '' && $srcSvc === $dstSvc) {
+                foreach ($targetVolumes as $targetVol) {
+                    if (strtolower($targetVol->driver) !== 'flysystemservice') {
+                        continue;
+                    }
+                    if (trim((string) ($targetVol->driverOptions['service'] ?? '')) === $srcSvc) {
+                        $addPair(
+                            $this->buildCanonicalKey($targetVol, $cleanOld, $targetBasePath),
+                            $this->buildCanonicalKey($targetVol, $cleanNew, $targetBasePath),
+                        );
+                    }
+                }
+            }
+        }
+
+        $addPair(
+            $this->buildCanonicalKey($sourceVolume, $cleanOld, $targetBasePath),
+            $this->buildCanonicalKey($destVolume, $cleanNew, $targetBasePath),
+        );
+
+        return $pairs;
+    }
+
+    /**
+     * Performs 1-to-1 Unicode simple lowercase folding (`MB_CASE_LOWER_SIMPLE`) so Windows NTFS
+     * and macOS APFS case-insensitive path comparisons match `İ` (`U+0130`) with `i` (`U+0069`)
+     * without appending `U+0307` combining dot above.
+     */
+    public static function foldCaseInsensitivePath(string $path): string
+    {
+        return mb_convert_case($path, MB_CASE_LOWER_SIMPLE, 'UTF-8');
+    }
+
+    /**
      * Resolves and memoizes the canonical volume root prefix once outside directory/tree loops.
      */
     public function resolveRootPrefix(VolumeConfig $volume, string $basePath = ''): string
@@ -516,8 +615,8 @@ final class PathNormalizer implements ResetInterface
             || preg_match('/^[a-zA-Z]:(?:\/|$)/', $cleanVolume) === 1
             || preg_match('/^[a-zA-Z]:(?:\/|$)/', $cleanBase) === 1;
 
-        $cmpVolume = $isCaseInsensitive ? mb_strtolower($cleanVolume, 'UTF-8') : $cleanVolume;
-        $cmpBase = $isCaseInsensitive ? mb_strtolower($cleanBase, 'UTF-8') : $cleanBase;
+        $cmpVolume = $isCaseInsensitive ? self::foldCaseInsensitivePath($cleanVolume) : $cleanVolume;
+        $cmpBase = $isCaseInsensitive ? self::foldCaseInsensitivePath($cleanBase) : $cleanBase;
 
         if ($cmpBase !== '' && ($cmpVolume === $cmpBase || str_starts_with($cmpVolume, $cmpBase . '/'))) {
             if ($cmpVolume === $cmpBase) {
@@ -546,9 +645,13 @@ final class PathNormalizer implements ResetInterface
 
     private function canonicalizePhysicalPath(string $path): string
     {
+        if (isset($this->canonicalPhysicalPathCache[$path])) {
+            return $this->canonicalPhysicalPathCache[$path];
+        }
+
         $slashed = $this->normalizeDriveLetter(rtrim(str_replace('\\', '/', $path), '/'));
         if ($slashed === '') {
-            return '';
+            return $this->storeCanonicalPhysicalPath($path, '');
         }
 
         $prefix = '';
@@ -582,13 +685,24 @@ final class PathNormalizer implements ResetInterface
 
         $joined = implode('/', $stack);
         if ($prefix === '') {
-            return $joined;
-        }
-        if ($joined === '') {
-            return $prefix;
+            $resolved = $joined;
+        } elseif ($joined === '') {
+            $resolved = $prefix;
+        } else {
+            $resolved = str_ends_with($prefix, '/') ? $prefix . $joined : $prefix . '/' . $joined;
         }
 
-        return str_ends_with($prefix, '/') ? $prefix . $joined : $prefix . '/' . $joined;
+        return $this->storeCanonicalPhysicalPath($path, $resolved);
+    }
+
+    private function storeCanonicalPhysicalPath(string $rawPath, string $resolved): string
+    {
+        if (count($this->canonicalPhysicalPathCache) >= 256) {
+            $this->canonicalPhysicalPathCache = [];
+        }
+        $this->canonicalPhysicalPathCache[$rawPath] = $resolved;
+
+        return $resolved;
     }
 
     private function relativePathInsideRoot(string $cleanPhysicalPath, string $rootPath): ?string
@@ -600,8 +714,8 @@ final class PathNormalizer implements ResetInterface
         $isCaseInsensitive = DIRECTORY_SEPARATOR === '\\'
             || preg_match('/^[a-zA-Z]:(?:\/|$)/', $cleanPhysicalPath) === 1
             || preg_match('/^[a-zA-Z]:(?:\/|$)/', $cleanRoot) === 1;
-        $cmpPath = $isCaseInsensitive ? mb_strtolower($cleanPhysicalPath, 'UTF-8') : $cleanPhysicalPath;
-        $cmpRoot = $isCaseInsensitive ? mb_strtolower($cleanRoot, 'UTF-8') : $cleanRoot;
+        $cmpPath = $isCaseInsensitive ? self::foldCaseInsensitivePath($cleanPhysicalPath) : $cleanPhysicalPath;
+        $cmpRoot = $isCaseInsensitive ? self::foldCaseInsensitivePath($cleanRoot) : $cleanRoot;
 
         if ($cmpPath === $cmpRoot) {
             return '';
@@ -686,8 +800,8 @@ final class PathNormalizer implements ResetInterface
         $isCaseInsensitive = \PHP_OS_FAMILY === 'Windows' || $isDarwin;
         $targetNorm = $isDarwin ? UnicodeHelper::toNfc($targetReal) : $targetReal;
         $prefixNorm = $isDarwin ? UnicodeHelper::toNfc($rootPrefix) : $rootPrefix;
-        $cmpTarget = $isCaseInsensitive ? mb_strtolower($targetNorm, 'UTF-8') : $targetNorm;
-        $cmpPrefix = $isCaseInsensitive ? mb_strtolower($prefixNorm, 'UTF-8') : $prefixNorm;
+        $cmpTarget = $isCaseInsensitive ? self::foldCaseInsensitivePath($targetNorm) : $targetNorm;
+        $cmpPrefix = $isCaseInsensitive ? self::foldCaseInsensitivePath($prefixNorm) : $prefixNorm;
         if (!str_starts_with($cmpTarget, $cmpPrefix)) {
             return null;
         }
@@ -695,9 +809,9 @@ final class PathNormalizer implements ResetInterface
         // On Windows, comparing UTF-8 case-folded `$targetReal === $abs` also rejects NTFS directory
         // junctions inside `$rootReal` where `is_link()` returns false while `realpath()` redirects.
         if (\PHP_OS_FAMILY === 'Windows') {
-            $winTarget = mb_strtolower(str_replace('/', '\\', $targetReal), 'UTF-8');
-            $winPrefix = mb_strtolower(str_replace('/', '\\', $rootPrefix), 'UTF-8');
-            $winAbs = mb_strtolower(str_replace('/', '\\', $abs), 'UTF-8');
+            $winTarget = self::foldCaseInsensitivePath(str_replace('/', '\\', $targetReal));
+            $winPrefix = self::foldCaseInsensitivePath(str_replace('/', '\\', $rootPrefix));
+            $winAbs = self::foldCaseInsensitivePath(str_replace('/', '\\', $abs));
 
             return str_starts_with($winTarget, $winPrefix) && $winTarget === $winAbs ? $targetReal : null;
         }

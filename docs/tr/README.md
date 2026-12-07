@@ -79,6 +79,7 @@
 - **Admin paneli güvenliğini kapatacağım:** [06 — Güvenlik ve Yetkilendirme](06-guvenlik-ve-yetkilendirme.md)
 - **Supabase / AWS S3 / Cloudflare R2 bağlayacağım:** [07 — Bulut Depolama](07-depolama-s3-ve-dinamik-yapilandirma.md)
 - **Veritabanı (Doctrine) ile kullanacağım:** [13 — Doctrine Entegrasyonu](13-doctrine-entegrasyonu.md)
+- **Müşteri/üye bazlı izole klasör + modal açmayan sürükle-bırak (`v0.3.0+`):** [15 — Dropzone & Kullanıcı İzolasyonu (`user_scope`)](15-dropzone-ve-kullanici-izolasyonu.md)
 - **Veritabanında kullanılan dosyanın silinmesini/taşınmasını engelleyeceğim:** [10 — Dosya Kullanım Koruması (Usage Guard)](10-kullanim-korumasi-usage-guard.md)
 
 ---
@@ -101,6 +102,7 @@
 | **12** | [Yapay Zeka Agent Skills Rehberi (`SKILL.md` & `AGENTS.md`)](12-yapay-zeka-skills-rehberi.md) | Antigravity, Claude Code, Cursor, GitHub Copilot, Codex ve Symfony AI Mate için 6 modüler `SKILL.md` beceri paketi, `file-manager:skills:install` CLI kurulumu ve CI doğrulaması |
 | **13** | [Doctrine ORM & DBAL Entegrasyon Rehberi](13-doctrine-entegrasyonu.md) | Yerleşik `metadata.driver: 'doctrine'` (`DoctrineDbalMetadataStorage` — atomik UPSERT, PostgreSQL `text_pattern_ops` indeksi, toplu `saveMany()`), platform-uyumlu Migration, Entity + `FileManagerPickerType`, `ResetInterface` destekli özel ORM deposu ve `ItemRenamedEvent` DB senkronizasyonu |
 | **14** | [Güvenlik Denetimi, Mantık Taraması ve Değişiklik Raporu](14-guvenlik-denetim-ve-degisiklik-raporu.md) *(Yalnızca Türkçe)* | 1–18. tur satır-satır güvenlik (hacker perspektifi), ayrık çok-kiracılı `{user_id}` izolasyonu, DI/Voter/Parser/SVG `<use>` adım bütçesi/CDN & origin spoofing sertleştirmesi, symlink kuşatması, PostgreSQL `text_pattern_ops` & atomik UPSERT, WCAG 2.1 AA 9-tema kontrast/odak yönetimi, mobil modal/offcanvas ve global çok-dilli denetim kaydı |
+| **15** | [Dropzone Bileşeni & Kullanıcı İzolasyonu (`user_scope`)](15-dropzone-ve-kullanici-izolasyonu.md) *(`v0.3.0`)* | Hiç bilmeyenler için adım adım `user_scope` multi-tenant klasör izolasyonu (`id`/`identifier`/`hash`, `ROLE_ADMIN` bypass), modal açmayan `<twig:LiveUX:FileManager:Dropzone />` bileşeni, tek tıkla "Kayıtlı Dosyalarım" (`showLibrary`), Direct-to-S3 yükleme ve LiveComponent/`liveux-fm:dropzone-select` entegrasyonu |
 
 ---
 

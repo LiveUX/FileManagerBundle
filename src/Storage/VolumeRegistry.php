@@ -44,18 +44,27 @@ final class VolumeRegistry implements ResetInterface
         $this->dynamicVolumeMemo = new WeakMap();
     }
 
-    public function getDynamicScopeKey(): string
+    public function getDynamicScopeKey(?ProfileConfig $profile = null): string
     {
-        return $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+        $base = $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+        if ($profile === null || !$profile->isUserScopeEnabled()) {
+            return $base;
+        }
+        if ($this->pathResolver->canBypassUserScope($profile)) {
+            return $base . '|bypass:' . $profile->name;
+        }
+
+        return $base . '|scope:' . $profile->name;
     }
 
     /**
-     * Resolves dynamic tokens on an already-fetched raw volume (from `getRawVolumeForProfile()`)
-     * so callers needing both raw and resolved definitions avoid a second profile/config lookup.
+     * Resolves dynamic tokens and optional profile `user_scope` isolation on an already-fetched
+     * raw volume (from `getRawVolumeForProfile()`) so callers needing both raw and resolved
+     * definitions avoid a second profile/config lookup.
      */
-    public function resolveRawVolume(VolumeConfig $rawVolume): VolumeConfig
+    public function resolveRawVolume(VolumeConfig $rawVolume, ?ProfileConfig $profile = null): VolumeConfig
     {
-        return $this->resolveDynamicVolume($rawVolume);
+        return $this->resolveDynamicVolume($rawVolume, null, null, $profile);
     }
 
     public function getStorageFactory(): StorageFactoryInterface
@@ -197,14 +206,14 @@ final class VolumeRegistry implements ResetInterface
     public function getVolumesForProfile(ProfileConfig $profile): array
     {
         return array_map(
-            $this->resolveDynamicVolume(...),
+            fn (VolumeConfig $raw): VolumeConfig => $this->resolveDynamicVolume($raw, null, null, $profile),
             $this->getRawVolumesForProfile($profile),
         );
     }
 
     public function getVolumeForProfile(ProfileConfig $profile, ?string $volumeName = null): VolumeConfig
     {
-        return $this->resolveDynamicVolume($this->getRawVolumeForProfile($profile, $volumeName));
+        return $this->resolveDynamicVolume($this->getRawVolumeForProfile($profile, $volumeName), null, null, $profile);
     }
 
     public function getRawVolumeForProfile(ProfileConfig $profile, ?string $volumeName = null): VolumeConfig
@@ -237,7 +246,7 @@ final class VolumeRegistry implements ResetInterface
     ): VolumeConfig {
         $raw = $this->getRawVolumeForProfile($profile, $volumeName);
 
-        return $this->resolveDynamicVolume($raw, $fixedDate, $overrideUserId);
+        return $this->resolveDynamicVolume($raw, $fixedDate, $overrideUserId, $profile);
     }
 
     public function getFilesystem(ProfileConfig $profile, ?string $volumeName = null): FilesystemOperator
@@ -260,27 +269,38 @@ final class VolumeRegistry implements ResetInterface
         VolumeConfig $volume,
         ?DateTimeImmutable $fixedDate = null,
         ?string $overrideUserId = null,
+        ?ProfileConfig $profile = null,
     ): VolumeConfig {
         $hasDynamicPath = $volume->path !== null && DynamicPathResolver::containsDynamicTokens($volume->path);
         $hasDynamicUrl = $volume->urlPrefix !== null && DynamicPathResolver::containsDynamicTokens($volume->urlPrefix);
         $rawPrefix = $volume->driverOptions['prefix'] ?? null;
         $hasDynamicPrefix = is_string($rawPrefix) && DynamicPathResolver::containsDynamicTokens($rawPrefix);
+        $scopeSubpath = $profile !== null && $profile->isUserScopeEnabled()
+            ? $this->pathResolver->resolveUserScopeSubpath($profile, $overrideUserId)
+            : null;
 
-        if (!$hasDynamicPath && !$hasDynamicUrl && !$hasDynamicPrefix) {
+        if (!$hasDynamicPath && !$hasDynamicUrl && !$hasDynamicPrefix && $scopeSubpath === null) {
             return $volume;
         }
 
         if ($fixedDate !== null || $overrideUserId !== null) {
-            return $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, $fixedDate, $overrideUserId);
+            $resolved = $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, $fixedDate, $overrideUserId);
+
+            return $scopeSubpath !== null ? $this->applyUserScopeToVolume($resolved, $scopeSubpath) : $resolved;
         }
 
-        $memoKey = $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+        $memoKey = $this->pathResolver->getCurrentUserId()
+            . '|' . date('Y-m-d')
+            . ($scopeSubpath !== null ? '|scope:' . $scopeSubpath : '');
         $perVolume = $this->dynamicVolumeMemo[$volume] ?? [];
         if (isset($perVolume[$memoKey])) {
             return $perVolume[$memoKey];
         }
 
         $resolved = $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, null, null);
+        if ($scopeSubpath !== null) {
+            $resolved = $this->applyUserScopeToVolume($resolved, $scopeSubpath);
+        }
         if (count($perVolume) >= self::MAX_DYNAMIC_MEMO_PER_VOLUME) {
             $perVolume = [];
         }
@@ -288,6 +308,46 @@ final class VolumeRegistry implements ResetInterface
         $this->dynamicVolumeMemo[$volume] = $perVolume;
 
         return $resolved;
+    }
+
+    private function applyUserScopeToVolume(VolumeConfig $volume, string $scopeSubpath): VolumeConfig
+    {
+        $cleanScope = trim(str_replace('\\', '/', $scopeSubpath), '/');
+        if ($cleanScope === '') {
+            return $volume;
+        }
+
+        $newPath = $volume->path;
+        if ($volume->isLocalFilesystem() && $newPath !== null && $newPath !== '') {
+            $newPath = rtrim($newPath, '/\\') . '/' . $cleanScope;
+        }
+
+        $newUrlPrefix = $volume->urlPrefix;
+        if ($newUrlPrefix !== null && trim($newUrlPrefix) !== '') {
+            $newUrlPrefix = rtrim($newUrlPrefix, '/') . '/' . $cleanScope;
+        }
+
+        $options = $volume->driverOptions;
+        if (!$volume->isLocalFilesystem()) {
+            $existingPrefix = is_string($options['prefix'] ?? null)
+                ? trim(str_replace('\\', '/', $options['prefix']), '/')
+                : '';
+            $options['prefix'] = $existingPrefix !== '' ? $existingPrefix . '/' . $cleanScope : $cleanScope;
+        }
+
+        return new VolumeConfig(
+            name: $volume->name,
+            label: $volume->label,
+            group: $volume->group,
+            driver: $volume->driver,
+            path: $newPath,
+            urlPrefix: $newUrlPrefix,
+            private: $volume->private,
+            driverOptions: $options,
+            icon: $volume->icon,
+            cacheTtl: $volume->cacheTtl,
+            uploadMaxSize: $volume->uploadMaxSize,
+        );
     }
 
     private function buildResolvedVolume(

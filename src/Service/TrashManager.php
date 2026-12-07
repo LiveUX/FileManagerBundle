@@ -44,7 +44,7 @@ final class TrashManager implements ResetInterface
 
     private int $bulkBatchDepth = 0;
 
-    /** @var array<string, list<TrashEntry>> */
+    /** @var array<string, array<string, TrashEntry>> */
     private array $bulkBatchTrashCache = [];
 
     /** @var array<string, array<string, true>> */
@@ -1245,8 +1245,8 @@ final class TrashManager implements ResetInterface
      * to evict ONLY AFTER `moveItem()` succeeds (preventing permanent data loss if the move fails, avoiding
      * 4–5 redundant S3 calls per evicted item, and requiring `TRASH_PURGE` authorization before evicting).
      *
-     * @param list<TrashEntry>|null $preScannedEntries
-     * @param array<string, true>   $excludedTrashIds
+     * @param array<int|string, TrashEntry>|null $preScannedEntries Oldest-first map keyed by trash ID, or newest-first list
+     * @param array<string, true>                $excludedTrashIds
      *
      * @return list<TrashEntry>
      */
@@ -1269,15 +1269,21 @@ final class TrashManager implements ResetInterface
         }
 
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $entries = $preScannedEntries ?? $this->listTrashForPlanning($profile, $volume);
+        if ($preScannedEntries === null) {
+            $oldestFirst = $this->listTrashForPlanning($profile, $volume);
+        } elseif (array_is_list($preScannedEntries)) {
+            $oldestFirst = [];
+            foreach (array_reverse($preScannedEntries) as $item) {
+                $oldestFirst[$item->id] = $item;
+            }
+        } else {
+            $oldestFirst = $preScannedEntries;
+        }
         if ($excludedTrashIds !== []) {
-            $entries = array_values(array_filter(
-                $entries,
-                static fn (TrashEntry $item): bool => !isset($excludedTrashIds[$item->id]),
-            ));
+            $oldestFirst = array_diff_key($oldestFirst, $excludedTrashIds);
         }
         $currentBytes = 0;
-        foreach ($entries as $item) {
+        foreach ($oldestFirst as $item) {
             $currentBytes += max(0, $item->size);
         }
 
@@ -1286,7 +1292,6 @@ final class TrashManager implements ResetInterface
         }
 
         $evictEntries = [];
-        $oldestFirst = array_reverse($entries);
         $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
         $trashDir = $this->getTrashDir($profile);
         foreach ($oldestFirst as $old) {
@@ -1362,17 +1367,29 @@ final class TrashManager implements ResetInterface
     }
 
     /**
-     * @return list<TrashEntry>
+     * Returns an oldest-first map keyed by trash entry ID for O(1) bulk batch additions/removals
+     * and zero-copy FIFO eviction planning.
+     *
+     * @return array<string, TrashEntry>
      */
     private function listTrashForPlanning(ProfileConfig $profile, VolumeConfig $volume): array
     {
         if ($this->bulkBatchDepth <= 0) {
-            return $this->listTrash($profile, $volume->name);
+            $oldestFirst = [];
+            foreach (array_reverse($this->listTrash($profile, $volume->name)) as $entry) {
+                $oldestFirst[$entry->id] = $entry;
+            }
+
+            return $oldestFirst;
         }
 
         $batchKey = $this->buildBatchTrashCacheKey($profile, $volume);
         if (!isset($this->bulkBatchTrashCache[$batchKey])) {
-            $this->bulkBatchTrashCache[$batchKey] = $this->listTrash($profile, $volume->name);
+            $oldestFirst = [];
+            foreach (array_reverse($this->listTrash($profile, $volume->name)) as $entry) {
+                $oldestFirst[$entry->id] = $entry;
+            }
+            $this->bulkBatchTrashCache[$batchKey] = $oldestFirst;
         }
 
         return $this->bulkBatchTrashCache[$batchKey];
@@ -1388,7 +1405,8 @@ final class TrashManager implements ResetInterface
         if (!isset($this->bulkBatchTrashCache[$batchKey])) {
             return;
         }
-        array_unshift($this->bulkBatchTrashCache[$batchKey], $entry);
+        unset($this->bulkBatchTrashCache[$batchKey][$entry->id]);
+        $this->bulkBatchTrashCache[$batchKey][$entry->id] = $entry;
     }
 
     private function recordBatchTrashRemoval(ProfileConfig $profile, VolumeConfig $volume, string $trashId): void
@@ -1400,10 +1418,7 @@ final class TrashManager implements ResetInterface
         if (!isset($this->bulkBatchTrashCache[$batchKey])) {
             return;
         }
-        $this->bulkBatchTrashCache[$batchKey] = array_values(array_filter(
-            $this->bulkBatchTrashCache[$batchKey],
-            static fn (TrashEntry $e): bool => $e->id !== $trashId,
-        ));
+        unset($this->bulkBatchTrashCache[$batchKey][$trashId]);
     }
 
     private function buildBatchTrashCacheKey(ProfileConfig $profile, VolumeConfig $volume): string

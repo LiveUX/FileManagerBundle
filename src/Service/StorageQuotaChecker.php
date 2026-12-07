@@ -135,7 +135,7 @@ final class StorageQuotaChecker implements ResetInterface
             $dirScope = $this->resolvePhysicalDirLockScope($profile, $volume, $cleanScope);
             // Bounded 256-stripe directory lock pool prevents unbounded /tmp inode accumulation.
             $dirLockKey = 'dir_' . substr(hash('sha256', $dirScope), 0, 2);
-            $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volume, $volumeScope, $dirScope);
+            $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volumeScope, $dirScope);
 
             return $this->withSharedVolumeLocks(
                 $volumeLockKeys,
@@ -143,7 +143,7 @@ final class StorageQuotaChecker implements ResetInterface
             );
         }
 
-        $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volume, $volumeScope, null);
+        $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volumeScope, null);
 
         return $this->withExclusiveVolumeLocks($volumeLockKeys, $callback);
     }
@@ -254,7 +254,6 @@ final class StorageQuotaChecker implements ResetInterface
      */
     private function collectOverlappingVolumeLockKeys(
         ProfileConfig $profile,
-        VolumeConfig $volume,
         string $lockScope,
         ?string $dirScope,
     ): array {
@@ -760,10 +759,15 @@ final class StorageQuotaChecker implements ResetInterface
      * Marks a canonical mutation key as already accounted for in `__quota__` so
      * `CacheInvalidationListener` preserves the freshly computed quota cache entry.
      */
-    public function markQuotaAdjusted(string $canonicalPath): void
+    public function markQuotaAdjusted(string $canonicalPath, ?ProfileConfig $profile = null): void
     {
         if ($canonicalPath === '') {
             return;
+        }
+        if ($profile !== null) {
+            if (($profile->cache['enabled'] ?? true) !== true || ByteSizeParser::parse($profile->storageQuota) <= 0) {
+                return;
+            }
         }
         if (count($this->adjustedEventCanonicals) >= 512) {
             $this->adjustedEventCanonicals = array_slice($this->adjustedEventCanonicals, -256, null, true);

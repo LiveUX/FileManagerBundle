@@ -1,6 +1,6 @@
 {
     "name": "@liveux/file-manager-bundle",
-    "version": "0.2.6",
+    "version": "0.3.0",
     "private": true,
     "type": "module",
     "exports": {
@@ -9,6 +9,7 @@
         "./styles/browser.css": "./dist/styles/browser.css",
         "./styles/browser-overlays.css": "./dist/styles/browser-overlays.css",
         "./styles/dialog.css": "./dist/styles/dialog.css",
+        "./styles/dropzone.css": "./dist/styles/dropzone.css",
         "./styles/picker.css": "./dist/styles/picker.css",
         "./styles/picker-gallery.css": "./dist/styles/picker-gallery.css",
         "./styles/themes/*": "./dist/styles/themes/*",
@@ -46,6 +47,14 @@
                 "enabled": true,
                 "autoimport": {
                     "@liveux/file-manager-bundle/styles/picker.css": true
+                }
+            },
+            "dropzone": {
+                "main": "dist/controllers/dropzone_controller.js",
+                "fetch": "lazy",
+                "enabled": true,
+                "autoimport": {
+                    "@liveux/file-manager-bundle/styles/dropzone.css": true
                 }
             }
         }

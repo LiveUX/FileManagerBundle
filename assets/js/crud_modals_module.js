@@ -27,10 +27,24 @@ function bindModalForm(ctrl, onSubmit) {
     });
 }
 
-export function openNewFolderModal(ctrl, parentOverride = null) {
+function resolveVolumeLabel(ctrl, volumeName) {
+    if (!volumeName || volumeName === ctrl.volumeValue) {
+        return ctrl.volumeLabelValue || volumeName || '';
+    }
+    const opts = ctrl.hasVolumeSelectTarget ? Array.from(ctrl.volumeSelectTarget?.options || []) : [];
+    const matched = opts.find((o) => o?.value === volumeName);
+    return (matched && typeof matched.textContent === 'string' && matched.textContent.trim() !== '')
+        ? matched.textContent.trim()
+        : volumeName;
+}
+
+export function openNewFolderModal(ctrl, parentOverride = null, targetVolume = null) {
     const targetParent = typeof parentOverride === 'string' ? parentOverride : ctrl.pathValue;
-    const sourceVolume = ctrl.volumeValue;
-    const targetLabel = targetParent ? `/${targetParent}` : `/ (${ctrl.volumeLabelValue || ctrl.volumeValue})`;
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolLabel = resolveVolumeLabel(ctrl, sourceVolume);
+    const targetLabel = targetParent
+        ? (sourceVolume !== ctrl.volumeValue ? `${sourceVolLabel}: /${targetParent}` : `/${targetParent}`)
+        : `/ (${sourceVolLabel})`;
     const newFolderId = modalFieldId(ctrl, 'liveux-fm-new-folder-name');
 
     ctrl.openModal(ctrl.t('actions.new_folder'), `
@@ -69,9 +83,11 @@ export function openNewFolderModal(ctrl, parentOverride = null) {
     });
 }
 
-export function openRenameModal(ctrl, path, currentName) {
-    const sourceVolume = ctrl.volumeValue;
-    const activeItem = ctrl.getActiveItemsByPathMap?.().get(path) || ctrl.selectedMap?.get?.(path) || null;
+export function openRenameModal(ctrl, path, currentName, targetVolume = null) {
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const activeItem = sourceVolume === ctrl.volumeValue
+        ? (ctrl.getActiveItemsByPathMap?.().get(path) || ctrl.selectedMap?.get?.(path) || null)
+        : null;
     const isFile = activeItem?.kind === 'file';
     const renameId = modalFieldId(ctrl, 'liveux-fm-rename-input');
     ctrl.openModal(ctrl.t('actions.rename'), `
@@ -246,11 +262,11 @@ export function applyUsageGuardReport(ctrl, usageSlot, confirmBtn, report, isMul
     }
 }
 
-export async function openDeleteModal(ctrl, paths, label) {
-    const sourceVolume = ctrl.volumeValue;
-    const activeMap = ctrl.getActiveItemsByPathMap?.();
+export async function openDeleteModal(ctrl, paths, label, targetVolume = null) {
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const activeMap = sourceVolume === ctrl.volumeValue ? ctrl.getActiveItemsByPathMap?.() : null;
     const involvesFolder = paths.some((p) => {
-        const item = activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p);
+        const item = sourceVolume === ctrl.volumeValue ? (activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p)) : null;
         return !item || item.kind !== 'file';
     });
     const executeDelete = async () => {
@@ -427,7 +443,7 @@ function buildShortcutsHtml(ctrl) {
 
 function buildAboutHtml(ctrl) {
     const esc = (v) => ctrl.escapeHtml(v);
-    const version = esc(ctrl.bundleVersionValue || '0.2.6');
+    const version = esc(ctrl.bundleVersionValue || '0.3.0');
     return `<div class="liveux-fm-about-hero">
         <div class="liveux-fm-about-hero-row">
             <span class="liveux-fm-about-logo" role="img" aria-label="LiveUX for Symfony"></span>

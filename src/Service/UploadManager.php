@@ -803,10 +803,8 @@ final readonly class UploadManager
         }
         $statePath = $chunkDir . DIRECTORY_SEPARATOR . self::CHUNK_STATE_FILE;
         $tmp = $statePath . '.' . bin2hex(random_bytes(4)) . '.tmp';
-        if (@file_put_contents($tmp, $json) !== false) {
-            if (!@rename($tmp, $statePath)) {
-                @unlink($tmp);
-            }
+        if (@file_put_contents($tmp, $json, LOCK_EX) !== strlen($json) || !@rename($tmp, $statePath)) {
+            @unlink($tmp);
         }
     }
 

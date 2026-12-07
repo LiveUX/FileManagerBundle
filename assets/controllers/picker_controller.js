@@ -154,14 +154,18 @@ export default class extends Controller {
     inputTargetConnected(el) {
         this._lastDisabled = null;
         this.bindFormReset(el);
+        this._observeInput(el);
+        if (this._connected) {
+            this.scheduleSync();
+        }
+    }
+
+    _observeInput(el) {
         if (this.mutationObserver && el) {
             this.mutationObserver.observe(el, {
                 attributes: true,
-                attributeFilter: ['value', 'disabled'],
+                attributeFilter: ['value', 'disabled', 'readonly', 'data-fm-readonly'],
             });
-        }
-        if (this._connected) {
-            this.scheduleSync();
         }
     }
 
@@ -210,11 +214,11 @@ export default class extends Controller {
                 }
                 this.scheduleSync();
             });
+            if (this.element) {
+                this.mutationObserver.observe(this.element, { attributes: true, attributeFilter: ['data-fm-readonly'] });
+            }
             if (this.hasInputTarget) {
-                this.mutationObserver.observe(this.inputTarget, {
-                    attributes: true,
-                    attributeFilter: ['value', 'disabled'],
-                });
+                this._observeInput(this.inputTarget);
             }
             if (this.hasGalleryGridTarget) {
                 this.mutationObserver.observe(this.galleryGridTarget, { childList: true });
@@ -239,13 +243,19 @@ export default class extends Controller {
     }
 
     isDisabled() {
+        const isRo = (el) => el?.dataset?.fmReadonly === '1' || el?.getAttribute?.('data-fm-readonly') === '1';
+        if (isRo(this.element)) {
+            return true;
+        }
         if (!this.hasInputTarget) {
             return false;
         }
         const input = this.inputTarget;
         return Boolean(
             input.disabled
-            || (typeof input.matches === 'function' && input.matches(':disabled')),
+            || input.matches?.(':disabled')
+            || isRo(input)
+            || (String(input.type || '').toLowerCase() === 'hidden' && (input.readOnly === true || input.hasAttribute?.('readonly') || (input.getAttribute && input.getAttribute('readonly') !== null))),
         );
     }
 
@@ -730,68 +740,47 @@ export default class extends Controller {
         if (typeof document === 'undefined') {
             return Promise.resolve();
         }
-        if (typeof window !== 'undefined' && window.__liveuxFmPickerGalleryCssLoaded) {
-            return window.__liveuxFmPickerGalleryCssPromise || Promise.resolve();
+        const win = typeof window !== 'undefined' ? window : null;
+        if (win?.__liveuxFmPickerGalleryCssLoaded) {
+            return win.__liveuxFmPickerGalleryCssPromise || Promise.resolve();
         }
+        const trackPromise = (p) => {
+            if (win) {
+                win.__liveuxFmPickerGalleryCssPromise = p;
+            }
+            return p.finally(() => {
+                if (win && win.__liveuxFmPickerGalleryCssPromise === p) {
+                    win.__liveuxFmPickerGalleryCssPromise = null;
+                }
+            });
+        };
         if (typeof document.querySelector === 'function') {
             const existingLink = document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/core"], link[rel="stylesheet"][href*="file-manager-bundle/styles/picker-gallery"]');
             if (existingLink) {
-                if (typeof window !== 'undefined') {
-                    window.__liveuxFmPickerGalleryCssLoaded = true;
-                }
-                if (existingLink.sheet === null) {
-                    const p = waitForStylesheetLink(
-                        (href) => href.includes('file-manager-bundle/styles/core') || href.includes('file-manager-bundle/styles/picker-gallery'),
-                        180,
-                    ).finally(() => {
-                        if (typeof window !== 'undefined' && window.__liveuxFmPickerGalleryCssPromise === p) {
-                            window.__liveuxFmPickerGalleryCssPromise = null;
-                        }
-                    });
-                    if (typeof window !== 'undefined') {
-                        window.__liveuxFmPickerGalleryCssPromise = p;
-                    }
-                    return p;
-                }
-                return Promise.resolve();
+                if (win) { win.__liveuxFmPickerGalleryCssLoaded = true; }
+                return existingLink.sheet === null
+                    ? trackPromise(waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/core') || href.includes('file-manager-bundle/styles/picker-gallery'), 180))
+                    : Promise.resolve();
             }
-            const hasSplitPicker = Boolean(document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"]:not([href*="picker-gallery"])'));
-            if (!hasSplitPicker) {
+            if (!document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"]:not([href*="picker-gallery"])')) {
                 try {
-                    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && document.documentElement) {
-                        const cs = window.getComputedStyle(document.documentElement);
-                        if (cs.getPropertyValue('--liveux-fm-core-css').trim() === '1' || cs.getPropertyValue('--liveux-fm-picker-gallery-css').trim() === '1') {
-                            window.__liveuxFmPickerGalleryCssLoaded = true;
-                            return Promise.resolve();
-                        }
+                    const cs = win?.getComputedStyle?.(document.documentElement);
+                    if (cs && (cs.getPropertyValue('--liveux-fm-core-css').trim() === '1' || cs.getPropertyValue('--liveux-fm-picker-gallery-css').trim() === '1')) {
+                        win.__liveuxFmPickerGalleryCssLoaded = true;
+                        return Promise.resolve();
                     }
                 } catch (_) {}
             }
         } else if (isCoreCssLoaded()) {
-            if (typeof window !== 'undefined') {
-                window.__liveuxFmPickerGalleryCssLoaded = true;
-            }
+            if (win) { win.__liveuxFmPickerGalleryCssLoaded = true; }
             return Promise.resolve();
         }
-        if (typeof window !== 'undefined') {
-            window.__liveuxFmPickerGalleryCssLoaded = true;
-        }
-        const p = import('../styles/picker-gallery.css')
-            .then(() => waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/picker-gallery'), 180))
-            .catch(() => {
-                if (typeof window !== 'undefined') {
-                    window.__liveuxFmPickerGalleryCssLoaded = false;
-                }
-            })
-            .finally(() => {
-                if (typeof window !== 'undefined' && window.__liveuxFmPickerGalleryCssPromise === p) {
-                    window.__liveuxFmPickerGalleryCssPromise = null;
-                }
-            });
-        if (typeof window !== 'undefined') {
-            window.__liveuxFmPickerGalleryCssPromise = p;
-        }
-        return p;
+        if (win) { win.__liveuxFmPickerGalleryCssLoaded = true; }
+        return trackPromise(
+            import('../styles/picker-gallery.css')
+                .then(() => waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/picker-gallery'), 180))
+                .catch(() => { if (win) { win.__liveuxFmPickerGalleryCssLoaded = false; } }),
+        );
     }
 
     loadGalleryModule() {

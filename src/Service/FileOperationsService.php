@@ -1016,7 +1016,7 @@ final readonly class FileOperationsService
         // Soft-delete into same-volume .trash is a 0-byte volume delta (FIFO evictions dispatch TrashPurgedEvent
         // separately); permanent delete subtracts exact known bytes in O(1).
         if ($useTrash) {
-            $this->quotaChecker?->markQuotaAdjusted($canonical);
+            $this->quotaChecker?->markQuotaAdjusted($canonical, $profile);
         } elseif ($deletedBytes !== null) {
             $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, -$deletedBytes, $canonical);
         }
@@ -1104,7 +1104,7 @@ final readonly class FileOperationsService
                     $dispatchedPaths[$cleanPathStr] = true;
                     $trashCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '__trash_meta__/' . $trashEntry->id, $profile->basePath);
                     $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPathStr, $profile->basePath);
-                    $this->quotaChecker?->markQuotaAdjusted($canonical);
+                    $this->quotaChecker?->markQuotaAdjusted($canonical, $profile);
                     $events[] = $validated['isFolder']
                         ? new FolderDeletedEvent($profile, $volume, $cleanPathStr, $canonical, true, $trashCanonical, $validated['canonicals'], $validated['paths'])
                         : new FileDeletedEvent($profile, $volume, $cleanPathStr, $canonical, true, $trashCanonical);
@@ -1301,19 +1301,23 @@ final readonly class FileOperationsService
         }
         usort($list, static fn (string $a, string $b): int => (substr_count($a, '/') <=> substr_count($b, '/')) ?: (strlen($a) <=> strlen($b)));
         $pruned = [];
-        $prunedKeys = [];
+        $prunedKeySet = [];
         foreach ($list as $candidate) {
             $candidateKey = $caseInsensitive ? mb_strtolower($candidate, 'UTF-8') : $candidate;
             $covered = false;
-            foreach ($prunedKeys as $ancestorKey) {
-                if ($ancestorKey !== '' && str_starts_with($candidateKey, $ancestorKey . '/')) {
+            $cursor = $candidateKey;
+            while (($pos = strrpos($cursor, '/')) !== false) {
+                $cursor = substr($cursor, 0, $pos);
+                if ($cursor !== '' && isset($prunedKeySet[$cursor])) {
                     $covered = true;
                     break;
                 }
             }
             if (!$covered) {
                 $pruned[] = $candidate;
-                $prunedKeys[] = $candidateKey;
+                if ($candidateKey !== '') {
+                    $prunedKeySet[$candidateKey] = true;
+                }
             }
         }
 
@@ -2052,12 +2056,17 @@ final readonly class FileOperationsService
         $this->assertTargetDirectoryAccessible($profile, $context['targetVolume'], $context['targetFs'], $context['cleanTargetDir']);
 
         $needsQuotaCheck = ($isCopy || !$context['sameVolume']) && $this->requiresQuotaCheck($profile);
+        $sourcePaths = $this->assertTransferBatchAuthorized($profile, $context, $sourcePaths, $isCopy);
         $totalTransferBytes = 0;
         $seenTargets = [];
         $caseInsensitiveTarget = $context['targetVolume']->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin');
+        $existingTargetSnapshot = (count($sourcePaths) >= 2 && !$context['targetVolume']->isLocalFilesystem())
+            ? $this->snapshotDirectoryChildren($context['targetFs'], $context['cleanTargetDir'])
+            : null;
+        $prefetchedSourceHeads = $this->prefetchBatchS3Heads($context['sourceVolume'], $context['sourceFs'], $sourcePaths);
 
         foreach ($sourcePaths as $sourcePath) {
-            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard);
+            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard, $existingTargetSnapshot, $prefetchedSourceHeads);
             if ($candidate['noOp']) {
                 continue;
             }
@@ -2922,13 +2931,17 @@ final readonly class FileOperationsService
             return;
         }
 
+        $filePaths = [];
+        $dirLeases = [];
         foreach ($batchReservation[1] as $entry) {
             if ($entry['leaseId'] !== null) {
-                CloudPathReservationStore::releaseDirectoryLease($batchReservation[0], $entry['path'], $entry['leaseId']);
+                $dirLeases[] = ['path' => $entry['path'], 'leaseId' => $entry['leaseId']];
             } else {
-                CloudPathReservationStore::release($batchReservation[0], $entry['path']);
+                $filePaths[] = $entry['path'];
             }
         }
+
+        CloudPathReservationStore::releaseBatch($batchReservation[0], $filePaths, $dirLeases);
     }
 
     private function copyStream(

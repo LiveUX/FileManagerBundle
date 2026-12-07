@@ -9,6 +9,7 @@ use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\SymbolicLinkEncountered;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
+use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
@@ -101,7 +102,7 @@ final readonly class ShareController
 
         try {
             $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volStr);
-            $signedUser = $this->resolveSignedUserContext($request, $rawVolume);
+            $signedUser = $this->resolveSignedUserContext($request, $rawVolume, $profile);
             $signedDate = $this->resolveSignedDateContext($request, $rawVolume);
             $resolvedVolume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $rawVolume->name, $signedDate, $signedUser);
             if ($resolvedVolume->isLocalFilesystem() && ($resolvedVolume->path === null || $resolvedVolume->path === '' || !is_dir($resolvedVolume->path))) {
@@ -187,14 +188,22 @@ final readonly class ShareController
         }
     }
 
-    private function resolveSignedUserContext(Request $request, VolumeConfig $rawVolume): ?string
+    private function resolveSignedUserContext(Request $request, VolumeConfig $rawVolume, ProfileConfig $profile): ?string
     {
-        if (!ShareLinkService::volumeUsesUserIdToken($rawVolume)) {
+        if (!ShareLinkService::volumeUsesUserIdToken($rawVolume, $profile)) {
             return null;
         }
 
         $q = $request->query->all();
         $signedUser = $q['u'] ?? null;
+        if (
+            $signedUser === DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL
+            && $profile->isUserScopeEnabled()
+            && !ShareLinkService::volumeUsesUserIdToken($rawVolume, null)
+        ) {
+            return DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL;
+        }
+
         if (!is_string($signedUser) || trim($signedUser) === '' || preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $signedUser) !== 1) {
             throw new AccessDeniedException('Invalid or missing tenant scope in share link.', 'errors.share_link_invalid');
         }

@@ -1,0 +1,154 @@
+{% set _profile = this.profileConfig %}
+{% set _locale = this.resolvedLocale %}
+{% set _canView = this.canView %}
+{% set _canUpload = this.canUpload %}
+{% set _endpoints = this.endpoints %}
+{% set _direct = this.directUploadConfig %}
+{% set _chunk = this.chunkConfig %}
+{% set _i18n = this.i18nMap %}
+{% set _maxLabel = this.maxUploadLabel %}
+{% set _dropTitle = this.label is not empty ? this.label : (this.multiple ? _i18n['dropzone_widget.drop_title_multi'] : _i18n['dropzone_widget.drop_title']) %}
+{% set _libraryTabLabel = this.libraryLabel is not empty ? this.libraryLabel : _i18n['dropzone_widget.tab_library'] %}
+{% set _isLocked = this.disabled or this.readonly %}
+
+<div
+    {{ attributes.defaults({
+        class: ('liveux-fm-dz' ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
+        'data-controller': 'liveux--file-manager-bundle--dropzone',
+        'data-liveux-theme': this.resolvedTheme,
+        'data-fm-color-scheme': this.resolvedColorScheme,
+        lang: this.bcp47Locale,
+        dir: this.isRtl ? 'rtl' : 'ltr',
+        'data-liveux--file-manager-bundle--dropzone-profile-value': _profile.name,
+        'data-liveux--file-manager-bundle--dropzone-volume-value': this.resolvedVolumeName,
+        'data-liveux--file-manager-bundle--dropzone-path-value': this.cleanPath,
+        'data-liveux--file-manager-bundle--dropzone-name-value': this.name,
+        'data-liveux--file-manager-bundle--dropzone-multiple-value': this.multiple ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-max-files-value': this.maxFiles,
+        'data-liveux--file-manager-bundle--dropzone-show-library-value': this.showLibrary ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-return-type-value': this.resolvedReturnType,
+        'data-liveux--file-manager-bundle--dropzone-locale-value': _locale,
+        'data-liveux--file-manager-bundle--dropzone-csrf-token-value': this.csrfToken,
+        'data-liveux--file-manager-bundle--dropzone-endpoints-value': _endpoints|json_encode,
+        'data-liveux--file-manager-bundle--dropzone-direct-upload-value': _direct|json_encode,
+        'data-liveux--file-manager-bundle--dropzone-chunk-config-value': _chunk|json_encode,
+        'data-liveux--file-manager-bundle--dropzone-upload-allow-value': _profile.uploadAllow|json_encode,
+        'data-liveux--file-manager-bundle--dropzone-upload-deny-value': _profile.uploadDeny|json_encode,
+        'data-liveux--file-manager-bundle--dropzone-max-size-value': this.maxUploadBytes,
+        'data-liveux--file-manager-bundle--dropzone-max-size-label-value': _maxLabel,
+        'data-liveux--file-manager-bundle--dropzone-can-upload-value': _canUpload ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-disabled-value': this.disabled ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-readonly-value': this.readonly ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-i18n-value': _i18n|json_encode,
+    }) }}
+>
+    <input
+        type="hidden"
+        id="{{ this.inputId }}"
+        {% if this.name is not empty %}name="{{ this.name }}"{% endif %}
+        value="{{ this.initialValueString }}"
+        {% if this.disabled %}disabled{% endif %}
+        {% if this.readonly %}data-fm-readonly="1"{% endif %}
+        data-liveux--file-manager-bundle--dropzone-target="input"
+    >
+
+    {% if not _canView %}
+        <div class="liveux-fm-dz-notice" role="alert">
+            {{ _i18n['dropzone_widget.access_denied'] }}
+        </div>
+    {% else %}
+        {% if this.showLibrary %}
+            <div class="liveux-fm-dz-tabs" role="tablist">
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected="true"
+                    class="liveux-fm-dz-tab is-active"
+                    data-tab="upload"
+                    data-liveux--file-manager-bundle--dropzone-target="tabUpload"
+                    data-action="click->liveux--file-manager-bundle--dropzone#switchTab"
+                >
+                    {{ _i18n['dropzone_widget.tab_upload'] }}
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected="false"
+                    class="liveux-fm-dz-tab"
+                    data-tab="library"
+                    data-liveux--file-manager-bundle--dropzone-target="tabLibrary"
+                    data-action="click->liveux--file-manager-bundle--dropzone#switchTab"
+                >
+                    <span>{{ _libraryTabLabel }}</span>
+                    <span class="liveux-fm-dz-badge" data-liveux--file-manager-bundle--dropzone-target="libraryCount" hidden>0</span>
+                </button>
+                <button
+                    type="button"
+                    class="liveux-fm-dz-refresh"
+                    title="{{ _i18n['dropzone_widget.refresh'] }}"
+                    aria-label="{{ _i18n['dropzone_widget.refresh'] }}"
+                    data-liveux--file-manager-bundle--dropzone-target="refreshBtn"
+                    data-action="click->liveux--file-manager-bundle--dropzone#refreshLibrary"
+                    hidden
+                >
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                </button>
+            </div>
+        {% endif %}
+
+        <div class="liveux-fm-dz-panel" data-liveux--file-manager-bundle--dropzone-target="uploadPanel">
+            <div
+                class="liveux-fm-dz-area{{ not _canUpload ? ' is-locked' : '' }}"
+                role="button"
+                tabindex="{{ _canUpload ? '0' : '-1' }}"
+                aria-disabled="{{ _canUpload ? 'false' : 'true' }}"
+                data-liveux--file-manager-bundle--dropzone-target="dropArea"
+                data-action="click->liveux--file-manager-bundle--dropzone#openFileDialog keydown->liveux--file-manager-bundle--dropzone#onDropAreaKeydown dragenter->liveux--file-manager-bundle--dropzone#onDragEnter dragover->liveux--file-manager-bundle--dropzone#onDragOver dragleave->liveux--file-manager-bundle--dropzone#onDragLeave drop->liveux--file-manager-bundle--dropzone#onDrop"
+            >
+                <input
+                    type="file"
+                    class="liveux-fm-dz-file-input"
+                    {% if this.multiple %}multiple{% endif %}
+                    {% if this.acceptAttribute is not empty %}accept="{{ this.acceptAttribute }}"{% endif %}
+                    {% if not _canUpload %}disabled{% endif %}
+                    data-liveux--file-manager-bundle--dropzone-target="fileInput"
+                    data-action="change->liveux--file-manager-bundle--dropzone#onFileInputChange"
+                    tabindex="-1"
+                >
+                <div class="liveux-fm-dz-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </div>
+                <div class="liveux-fm-dz-copy">
+                    <span class="liveux-fm-dz-title">{{ _dropTitle }}</span>
+                    {% if _maxLabel is not empty %}
+                        <span class="liveux-fm-dz-hint">{{ this.trans('dropzone_widget.drop_hint', {'%max%': _maxLabel}) }}</span>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="liveux-fm-dz-progress" data-liveux--file-manager-bundle--dropzone-target="progressBox" hidden>
+                <div class="liveux-fm-dz-progress-meta">
+                    <span class="liveux-fm-dz-progress-name" data-liveux--file-manager-bundle--dropzone-target="progressName">{{ _i18n['dropzone_widget.uploading'] }}</span>
+                    <span class="liveux-fm-dz-progress-pct" data-liveux--file-manager-bundle--dropzone-target="progressPct">0%</span>
+                    <button
+                        type="button"
+                        class="liveux-fm-dz-cancel"
+                        data-action="click->liveux--file-manager-bundle--dropzone#cancelUpload"
+                    >{{ _i18n['dropzone_widget.cancel_upload'] }}</button>
+                </div>
+                <div class="liveux-fm-dz-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-liveux--file-manager-bundle--dropzone-target="progressTrack">
+                    <div class="liveux-fm-dz-progress-bar" data-liveux--file-manager-bundle--dropzone-target="progressBar" style="width:0%"></div>
+                </div>
+            </div>
+        </div>
+
+        {% if this.showLibrary %}
+            <div class="liveux-fm-dz-panel liveux-fm-dz-library" data-liveux--file-manager-bundle--dropzone-target="libraryPanel" hidden>
+                <div class="liveux-fm-dz-library-grid" data-liveux--file-manager-bundle--dropzone-target="libraryGrid"></div>
+            </div>
+        {% endif %}
+
+        <div class="liveux-fm-dz-alert" role="alert" aria-live="polite" data-liveux--file-manager-bundle--dropzone-target="alert" hidden></div>
+        <div class="liveux-fm-dz-selected" data-liveux--file-manager-bundle--dropzone-target="selectedList" hidden></div>
+    {% endif %}
+</div>

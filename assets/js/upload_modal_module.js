@@ -239,10 +239,39 @@ export async function checkClientImageConstraints(ctrl, file) {
     return null;
 }
 
-export function openUploadModal(ctrl, targetOverride = null) {
+function resolveVolumeDisplayLabel(ctrl, volumeName) {
+    if (!volumeName || volumeName === ctrl.volumeValue) {
+        return ctrl.volumeLabelValue || ctrl.volumeValue || volumeName || '';
+    }
+    if (ctrl.hasVolumeSelectTarget && ctrl.volumeSelectTarget?.options) {
+        const match = Array.from(ctrl.volumeSelectTarget.options).find((opt) => (opt.value || '').trim() === volumeName);
+        const label = match?.textContent?.trim();
+        if (label) {
+            return label;
+        }
+    }
+    if (ctrl.hasTreeTarget && typeof ctrl.treeTarget?.querySelectorAll === 'function') {
+        const roots = ctrl.treeTarget.querySelectorAll('[data-tree-node][data-path=""]');
+        for (const row of Array.from(roots)) {
+            if (row?.dataset?.volume === volumeName) {
+                const label = row.textContent?.trim();
+                if (label) {
+                    return label;
+                }
+            }
+        }
+    }
+    return volumeName;
+}
+
+export function openUploadModal(ctrl, targetOverride = null, targetVolume = null) {
     const targetDir = typeof targetOverride === 'string' ? targetOverride : ctrl.pathValue;
-    const sourceVolume = ctrl.volumeValue;
-    const targetLabel = targetDir ? `/${targetDir}` : `/ (${ctrl.volumeLabelValue || ctrl.volumeValue})`;
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const volLabel = resolveVolumeDisplayLabel(ctrl, sourceVolume);
+    const isCrossVolume = Boolean(sourceVolume && ctrl.volumeValue && sourceVolume !== ctrl.volumeValue);
+    const targetLabel = targetDir
+        ? (isCrossVolume ? `${volLabel}: /${targetDir}` : `/${targetDir}`)
+        : `/ (${volLabel})`;
     const caps = ctrl.getCapabilities?.() ?? ctrl.capabilitiesValue ?? {};
     const allowUrl = Boolean(caps.remoteImport);
     const effectiveChunkBytes = Math.max(262144, ctrl.chunkSizeValue || 2097152);
@@ -251,13 +280,18 @@ export function openUploadModal(ctrl, targetOverride = null) {
         : '';
     const imgConstraintHint = formatImageConstraintsHint(ctrl);
     const directCfg = ctrl.getDirectUpload?.() ?? ctrl.directUploadValue;
+    const allowList = Array.isArray(ctrl.uploadAllowValue) ? ctrl.uploadAllowValue : [];
+    const imageOnlyAllow = allowList.length > 0
+        && allowList.every((p) => String(p || '').trim().toLowerCase().startsWith('image/'));
+    const serverSideImages = Boolean(directCfg?.serverSideImages || imgConstraintHint);
     const isDirectActive = Boolean(
         directCfg?.enabled
+        && !(imageOnlyAllow && serverSideImages)
         && (ctrl._getApiUrl?.('presignUrlValue') ?? ctrl.presignUrlValue)
         && (ctrl._getApiUrl?.('presignCompleteUrlValue') ?? ctrl.presignCompleteUrlValue)
-        && (directCfg.volumeDrivers?.[ctrl.volumeValue || ''] || '') === 'AwsS3',
+        && (directCfg.volumeDrivers?.[sourceVolume || ''] || '') === 'AwsS3',
     );
-    const modalMax = ctrl.getEffectiveMaxUploadForVolume(ctrl.volumeValue, isDirectActive);
+    const modalMax = ctrl.getEffectiveMaxUploadForVolume(sourceVolume, isDirectActive);
     const maxHint = [
         modalMax.label ? ctrl.t('modals.upload_max_size', { size: modalMax.label }) : '',
         imgConstraintHint,
@@ -306,8 +340,9 @@ export function openUploadModal(ctrl, targetOverride = null) {
                 <button type="button" class="liveux-fm-btn" data-fm-cancel>${ctrl.escapeHtml(ctrl.t('actions.close'))}</button>
             </div>
         `);
-    // Set AFTER openModal() because reopening from Cancel-Upload-Confirm runs _resetModalState() which clears uploadTargetDir.
+    // Set AFTER openModal() because reopening from Cancel-Upload-Confirm runs _resetModalState() which clears uploadTargetDir / uploadTargetVolume.
     ctrl.uploadTargetDir = targetDir;
+    ctrl.uploadTargetVolume = sourceVolume;
     if (ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget) {
         return;
     }
@@ -354,8 +389,10 @@ export function openUploadModal(ctrl, targetOverride = null) {
             if (ctrl.hasModalBodyTarget && ctrl.modalBodyTarget?.contains?.(urlForm)) {
                 ctrl.closeModal();
             }
-            const caps = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
-            const needsTree = caps.showFolderItemCount === true;
+            const curCaps = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
+            const needsTree = curCaps.showFolderItemCount === true;
+            const quotaActive = curCaps.showQuota !== false
+                && Boolean((ctrl._lastQuota ?? ctrl.initialQuotaValue)?.enabled);
             if (typeof ctrl.invalidateScope === 'function') {
                 ctrl.invalidateScope(sourceVolume, [targetDir || ''], { tree: needsTree });
             } else {
@@ -363,10 +400,20 @@ export function openUploadModal(ctrl, targetOverride = null) {
             }
             if (!ctrl.isDisconnected && ctrl.volumeValue === sourceVolume) {
                 if (ctrl.trashMode) {
+                    const trashTasks = [];
                     if (needsTree) {
-                        await ctrl.refreshFullTree(true);
+                        trashTasks.push(ctrl.refreshFullTree(true));
+                    }
+                    if (quotaActive && typeof ctrl.fetchTrash === 'function') {
+                        trashTasks.push(ctrl.fetchTrash());
+                    }
+                    if (trashTasks.length > 0) {
+                        await Promise.all(trashTasks);
                     }
                 } else {
+                    if (quotaActive && (targetDir || '') !== (ctrl.pathValue || '')) {
+                        ctrl.dirEtags?.delete?.(ctrl.cacheKey?.(sourceVolume, ctrl.pathValue || ''));
+                    }
                     await ctrl.refreshDirectoryAndTree({ includeTree: needsTree });
                 }
             }
@@ -388,6 +435,7 @@ export function openUploadModal(ctrl, targetOverride = null) {
     const pickFiles = (e) => {
         e.stopPropagation();
         ctrl.uploadTargetDir = targetDir;
+        ctrl.uploadTargetVolume = sourceVolume;
         if (ctrl.hasFileInputTarget) {
             ctrl.fileInputTarget.click();
         }
@@ -410,7 +458,7 @@ export function openUploadModal(ctrl, targetOverride = null) {
         e.preventDefault();
         e.stopPropagation();
         dz.classList.remove('is-dragover');
-        ctrl.handleDataTransferDrop(e.dataTransfer, targetDir);
+        ctrl.handleDataTransferDrop(e.dataTransfer, targetDir, sourceVolume);
     });
 
     renderUploadQueue(ctrl);
@@ -424,9 +472,12 @@ function openCancelUploadConfirmModal(ctrl, message, onConfirm) {
 
     const wasInUploadModal = Boolean(ctrl.modalBodyTarget.querySelector('[data-upload-modal-queue]'));
     const prevTargetDir = typeof ctrl.uploadTargetDir === 'string' ? ctrl.uploadTargetDir : ctrl.pathValue;
+    const prevTargetVol = (typeof ctrl.uploadTargetVolume === 'string' && ctrl.uploadTargetVolume !== '')
+        ? ctrl.uploadTargetVolume
+        : ctrl.volumeValue;
     const finishModal = () => {
         if (wasInUploadModal && ctrl.uploadJobs.length > 0) {
-            openUploadModal(ctrl, prevTargetDir);
+            openUploadModal(ctrl, prevTargetDir, prevTargetVol);
         } else {
             ctrl.closeModal();
         }
@@ -444,7 +495,7 @@ function openCancelUploadConfirmModal(ctrl, message, onConfirm) {
 
     ctrl.modalBodyTarget.querySelector('[data-fm-keep-upload]')?.addEventListener('click', () => {
         if (wasInUploadModal) {
-            openUploadModal(ctrl, prevTargetDir);
+            openUploadModal(ctrl, prevTargetDir, prevTargetVol);
         } else {
             ctrl.closeModal();
         }

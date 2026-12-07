@@ -471,7 +471,7 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
             return false;
         }
 
-        if (!$this->matchesConfiguredPaths($request->getPathInfo())) {
+        if (!$this->matchesConfiguredPaths(rawurldecode($request->getPathInfo()))) {
             return false;
         }
 
@@ -531,9 +531,10 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
             return false;
         }
 
-        $regex = '#' . str_replace('#', '\\#', $trimmed) . '#u';
+        $escaped = preg_replace('/(?<!\\\\)((?:\\\\\\\\)*)#/', '$1\\#', $trimmed) ?? str_replace('#', '\\#', $trimmed);
+        $modifiers = (preg_match('//u', $pathInfo) === 1 && preg_match('//u', $escaped) === 1) ? 'u' : '';
 
-        return @preg_match($regex, $pathInfo) === 1;
+        return @preg_match('#' . $escaped . '#' . $modifiers, $pathInfo) === 1;
     }
 
     private function isSharedCacheableResponse(Response $response): bool

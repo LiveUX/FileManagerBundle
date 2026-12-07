@@ -617,6 +617,7 @@ final readonly class ZipArchiveService
                 $volume,
                 $filesystem,
                 $destBase,
+                $maxFiles,
                 $maxExtractTotal,
                 &$extracted,
                 &$createdDirs,
@@ -790,6 +791,19 @@ final readonly class ZipArchiveService
                             }
                         }
                     };
+                    if ($canBatchCloudWrites) {
+                        $this->preReserveCloudExtractCandidates(
+                            $zip,
+                            $filesystem,
+                            $storageFactory,
+                            $profile,
+                            $volume,
+                            $destBase,
+                            $maxFiles,
+                            $destSnapshot,
+                            $heldCloudReservations,
+                        );
+                    }
                     for ($i = 0; $i < $zip->numFiles; ++$i) {
                         $stat = $zip->statIndex($i);
                         if (!is_array($stat)) {
@@ -917,7 +931,6 @@ final readonly class ZipArchiveService
                                     $profile,
                                     $volume,
                                     $destPath,
-                                    $destSnapshot,
                                     $createdDirPaths,
                                     $heldCloudReservations,
                                 );
@@ -1004,16 +1017,7 @@ final readonly class ZipArchiveService
                     foreach ($pendingCloudWrites as $staged) {
                         @unlink($staged['tempFile']);
                     }
-                    foreach ($heldCloudReservations as $canonicalDirKey => $pathsByLower) {
-                        foreach ($pathsByLower as $reservedRelPath) {
-                            CloudPathReservationStore::release($canonicalDirKey, $reservedRelPath);
-                        }
-                    }
-                    foreach ($heldCloudDirLeases as $canonicalDirKey => $leasesByLower) {
-                        foreach ($leasesByLower as $lease) {
-                            CloudPathReservationStore::releaseDirectoryLease($canonicalDirKey, $lease['path'], $lease['leaseId']);
-                        }
-                    }
+                    $this->releaseHeldCloudReservations($heldCloudReservations, $heldCloudDirLeases);
                     if ($extracted > 0 || $createdDirs > 0) {
                         $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
                     }
@@ -1221,9 +1225,8 @@ final readonly class ZipArchiveService
      * Atomically reserves `$destPath` in CloudPathReservationStore before cloud extraction writes,
      * falling back to profile overwrite_policy if a concurrent upload reserved it mid-flight.
      *
-     * @param array{files: array<string, int>, dirs: array<string, true>}|null $destSnapshot
-     * @param array<string, true>                                              $createdDirPaths
-     * @param array<string, array<string, string>>                             $heldCloudReservations
+     * @param array<string, true>                  $createdDirPaths
+     * @param array<string, array<string, string>> $heldCloudReservations
      *
      * @return array{0: string, 1: bool} [finalPath, isOverwriting]
      */
@@ -1232,11 +1235,9 @@ final readonly class ZipArchiveService
         ProfileConfig $profile,
         VolumeConfig $volume,
         string $destPath,
-        ?array $destSnapshot,
         array $createdDirPaths,
         array &$heldCloudReservations,
     ): array {
-        unset($destSnapshot);
         if ($this->reserveCloudExtractPath($filesystem, $profile, $volume, $destPath, $heldCloudReservations)) {
             return [$destPath, false];
         }
@@ -1576,6 +1577,172 @@ final readonly class ZipArchiveService
         }
 
         return false;
+    }
+
+    /**
+     * Pre-reserves non-colliding cloud extraction candidates in a single locked shard check per directory
+     * (1 ListObjectsV2 or concurrent S3 CommandPool batch instead of 2×N sequential S3 probes inside flock).
+     *
+     * @param array{files: array<string, int>, dirs: array<string, true>} $destSnapshot
+     * @param array<string, array<string, string>>                        $heldCloudReservations
+     */
+    private function preReserveCloudExtractCandidates(
+        ZipArchive $zip,
+        FilesystemOperator $filesystem,
+        FlysystemStorageFactory $storageFactory,
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $destBase,
+        int $maxFiles,
+        array $destSnapshot,
+        array &$heldCloudReservations,
+    ): void {
+        $candidatesByDir = $this->collectCloudExtractCandidatesByDir($zip, $profile, $destBase, $maxFiles, $destSnapshot);
+        foreach ($candidatesByDir as $dir => $candidatesByNormKey) {
+            if (count($candidatesByNormKey) < 2) {
+                continue;
+            }
+
+            $dirPath = (string) $dir;
+            $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $dirPath, $profile->basePath);
+            /** @var array<string, string> $claimed */
+            $claimed = CloudPathReservationStore::withLockedReservations(
+                $canonicalDirKey,
+                function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $storageFactory, $volume, $dirPath, $candidatesByNormKey): array {
+                    $liveBasenames = $this->snapshotDirectoryBasenames($filesystem, $dirPath);
+                    $batchHeads = [];
+                    $batchDirs = [];
+                    if ($liveBasenames === null) {
+                        $candidatePaths = array_values($candidatesByNormKey);
+                        $batchHeads = $storageFactory->batchHeadS3Objects($volume, $candidatePaths, $filesystem, 6);
+                        $batchDirs = $storageFactory->batchCheckS3DirectoriesExist($volume, $candidatePaths, $filesystem, 6);
+                    }
+
+                    $newlyReserved = [];
+                    foreach ($candidatesByNormKey as $normKey => $candidatePath) {
+                        if (isset($reserved[$normKey]) || isset($dirLeases[$normKey])) {
+                            continue;
+                        }
+                        if ($liveBasenames !== null) {
+                            if (isset($liveBasenames[$normKey])) {
+                                continue;
+                            }
+                        } else {
+                            if (!isset($batchHeads[$candidatePath]) || $batchHeads[$candidatePath]['exists']) {
+                                continue;
+                            }
+                            if (!isset($batchDirs[$candidatePath]) || $batchDirs[$candidatePath]) {
+                                continue;
+                            }
+                        }
+
+                        $reserved[$normKey] = $now + 600;
+                        $newlyReserved[$normKey] = $candidatePath;
+                    }
+
+                    return $newlyReserved;
+                },
+            );
+
+            foreach ($claimed as $normKey => $claimedPath) {
+                $heldCloudReservations[$canonicalDirKey][$normKey] = $claimedPath;
+            }
+        }
+    }
+
+    /**
+     * @param array{files: array<string, int>, dirs: array<string, true>} $destSnapshot
+     *
+     * @return array<string, array<string, string>>
+     */
+    private function collectCloudExtractCandidatesByDir(
+        ZipArchive $zip,
+        ProfileConfig $profile,
+        string $destBase,
+        int $maxFiles,
+        array $destSnapshot,
+    ): array {
+        $archiveDirs = [];
+        $candidatesByDir = [];
+        $collected = 0;
+        $limit = max(1, $maxFiles);
+
+        for ($i = 0; $i < $zip->numFiles && $collected < $limit; ++$i) {
+            $stat = $zip->statIndex($i);
+            if (!is_array($stat)) {
+                continue;
+            }
+            $rawEntry = $stat['name'];
+            if ($this->isJunkArchiveEntry($rawEntry)) {
+                continue;
+            }
+            if (str_ends_with($rawEntry, '/') || str_ends_with($rawEntry, '\\')) {
+                try {
+                    $cleanDir = $this->normalizeAndValidateArchivePath(rtrim($rawEntry, '/\\'), $profile, true);
+                    if ($cleanDir !== '') {
+                        $archiveDirs[$this->pathNormalizer->join($destBase, $cleanDir)] = true;
+                    }
+                } catch (Throwable) {
+                    // Defer archive path errors to the main extraction loop.
+                }
+                continue;
+            }
+
+            try {
+                $cleanRelFile = $this->normalizeAndValidateArchivePath($rawEntry, $profile, false);
+            } catch (Throwable) {
+                continue;
+            }
+
+            $destPath = $this->pathNormalizer->join($destBase, $cleanRelFile);
+            if (
+                isset($archiveDirs[$destPath])
+                || array_key_exists($destPath, $destSnapshot['files'])
+                || isset($destSnapshot['dirs'][$destPath])
+            ) {
+                continue;
+            }
+
+            $dir = PathNormalizer::dirnameUtf8($destPath);
+            $normKey = CloudPathReservationStore::normalizeEntryKey($destPath);
+            if (!isset($candidatesByDir[$dir][$normKey])) {
+                $candidatesByDir[$dir][$normKey] = $destPath;
+                ++$collected;
+            }
+        }
+
+        if ($archiveDirs !== []) {
+            foreach ($candidatesByDir as $dir => $entries) {
+                foreach ($entries as $normKey => $destPath) {
+                    if (isset($archiveDirs[$destPath])) {
+                        unset($candidatesByDir[$dir][$normKey]);
+                    }
+                }
+            }
+        }
+
+        return $candidatesByDir;
+    }
+
+    /**
+     * Releases all held file reservations and directory leases in a single atomic shard operation per directory.
+     *
+     * @param array<string, array<string, string>>                                                                   $heldCloudReservations
+     * @param array<string, array<string, array{path: string, leaseId: string, verifiedPaths: array<string, true>}>> $heldCloudDirLeases
+     */
+    private function releaseHeldCloudReservations(array $heldCloudReservations, array $heldCloudDirLeases): void
+    {
+        $allDirKeys = array_unique(array_merge(array_keys($heldCloudReservations), array_keys($heldCloudDirLeases)));
+        foreach ($allDirKeys as $canonicalDirKey) {
+            $filePaths = isset($heldCloudReservations[$canonicalDirKey])
+                ? array_values($heldCloudReservations[$canonicalDirKey])
+                : [];
+            $dirLeases = [];
+            foreach ($heldCloudDirLeases[$canonicalDirKey] ?? [] as $lease) {
+                $dirLeases[] = ['path' => $lease['path'], 'leaseId' => $lease['leaseId']];
+            }
+            CloudPathReservationStore::releaseBatch($canonicalDirKey, $filePaths, $dirLeases);
+        }
     }
 
     /**

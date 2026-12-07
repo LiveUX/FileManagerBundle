@@ -39,6 +39,10 @@ export async function openFileManagerForQuill(quill, options = {}) {
     let index = liveRange && typeof liveRange.index === 'number'
         ? Math.min(Math.max(0, liveRange.index), maxLen)
         : maxLen;
+    const pendingDeleteLen = (liveRange && typeof liveRange.length === 'number' && liveRange.length > 0 && typeof quill.deleteText === 'function')
+        ? Math.min(liveRange.length, Math.max(0, maxLen - index))
+        : 0;
+    let deletedSelection = false;
 
     const inserted = [];
     for (const file of effectiveFiles) {
@@ -46,20 +50,38 @@ export async function openFileManagerForQuill(quill, options = {}) {
         if (!isSafeUrl(rawUrl)) {
             continue;
         }
+        if (!deletedSelection && pendingDeleteLen > 0) {
+            quill.deleteText(index, pendingDeleteLen, 'user');
+            deletedSelection = true;
+        }
         const url = String(rawUrl).trim();
         const name = String(file.meta?.title || file.name || url);
 
         if (isImageUrl(url) || file.isImage) {
+            const hasDomQuery = Boolean(quill.root && typeof quill.root.querySelectorAll === 'function');
+            const prevImgs = hasDomQuery ? new Set(quill.root.querySelectorAll('img')) : null;
             quill.insertEmbed(index, 'image', url, 'user');
             // Apply SEO alt attribute onto the newly inserted <img> when root DOM is available
             const alt = String(file.meta?.alt || file.name || '');
-            if (alt && quill.root && typeof quill.root.querySelectorAll === 'function') {
+            if (alt && hasDomQuery) {
                 const imgs = quill.root.querySelectorAll('img');
+                let targetImg = null;
                 for (let i = imgs.length - 1; i >= 0; i -= 1) {
-                    if (imgs[i].getAttribute('src') === url && !imgs[i].getAttribute('alt')) {
-                        imgs[i].setAttribute('alt', alt);
+                    if (!prevImgs.has(imgs[i]) && imgs[i].getAttribute('src') === url) {
+                        targetImg = imgs[i];
                         break;
                     }
+                }
+                if (!targetImg) {
+                    for (let i = imgs.length - 1; i >= 0; i -= 1) {
+                        if (imgs[i].getAttribute('src') === url && !imgs[i].getAttribute('alt')) {
+                            targetImg = imgs[i];
+                            break;
+                        }
+                    }
+                }
+                if (targetImg) {
+                    targetImg.setAttribute('alt', alt);
                 }
             }
             index += 1;

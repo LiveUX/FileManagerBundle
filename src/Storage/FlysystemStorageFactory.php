@@ -1389,6 +1389,14 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             throw new FileManagerException(sprintf('Service "%s" must implement %s.', $serviceId, FilesystemOperator::class));
         }
 
+        $rawPrefix = $volume->driverOptions['prefix'] ?? null;
+        if (is_string($rawPrefix) && trim($rawPrefix) !== '') {
+            $resolvedPrefix = trim(str_replace('\\', '/', $this->pathResolver->resolve($rawPrefix)), '/');
+            if ($resolvedPrefix !== '') {
+                return new PrefixedFilesystemOperator($service, $resolvedPrefix);
+            }
+        }
+
         return $service;
     }
 }

@@ -101,11 +101,21 @@ final class Configuration implements ConfigurationInterface
                 ->integerNode('z_index')->min(1)->defaultValue(1050)->end()
                 ->booleanNode('auto_inject_dialog_host')->defaultTrue()->end()
                 ->arrayNode('auto_inject_paths')
-                    ->scalarPrototype()->end()
+                    ->scalarPrototype()
+                        ->validate()
+                            ->ifTrue(static fn (mixed $v): bool => !is_string($v) || trim($v) === '')
+                            ->thenInvalid('Expected a non-empty regex string for "auto_inject_paths", got %s.')
+                        ->end()
+                    ->end()
                     ->defaultValue([])
                 ->end()
                 ->arrayNode('auto_inject_exclude_paths')
-                    ->scalarPrototype()->end()
+                    ->scalarPrototype()
+                        ->validate()
+                            ->ifTrue(static fn (mixed $v): bool => !is_string($v) || trim($v) === '')
+                            ->thenInvalid('Expected a non-empty regex string for "auto_inject_exclude_paths", got %s.')
+                        ->end()
+                    ->end()
                     ->defaultValue([])
                 ->end()
                 ->scalarNode('dialog_host_profile')->defaultValue('default')->end()
@@ -272,8 +282,29 @@ final class Configuration implements ConfigurationInterface
                     ->append($this->addUiNode())
                     ->append($this->addPermissionsNode())
                     ->append($this->addSecurityNode())
+                    ->append($this->addUserScopeNode())
                     ->append($this->addProfileCacheNode())
                 ->end()
+            ->end();
+
+        return $node;
+    }
+
+    private function addUserScopeNode(): NodeDefinition
+    {
+        $node = new ArrayNodeDefinition('user_scope');
+        $node
+            ->addDefaultsIfNotSet()
+            ->children()
+                ->booleanNode('enabled')->defaultFalse()->end()
+                ->scalarNode('prefix')->defaultValue('')->end()
+                ->scalarNode('segment_prefix')->defaultValue('')->end()
+                ->enumNode('strategy')->values(['id', 'identifier', 'hash'])->defaultValue('id')->end()
+                ->arrayNode('bypass_roles')
+                    ->scalarPrototype()->end()
+                    ->defaultValue(['ROLE_ADMIN'])
+                ->end()
+                ->booleanNode('allow_anonymous')->defaultFalse()->end()
             ->end();
 
         return $node;

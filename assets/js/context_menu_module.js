@@ -227,29 +227,28 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             elVolume, path, name, url, downloadUrl, color, icon, isFolder,
             isMultiSelected, selectedPaths, selectedCount,
         } = st;
+        const targetVol = !isMultiSelected && elVolume ? elVolume : c.volumeValue;
         if (action === 'open') {
-            const targetVol = elVolume || c.volumeValue;
-            c.navigateTo(path, targetVol);
+            c.navigateTo(path, elVolume || c.volumeValue);
         } else if (action === 'pasteIntoFolder') {
-            const targetVol = elVolume || c.volumeValue;
-            await c.pasteClipboard(path, targetVol);
+            await c.pasteClipboard(path, elVolume || c.volumeValue);
         } else if (action === 'newSubfolder') {
-            c.openNewFolderModal(path);
+            c.openNewFolderModal(path, targetVol);
         } else if (action === 'uploadToFolder') {
-            c.openUploadModal(path);
+            c.openUploadModal(path, elVolume || c.volumeValue);
         } else if (action === 'togglePin') {
-            c.toggleFolderPin(path);
+            c.toggleFolderPin(path, targetVol);
         } else if (action === 'cut') {
             const targets = isMultiSelected ? selectedPaths : [path];
-            c.copyToClipboard('move', targets);
+            c.copyToClipboard('move', targets, targetVol);
         } else if (action === 'copy') {
             const targets = isMultiSelected ? selectedPaths : [path];
-            c.copyToClipboard('copy', targets);
+            c.copyToClipboard('copy', targets, targetVol);
         } else if (action === 'move') {
             if (isMultiSelected) {
                 c.bulkMove();
             } else {
-                c.openMoveModal(path, name, isFolder);
+                c.openMoveModal(path, name, isFolder, targetVol);
             }
         } else if (action === 'downloadZip') {
             await c.downloadZip();
@@ -272,16 +271,16 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             const found = c.getActiveItemsByPathMap?.().get(path) || c.getActiveItemList().find((i) => i.path === path) || { path, name };
             c.openShareLinkModal(found);
         } else if (action === 'rename') {
-            c.openRenameModal(path, name);
+            c.openRenameModal(path, name, targetVol);
         } else if (action === 'clone') {
             c.openCloneModal(path, name);
         } else if (action === 'color') {
-            c.openFolderColorModal(path, name, color, icon);
+            c.openFolderColorModal(path, name, color, icon, targetVol);
         } else if (action === 'delete') {
             if (isMultiSelected) {
                 c.openDeleteModal(selectedPaths, `${selectedCount}`);
             } else {
-                c.openDeleteModal([path], name);
+                c.openDeleteModal([path], name, targetVol);
             }
         }
     };

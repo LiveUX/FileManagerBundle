@@ -3,12 +3,22 @@
  * Loaded on demand via dynamic `import('../js/move_modal_module.js')`.
  */
 
-export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
+export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolume = null) {
     const paths = Array.isArray(sourcePathsInput) ? sourcePathsInput.filter(Boolean) : [sourcePathsInput].filter(Boolean);
     if (paths.length === 0) {
         return;
     }
-    const sourceVolume = ctrl.volumeValue;
+    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolumeLabel = (() => {
+        if (!sourceVolume || sourceVolume === ctrl.volumeValue) {
+            return ctrl.volumeLabelValue || sourceVolume || '';
+        }
+        const opts = ctrl.hasVolumeSelectTarget ? Array.from(ctrl.volumeSelectTarget?.options || []) : [];
+        const matched = opts.find((o) => o?.value === sourceVolume);
+        return (matched && typeof matched.textContent === 'string' && matched.textContent.trim() !== '')
+            ? matched.textContent.trim()
+            : sourceVolume;
+    })();
     const buildCandidates = (folders) => {
         if (!isFolder) {
             return folders;
@@ -71,7 +81,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
 
             <div class="liveux-fm-path-bar" style="margin-bottom: 0;">
                 <span>${ctrl.escapeHtml(ctrl.t('modals.target'))}:</span>
-                <code dir="ltr" data-move-target-preview>/ (${ctrl.escapeHtml(ctrl.volumeLabelValue || ctrl.volumeValue)})</code>
+                <code dir="ltr" data-move-target-preview>/ (${ctrl.escapeHtml(sourceVolumeLabel)})</code>
             </div>
         </div>
         <div class="liveux-fm-modal-footer is-between">
@@ -106,7 +116,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
         if (targetPreview) {
             targetPreview.textContent = selectedTarget
                 ? `/${selectedTarget}`
-                : `/ (${ctrl.volumeLabelValue || ctrl.volumeValue})`;
+                : `/ (${sourceVolumeLabel})`;
         }
         if (activeRowEl && activeRowEl !== row) {
             activeRowEl.classList.remove('is-active');
@@ -182,7 +192,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
         treeBox.innerHTML = `
             <div class="liveux-fm-tree-row ${rootActive ? 'is-active' : ''}" role="treeitem" tabindex="0" aria-selected="${rootActive ? 'true' : 'false'}" data-mp-pick="">
                 ${ctrl.renderFolderSvg(15, null, false)}
-                <span class="liveux-fm-truncate liveux-fm-grow liveux-fm-strong">${ctrl.escapeHtml(ctrl.volumeLabelValue || ctrl.volumeValue)} (${ctrl.escapeHtml(ctrl.t('volumes.root_suffix'))})</span>
+                <span class="liveux-fm-truncate liveux-fm-grow liveux-fm-strong">${ctrl.escapeHtml(sourceVolumeLabel)} (${ctrl.escapeHtml(ctrl.t('volumes.root_suffix'))})</span>
             </div>
             ${buildTreeUl(byParent, '', Boolean(q))}
             ${moreHint}
@@ -312,7 +322,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder) {
             loadEl.textContent = ctrl.t('preview.loading');
             treeBox.appendChild(loadEl);
         }
-        ctrl.refreshFullTree(false, false, true).then(() => {
+        ctrl.refreshFullTree(false, false, true, sourceVolume).then(() => {
             if (ctrl.isDisconnected || !ctrl.isModalOpen() || !treeBox || treeBox.isConnected === false) {
                 return;
             }

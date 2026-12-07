@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\EventListener;
 
+use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Event\FileDeletedEvent;
@@ -26,6 +27,7 @@ use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\HttpKernel\Event\RequestEvent;
 use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
+use WeakMap;
 
 final class MetadataSyncListener implements EventSubscriberInterface, ResetInterface
 {
@@ -47,6 +49,14 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     private ?VolumeRegistry $resolvedVolumeRegistry = null;
     private bool $volumeRegistryResolved = false;
 
+    private ?ConfigProviderInterface $resolvedConfigProvider = null;
+    private bool $configProviderResolved = false;
+
+    private ?PathNormalizer $pathNormalizer = null;
+
+    /** @var WeakMap<ProfileConfig, array{scope: string, volumes: list<VolumeConfig>}>|null */
+    private ?WeakMap $profileVolumesCache = null;
+
     /** @var list<array{profile: ProfileConfig, path: string, volume: VolumeConfig, localTempPath: ?string}> */
     private array $pendingEnrichments = [];
 
@@ -64,6 +74,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         private readonly ?VolumeRegistry $volumeRegistry = null,
         private readonly ?RequestStack $requestStack = null,
         private readonly ?ContainerInterface $lazyServices = null,
+        private readonly ?ConfigProviderInterface $configProvider = null,
     ) {
     }
 
@@ -130,12 +141,31 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         return $this->resolvedVolumeRegistry;
     }
 
+    private function getConfigProvider(): ?ConfigProviderInterface
+    {
+        if ($this->configProvider !== null) {
+            return $this->configProvider;
+        }
+        if ($this->configProviderResolved) {
+            return $this->resolvedConfigProvider;
+        }
+        $this->configProviderResolved = true;
+        if ($this->lazyServices !== null && $this->lazyServices->has('configProvider')) {
+            $service = $this->lazyServices->get('configProvider');
+            $this->resolvedConfigProvider = $service instanceof ConfigProviderInterface ? $service : null;
+        }
+
+        return $this->resolvedConfigProvider;
+    }
+
     public function reset(): void
     {
         $this->pendingEnrichments = [];
         $this->deferEnrichment = false;
         $this->batchDepth = 0;
         $this->pendingBatchPhases = [];
+        $this->profileVolumesCache = null;
+        $this->pathNormalizer?->reset();
     }
 
     /**
@@ -333,28 +363,38 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
             return;
         }
 
-        if (method_exists($storage, 'preload')) {
-            $srcKeys = array_values(array_unique(array_column($copies, 0)));
-            $storage->preload($srcKeys);
-        }
-
+        $canPreload = method_exists($storage, 'preload');
         $toSave = [];
         $emptyDstKeys = [];
-        foreach ($copies as [$srcKey, $dstKey]) {
-            if (isset($toSave[$srcKey])) {
-                $meta = $toSave[$srcKey];
-            } elseif (isset($emptyDstKeys[$srcKey])) {
-                $meta = FolderMetadata::empty();
-            } else {
-                $meta = $storage->get($srcKey);
+        foreach (array_chunk($copies, 400) as $copyChunk) {
+            if ($canPreload) {
+                $srcKeys = [];
+                foreach ($copyChunk as [$srcKey]) {
+                    if (!isset($toSave[$srcKey]) && !isset($emptyDstKeys[$srcKey])) {
+                        $srcKeys[$srcKey] = true;
+                    }
+                }
+                if ($srcKeys !== []) {
+                    $storage->preload(array_map('strval', array_keys($srcKeys)));
+                }
             }
 
-            if (!$meta->isEmpty()) {
-                $toSave[$dstKey] = $meta;
-                unset($emptyDstKeys[$dstKey]);
-            } else {
-                unset($toSave[$dstKey]);
-                $emptyDstKeys[$dstKey] = true;
+            foreach ($copyChunk as [$srcKey, $dstKey]) {
+                if (isset($toSave[$srcKey])) {
+                    $meta = $toSave[$srcKey];
+                } elseif (isset($emptyDstKeys[$srcKey])) {
+                    $meta = FolderMetadata::empty();
+                } else {
+                    $meta = $storage->get($srcKey);
+                }
+
+                if (!$meta->isEmpty()) {
+                    $toSave[$dstKey] = $meta;
+                    unset($emptyDstKeys[$dstKey]);
+                } else {
+                    unset($toSave[$dstKey]);
+                    $emptyDstKeys[$dstKey] = true;
+                }
             }
         }
 
@@ -472,16 +512,21 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     public function onFileDeleted(FileDeletedEvent $event): void
     {
         if (!$event->movedToTrash) {
+            $keys = $this->resolveEquivalentCanonicalKeys($event->profile, $event->volume, $event->path, $event->canonicalPath);
             if ($this->batchDepth > 0) {
-                $this->queueExactDelete($event->canonicalPath);
+                foreach ($keys as $key) {
+                    $this->queueExactDelete($key);
+                }
 
                 return;
             }
             $storage = $this->getMetadataStorage();
             if (method_exists($storage, 'deleteMany')) {
-                $storage->deleteMany([], [$event->canonicalPath]);
+                $storage->deleteMany([], $keys);
             } else {
-                $storage->delete($event->canonicalPath);
+                foreach ($keys as $key) {
+                    $storage->delete($key);
+                }
             }
 
             return;
@@ -500,12 +545,23 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     public function onFolderDeleted(FolderDeletedEvent $event): void
     {
         if (!$event->movedToTrash) {
+            $keys = $this->resolveEquivalentCanonicalKeys($event->profile, $event->volume, $event->path, $event->canonicalPath);
             if ($this->batchDepth > 0) {
-                $this->queuePrefixDelete($event->canonicalPath);
+                foreach ($keys as $key) {
+                    $this->queuePrefixDelete($key);
+                }
 
                 return;
             }
-            $this->getMetadataStorage()->delete($event->canonicalPath);
+            $storage = $this->getMetadataStorage();
+            if (count($keys) > 1 && method_exists($storage, 'deleteMany')) {
+                $storage->deleteMany($keys);
+
+                return;
+            }
+            foreach ($keys as $key) {
+                $storage->delete($key);
+            }
 
             return;
         }
@@ -525,18 +581,38 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         if ($this->batchDepth > 0) {
             $this->flushBatch();
         }
-        $this->relocateExactOrPrefix($event->canonicalPath, $event->newCanonicalPath, !$event->isFolder);
+        $pairs = $this->resolveEquivalentCanonicalRelocationPairs(
+            $event->profile,
+            $event->volume,
+            $event->oldPath,
+            $event->canonicalPath,
+            $event->volume,
+            $event->newPath,
+            $event->newCanonicalPath,
+        );
+        $this->relocatePairs($pairs, !$event->isFolder);
     }
 
     public function onItemMoved(ItemMovedEvent $event): void
     {
         if (!$event->isCopy) {
+            $pairs = $this->resolveEquivalentCanonicalRelocationPairs(
+                $event->profile,
+                $event->sourceVolume,
+                $event->sourcePath,
+                $event->canonicalPath,
+                $event->targetVolume,
+                $event->targetPath,
+                $event->targetCanonicalPath,
+            );
             if ($this->batchDepth > 0) {
-                $this->queueRelocation($event->canonicalPath, $event->targetCanonicalPath, !$event->isFolder);
+                foreach ($pairs as $pair) {
+                    $this->queueRelocation($pair['old'], $pair['new'], !$event->isFolder);
+                }
 
                 return;
             }
-            $this->relocateExactOrPrefix($event->canonicalPath, $event->targetCanonicalPath, !$event->isFolder);
+            $this->relocatePairs($pairs, !$event->isFolder);
 
             return;
         }
@@ -847,5 +923,157 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         $storage->relocatePrefix($oldKey, $newKey);
+    }
+
+    /**
+     * @param list<array{old: string, new: string}> $pairs
+     */
+    private function relocatePairs(array $pairs, bool $exact): void
+    {
+        if ($pairs === []) {
+            return;
+        }
+        $storage = $this->getMetadataStorage();
+        if (method_exists($storage, 'relocatePrefixes')) {
+            $items = [];
+            foreach ($pairs as $pair) {
+                $items[] = ['old' => $pair['old'], 'new' => $pair['new'], 'exact' => $exact];
+            }
+            $storage->relocatePrefixes($items);
+
+            return;
+        }
+        foreach ($pairs as $pair) {
+            $storage->relocatePrefix($pair['old'], $pair['new']);
+        }
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function resolveEquivalentCanonicalKeys(
+        ProfileConfig $triggerProfile,
+        VolumeConfig $volume,
+        string $path,
+        string $fallbackCanonical,
+    ): array {
+        $keys = [$fallbackCanonical];
+        $provider = $this->getConfigProvider();
+        if ($provider === null || !$this->hasVolumeRegistry()) {
+            return $keys;
+        }
+        $isLocal = $volume->isLocalFilesystem();
+        $isSharedService = strtolower($volume->driver) === 'flysystemservice';
+        $normalizer = $this->pathNormalizer ??= new PathNormalizer();
+
+        try {
+            foreach ($provider->getProfileNames() as $name) {
+                $profile = $name === $triggerProfile->name ? $triggerProfile : $provider->getProfile($name);
+                if ($isLocal || $isSharedService) {
+                    $vols = $this->resolveProfileVolumes($profile);
+                    $found = $isLocal
+                        ? $normalizer->resolveLocalCanonicalKeysForTarget($volume, $path, $profile->basePath, $vols)
+                        : $normalizer->resolveFlysystemServiceCanonicalKeysForTarget($volume, $path, $profile->basePath, $vols);
+                    foreach ($found as $key) {
+                        if ($key !== '' && !in_array($key, $keys, true)) {
+                            $keys[] = $key;
+                        }
+                    }
+                } elseif ($profile->basePath !== $triggerProfile->basePath) {
+                    $altKey = $normalizer->buildCanonicalKey($volume, $path, $profile->basePath);
+                    if ($altKey !== '' && !in_array($altKey, $keys, true)) {
+                        $keys[] = $altKey;
+                    }
+                }
+            }
+        } catch (Throwable) {
+        }
+
+        return $keys;
+    }
+
+    /**
+     * @return list<array{old: string, new: string}>
+     */
+    private function resolveEquivalentCanonicalRelocationPairs(
+        ProfileConfig $triggerProfile,
+        VolumeConfig $sourceVolume,
+        string $oldPath,
+        string $oldCanonical,
+        VolumeConfig $destVolume,
+        string $newPath,
+        string $newCanonical,
+    ): array {
+        $pairs = [];
+        $seen = [];
+        $addPair = static function (string $oldKey, string $newKey) use (&$pairs, &$seen): void {
+            if ($oldKey === '' || $newKey === '' || $oldKey === $newKey) {
+                return;
+            }
+            $sig = $oldKey . "\0" . $newKey;
+            if (!isset($seen[$sig])) {
+                $seen[$sig] = true;
+                $pairs[] = ['old' => $oldKey, 'new' => $newKey];
+            }
+        };
+        $addPair($oldCanonical, $newCanonical);
+
+        $provider = $this->getConfigProvider();
+        if ($provider === null || !$this->hasVolumeRegistry()) {
+            return $pairs;
+        }
+        $bothLocal = $sourceVolume->isLocalFilesystem() && $destVolume->isLocalFilesystem();
+        $bothSharedService = strtolower($sourceVolume->driver) === 'flysystemservice' && strtolower($destVolume->driver) === 'flysystemservice';
+        $normalizer = $this->pathNormalizer ??= new PathNormalizer();
+
+        try {
+            foreach ($provider->getProfileNames() as $name) {
+                $profile = $name === $triggerProfile->name ? $triggerProfile : $provider->getProfile($name);
+                if ($bothLocal || $bothSharedService) {
+                    $found = $normalizer->resolveEquivalentCanonicalRelocations(
+                        $sourceVolume,
+                        $oldPath,
+                        $destVolume,
+                        $newPath,
+                        $profile->basePath,
+                        $this->resolveProfileVolumes($profile),
+                    );
+                    foreach ($found as $pair) {
+                        $addPair($pair['old'], $pair['new']);
+                    }
+                } elseif ($profile->basePath !== $triggerProfile->basePath) {
+                    $addPair(
+                        $normalizer->buildCanonicalKey($sourceVolume, $oldPath, $profile->basePath),
+                        $normalizer->buildCanonicalKey($destVolume, $newPath, $profile->basePath),
+                    );
+                }
+            }
+        } catch (Throwable) {
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * @return list<VolumeConfig>
+     */
+    private function resolveProfileVolumes(ProfileConfig $profile): array
+    {
+        $registry = $this->getVolumeRegistry();
+        if ($registry === null) {
+            return [];
+        }
+        $scope = $registry->getDynamicScopeKey();
+        $this->profileVolumesCache ??= new WeakMap();
+        if (isset($this->profileVolumesCache[$profile]) && $this->profileVolumesCache[$profile]['scope'] === $scope) {
+            return $this->profileVolumesCache[$profile]['volumes'];
+        }
+        $volumes = [];
+        foreach ($registry->getVolumesForProfile($profile) as $vol) {
+            $volumes[] = $vol;
+        }
+        $this->profileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $volumes];
+
+        return $volumes;
     }
 }

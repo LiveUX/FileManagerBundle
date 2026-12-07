@@ -1245,7 +1245,7 @@ final class BrowserComponent
         return $items;
     }
 
-    private function buildUrlGeneratorContextKey(): string
+    private function buildUrlGeneratorContextKey(): ?string
     {
         $ctx = $this->urlGenerator->getContext();
         $params = $ctx->getParameters();
@@ -1253,19 +1253,23 @@ final class BrowserComponent
         if ($params !== []) {
             ksort($params);
             $encoded = json_encode($params, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-            if (is_string($encoded)) {
-                $paramsKey = $encoded;
+            if (!is_string($encoded)) {
+                return null;
             }
+            $paramsKey = $encoded;
         }
-        $port = $ctx->getScheme() === 'https' ? $ctx->getHttpsPort() : $ctx->getHttpPort();
 
-        return $ctx->getScheme() . '|' . $ctx->getHost() . '|' . $port . '|' . $ctx->getBaseUrl() . '|' . $paramsKey;
+        return $ctx->getScheme() . '|' . $ctx->getHost() . '|' . $ctx->getHttpPort() . '|' . $ctx->getHttpsPort() . '|' . $ctx->getBaseUrl() . '|' . $paramsKey;
     }
 
     private function resolveBundleRouteUrl(string $routeName): string
     {
-        self::$bundleRouteCache ??= new WeakMap();
         $ctxKey = $this->buildUrlGeneratorContextKey();
+        if ($ctxKey === null) {
+            return $this->urlGenerator->generate($routeName);
+        }
+
+        self::$bundleRouteCache ??= new WeakMap();
         $byGenerator = self::$bundleRouteCache[$this->urlGenerator] ?? [];
         if (isset($byGenerator[$ctxKey][$routeName])) {
             return $byGenerator[$ctxKey][$routeName];
@@ -1331,11 +1335,14 @@ final class BrowserComponent
 
     private function probeStaticQueryRouteBase(string $routeName): ?string
     {
-        self::$staticQueryRouteBaseCache ??= new WeakMap();
         $ctxKey = $this->buildUrlGeneratorContextKey();
-        $byGenerator = self::$staticQueryRouteBaseCache[$this->urlGenerator] ?? [];
-        if (isset($byGenerator[$ctxKey]) && array_key_exists($routeName, $byGenerator[$ctxKey])) {
-            return $byGenerator[$ctxKey][$routeName];
+        $byGenerator = [];
+        if ($ctxKey !== null) {
+            self::$staticQueryRouteBaseCache ??= new WeakMap();
+            $byGenerator = self::$staticQueryRouteBaseCache[$this->urlGenerator] ?? [];
+            if (isset($byGenerator[$ctxKey]) && array_key_exists($routeName, $byGenerator[$ctxKey])) {
+                return $byGenerator[$ctxKey][$routeName];
+            }
         }
 
         $result = null;
@@ -1355,11 +1362,13 @@ final class BrowserComponent
             $result = null;
         }
 
-        if (count($byGenerator) >= 16 && !isset($byGenerator[$ctxKey])) {
-            $byGenerator = [];
+        if ($ctxKey !== null) {
+            if (count($byGenerator) >= 16 && !isset($byGenerator[$ctxKey])) {
+                $byGenerator = [];
+            }
+            $byGenerator[$ctxKey][$routeName] = $result;
+            self::$staticQueryRouteBaseCache[$this->urlGenerator] = $byGenerator;
         }
-        $byGenerator[$ctxKey][$routeName] = $result;
-        self::$staticQueryRouteBaseCache[$this->urlGenerator] = $byGenerator;
 
         return $result;
     }
@@ -1404,13 +1413,22 @@ final class BrowserComponent
     }
 
     /**
-     * @return array{enabled: bool, multipartEnabled: bool, minSize: int, maxSize: int, multipartThreshold: int, partSize: int, fallbackToServer: bool, volumeDrivers: array<string, string>, volumeMaxSizes: array<string, array{bytes: int, label: string}>}
+     * @return array{enabled: bool, multipartEnabled: bool, minSize: int, maxSize: int, multipartThreshold: int, partSize: int, fallbackToServer: bool, volumeDrivers: array<string, string>, volumeMaxSizes: array<string, array{bytes: int, label: string}>, serverSideImages?: bool}
      */
     public function getDirectUploadConfig(): array
     {
         $profile = $this->getProfileConfig();
         $cfg = $profile->directUpload;
-        $enabled = ($cfg['enabled'] ?? false) === true;
+        $strictDedup = ($profile->duplicateDetection['enabled'] ?? false) === true
+            && in_array((string) ($profile->duplicateDetection['policy'] ?? 'warn'), ['reject', 'reuse'], true);
+        $serverSideImages = $this->requiresServerSideImagePipeline($profile);
+        $imageOnlyAllow = $profile->uploadAllow !== []
+            && array_reduce(
+                $profile->uploadAllow,
+                static fn (bool $carry, string $pattern): bool => $carry && str_starts_with(strtolower(trim($pattern)), 'image/'),
+                true,
+            );
+        $enabled = !$strictDedup && !($serverSideImages && $imageOnlyAllow) && ($cfg['enabled'] ?? false) === true;
         $multipartEnabled = ($cfg['multipart_enabled'] ?? true) === true;
         $minSize = max(0, ByteSizeParser::parse((string) ($cfg['min_size'] ?? '5M')));
         $rawMax = ByteSizeParser::parse((string) ($cfg['max_size'] ?? '5G'));
@@ -1436,7 +1454,7 @@ final class BrowserComponent
             }
         }
 
-        return [
+        $result = [
             'enabled' => $enabled,
             'multipartEnabled' => $multipartEnabled,
             'minSize' => $minSize,
@@ -1447,6 +1465,31 @@ final class BrowserComponent
             'volumeDrivers' => $drivers,
             'volumeMaxSizes' => $volumeMaxSizes,
         ];
+        if ($enabled && $serverSideImages) {
+            $result['serverSideImages'] = true;
+        }
+
+        return $result;
+    }
+
+    private function requiresServerSideImagePipeline(ProfileConfig $profile): bool
+    {
+        if (($profile->imageOptimization['enabled'] ?? false) === true) {
+            return true;
+        }
+        $constraints = $profile->imageConstraints;
+        if ($constraints === []) {
+            return false;
+        }
+        foreach (['min_width', 'min_height', 'max_width', 'max_height'] as $dimKey) {
+            $val = $constraints[$dimKey] ?? null;
+            if ((is_int($val) && $val > 0) || (is_numeric($val) && (int) $val > 0)) {
+                return true;
+            }
+        }
+        $ratio = $constraints['aspect_ratio'] ?? null;
+
+        return is_string($ratio) && trim($ratio) !== '';
     }
 
     /**
@@ -1468,7 +1511,7 @@ final class BrowserComponent
         if ($this->iconSetRegistry->isBuiltinSet($resolvedName)) {
             // Built-in sets are synthesized parametrically in JS with zero DOMParser overhead,
             // and only referenced built-in folder badge SVGs are read (avoiding 75-file cold reads).
-            $badgeKeys = array_keys($this->collectInitialFolderBadgeKeys(true));
+            $badgeKeys = array_map('strval', array_keys($this->collectInitialFolderBadgeKeys(true)));
 
             return [
                 'name' => $resolvedName,
@@ -1489,6 +1532,29 @@ final class BrowserComponent
         $payload['badges'] = $initialBadges + $customBadges;
 
         return $payload;
+    }
+
+    /**
+     * Wraps `icons`, `ui`, and `badges` maps as `stdClass` objects for HTML JSON serialization so
+     * numeric custom icon filenames (`0.svg`, `1.svg`) always encode as JSON objects `{}` rather than lists `[]`.
+     *
+     * @return array{name: string, defaultFolderColor: string, icons: object, ui: object, badges: object, builtin?: string}
+     */
+    public function getIconSetAttributeJson(): array
+    {
+        $payload = $this->getIconSetJson();
+        $result = [
+            'name' => $payload['name'],
+            'defaultFolderColor' => $payload['defaultFolderColor'],
+            'icons' => (object) $payload['icons'],
+            'ui' => (object) $payload['ui'],
+            'badges' => (object) $payload['badges'],
+        ];
+        if (isset($payload['builtin'])) {
+            $result['builtin'] = $payload['builtin'];
+        }
+
+        return $result;
     }
 
     /**

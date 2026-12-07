@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Tests\Unit\Security;
 
 use AllowDynamicProperties;
+use Aws\MockHandler;
+use Aws\Result;
+use Aws\S3\S3Client;
+use DateTimeImmutable;
 use DateTimeInterface;
 use Doctrine\DBAL\DriverManager;
 use League\Flysystem\DirectoryListing;
@@ -60,6 +64,7 @@ use LiveUX\FileManagerBundle\FileManagerBundle;
 use LiveUX\FileManagerBundle\Form\FileManagerPickerType;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
 use LiveUX\FileManagerBundle\Metadata\FolderMetadata;
+use LiveUX\FileManagerBundle\Metadata\FolderMetadataStorageInterface;
 use LiveUX\FileManagerBundle\Metadata\JsonFileMetadataStorage;
 use LiveUX\FileManagerBundle\Metadata\NullMetadataStorage;
 use LiveUX\FileManagerBundle\Model\TrashEntry;
@@ -110,14 +115,18 @@ use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use SplFileInfo;
+use Symfony\Bundle\SecurityBundle\Security;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\Cache\Adapter\TagAwareAdapter;
 use Symfony\Component\Config\Definition\Processor;
+use Symfony\Component\Config\FileLocator;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\DependencyInjection\Compiler\MergeExtensionConfigurationPass;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
+use Symfony\Component\DependencyInjection\Loader\PhpFileLoader;
 use Symfony\Component\DependencyInjection\ParameterBag\EnvPlaceholderParameterBag;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\EventDispatcher\EventDispatcher;
@@ -145,7 +154,10 @@ use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Symfony\Component\Security\Core\Authorization\Voter\Vote;
 use Symfony\Component\Security\Core\Authorization\Voter\Voter;
 use Symfony\Component\Security\Core\User\InMemoryUser;
+use Symfony\Component\Security\Csrf\CsrfToken;
+use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
 use Twig\Environment;
+use Twig\Loader\ArrayLoader;
 use ZipArchive;
 
 final class DeepAuditHardening7Test extends TestCase
@@ -2294,7 +2306,7 @@ final class DeepAuditHardening7Test extends TestCase
         $storageFactory = new FlysystemStorageFactory(new DynamicPathResolver());
         $factorySrc = (string) file_get_contents(dirname(__DIR__, 3) . DIRECTORY_SEPARATOR . 'src/Storage/FlysystemStorageFactory.php');
         self::assertStringContainsString("'acl' => (!\$disableAcl && \$hasExplicitAcl) ? \$options['acl'] : null", $factorySrc);
-        if (class_exists(\Aws\S3\S3Client::class)) {
+        if (class_exists(S3Client::class)) {
             $volume = $provider->getVolume('s3_vol');
             $ctx = $storageFactory->createS3PresignContext($volume);
             self::assertNull($ctx['acl'], 'disable_acl: true must suppress explicit acl in S3 presign context.');
@@ -8186,7 +8198,7 @@ final class DeepAuditHardening7Test extends TestCase
             $zipSvc = new ZipArchiveService($presignReg, $normalizer, $guard, new SvgSanitizer(), $allowAllChecker, $dispatcher);
             $claimRef = new ReflectionMethod($zipSvc, 'claimCloudExtractTarget');
             $heldZipRes = [];
-            $claimResult = $claimRef->invokeArgs($zipSvc, [$cloudFs, $renProfile, $s3AdminVol, 'dest/report.pdf', ['files' => [], 'dirs' => []], [], &$heldZipRes]);
+            $claimResult = $claimRef->invokeArgs($zipSvc, [$cloudFs, $renProfile, $s3AdminVol, 'dest/report.pdf', [], &$heldZipRes]);
             self::assertSame(['dest/report-2.pdf', false], $claimResult);
             self::assertTrue(CloudPathReservationStore::isReserved($destDirKey, 'dest/report-2.pdf'));
             self::assertSame('dest/report-2.pdf', $heldZipRes[$destDirKey]['report-2.pdf'] ?? null);
@@ -8689,7 +8701,7 @@ final class DeepAuditHardening7Test extends TestCase
             $cloudFs->write('dest/late.txt', 'appeared-after-snapshot');
             $heldZipRes = [];
             // Empty/stale $destSnapshot lacks dest/late.txt, yet ov profile must see live fileExists() => isOverwriting = true!
-            $claimLive = $claimRef->invokeArgs($zipSvc, [$cloudFs, $ovProf, $s3Vol, 'dest/late.txt', ['files' => [], 'dirs' => []], [], &$heldZipRes]);
+            $claimLive = $claimRef->invokeArgs($zipSvc, [$cloudFs, $ovProf, $s3Vol, 'dest/late.txt', [], &$heldZipRes]);
             self::assertSame(['dest/late.txt', true], $claimLive);
 
             $reserveZipDirRef = new ReflectionMethod($zipSvc, 'reserveCloudExtractDirectory');
@@ -12114,6 +12126,1588 @@ final class DeepAuditHardening7Test extends TestCase
             self::assertFalse($refreshed->fromCache, 'Root CLEAR_CACHE grant must allow forceRefresh to rescan directory');
             $refreshedNames = array_map(static fn ($item): string => $item->name, $refreshed->items);
             self::assertContains('external.txt', $refreshedNames);
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep84CloudReservationBatchReleaseApiDialogCsrfSkipTreeFlattenAndVoterResetTagRegressions(): void
+    {
+        // 1. CloudPathReservationStore::releaseBatch() removes multiple file reservations and specific dir leases atomically while preserving co-held leases
+        $batchDirKey = 's3::sweep84-bucket::' . bin2hex(random_bytes(4));
+        $leaseA1 = '';
+        $leaseA2 = '';
+        $leaseB1 = '';
+        try {
+            CloudPathReservationStore::withLockedTypedReservations(
+                $batchDirKey,
+                static function (array &$reserved, int $now, array $dirLeases, callable $acquireDirLease) use (&$leaseA1, &$leaseA2, &$leaseB1): void {
+                    $reserved['alpha.jpg'] = $now + 600;
+                    $reserved['beta.jpg'] = $now + 600;
+                    $reserved['keep.jpg'] = $now + 600;
+                    $leaseA1 = $acquireDirLease('dirA', 600);
+                    $leaseA2 = $acquireDirLease('dirA', 600);
+                    $leaseB1 = $acquireDirLease('dirB', 600);
+                },
+            );
+
+            CloudPathReservationStore::releaseBatch(
+                $batchDirKey,
+                ['alpha.jpg', 'beta.jpg'],
+                [
+                    ['path' => 'dirA', 'leaseId' => $leaseA1],
+                    ['path' => 'dirB', 'leaseId' => $leaseB1],
+                ],
+            );
+
+            self::assertFalse(CloudPathReservationStore::isFileReserved($batchDirKey, 'alpha.jpg'));
+            self::assertFalse(CloudPathReservationStore::isFileReserved($batchDirKey, 'beta.jpg'));
+            self::assertTrue(CloudPathReservationStore::isFileReserved($batchDirKey, 'keep.jpg'));
+            self::assertTrue(CloudPathReservationStore::isDirectoryReserved($batchDirKey, 'dirA'), 'Co-held second lease on dirA must survive releaseBatch');
+            self::assertFalse(CloudPathReservationStore::isDirectoryReserved($batchDirKey, 'dirB'));
+        } finally {
+            CloudPathReservationStore::releaseBatch(
+                $batchDirKey,
+                ['alpha.jpg', 'beta.jpg', 'keep.jpg'],
+                [
+                    ['path' => 'dirA', 'leaseId' => $leaseA1],
+                    ['path' => 'dirA', 'leaseId' => $leaseA2],
+                    ['path' => 'dirB', 'leaseId' => $leaseB1],
+                ],
+            );
+        }
+        self::assertSame([], CloudPathReservationStore::snapshot($batchDirKey));
+
+        // 2. ApiController::dialog() skips CsrfRequestValidator::getTokenValue() when security.csrf_protection is false
+        $workDir = $this->tempDir . DIRECTORY_SEPARATOR . 'sweep84_' . bin2hex(random_bytes(4));
+        $localDir = $workDir . DIRECTORY_SEPARATOR . 'local';
+        $cloudDir = $workDir . DIRECTORY_SEPARATOR . 'cloud';
+        mkdir($localDir . '/a/a1', 0775, true);
+        mkdir($localDir . '/a/a2', 0775, true);
+        mkdir($localDir . '/b/b1', 0775, true);
+        file_put_contents($localDir . '/a/root_a.txt', 'ra');
+        file_put_contents($localDir . '/a/a1/a1.txt', 'a1');
+        file_put_contents($localDir . '/b/b1/b1.txt', 'b1');
+
+        mkdir($cloudDir . '/a/a1', 0775, true);
+        mkdir($cloudDir . '/a/a2', 0775, true);
+        mkdir($cloudDir . '/b/b1', 0775, true);
+        file_put_contents($cloudDir . '/a/root_a.txt', 'ra');
+        file_put_contents($cloudDir . '/a/a1/a1.txt', 'a1');
+        file_put_contents($cloudDir . '/b/b1/b1.txt', 'b1');
+
+        try {
+            $normalizer = new PathNormalizer();
+            $guard = new FileSecurityGuard($normalizer);
+            $cacheMgr = new DirectoryCacheManager(new ArrayAdapter());
+            $prov = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: [
+                    'local' => ['label' => 'Local', 'driver' => 'LocalFileSystem', 'path' => $localDir],
+                    'cloud_sim' => ['label' => 'Cloud', 'driver' => 'AwsS3', 'driver_options' => ['bucket' => 'b84']],
+                ],
+                profiles: [
+                    'no_csrf' => [
+                        'volumes' => ['local'],
+                        'security' => ['csrf_protection' => false, 'voter_enabled' => false],
+                        'permissions' => ['view' => true],
+                    ],
+                    'with_csrf' => [
+                        'volumes' => ['local'],
+                        'security' => ['csrf_protection' => true, 'voter_enabled' => false],
+                        'permissions' => ['view' => true],
+                    ],
+                    'cloud_prof' => [
+                        'volumes' => ['cloud_sim'],
+                        'security' => ['voter_enabled' => false],
+                        'permissions' => ['view' => true],
+                    ],
+                ],
+            );
+
+            $cloudFs = new Filesystem(new LocalFilesystemAdapter($cloudDir));
+            $storageFactory = new class($cloudFs) implements StorageFactoryInterface {
+                public function __construct(private readonly FilesystemOperator $cloudFs)
+                {
+                }
+
+                public function create(VolumeConfig $volume): FilesystemOperator
+                {
+                    if (!$volume->isLocalFilesystem()) {
+                        return $this->cloudFs;
+                    }
+
+                    return new Filesystem(new LocalFilesystemAdapter((string) $volume->path));
+                }
+            };
+            $reg = new VolumeRegistry($prov, $storageFactory);
+            $lister = new DirectoryLister($reg, $normalizer, $cacheMgr, new NullMetadataStorage(), $guard);
+
+            $csrfCalls = 0;
+            $spyCsrfMgr = new class($csrfCalls) implements CsrfTokenManagerInterface {
+                public function __construct(public int &$calls)
+                {
+                }
+
+                public function getToken(string $tokenId): CsrfToken
+                {
+                    ++$this->calls;
+
+                    return new CsrfToken($tokenId, 'tok-' . $this->calls);
+                }
+
+                public function refreshToken(string $tokenId): CsrfToken
+                {
+                    return new CsrfToken($tokenId, 'refreshed');
+                }
+
+                public function removeToken(string $tokenId): ?string
+                {
+                    return null;
+                }
+
+                public function isTokenValid(CsrfToken $token): bool
+                {
+                    return true;
+                }
+            };
+
+            $twig = new Environment(new ArrayLoader([
+                '@LiveUXFileManager/components/DialogFrame.html.twig' => '<div>dialog:{{ profile }}</div>',
+            ]));
+            $api = new ApiController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                directoryLister: $lister,
+                cacheManager: $cacheMgr,
+                pathNormalizer: $normalizer,
+                csrfValidator: new CsrfRequestValidator($spyCsrfMgr),
+                fileSecurityGuard: $guard,
+                twig: $twig,
+            );
+
+            $resNoCsrf = $api->dialog(Request::create('/api/dialog', 'GET', ['profile' => 'no_csrf', 'volume' => 'local']));
+            self::assertSame(200, $resNoCsrf->getStatusCode());
+            self::assertSame(0, $csrfCalls, 'ApiController::dialog() must not materialize a session CSRF token when csrf_protection is false');
+
+            $resWithCsrf = $api->dialog(Request::create('/api/dialog', 'GET', ['profile' => 'with_csrf', 'volume' => 'local']));
+            self::assertSame(200, $resWithCsrf->getStatusCode());
+            self::assertSame(1, $csrfCalls, 'ApiController::dialog() must materialize CSRF token before releasing session lock when csrf_protection is true');
+
+            // 3. DirectoryLister::listFullTree() & loadCachedRawTree() O(N) direct-out pre-order & recursive counts match for both local and cloud volumes
+            $localTree = $lister->listFullTree($prov->getProfile('no_csrf'), 'local');
+            $cloudTree = $lister->listFullTree($prov->getProfile('cloud_prof'), 'cloud_sim');
+            self::assertSame(['a', 'a/a1', 'a/a2', 'b', 'b/b1'], array_column($localTree, 'path'));
+            self::assertSame(['a', 'a/a1', 'a/a2', 'b', 'b/b1'], array_column($cloudTree, 'path'));
+
+            $rawTreeRef = new ReflectionMethod($lister, 'loadCachedRawTree');
+            /** @var list<array<string, mixed>> $localRaw */
+            $localRaw = $rawTreeRef->invoke($lister, $prov->getProfile('no_csrf'), $reg->getVolumeForProfile($prov->getProfile('no_csrf'), 'local'), true);
+            /** @var list<array<string, mixed>> $cloudRaw */
+            $cloudRaw = $rawTreeRef->invoke($lister, $prov->getProfile('cloud_prof'), $reg->getVolumeForProfile($prov->getProfile('cloud_prof'), 'cloud_sim'), true);
+            $extractSummary = static fn (array $tree): array => array_map(
+                static fn (array $n): array => [
+                    'path' => $n['path'],
+                    'depth' => $n['depth'],
+                    'directFileCount' => $n['directFileCount'],
+                    'directItemCount' => $n['directItemCount'],
+                    'recursiveFileCount' => $n['recursiveFileCount'],
+                ],
+                $tree,
+            );
+            $expectedTree = [
+                ['path' => 'a', 'depth' => 0, 'directFileCount' => 1, 'directItemCount' => 3, 'recursiveFileCount' => 2],
+                ['path' => 'a/a1', 'depth' => 1, 'directFileCount' => 1, 'directItemCount' => 1, 'recursiveFileCount' => 1],
+                ['path' => 'a/a2', 'depth' => 1, 'directFileCount' => 0, 'directItemCount' => 0, 'recursiveFileCount' => 0],
+                ['path' => 'b', 'depth' => 0, 'directFileCount' => 0, 'directItemCount' => 1, 'recursiveFileCount' => 1],
+                ['path' => 'b/b1', 'depth' => 1, 'directFileCount' => 1, 'directItemCount' => 1, 'recursiveFileCount' => 1],
+            ];
+            self::assertSame($expectedTree, $extractSummary($localRaw));
+            self::assertSame($expectedTree, $extractSummary($cloudRaw));
+
+            // 4. config/services.php explicitly tags FileManagerVoter with kernel.reset (method: reset)
+            $container = new ContainerBuilder();
+            $loader = new PhpFileLoader($container, new FileLocator(dirname(__DIR__, 3) . '/config'));
+            $loader->load('services.php');
+            self::assertTrue($container->hasDefinition(FileManagerVoter::class));
+            $voterDef = $container->getDefinition(FileManagerVoter::class);
+            self::assertTrue($voterDef->hasTag('security.voter'));
+            self::assertSame([['method' => 'reset']], $voterDef->getTag('kernel.reset'));
+
+            // 5. ZipArchiveService::preReserveCloudExtractCandidates() handles numeric directory ('2026') without int-key TypeError
+            $numZipFile = $workDir . DIRECTORY_SEPARATOR . 'num_dir.zip';
+            $nz = new ZipArchive();
+            self::assertTrue($nz->open($numZipFile, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true);
+            $nz->addFromString('2026/a.txt', 'alpha');
+            $nz->addFromString('2026/b.txt', 'beta');
+            $nz->close();
+            self::assertTrue($nz->open($numZipFile) === true);
+            $zipSvc85 = new ZipArchiveService($reg, $normalizer, $guard, new SvgSanitizer(), null, new EventDispatcher());
+            $preReserveRef = new ReflectionMethod($zipSvc85, 'preReserveCloudExtractCandidates');
+            $cloudVol85 = $reg->getVolumeForProfile($prov->getProfile('cloud_prof'), 'cloud_sim');
+            $heldPre85 = [];
+            try {
+                $preReserveRef->invokeArgs($zipSvc85, [
+                    $nz,
+                    $cloudFs,
+                    new FlysystemStorageFactory(new DynamicPathResolver()),
+                    $prov->getProfile('cloud_prof'),
+                    $cloudVol85,
+                    '',
+                    200,
+                    ['files' => [], 'dirs' => []],
+                    &$heldPre85,
+                ]);
+                $canon2026 = $normalizer->buildCanonicalKey($cloudVol85, '2026', $workDir);
+                self::assertTrue(CloudPathReservationStore::isFileReserved($canon2026, '2026/a.txt'));
+                self::assertTrue(CloudPathReservationStore::isFileReserved($canon2026, '2026/b.txt'));
+                self::assertSame('2026/a.txt', $heldPre85[$canon2026]['a.txt'] ?? null);
+                self::assertSame('2026/b.txt', $heldPre85[$canon2026]['b.txt'] ?? null);
+            } finally {
+                $nz->close();
+                $releaseHeldRef = new ReflectionMethod($zipSvc85, 'releaseHeldCloudReservations');
+                $releaseHeldRef->invoke($zipSvc85, $heldPre85, []);
+            }
+            self::assertSame([], CloudPathReservationStore::snapshot($normalizer->buildCanonicalKey($cloudVol85, '2026', $workDir)));
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep86ChunkedMetaPreloadDbalExactRelocateNumericCachePutManyAndTrashFifoMapRegressions(): void
+    {
+        $workDir = $this->tempDir . DIRECTORY_SEPARATOR . 'sweep86_' . bin2hex(random_bytes(4));
+        $localDir = $workDir . DIRECTORY_SEPARATOR . 'local';
+        mkdir($localDir, 0775, true);
+
+        try {
+            $normalizer = new PathNormalizer();
+            $guard = new FileSecurityGuard($normalizer);
+            $prov = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: ['local' => ['label' => 'Local', 'driver' => 'LocalFileSystem', 'path' => $localDir, 'cache_ttl' => 60]],
+                profiles: [
+                    'p86' => [
+                        'volumes' => ['local'],
+                        'cache' => ['enabled' => true],
+                        'security' => ['voter_enabled' => false],
+                        'permissions' => ['view' => true, 'trash_purge' => true],
+                        'trash' => ['enabled' => true, 'max_size' => '100B'],
+                    ],
+                ],
+            );
+            $reg = new VolumeRegistry($prov, new FlysystemStorageFactory(new DynamicPathResolver()));
+            $profile = $prov->getProfile('p86');
+
+            // 1. DirectoryLister::filterRawEntries() & MetadataSyncListener::flushCopyPhase() chunk preload() in 400-item batches
+            $spyMeta = new class implements FolderMetadataStorageInterface {
+                /** @var list<int> */
+                public array $preloadBatchSizes = [];
+
+                /** @var array<string, true> */
+                public array $lastPreloadedKeys = [];
+
+                public int $unpreloadedGets = 0;
+
+                /** @var array<string, FolderMetadata> */
+                public array $store = [];
+
+                /** @param list<string> $keys */
+                public function preload(array $keys): void
+                {
+                    $this->preloadBatchSizes[] = count($keys);
+                    $this->lastPreloadedKeys = array_fill_keys($keys, true);
+                }
+
+                public function get(string $canonicalKey): FolderMetadata
+                {
+                    if (!isset($this->lastPreloadedKeys[$canonicalKey])) {
+                        ++$this->unpreloadedGets;
+                    }
+
+                    return $this->store[$canonicalKey] ?? FolderMetadata::empty();
+                }
+
+                public function save(string $canonicalKey, FolderMetadata $metadata): void
+                {
+                    $this->store[$canonicalKey] = $metadata;
+                }
+
+                /** @param array<string, FolderMetadata> $items */
+                public function saveMany(array $items): void
+                {
+                    foreach ($items as $k => $v) {
+                        $this->store[(string) $k] = $v;
+                    }
+                }
+
+                public function delete(string $canonicalKey): void
+                {
+                    unset($this->store[$canonicalKey]);
+                }
+
+                /** @return array<string, FolderMetadata> */
+                public function all(): array
+                {
+                    return $this->store;
+                }
+
+                public function relocatePrefix(string $oldCanonicalPrefix, string $newCanonicalPrefix): void
+                {
+                }
+
+                public function copyPrefix(string $sourceCanonicalPrefix, string $targetCanonicalPrefix): void
+                {
+                }
+            };
+            $spyMeta->store['local::f0.txt'] = new FolderMetadata(tags: ['needle']);
+            $spyMeta->store['local::f401.txt'] = new FolderMetadata(tags: ['needle']);
+            $spyMeta->store['local::f849.txt'] = new FolderMetadata(tags: ['needle']);
+
+            $rawEntries = [];
+            for ($i = 0; $i < 850; ++$i) {
+                $rawEntries[] = [
+                    'kind' => 'file',
+                    'name' => sprintf('f%d.txt', $i),
+                    'path' => sprintf('f%d.txt', $i),
+                    'canonicalPath' => sprintf('local::f%d.txt', $i),
+                    'size' => 10,
+                    'lastModified' => 1700000000,
+                    'mimeType' => 'text/plain',
+                ];
+            }
+            $lister86 = new DirectoryLister($reg, $normalizer, new DirectoryCacheManager(new ArrayAdapter()), $spyMeta, $guard);
+            $filterRef = new ReflectionMethod($lister86, 'filterRawEntries');
+            /** @var list<array<string, mixed>> $matched */
+            $matched = $filterRef->invoke($lister86, $profile, $reg->getVolumeForProfile($profile, 'local'), $rawEntries, 'all', 'needle');
+            self::assertSame([400, 400, 50], $spyMeta->preloadBatchSizes, 'DirectoryLister must chunk metadata preload() in 400-item batches');
+            self::assertSame(0, $spyMeta->unpreloadedGets, 'Every get() must hit the active preloaded 400-item chunk');
+            self::assertSame(['f0.txt', 'f401.txt', 'f849.txt'], array_column($matched, 'name'));
+
+            // MetadataSyncListener::flushCopyPhase() also chunks preload() and preserves cross-chunk chained copies
+            $spyMeta->preloadBatchSizes = [];
+            $spyMeta->unpreloadedGets = 0;
+            $spyMeta->store = ['local::c0.txt' => new FolderMetadata(title: 'origin-title')];
+            $copies = [['local::c0.txt', 'local::c410.txt']];
+            for ($i = 1; $i < 449; ++$i) {
+                $copies[] = [sprintf('local::src%d.txt', $i), sprintf('local::dst%d.txt', $i)];
+            }
+            $copies[] = ['local::c410.txt', 'local::c449.txt'];
+            $syncListener = new MetadataSyncListener($spyMeta, null, $reg);
+            $flushCopyRef = new ReflectionMethod($syncListener, 'flushCopyPhase');
+            $flushCopyRef->invoke($syncListener, $spyMeta, $copies);
+            self::assertSame([400, 49], $spyMeta->preloadBatchSizes, 'flushCopyPhase() must chunk preload() and skip already-staged chained source keys');
+            self::assertSame(0, $spyMeta->unpreloadedGets);
+            self::assertSame('origin-title', $spyMeta->store['local::c449.txt']->title);
+
+            // 2. DoctrineDbalMetadataStorage::relocatePrefixes() O(1) exact fast-path preserves overwrite, chaining, target clearing, and prefix moves
+            $conn = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
+            $dbalMeta = new DoctrineDbalMetadataStorage($conn, 'liveux_fm_meta_s86');
+            $dbalMeta->save('vol::a.jpg', new FolderMetadata(title: 'from-a'));
+            $dbalMeta->save('vol::b.jpg', new FolderMetadata(title: 'old-b'));
+            $dbalMeta->save('vol::c.jpg', new FolderMetadata(title: 'old-c'));
+            $dbalMeta->save('vol::keep.jpg', new FolderMetadata(title: 'stay'));
+            $dbalMeta->save('vol::dir/sub.jpg', new FolderMetadata(title: 'sub-item'));
+
+            $dbalMeta->relocatePrefixes([
+                ['old' => 'vol::a.jpg', 'new' => 'vol::b.jpg', 'exact' => true],
+                ['old' => 'vol::b.jpg', 'new' => 'vol::d.jpg', 'exact' => true],
+                ['old' => 'vol::missing.jpg', 'new' => 'vol::c.jpg', 'exact' => true],
+                ['old' => 'vol::dir', 'new' => 'vol::dir2', 'exact' => false],
+            ]);
+            self::assertTrue($dbalMeta->get('vol::a.jpg')->isEmpty());
+            self::assertTrue($dbalMeta->get('vol::b.jpg')->isEmpty());
+            self::assertTrue($dbalMeta->get('vol::c.jpg')->isEmpty(), 'Exact move from metadata-free source must clear overwritten destination metadata');
+            self::assertSame('from-a', $dbalMeta->get('vol::d.jpg')->title, 'Chained exact moves (a -> b -> d) must preserve payload');
+            self::assertSame('stay', $dbalMeta->get('vol::keep.jpg')->title);
+            self::assertTrue($dbalMeta->get('vol::dir/sub.jpg')->isEmpty());
+            self::assertSame('sub-item', $dbalMeta->get('vol::dir2/sub.jpg')->title);
+
+            // 3. DirectoryCacheManager::putMany() handles numeric string keys ('0', '2026') on both taggable and generation-keyed pools
+            $tagCache = new DirectoryCacheManager(new TagAwareAdapter(new ArrayAdapter()));
+            $genCache = new DirectoryCacheManager(new ArrayAdapter());
+            foreach ([$tagCache, $genCache] as $cm) {
+                self::assertTrue($cm->putMany($profile, ['0' => ['zero'], '2026' => ['year']], 60));
+                $hitZero = false;
+                $valZero = $cm->remember($profile, '0', static function () use (&$hitZero): array {
+                    $hitZero = true;
+
+                    return ['miss'];
+                }, 60);
+                self::assertFalse($hitZero);
+                self::assertSame(['data' => ['zero'], 'hit' => true], $valZero);
+
+                $hitYear = false;
+                $valYear = $cm->remember($profile, '2026', static function () use (&$hitYear): array {
+                    $hitYear = true;
+
+                    return ['miss'];
+                }, 60);
+                self::assertFalse($hitYear);
+                self::assertSame(['data' => ['year'], 'hit' => true], $valYear);
+            }
+
+            // 4. TrashManager oldest-first O(1) $bulkBatchTrashCache preserves exact FIFO eviction order across additions and removals
+            $trashMgr = new TrashManager($reg, $normalizer, new EventDispatcher(), $guard);
+            $vol86 = $reg->getVolumeForProfile($profile, 'local');
+            $listPlanRef = new ReflectionMethod($trashMgr, 'listTrashForPlanning');
+            $addRef = new ReflectionMethod($trashMgr, 'recordBatchTrashAddition');
+            $remRef = new ReflectionMethod($trashMgr, 'recordBatchTrashRemoval');
+            $planRef = new ReflectionMethod($trashMgr, 'planFifoTrashEvictions');
+
+            $trashMgr->withBulkTrashBatch(static function () use ($trashMgr, $profile, $vol86, $listPlanRef, $addRef, $remRef, $planRef): void {
+                // Prime empty cache
+                self::assertSame([], $listPlanRef->invoke($trashMgr, $profile, $vol86));
+                $e1 = new TrashEntry('20261201_000001_11111111', 'old1.bin', 'old1.bin', 'local', false, 40, 1700000001, null);
+                $e2 = new TrashEntry('20261201_000002_22222222', 'old2.bin', 'old2.bin', 'local', false, 40, 1700000002, null);
+                $e3 = new TrashEntry('20261201_000003_33333333', 'new3.bin', 'new3.bin', 'local', false, 40, 1700000003, null);
+                $addRef->invoke($trashMgr, $profile, $vol86, $e1);
+                $addRef->invoke($trashMgr, $profile, $vol86, $e2);
+                $addRef->invoke($trashMgr, $profile, $vol86, $e3);
+
+                // Total 120B + incoming 30B = 150B > 100B => must evict oldest two (e1, e2) in FIFO order
+                /** @var list<TrashEntry> $ev1 */
+                $ev1 = $planRef->invoke($trashMgr, $profile, 'local', 30);
+                self::assertSame(['20261201_000001_11111111', '20261201_000002_22222222'], array_map(static fn (TrashEntry $e): string => $e->id, $ev1));
+
+                // O(1) removal of e1 leaves e2 (40B) + e3 (40B) = 80B; incoming 30B => evicts only e2
+                $remRef->invoke($trashMgr, $profile, $vol86, '20261201_000001_11111111');
+                /** @var list<TrashEntry> $ev2 */
+                $ev2 = $planRef->invoke($trashMgr, $profile, 'local', 30);
+                self::assertSame(['20261201_000002_22222222'], array_map(static fn (TrashEntry $e): string => $e->id, $ev2));
+            });
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep88PeekManyDbalJsonDisjointRelocatePathPruningThumbnailSpecAndSvgMapRegressions(): void
+    {
+        $workDir = $this->tempDir . DIRECTORY_SEPARATOR . 'sweep88_' . bin2hex(random_bytes(4));
+        $localDir = $workDir . DIRECTORY_SEPARATOR . 'local';
+        $metaDir = $workDir . DIRECTORY_SEPARATOR . 'meta';
+        mkdir($localDir, 0775, true);
+        mkdir($metaDir, 0775, true);
+
+        try {
+            $normalizer = new PathNormalizer();
+            $guard = new FileSecurityGuard($normalizer);
+            $prov = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: ['local' => ['label' => 'Local', 'driver' => 'LocalFileSystem', 'path' => $localDir, 'cache_ttl' => 60]],
+                profiles: [
+                    'p88' => [
+                        'volumes' => ['local'],
+                        'cache' => ['enabled' => true],
+                        'thumbnail' => ['enabled' => true, 'cache_dir' => $workDir . '/thumbs', 'width' => 200, 'height' => 150, 'driver' => 'gd'],
+                    ],
+                    'p88_lg' => [
+                        'volumes' => ['local'],
+                        'cache' => ['enabled' => true],
+                        'thumbnail' => ['enabled' => true, 'cache_dir' => $workDir . '/thumbs', 'width' => 400, 'height' => 300, 'driver' => 'gd'],
+                    ],
+                ],
+            );
+            $profile = $prov->getProfile('p88');
+            $profileLg = $prov->getProfile('p88_lg');
+
+            // 1. DirectoryCacheManager::peekMany() matches putMany() across taggable & generation-keyed pools including numeric keys
+            foreach ([new DirectoryCacheManager(new TagAwareAdapter(new ArrayAdapter())), new DirectoryCacheManager(new ArrayAdapter())] as $cm) {
+                self::assertTrue($cm->putMany($profile, ['d1' => ['v1'], 'd2' => ['v2'], '0' => ['z'], '2026' => ['y']], 60));
+                $hits = $cm->peekMany($profile, ['d1', 'missing', 'd2', '0', '2026']);
+                self::assertSame(['d1' => ['v1'], 'd2' => ['v2'], '0' => ['z'], '2026' => ['y']], $hits);
+                self::assertArrayNotHasKey('missing', $hits);
+            }
+
+            // 2. DBAL & JSON metadata storage: disjoint + overlapping/chained folder relocatePrefixes(), copyPrefix(), and deleteMany()
+            $conn = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
+            $dbalStore = new DoctrineDbalMetadataStorage($conn, 'liveux_fm_meta_s88');
+            $jsonStore = new JsonFileMetadataStorage($metaDir . '/meta.json');
+            foreach ([$dbalStore, $jsonStore] as $store) {
+                $store->save('vol::f1/a.txt', new FolderMetadata(title: 'from-f1'));
+                $store->save('vol::f2/b.txt', new FolderMetadata(title: 'from-f2'));
+                $store->save('vol::dst2/old.txt', new FolderMetadata(title: 'stale-dst2'));
+                $store->save('vol::p/sub/x.txt', new FolderMetadata(title: 'from-psub'));
+                $store->save('vol::p/y.txt', new FolderMetadata(title: 'from-p'));
+                $store->save('vol::keep.txt', new FolderMetadata(title: 'keep'));
+
+                $store->relocatePrefixes([
+                    ['old' => 'vol::f1', 'new' => 'vol::dst1'],
+                    ['old' => 'vol::f2', 'new' => 'vol::dst2'],
+                    ['old' => 'vol::dst1', 'new' => 'vol::dst3'],
+                    ['old' => 'vol::p/sub', 'new' => 'vol::q'],
+                    ['old' => 'vol::p', 'new' => 'vol::r'],
+                ]);
+
+                self::assertTrue($store->get('vol::f1/a.txt')->isEmpty());
+                self::assertTrue($store->get('vol::dst1/a.txt')->isEmpty());
+                self::assertSame('from-f1', $store->get('vol::dst3/a.txt')->title);
+                self::assertSame('from-f2', $store->get('vol::dst2/b.txt')->title);
+                self::assertTrue($store->get('vol::dst2/old.txt')->isEmpty());
+                self::assertSame('from-psub', $store->get('vol::q/x.txt')->title);
+                self::assertSame('from-p', $store->get('vol::r/y.txt')->title);
+                self::assertSame('keep', $store->get('vol::keep.txt')->title);
+
+                // copyPrefix() empty bailout + populated copy clearing stale destination children
+                $store->copyPrefix('vol::no_such_dir', 'vol::no_such_dst');
+                $store->save('vol::cp_dst/old.txt', new FolderMetadata(title: 'old'));
+                $store->copyPrefix('vol::dst2', 'vol::cp_dst');
+                self::assertSame('from-f2', $store->get('vol::cp_dst/b.txt')->title);
+                self::assertTrue($store->get('vol::cp_dst/old.txt')->isEmpty());
+
+                // deleteMany() exact-only + prefix targets
+                $store->deleteMany([], ['vol::keep.txt']);
+                self::assertTrue($store->get('vol::keep.txt')->isEmpty());
+                $store->deleteMany(['vol::cp_dst', 'vol::q'], []);
+                self::assertTrue($store->get('vol::cp_dst/b.txt')->isEmpty());
+                self::assertTrue($store->get('vol::q/x.txt')->isEmpty());
+                self::assertSame('from-p', $store->get('vol::r/y.txt')->title);
+            }
+
+            // 3. O(N × depth) ancestor pruning in FileOperationsService & ApiController does not false-prune sibling prefixes ('ab/y.txt' vs 'a')
+            $reg = new VolumeRegistry($prov, new FlysystemStorageFactory(new DynamicPathResolver()));
+            $fileOps = new FileOperationsService(
+                $reg,
+                $normalizer,
+                new FilenameNormalizer(),
+                new TrashManager($reg, $normalizer, new EventDispatcher(), $guard),
+                new NullMetadataStorage(),
+                new EventDispatcher(),
+                null,
+                $guard,
+            );
+            $dedupRef = new ReflectionMethod($fileOps, 'deduplicateAndPruneBatchPaths');
+            self::assertSame(
+                ['a', 'b/x.txt', 'ab/y.txt'],
+                $dedupRef->invoke($fileOps, ['a/b/c.txt', 'a', 'a/b', 'b/x.txt', 'ab/y.txt'], false),
+            );
+            $api = new ApiController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                directoryLister: new DirectoryLister($reg, $normalizer, new DirectoryCacheManager(new ArrayAdapter()), new NullMetadataStorage(), $guard),
+                cacheManager: new DirectoryCacheManager(new ArrayAdapter()),
+                pathNormalizer: $normalizer,
+                fileSecurityGuard: $guard,
+            );
+            $pruneRef = new ReflectionMethod($api, 'pruneNestedPaths');
+            self::assertSame(
+                ['a', 'b/x.txt', 'ab/y.txt'],
+                $pruneRef->invoke($api, ['a/b/c.txt', 'a', 'a/b', 'b/x.txt', 'ab/y.txt'], false),
+            );
+
+            // 4. ThumbnailManager WeakMap path spec cache & SvgSanitizer O(1) map parity
+            $thumbMgr = new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver(), null, 's88-secret');
+            $p1 = $thumbMgr->getCachedPath($profile, 'local::photo.jpg');
+            $p1Again = $thumbMgr->getCachedPath($profile, 'local::photo.jpg');
+            $pLg = $thumbMgr->getCachedPath($profileLg, 'local::photo.jpg');
+            self::assertSame($p1, $p1Again);
+            self::assertNotSame($p1, $pLg);
+            $thumbMgr->reset();
+            self::assertSame($p1, $thumbMgr->getCachedPath($profile, 'local::photo.jpg'));
+
+            $svgSanitizer = new SvgSanitizer();
+            $cleanSvg = $svgSanitizer->sanitize(
+                '<svg xmlns="http://www.w3.org/2000/svg"><defs><path id="ok1" d="M0 0L5 5"/></defs><use href="#ok1"/><a href="#ok1"><rect width="5" height="5"/></a><script>alert(1)</script></svg>',
+            );
+            self::assertStringContainsString('href="#ok1"', $cleanSvg);
+            self::assertStringNotContainsString('<script', $cleanSvg);
+            self::assertStringNotContainsString('<a href="#ok1"', $cleanSvg);
+
+            // 5. Sweep-89: ThumbnailCleanupListener & OptimizeImagesCommand volume caches respect dynamic {user_id} scope changes
+            $activeUser89 = new InMemoryUser('alice', null, ['ROLE_USER']);
+            $security89 = $this->createStub(Security::class);
+            $security89->method('getUser')->willReturnCallback(static function () use (&$activeUser89): InMemoryUser {
+                return $activeUser89;
+            });
+            $dynResolver89 = new DynamicPathResolver($security89);
+            $dynProv89 = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: ['user_vol' => ['label' => 'User', 'driver' => 'LocalFileSystem', 'path' => $workDir . '/users/{user_id}']],
+                profiles: ['dyn' => ['volumes' => ['user_vol'], 'thumbnail' => ['enabled' => true, 'cache_dir' => $workDir . '/thumbs']]],
+            );
+            $dynReg89 = new VolumeRegistry($dynProv89, new FlysystemStorageFactory($dynResolver89), $dynResolver89);
+            $dynProfile89 = $dynProv89->getProfile('dyn');
+
+            $cleanup89 = new ThumbnailCleanupListener($thumbMgr, $dynProv89, $dynReg89, $normalizer);
+            $cleanupVolRef = new ReflectionMethod($cleanup89, 'resolveTargetProfileVolumes');
+            /** @var list<VolumeConfig> $aliceVols */
+            $aliceVols = $cleanupVolRef->invoke($cleanup89, $dynProfile89);
+            self::assertStringEndsWith('/users/alice', str_replace('\\', '/', (string) $aliceVols[0]->path));
+
+            $optCmd89 = new OptimizeImagesCommand(
+                $dynReg89,
+                new ImageOptimizer(),
+                $thumbMgr,
+                new DirectoryCacheManager(new ArrayAdapter()),
+                new ProfileFileScanner($dynProv89, $dynReg89, $normalizer, $guard),
+                null,
+                $normalizer,
+            );
+            $optVolRef = new ReflectionMethod($optCmd89, 'resolveProfileVolumesSafely');
+            /** @var list<VolumeConfig> $aliceOptVols */
+            $aliceOptVols = $optVolRef->invoke($optCmd89, $dynProfile89);
+            self::assertStringEndsWith('/users/alice', str_replace('\\', '/', (string) $aliceOptVols[0]->path));
+
+            // Switch authenticated user without calling reset() -> same ProfileConfig instance must resolve bob's path
+            $activeUser89 = new InMemoryUser('bob', null, ['ROLE_USER']);
+            /** @var list<VolumeConfig> $bobVols */
+            $bobVols = $cleanupVolRef->invoke($cleanup89, $dynProfile89);
+            self::assertStringEndsWith('/users/bob', str_replace('\\', '/', (string) $bobVols[0]->path));
+            /** @var list<VolumeConfig> $bobOptVols */
+            $bobOptVols = $optVolRef->invoke($optCmd89, $dynProfile89);
+            self::assertStringEndsWith('/users/bob', str_replace('\\', '/', (string) $bobOptVols[0]->path));
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep90DownloadS3EtagUserIdNoStoreThumbnailIfModifiedSinceAndApiFastUrlBasesRegressions(): void
+    {
+        $workDir = $this->tempDir . DIRECTORY_SEPARATOR . 'sweep90_' . bin2hex(random_bytes(4));
+        $aliceDir = $workDir . DIRECTORY_SEPARATOR . 'users' . DIRECTORY_SEPARATOR . 'alice';
+        $bobDir = $workDir . DIRECTORY_SEPARATOR . 'users' . DIRECTORY_SEPARATOR . 'bob';
+        $dateDir = $workDir . DIRECTORY_SEPARATOR . 'dated' . DIRECTORY_SEPARATOR . date('Y') . DIRECTORY_SEPARATOR . date('m') . DIRECTORY_SEPARATOR . date('d');
+        $thumbDir = $workDir . DIRECTORY_SEPARATOR . 'thumbs';
+        mkdir($aliceDir, 0775, true);
+        mkdir($bobDir, 0775, true);
+        mkdir($dateDir, 0775, true);
+        mkdir($thumbDir, 0775, true);
+
+        file_put_contents($aliceDir . DIRECTORY_SEPARATOR . 'doc.txt', 'alice-secret');
+        file_put_contents($bobDir . DIRECTORY_SEPARATOR . 'doc.txt', 'bob-secret');
+        file_put_contents($dateDir . DIRECTORY_SEPARATOR . 'daily.txt', 'today-bytes');
+        file_put_contents($aliceDir . DIRECTORY_SEPARATOR . 'icon.svg', '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>');
+        file_put_contents($bobDir . DIRECTORY_SEPARATOR . 'icon.svg', '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>');
+        @touch($aliceDir . DIRECTORY_SEPARATOR . 'doc.txt', 1700002000);
+        @touch($bobDir . DIRECTORY_SEPARATOR . 'doc.txt', 1700001000);
+        @touch($aliceDir . DIRECTORY_SEPARATOR . 'icon.svg', 1700002000);
+        @touch($bobDir . DIRECTORY_SEPARATOR . 'icon.svg', 1700001000);
+
+        try {
+            $normalizer = new PathNormalizer();
+            $guard = new FileSecurityGuard($normalizer);
+            $activeUser = new InMemoryUser('alice', null, ['ROLE_USER']);
+            $security = $this->createStub(Security::class);
+            $security->method('getUser')->willReturnCallback(static function () use (&$activeUser): InMemoryUser {
+                return $activeUser;
+            });
+            $dynResolver = new DynamicPathResolver($security);
+            $prov = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: [
+                    'user_vol' => ['label' => 'User', 'driver' => 'LocalFileSystem', 'path' => $workDir . '/users/{user_id}', 'private' => false],
+                    'date_vol' => ['label' => 'Dated', 'driver' => 'LocalFileSystem', 'path' => $workDir . '/dated/{Y}/{m}/{d}', 'private' => false],
+                ],
+                profiles: [
+                    'p90' => [
+                        'volumes' => ['user_vol', 'date_vol'],
+                        'security' => ['voter_enabled' => false],
+                        'permissions' => ['view' => true, 'download' => true],
+                        'thumbnail' => ['enabled' => true, 'cache_dir' => $thumbDir, 'driver' => 'gd'],
+                    ],
+                ],
+            );
+            $storageFactory = new FlysystemStorageFactory($dynResolver);
+            $reg = new VolumeRegistry($prov, $storageFactory, $dynResolver);
+
+            // 1a. DownloadController: {user_id} volume with private=false + inline=1 must be no-store without ETag/Last-Modified and never return cross-tenant 304
+            $dl = new DownloadController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                pathNormalizer: $normalizer,
+                fileSecurityGuard: $guard,
+                security: $security,
+                storageFactory: $storageFactory,
+            );
+            $aliceInlineReq = Request::create('/download', 'GET', ['profile' => 'p90', 'volume' => 'user_vol', 'path' => 'doc.txt', 'inline' => '1']);
+            $aliceInlineResp = $dl($aliceInlineReq);
+            self::assertSame(200, $aliceInlineResp->getStatusCode());
+            self::assertStringContainsString('no-store', (string) $aliceInlineResp->headers->get('Cache-Control'));
+            self::assertNull($aliceInlineResp->getEtag());
+            self::assertFalse($aliceInlineResp->headers->has('Last-Modified'));
+
+            $activeUser = new InMemoryUser('bob', null, ['ROLE_USER']);
+            $bobImsReq = Request::create('/download', 'GET', ['profile' => 'p90', 'volume' => 'user_vol', 'path' => 'doc.txt', 'inline' => '1']);
+            $bobImsReq->headers->set('If-Modified-Since', gmdate('D, d M Y H:i:s', 1700002000) . ' GMT');
+            $bobImsResp = $dl($bobImsReq);
+            self::assertSame(200, $bobImsResp->getStatusCode(), 'User B on {user_id} volume must never receive cross-tenant 304 via If-Modified-Since');
+            self::assertFalse($bobImsResp->headers->has('Last-Modified'));
+
+            // 1b. DownloadController: {Y}/{m}/{d} volume inline emits canonical ETag (If-None-Match 304 works) but omits Last-Modified (If-Modified-Since returns 200)
+            $dateReq1 = Request::create('/download', 'GET', ['profile' => 'p90', 'volume' => 'date_vol', 'path' => 'daily.txt', 'inline' => '1']);
+            $dateResp1 = $dl($dateReq1);
+            self::assertSame(200, $dateResp1->getStatusCode());
+            self::assertNotNull($dateResp1->getEtag());
+            self::assertFalse($dateResp1->headers->has('Last-Modified'));
+
+            $dateImsReq = Request::create('/download', 'GET', ['profile' => 'p90', 'volume' => 'date_vol', 'path' => 'daily.txt', 'inline' => '1']);
+            $dateImsReq->headers->set('If-Modified-Since', gmdate('D, d M Y H:i:s', time() + 3600) . ' GMT');
+            self::assertSame(200, $dl($dateImsReq)->getStatusCode());
+
+            $dateInmReq = Request::create('/download', 'GET', ['profile' => 'p90', 'volume' => 'date_vol', 'path' => 'daily.txt', 'inline' => '1']);
+            $dateInmReq->headers->set('If-None-Match', (string) $dateResp1->getEtag());
+            self::assertSame(304, $dl($dateInmReq)->getStatusCode());
+
+            // 1c. DownloadController: S3 same-second same-size overwrite with new S3 ETag produces new HTTP ETag (no stale 304 / no corrupted If-Range 206)
+            if (class_exists(S3Client::class)) {
+                $s3Prov = new YamlConfigProvider(
+                    defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                    volumes: ['s3v' => ['label' => 'S3', 'driver' => 'AwsS3', 'private' => false, 'driver_options' => ['bucket' => 'b90', 'prefix' => 'p']]],
+                    profiles: ['s3p' => ['volumes' => ['s3v'], 'security' => ['voter_enabled' => false], 'permissions' => ['view' => true, 'download' => true]]],
+                );
+                $s3Vol = $s3Prov->getVolume('s3v');
+                $s3Fs = $this->createStub(FilesystemOperator::class);
+                $s3Fs->method('readStream')->willReturnCallback(static function () {
+                    $h = fopen('php://temp', 'r+b');
+                    self::assertIsResource($h);
+                    fwrite($h, '0123456789ab');
+                    rewind($h);
+
+                    return $h;
+                });
+                $mockHandler = new MockHandler([
+                    new Result(['ContentLength' => 12, 'ContentType' => 'text/plain', 'LastModified' => new DateTimeImmutable('@1700000000'), 'ETag' => '"etag-v1"']),
+                    new Result(['ContentLength' => 12, 'ContentType' => 'text/plain', 'LastModified' => new DateTimeImmutable('@1700000000'), 'ETag' => '"etag-v2"']),
+                    new Result(['ContentLength' => 12, 'ContentType' => 'text/plain', 'LastModified' => new DateTimeImmutable('@1700000000'), 'ETag' => '"etag-v2"']),
+                ]);
+                $s3Client = new S3Client([
+                    'version' => 'latest',
+                    'region' => 'us-east-1',
+                    'credentials' => ['key' => 'test', 'secret' => 'test'],
+                    'handler' => $mockHandler,
+                ]);
+                $s3Factory = new FlysystemStorageFactory(new DynamicPathResolver());
+                $buildCacheKeyRef = new ReflectionMethod(FlysystemStorageFactory::class, 'buildCacheKey');
+                /** @var string $s3CacheKey */
+                $s3CacheKey = $buildCacheKeyRef->invoke($s3Factory, $s3Vol);
+                (new ReflectionProperty(FlysystemStorageFactory::class, 'instances'))->setValue($s3Factory, [$s3CacheKey => $s3Fs]);
+                (new ReflectionProperty(FlysystemStorageFactory::class, 's3PresignContexts'))->setValue($s3Factory, [
+                    $s3CacheKey => ['client' => $s3Client, 'bucket' => 'b90', 'prefix' => 'p', 'acl' => null],
+                ]);
+                $s3Reg = new VolumeRegistry($s3Prov, $s3Factory);
+                $s3Dl = new DownloadController(
+                    configProvider: $s3Prov,
+                    volumeRegistry: $s3Reg,
+                    pathNormalizer: $normalizer,
+                    fileSecurityGuard: $guard,
+                    storageFactory: $s3Factory,
+                );
+                $s3Resp1 = $s3Dl(Request::create('/download', 'GET', ['profile' => 's3p', 'volume' => 's3v', 'path' => 'same.txt']));
+                $etagV1 = (string) $s3Resp1->getEtag();
+                self::assertNotSame('', $etagV1);
+
+                $s3InmReq = Request::create('/download', 'GET', ['profile' => 's3p', 'volume' => 's3v', 'path' => 'same.txt']);
+                $s3InmReq->headers->set('If-None-Match', $etagV1);
+                $s3InmResp = $s3Dl($s3InmReq);
+                self::assertSame(200, $s3InmResp->getStatusCode(), 'Same-second S3 overwrite with different S3 ETag must not return stale 304');
+                self::assertNotSame($etagV1, (string) $s3InmResp->getEtag());
+
+                $s3IfRangeReq = Request::create('/download', 'GET', ['profile' => 's3p', 'volume' => 's3v', 'path' => 'same.txt']);
+                $s3IfRangeReq->headers->set('Range', 'bytes=0-3');
+                $s3IfRangeReq->headers->set('If-Range', $etagV1);
+                self::assertSame(200, $s3Dl($s3IfRangeReq)->getStatusCode(), 'Stale S3 ETag in If-Range after same-second overwrite must return 200 full content');
+            }
+
+            // 2. ThumbnailController: {user_id} volume omits Last-Modified so If-Modified-Since cannot cause cross-tenant 304, while ETag If-None-Match 304 still works
+            $thumbMgr = new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver(), null, 's90-secret');
+            $thumbCtrl = new ThumbnailController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                pathNormalizer: $normalizer,
+                thumbnailManager: $thumbMgr,
+                fileSecurityGuard: $guard,
+                svgSanitizer: new SvgSanitizer(),
+                storageFactory: $storageFactory,
+            );
+            $activeUser = new InMemoryUser('alice', null, ['ROLE_USER']);
+            $aliceSvgResp = $thumbCtrl(Request::create('/thumb', 'GET', ['profile' => 'p90', 'volume' => 'user_vol', 'path' => 'icon.svg']));
+            self::assertSame(200, $aliceSvgResp->getStatusCode());
+            self::assertFalse($aliceSvgResp->headers->has('Last-Modified'), 'Private/{user_id} thumbnail response must not emit Last-Modified');
+            self::assertNotNull($aliceSvgResp->getEtag());
+
+            $activeUser = new InMemoryUser('bob', null, ['ROLE_USER']);
+            $bobSvgImsReq = Request::create('/thumb', 'GET', ['profile' => 'p90', 'volume' => 'user_vol', 'path' => 'icon.svg']);
+            $bobSvgImsReq->headers->set('If-Modified-Since', gmdate('D, d M Y H:i:s', 1700002500) . ' GMT');
+            $bobSvgResp = $thumbCtrl($bobSvgImsReq);
+            self::assertSame(200, $bobSvgResp->getStatusCode(), 'User B thumbnail must never receive cross-tenant 304 via If-Modified-Since');
+            self::assertFalse($bobSvgResp->headers->has('Last-Modified'));
+
+            $bobSvgInmReq = Request::create('/thumb', 'GET', ['profile' => 'p90', 'volume' => 'user_vol', 'path' => 'icon.svg']);
+            $bobSvgInmReq->headers->set('If-None-Match', (string) $bobSvgResp->getEtag());
+            self::assertSame(304, $thumbCtrl($bobSvgInmReq)->getStatusCode(), 'User B own ETag must still revalidate with 304 Not Modified');
+
+            // 3. ApiController::resolveFastItemUrlBases() differentiates parameterized RequestContext (_locale) on same service instance
+            $reqCtx = new RequestContext('');
+            $reqCtx->setParameter('_locale', 'en');
+            $paramUrlGen = $this->createStub(UrlGeneratorInterface::class);
+            $paramUrlGen->method('getContext')->willReturn($reqCtx);
+            $paramUrlGen->method('generate')->willReturnCallback(static function (string $route, array $params = []) use ($reqCtx): string {
+                $loc = (string) ($reqCtx->getParameter('_locale') ?? 'en');
+                $path = $route === 'liveux_file_manager_thumb' ? "/{$loc}/_fm/thumb" : "/{$loc}/_fm/download";
+
+                return $params === [] ? $path : $path . '?' . http_build_query($params);
+            });
+            $api90 = new ApiController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                directoryLister: new DirectoryLister($reg, $normalizer, new DirectoryCacheManager(new ArrayAdapter()), new NullMetadataStorage(), $guard),
+                cacheManager: new DirectoryCacheManager(new ArrayAdapter()),
+                pathNormalizer: $normalizer,
+                urlGenerator: $paramUrlGen,
+                fileSecurityGuard: $guard,
+            );
+            $basesRef = new ReflectionMethod($api90, 'resolveFastItemUrlBases');
+            self::assertSame(['download' => '/en/_fm/download', 'thumb' => '/en/_fm/thumb'], $basesRef->invoke($api90));
+            $reqCtx->setParameter('_locale', 'tr');
+            self::assertSame(['download' => '/tr/_fm/download', 'thumb' => '/tr/_fm/thumb'], $basesRef->invoke($api90));
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep91ThumbnailTempFallbackLastModifiedAndDualPortUrlContextCacheRegressions(): void
+    {
+        $workDir = $this->tempDir . DIRECTORY_SEPARATOR . 'sweep91_' . bin2hex(random_bytes(4));
+        mkdir($workDir, 0775, true);
+        // Valid 1x1 PNG bytes
+        $pngBytes = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK5cAAAAASUVORK5CYII=', true);
+        self::assertIsString($pngBytes);
+        $tempPng = $workDir . DIRECTORY_SEPARATOR . 'streamed_tmp.png';
+        $localPng = $workDir . DIRECTORY_SEPARATOR . 'local.png';
+        file_put_contents($tempPng, $pngBytes);
+        file_put_contents($localPng, $pngBytes);
+
+        try {
+            $normalizer = new PathNormalizer();
+            $guard = new FileSecurityGuard($normalizer);
+            $prov = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: ['pub' => ['label' => 'Public', 'driver' => 'LocalFileSystem', 'path' => $workDir, 'private' => false]],
+                profiles: ['p91' => ['volumes' => ['pub'], 'security' => ['voter_enabled' => false], 'permissions' => ['view' => true, 'download' => true]]],
+            );
+            $profile = $prov->getProfile('p91');
+            $storageFactory = new FlysystemStorageFactory(new DynamicPathResolver());
+            $reg = new VolumeRegistry($prov, $storageFactory);
+            $thumbCtrl = new ThumbnailController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                pathNormalizer: $normalizer,
+                thumbnailManager: new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver(), null, 's91-secret'),
+                fileSecurityGuard: $guard,
+                svgSanitizer: new SvgSanitizer(),
+                storageFactory: $storageFactory,
+            );
+            $fallbackRef = new ReflectionMethod($thumbCtrl, 'serveValidatedOriginalFileFallback');
+
+            // 1. Remote/streamed temp file ($deleteAfterSend=true) must NOT emit Last-Modified even when $emitLastModified=true
+            $req = Request::create('/thumb', 'GET', ['profile' => 'p91', 'volume' => 'pub', 'path' => 'streamed_tmp.png']);
+            /** @var Response $tempResp */
+            $tempResp = $fallbackRef->invoke($thumbCtrl, $req, $profile, 'pub', 'streamed_tmp.png', $tempPng, 'en', false, 0, true, true, true);
+            self::assertSame(200, $tempResp->getStatusCode());
+            self::assertFalse($tempResp->headers->has('Last-Modified'), 'Streamed remote temp fallback must not emit synthetic temp-file Last-Modified');
+            self::assertNotNull($tempResp->getEtag());
+
+            // Local persistent file ($deleteAfterSend=false) with $emitLastModified=true continues to emit Last-Modified
+            /** @var Response $localResp */
+            $localResp = $fallbackRef->invoke($thumbCtrl, $req, $profile, 'pub', 'local.png', $localPng, 'en', false, 0, false, true, true);
+            self::assertSame(200, $localResp->getStatusCode());
+            self::assertTrue($localResp->headers->has('Last-Modified'));
+
+            // 2. ApiController & BrowserComponent URL context cache keys differentiate httpsPort under http scheme and bypass cache on unencodable params
+            $ctx = new RequestContext('', 'GET', 'example.com', 'http', 80, 8443);
+            $urlGen = $this->createStub(UrlGeneratorInterface::class);
+            $urlGen->method('getContext')->willReturn($ctx);
+            $urlGen->method('generate')->willReturnCallback(static function (string $route, array $params = []) use ($ctx): string {
+                $prefix = 'https://example.com:' . $ctx->getHttpsPort();
+                $suffix = match ($route) {
+                    'liveux_file_manager_thumb' => '/_fm/thumb',
+                    'liveux_file_manager_api_list' => '/_fm/api/list',
+                    default => '/_fm/download',
+                };
+                $tag = $ctx->getParameter('raw') === null ? '' : '/raw';
+
+                return $params === [] ? $prefix . $tag . $suffix : $prefix . $tag . $suffix . '?' . http_build_query($params);
+            });
+
+            $api91 = new ApiController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                directoryLister: new DirectoryLister($reg, $normalizer, new DirectoryCacheManager(new ArrayAdapter()), new NullMetadataStorage(), $guard),
+                cacheManager: new DirectoryCacheManager(new ArrayAdapter()),
+                pathNormalizer: $normalizer,
+                urlGenerator: $urlGen,
+                fileSecurityGuard: $guard,
+            );
+            $apiBasesRef = new ReflectionMethod($api91, 'resolveFastItemUrlBases');
+            self::assertSame(
+                ['download' => 'https://example.com:8443/_fm/download', 'thumb' => 'https://example.com:8443/_fm/thumb'],
+                $apiBasesRef->invoke($api91),
+            );
+            $ctx->setHttpsPort(9443);
+            self::assertSame(
+                ['download' => 'https://example.com:9443/_fm/download', 'thumb' => 'https://example.com:9443/_fm/thumb'],
+                $apiBasesRef->invoke($api91),
+                'ApiController must not serve stale :8443 base when httpsPort changes under http scheme',
+            );
+            // Invalid UTF-8 param causes json_encode() === false -> must bypass cache instead of colliding with empty params
+            $ctx->setParameter('raw', "\xB1\x31");
+            self::assertSame(
+                ['download' => 'https://example.com:9443/raw/_fm/download', 'thumb' => 'https://example.com:9443/raw/_fm/thumb'],
+                $apiBasesRef->invoke($api91),
+            );
+
+            // BrowserComponent parity: resolveBundleRouteUrl() and probeStaticQueryRouteBase()
+            $ctx->setParameters([]);
+            $ctx->setHttpsPort(8443);
+            $browser = (new ReflectionClass(BrowserComponent::class))->newInstanceWithoutConstructor();
+            (new ReflectionProperty(BrowserComponent::class, 'urlGenerator'))->setValue($browser, $urlGen);
+            $resolveRouteRef = new ReflectionMethod($browser, 'resolveBundleRouteUrl');
+            $probeBaseRef = new ReflectionMethod($browser, 'probeStaticQueryRouteBase');
+            self::assertSame('https://example.com:8443/_fm/api/list', $resolveRouteRef->invoke($browser, 'liveux_file_manager_api_list'));
+            self::assertSame('https://example.com:8443/_fm/thumb', $probeBaseRef->invoke($browser, 'liveux_file_manager_thumb'));
+            $ctx->setHttpsPort(9443);
+            self::assertSame('https://example.com:9443/_fm/api/list', $resolveRouteRef->invoke($browser, 'liveux_file_manager_api_list'));
+            self::assertSame('https://example.com:9443/_fm/thumb', $probeBaseRef->invoke($browser, 'liveux_file_manager_thumb'));
+            $ctx->setParameter('raw', "\xB1\x31");
+            self::assertSame('https://example.com:9443/raw/_fm/api/list', $resolveRouteRef->invoke($browser, 'liveux_file_manager_api_list'));
+            self::assertSame('https://example.com:9443/raw/_fm/thumb', $probeBaseRef->invoke($browser, 'liveux_file_manager_thumb'));
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep94PresignedPolicyBypassImageEditorCloudOverwriteLockUploadChunkStateAndReplayNonceRegressions(): void
+    {
+        $workDir = $this->tempDir . DIRECTORY_SEPARATOR . 'sweep94_' . bin2hex(random_bytes(4));
+        $cloudBackingDir = $workDir . DIRECTORY_SEPARATOR . 'cloud';
+        mkdir($cloudBackingDir, 0775, true);
+
+        $normalizer = new PathNormalizer();
+        $guard = new FileSecurityGuard($normalizer);
+        $dispatcher = new EventDispatcher();
+        $gdImg = imagecreatetruecolor(2, 2);
+        self::assertNotFalse($gdImg);
+        ob_start();
+        imagepng($gdImg);
+        $pngBytes = (string) ob_get_clean();
+        imagedestroy($gdImg);
+
+        try {
+            $cloudFs = new Filesystem(new LocalFilesystemAdapter($cloudBackingDir));
+            $mockFactory = new class($cloudFs) implements StorageFactoryInterface {
+                public function __construct(private readonly Filesystem $fs)
+                {
+                }
+
+                public function create(VolumeConfig $volume): FilesystemOperator
+                {
+                    return $this->fs;
+                }
+            };
+            $prov = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
+                volumes: [
+                    'r2' => [
+                        'label' => 'R2',
+                        'driver' => 'AwsS3',
+                        'driver_options' => ['bucket' => 'b94', 'region' => 'auto', 'prefix' => 'p94'],
+                    ],
+                ],
+                profiles: [
+                    'img_opt' => [
+                        'volumes' => ['r2'],
+                        'upload_max_size' => '20M',
+                        'direct_upload' => ['enabled' => true, 'min_size' => '0'],
+                        'image_optimization' => ['enabled' => true, 'strip_exif' => true],
+                        'security' => ['voter_enabled' => false, 'csrf_protection' => false],
+                    ],
+                    'img_const' => [
+                        'volumes' => ['r2'],
+                        'upload_max_size' => '20M',
+                        'direct_upload' => ['enabled' => true, 'min_size' => '0'],
+                        'image_constraints' => ['max_width' => 1920],
+                        'security' => ['voter_enabled' => false, 'csrf_protection' => false],
+                    ],
+                    'dedup_reject' => [
+                        'volumes' => ['r2'],
+                        'upload_max_size' => '20M',
+                        'direct_upload' => ['enabled' => true, 'min_size' => '0'],
+                        'duplicate_detection' => ['enabled' => true, 'policy' => 'reject'],
+                        'security' => ['voter_enabled' => false, 'csrf_protection' => false],
+                    ],
+                    'img_only_opt' => [
+                        'volumes' => ['r2'],
+                        'upload_max_size' => '20M',
+                        'upload_allow' => ['image/*'],
+                        'direct_upload' => ['enabled' => true, 'min_size' => '0'],
+                        'image_optimization' => ['enabled' => true],
+                        'security' => ['voter_enabled' => false, 'csrf_protection' => false],
+                    ],
+                    'cloud_edit' => [
+                        'volumes' => ['r2'],
+                        'upload_max_size' => '20M',
+                        'security' => ['voter_enabled' => false, 'csrf_protection' => false],
+                    ],
+                ],
+            );
+            $reg = new VolumeRegistry($prov, $mockFactory);
+            $presigner = static fn (VolumeConfig $vol, string $path, int $size, string $mime): array => [
+                'url' => 'https://r2.example.test/b94/' . $path . '?sig=ok',
+                'headers' => ['Content-Type' => $mime],
+            ];
+            $presigned = new PresignedUploadService(
+                volumeRegistry: $reg,
+                storageFactory: new FlysystemStorageFactory(new DynamicPathResolver()),
+                pathNormalizer: $normalizer,
+                filenameNormalizer: new FilenameNormalizer(),
+                eventDispatcher: $dispatcher,
+                securityGuard: $guard,
+                signingSecret: 'sweep94-secret-key',
+                presigner: $presigner,
+                replayCache: null,
+            );
+
+            // 1a. image_optimization.enabled=true rejects raster images on direct S3 upload but still allows non-image files (video/mp4)
+            $imgOptProfile = $prov->getProfile('img_opt');
+            try {
+                $presigned->initiate($imgOptProfile, '', 'camera.jpg', 2048, 'image/jpeg', 'r2');
+                self::fail('Direct S3 upload must reject raster image when image_optimization.enabled is true');
+            } catch (UploadValidationException $e) {
+                self::assertSame('errors.direct_upload_unsupported', $e->getTranslationKey());
+            }
+            $videoInit = $presigned->initiate($imgOptProfile, '', 'clip.mp4', 4096, 'video/mp4', 'r2');
+            self::assertSame('single', $videoInit['mode']);
+            $presigned->abort($imgOptProfile, $videoInit['completionToken'], 'r2');
+
+            // 1b. Sniffed raster content on complete() under image_optimization.enabled=true is rejected
+            $validateSniffedRef = new ReflectionMethod($presigned, 'validateSniffedContentPolicy');
+            try {
+                $validateSniffedRef->invoke($presigned, $imgOptProfile, 'camera.png', 'image/png');
+                self::fail('validateSniffedContentPolicy must reject sniffed raster image when image_optimization is enabled');
+            } catch (UploadValidationException $e) {
+                self::assertSame('errors.direct_upload_unsupported', $e->getTranslationKey());
+            }
+
+            // 1c. image_constraints rejects raster direct S3 upload; duplicate_detection (reject) rejects ALL direct S3 uploads
+            try {
+                $presigned->initiate($prov->getProfile('img_const'), '', 'hero.png', 2048, 'image/png', 'r2');
+                self::fail('Direct S3 upload must reject raster image when image_constraints are active');
+            } catch (UploadValidationException $e) {
+                self::assertSame('errors.direct_upload_unsupported', $e->getTranslationKey());
+            }
+            try {
+                $presigned->initiate($prov->getProfile('dedup_reject'), '', 'clip.mp4', 4096, 'video/mp4', 'r2');
+                self::fail('Direct S3 upload must reject uploads when strict duplicate_detection (reject) is active');
+            } catch (UploadValidationException $e) {
+                self::assertSame('errors.direct_upload_unsupported', $e->getTranslationKey());
+            }
+
+            // 1d. BrowserComponent::getDirectUploadConfig() sets serverSideImages=true for image_optimization and disables direct upload for strict duplicate_detection or image-only upload_allow
+            $makeBrowserFor = static function (string $profileName) use ($prov, $reg): BrowserComponent {
+                $b = (new ReflectionClass(BrowserComponent::class))->newInstanceWithoutConstructor();
+                (new ReflectionProperty(BrowserComponent::class, 'configProvider'))->setValue($b, $prov);
+                (new ReflectionProperty(BrowserComponent::class, 'volumeRegistry'))->setValue($b, $reg);
+                (new ReflectionProperty(BrowserComponent::class, 'authorizer'))->setValue($b, new FileManagerAuthorizer());
+                $b->profile = $profileName;
+
+                return $b;
+            };
+            $imgOptCfg = $makeBrowserFor('img_opt')->getDirectUploadConfig();
+            self::assertTrue($imgOptCfg['enabled']);
+            self::assertTrue($imgOptCfg['serverSideImages'] ?? false);
+            self::assertFalse($makeBrowserFor('dedup_reject')->getDirectUploadConfig()['enabled']);
+            self::assertFalse($makeBrowserFor('img_only_opt')->getDirectUploadConfig()['enabled']);
+
+            // 2. PresignedUploadService file-fallback replay claim verifies $claimNonce on release
+            $jti = bin2hex(random_bytes(16));
+            $claims = ['jti' => $jti, 'exp' => time() + 300];
+            $claimRef = new ReflectionMethod($presigned, 'claimCompletionTokenId');
+            $releaseRef = new ReflectionMethod($presigned, 'releaseCompletionTokenId');
+            /** @var string $nonce1 */
+            $nonce1 = $claimRef->invoke($presigned, $claims);
+            // Wrong nonce must NOT release active claim
+            $releaseRef->invoke($presigned, $claims, '0000000000000000');
+            $replayBlocked = false;
+            try {
+                $claimRef->invoke($presigned, $claims);
+            } catch (FileManagerException) {
+                $replayBlocked = true;
+            }
+            self::assertTrue($replayBlocked, 'Mismatched claimNonce must not release active file-fallback replay claim');
+            // Matching nonce releases cleanly so legitimate retry succeeds
+            $releaseRef->invoke($presigned, $claims, $nonce1);
+            /** @var string $nonce2 */
+            $nonce2 = $claimRef->invoke($presigned, $claims);
+            self::assertNotSame('', $nonce2);
+            $releaseRef->invoke($presigned, $claims, $nonce2);
+
+            // 3. ImageEditorController cloud overwrite acquires quota/collision lock (even with storage_quota=null) and honors CloudPathReservationStore directory leases
+            $cloudFs->write('banner.png', $pngBytes);
+            $uploadTmp = $workDir . DIRECTORY_SEPARATOR . 'edited.png';
+            file_put_contents($uploadTmp, $pngBytes);
+            $quotaChecker = new StorageQuotaChecker($reg, $normalizer, new DirectoryCacheManager(new ArrayAdapter()), $guard);
+            $heldSharedProp = new ReflectionProperty(StorageQuotaChecker::class, 'heldSharedVolumeLocks');
+            $heldLocksProp = new ReflectionProperty(StorageQuotaChecker::class, 'heldLocks');
+            $cloudEditProfile = $prov->getProfile('cloud_edit');
+            $r2Vol = $prov->getVolume('r2');
+            $canonRootKey = $normalizer->buildCanonicalKey($r2Vol, '', $cloudEditProfile->basePath);
+
+            // Active directory lease on 'banner.png' must block cloud overwrite
+            $leaseId = CloudPathReservationStore::acquireDirectoryLease($canonRootKey, 'banner.png', 120);
+            try {
+                $imgEditor = new ImageEditorController(
+                    configProvider: $prov,
+                    volumeRegistry: $reg,
+                    pathNormalizer: $normalizer,
+                    thumbnailManager: new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver(), null, 's94-thumb'),
+                    csrfValidator: new CsrfRequestValidator(null),
+                    eventDispatcher: $dispatcher,
+                    fileSecurityGuard: $guard,
+                    quotaChecker: $quotaChecker,
+                );
+                $reqBlocked = Request::create('/image-edit', 'POST', [
+                    'profile' => 'cloud_edit',
+                    'volume' => 'r2',
+                    'path' => 'banner.png',
+                    'saveMode' => 'overwrite',
+                ], [], [
+                    'file' => new UploadedFile($uploadTmp, 'banner.png', 'image/png', null, true),
+                ]);
+                $respBlocked = $imgEditor($reqBlocked);
+                self::assertSame(422, $respBlocked->getStatusCode(), 'Cloud overwrite must reject path with active CloudPathReservationStore directory lease');
+            } finally {
+                if ($leaseId !== null) {
+                    CloudPathReservationStore::releaseDirectoryLease($canonRootKey, 'banner.png', $leaseId);
+                }
+            }
+
+            // Without directory lease, cloud overwrite succeeds and releases temporary file reservation in finally
+            file_put_contents($uploadTmp, $pngBytes);
+            $lockObservedOnWrite = false;
+            $dispatcher->addListener(FileUploadedEvent::class, static function () use (&$lockObservedOnWrite, $heldLocksProp, $heldSharedProp): void {
+                // Event fires after withQuotaLock releases all locks
+                $lockObservedOnWrite = ($heldLocksProp->getValue() === [] && $heldSharedProp->getValue() === []);
+            });
+            $reqOk = Request::create('/image-edit', 'POST', [
+                'profile' => 'cloud_edit',
+                'volume' => 'r2',
+                'path' => 'banner.png',
+                'saveMode' => 'overwrite',
+            ], [], [
+                'file' => new UploadedFile($uploadTmp, 'banner.png', 'image/png', null, true),
+            ]);
+            $respOk = $imgEditor($reqOk);
+            self::assertSame(200, $respOk->getStatusCode());
+            self::assertTrue($lockObservedOnWrite);
+            self::assertFalse(CloudPathReservationStore::isFileReserved($canonRootKey, 'banner.png'), 'Cloud overwrite must release its file reservation in finally');
+
+            // 4. UploadManager::writeChunkState writes exact byte length atomically without leaving .tmp remnants
+            $uploadMgr = new UploadManager(
+                volumeRegistry: $reg,
+                pathNormalizer: $normalizer,
+                filenameNormalizer: new FilenameNormalizer(),
+                eventDispatcher: $dispatcher,
+            );
+            $chunkDir = $workDir . DIRECTORY_SEPARATOR . 'chunks';
+            mkdir($chunkDir, 0775, true);
+            $writeStateRef = new ReflectionMethod($uploadMgr, 'writeChunkState');
+            $writeStateRef->invoke($uploadMgr, $chunkDir, ['parts' => [0 => 512], 'totalBytes' => 512, 'overwriteTargetSize' => null, 'clientName' => 'test.bin']);
+            $chunkEntries = array_values(array_diff(scandir($chunkDir) ?: [], ['.', '..']));
+            self::assertSame(['.state.json'], $chunkEntries);
+        } finally {
+            $this->removeDirectory($workDir);
+        }
+    }
+
+    public function testSweep96CrossCuttingUnicodeDatedCacheEnrichmentIconJsonQuotaDrainAndSiblingMetadata(): void
+    {
+        $workDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'liveux_s96_' . bin2hex(random_bytes(5));
+        $yearDir = $workDir . DIRECTORY_SEPARATOR . date('Y');
+        $localCaseDir = $workDir . DIRECTORY_SEPARATOR . 'case_vol';
+        $customIconsDir = $workDir . DIRECTORY_SEPARATOR . 'custom_icons';
+        $metaDir = $workDir . DIRECTORY_SEPARATOR . 'meta';
+        mkdir($yearDir, 0775, true);
+        mkdir($localCaseDir, 0775, true);
+        mkdir($customIconsDir . DIRECTORY_SEPARATOR . 'ui', 0775, true);
+        mkdir($customIconsDir . DIRECTORY_SEPARATOR . 'badges', 0775, true);
+        mkdir($metaDir, 0775, true);
+
+        try {
+            $normalizer = new PathNormalizer();
+            $guard = new FileSecurityGuard();
+
+            // 1. Turkish İ/i simple case folding (1-to-1 codepoint fold without U+0307 combining dot)
+            $foldedTurkish = PathNormalizer::foldCaseInsensitivePath('İLAN/ŞİRKET.TXT');
+            self::assertSame('ilan/şirket.txt', $foldedTurkish);
+            self::assertFalse(str_contains($foldedTurkish, "\u{0307}"), 'Simple case folding must not emit U+0307 combining dot');
+
+            $gdImg = imagecreatetruecolor(4, 4);
+            self::assertNotFalse($gdImg);
+            ob_start();
+            imagepng($gdImg);
+            $pngBytes = (string) ob_get_clean();
+            imagedestroy($gdImg);
+            file_put_contents($yearDir . DIRECTORY_SEPARATOR . 'dated.png', $pngBytes);
+
+            $sharedFlyFs = new Filesystem(new LocalFilesystemAdapter($localCaseDir));
+            $flyLocator = new ServiceLocator([
+                'shared.fly' => static fn (): FilesystemOperator => $sharedFlyFs,
+            ]);
+            $pathResolver = new DynamicPathResolver();
+            $storageFactory = new FlysystemStorageFactory($pathResolver, $flyLocator);
+
+            $prov = new YamlConfigProvider(
+                defaults: [
+                    'base_path' => $workDir,
+                    'security' => ['voter_enabled' => false],
+                    'permissions' => ['view' => true, 'download' => true],
+                ],
+                volumes: [
+                    'case_local' => [
+                        'label' => 'Case Local',
+                        'driver' => 'LocalFileSystem',
+                        'path' => $localCaseDir,
+                    ],
+                    'dated_public' => [
+                        'label' => 'Dated Public',
+                        'driver' => 'LocalFileSystem',
+                        'path' => $workDir . '/{Y}',
+                        'visibility' => 'public',
+                    ],
+                    'fly_a' => [
+                        'label' => 'Fly A',
+                        'driver' => 'FlysystemService',
+                        'driver_options' => ['service' => 'shared.fly'],
+                    ],
+                    'fly_b' => [
+                        'label' => 'Fly B',
+                        'driver' => 'FlysystemService',
+                        'driver_options' => ['service' => 'shared.fly'],
+                    ],
+                ],
+                profiles: [
+                    'case_prof' => [
+                        'volumes' => ['case_local'],
+                    ],
+                    'dated_prof' => [
+                        'volumes' => ['dated_public'],
+                        'security' => ['voter_enabled' => false],
+                        'permissions' => ['view' => true, 'download' => true],
+                    ],
+                    'custom_icons_prof' => [
+                        'volumes' => ['case_local'],
+                        'ui' => ['icon_set' => $customIconsDir],
+                        'security' => ['allow_custom_icon_dir' => true],
+                    ],
+                    'uncached_quota' => [
+                        'volumes' => ['case_local'],
+                        'storage_quota' => '10M',
+                        'cache' => ['enabled' => false],
+                    ],
+                    'cached_quota' => [
+                        'volumes' => ['case_local'],
+                        'storage_quota' => '10M',
+                        'cache' => ['enabled' => true],
+                    ],
+                    'fly_prof_a' => [
+                        'volumes' => ['fly_a'],
+                        'image_optimization' => [
+                            'enabled' => true,
+                            'convert_to_webp' => true,
+                        ],
+                    ],
+                    'fly_prof_b' => [
+                        'volumes' => ['fly_b'],
+                    ],
+                ],
+            );
+
+            $reg = new VolumeRegistry($prov, $storageFactory);
+            $caseFs = $reg->getFilesystem($prov->getProfile('case_prof'), 'case_local');
+            $caseFs->write('İLAN.txt', 'turkish-ok');
+            $caseFs->write('Şirket.txt', 'turkish-cedilla');
+            if (\PHP_OS_FAMILY === 'Windows') {
+                self::assertSame('turkish-ok', $caseFs->read('İlan.txt'));
+                self::assertSame('turkish-cedilla', $caseFs->read('şirket.txt'));
+                self::assertNotNull(PathNormalizer::resolveConfinedLocalFile($localCaseDir, 'şirket.txt'));
+            } elseif (\PHP_OS_FAMILY === 'Darwin') {
+                self::assertSame('turkish-ok', $caseFs->read('ilan.txt'));
+                self::assertNotNull(PathNormalizer::resolveConfinedLocalFile($localCaseDir, 'ilan.txt'));
+            }
+
+            // 2. {Y}/{m}/{d} dynamic date-token volumes force no-cache, must-revalidate on DownloadController & ThumbnailController
+            $downloadCtrl = new DownloadController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                pathNormalizer: $normalizer,
+                fileSecurityGuard: $guard,
+                storageFactory: $storageFactory,
+            );
+            $dlResp = $downloadCtrl(Request::create('/download', 'GET', [
+                'profile' => 'dated_prof',
+                'volume' => 'dated_public',
+                'path' => 'dated.png',
+                'inline' => '1',
+            ]));
+            self::assertSame(200, $dlResp->getStatusCode());
+            $dlCc = (string) $dlResp->headers->get('Cache-Control');
+            self::assertStringContainsString('no-cache', $dlCc);
+            self::assertStringContainsString('must-revalidate', $dlCc);
+            self::assertStringNotContainsString('max-age=3600', $dlCc);
+
+            $thumbMgr = new ThumbnailManager(new ImagickThumbnailDriver(), new GdThumbnailDriver(), null, 's96-secret');
+            $thumbCtrl = new ThumbnailController(
+                configProvider: $prov,
+                volumeRegistry: $reg,
+                pathNormalizer: $normalizer,
+                thumbnailManager: $thumbMgr,
+                fileSecurityGuard: $guard,
+                storageFactory: $storageFactory,
+            );
+            $thResp = $thumbCtrl(Request::create('/thumb', 'GET', [
+                'profile' => 'dated_prof',
+                'volume' => 'dated_public',
+                'path' => 'dated.png',
+                'preset' => 'grid',
+            ]));
+            self::assertSame(200, $thResp->getStatusCode());
+            $thCc = (string) $thResp->headers->get('Cache-Control');
+            self::assertStringContainsString('no-cache', $thCc);
+            self::assertStringContainsString('must-revalidate', $thCc);
+            self::assertStringNotContainsString('immutable', $thCc);
+
+            // 3. AssetEnrichmentService rejects streams exceeding MAX_SOURCE_BYTES (20 MiB + 1) even when fileSize() reported smaller
+            $oversizedFs = $this->createStub(FilesystemOperator::class);
+            $oversizedFs->method('fileExists')->willReturn(true);
+            $oversizedFs->method('fileSize')->willReturn(1024);
+            $oversizedFs->method('mimeType')->willReturn('image/png');
+            $oversizedFs->method('readStream')->willReturnCallback(static function () {
+                $stream = fopen('php://temp', 'w+b');
+                \assert(\is_resource($stream));
+                $chunk = str_repeat('A', 1_048_576);
+                for ($i = 0; $i < 20; ++$i) {
+                    fwrite($stream, $chunk);
+                }
+                fwrite($stream, 'X'); // 20 MiB + 1 byte
+                rewind($stream);
+
+                return $stream;
+            });
+            $oversizedProv = new YamlConfigProvider(
+                defaults: [
+                    'security' => ['voter_enabled' => false],
+                    'permissions' => ['view' => true, 'ai_enrich' => true, 'edit_metadata' => true],
+                ],
+                volumes: [
+                    'raced_cloud' => [
+                        'label' => 'Raced Cloud',
+                        'driver' => 'FlysystemService',
+                        'driver_options' => ['service' => 'raced.fs'],
+                    ],
+                ],
+                profiles: [
+                    'ai_prof' => [
+                        'volumes' => ['raced_cloud'],
+                        'security' => ['voter_enabled' => false],
+                        'permissions' => ['view' => true, 'ai_enrich' => true, 'edit_metadata' => true],
+                        'ai' => ['enabled' => true, 'allow_private_volumes' => true],
+                    ],
+                ],
+            );
+            $oversizedReg = new VolumeRegistry(
+                $oversizedProv,
+                new FlysystemStorageFactory($pathResolver, new ServiceLocator([
+                    'raced.fs' => static fn (): FilesystemOperator => $oversizedFs,
+                ])),
+            );
+            $enricherCalled = false;
+            $spyEnricher = new class($enricherCalled) implements AssetEnricherInterface {
+                public function __construct(private bool &$called)
+                {
+                }
+
+                public function supports(string $mimeType): bool
+                {
+                    return str_starts_with($mimeType, 'image/');
+                }
+
+                public function enrich(
+                    string $localFilePath,
+                    string $mimeType,
+                    string $locale = 'en',
+                    array $context = [],
+                ): AssetEnrichmentResult {
+                    $this->called = true;
+
+                    return new AssetEnrichmentResult('alt', 'title', 'caption', ['tag']);
+                }
+            };
+            $cachePool = new TagAwareAdapter(new ArrayAdapter());
+            $cacheMgr = new DirectoryCacheManager($cachePool);
+            $metaStorage = new JsonFileMetadataStorage($metaDir . DIRECTORY_SEPARATOR . 'metadata.json');
+            $aiSvc = new AssetEnrichmentService(
+                volumeRegistry: $oversizedReg,
+                pathNormalizer: $normalizer,
+                metadataStorage: $metaStorage,
+                cacheManager: $cacheMgr,
+                enricher: $spyEnricher,
+                fileSecurityGuard: $guard,
+            );
+            try {
+                $aiSvc->suggestMetadata($oversizedProv->getProfile('ai_prof'), 'huge.png', 'raced_cloud');
+                self::fail('AssetEnrichmentService must reject stream exceeding 20 MiB when file grew after fileSize()');
+            } catch (FileManagerException $e) {
+                self::assertSame('errors.ai_file_too_large', $e->getTranslationKey());
+            }
+            self::assertFalse($enricherCalled, 'Oversized stream must never reach AI enricher');
+
+            // 4. BrowserComponent::getIconSetAttributeJson() preserves numeric SVG stems ("0.svg") as JSON objects {}
+            $minSvg = '<svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>';
+            file_put_contents($customIconsDir . DIRECTORY_SEPARATOR . '0.svg', $minSvg);
+            file_put_contents($customIconsDir . DIRECTORY_SEPARATOR . 'ui' . DIRECTORY_SEPARATOR . '0.svg', $minSvg);
+            file_put_contents($customIconsDir . DIRECTORY_SEPARATOR . 'badges' . DIRECTORY_SEPARATOR . '0.svg', $minSvg);
+            $iconRegistry = new IconSetRegistry(
+                dirname(__DIR__, 3) . DIRECTORY_SEPARATOR . 'assets' . DIRECTORY_SEPARATOR . 'icons',
+                new SvgSanitizer(),
+            );
+            $browser = (new ReflectionClass(BrowserComponent::class))->newInstanceWithoutConstructor();
+            (new ReflectionProperty(BrowserComponent::class, 'configProvider'))->setValue($browser, $prov);
+            (new ReflectionProperty(BrowserComponent::class, 'volumeRegistry'))->setValue($browser, $reg);
+            (new ReflectionProperty(BrowserComponent::class, 'iconSetRegistry'))->setValue($browser, $iconRegistry);
+            (new ReflectionProperty(BrowserComponent::class, 'authorizer'))->setValue($browser, new FileManagerAuthorizer());
+            $browser->profile = 'custom_icons_prof';
+            $iconJson = json_encode($browser->getIconSetAttributeJson(), \JSON_THROW_ON_ERROR);
+            self::assertStringNotContainsString('"icons":[', $iconJson);
+            self::assertStringNotContainsString('"badges":[', $iconJson);
+            $decodedIcons = json_decode($iconJson, false, 512, \JSON_THROW_ON_ERROR);
+            self::assertIsObject($decodedIcons->icons);
+            self::assertIsObject($decodedIcons->ui);
+            self::assertIsObject($decodedIcons->badges);
+            self::assertTrue(property_exists($decodedIcons->ui, '0'));
+            self::assertTrue(property_exists($decodedIcons->badges, '0'));
+
+            // 5. StorageQuotaChecker::markQuotaAdjusted($canonical, $profile) & CacheInvalidationListener stale-flag drain
+            $quotaChecker = new StorageQuotaChecker($reg, $normalizer, $cacheMgr, $guard);
+            $uncachedProf = $prov->getProfile('uncached_quota');
+            $caseVol = $prov->getVolume('case_local');
+            $canonCaseFile = $normalizer->buildCanonicalKey($caseVol, 'a.txt', $workDir);
+
+            $quotaChecker->markQuotaAdjusted($canonCaseFile, $uncachedProf);
+            self::assertFalse($quotaChecker->consumeAdjustedFlag($canonCaseFile), 'markQuotaAdjusted must ignore profiles with cache.enabled=false');
+
+            $uncachedOnlyProv = new YamlConfigProvider(
+                defaults: ['base_path' => $workDir],
+                volumes: [
+                    'case_local' => [
+                        'label' => 'Case Local',
+                        'driver' => 'LocalFileSystem',
+                        'path' => $localCaseDir,
+                    ],
+                    'fly_dst' => [
+                        'label' => 'Fly Dst',
+                        'driver' => 'FlysystemService',
+                        'driver_options' => ['service' => 'shared.fly'],
+                    ],
+                ],
+                profiles: [
+                    'uncached_quota' => [
+                        'volumes' => ['case_local', 'fly_dst'],
+                        'storage_quota' => '10M',
+                        'cache' => ['enabled' => false],
+                    ],
+                ],
+            );
+            $quotaChecker->markQuotaAdjusted($canonCaseFile);
+            $cacheListener = new CacheInvalidationListener(
+                cacheManager: $cacheMgr,
+                pathNormalizer: $normalizer,
+                configProvider: $uncachedOnlyProv,
+                volumeRegistry: $reg,
+                quotaChecker: $quotaChecker,
+            );
+            $cacheListener->onMutate(new FileUploadedEvent($uncachedOnlyProv->getProfile('uncached_quota'), $caseVol, 'a.txt', $canonCaseFile, 10, 'text/plain'));
+            self::assertFalse($quotaChecker->consumeAdjustedFlag($canonCaseFile), 'CacheInvalidationListener must drain adjusted flag even when all profiles on volume have cache disabled');
+
+            $canonDstMove = 'flysystem://fly_dst::a.txt';
+            $quotaChecker->markQuotaAdjusted($canonCaseFile);
+            $quotaChecker->markQuotaAdjusted($canonDstMove);
+            $cacheListener->onMove(new ItemMovedEvent(
+                $uncachedOnlyProv->getProfile('uncached_quota'),
+                $caseVol,
+                'a.txt',
+                $canonCaseFile,
+                $uncachedOnlyProv->getVolume('fly_dst'),
+                'a.txt',
+                $canonDstMove,
+                false,
+                false,
+            ));
+            self::assertFalse($quotaChecker->consumeAdjustedFlag($canonCaseFile));
+            self::assertFalse($quotaChecker->consumeAdjustedFlag($canonDstMove), 'Cross-volume ItemMovedEvent must drain targetCanonicalPath adjusted flag too');
+
+            // 6. Sibling FlysystemService metadata relocation in MetadataSyncListener & OptimizeImagesCommand
+            $flyVolA = $prov->getVolume('fly_a');
+            $flyVolB = $prov->getVolume('fly_b');
+            $keyBannerA = $normalizer->buildCanonicalKey($flyVolA, 'banner.png', $workDir);
+            $keyBannerB = $normalizer->buildCanonicalKey($flyVolB, 'banner.png', $workDir);
+            $keyHeroA = $normalizer->buildCanonicalKey($flyVolA, 'hero.png', $workDir);
+            $keyHeroB = $normalizer->buildCanonicalKey($flyVolB, 'hero.png', $workDir);
+            $keyPromoA = $normalizer->buildCanonicalKey($flyVolA, 'promo.png', $workDir);
+            $keyPromoB = $normalizer->buildCanonicalKey($flyVolB, 'promo.png', $workDir);
+            $keyPromoWebpA = $normalizer->buildCanonicalKey($flyVolA, 'promo.webp', $workDir);
+            $keyPromoWebpB = $normalizer->buildCanonicalKey($flyVolB, 'promo.webp', $workDir);
+
+            $sharedFlyFs->write('banner.png', $pngBytes);
+            $sharedFlyFs->write('promo.png', $pngBytes);
+            $metaStorage->save($keyBannerA, new FolderMetadata(alt: 'Banner A'));
+            $metaStorage->save($keyBannerB, new FolderMetadata(alt: 'Banner B'));
+            $metaStorage->save($keyPromoA, new FolderMetadata(alt: 'Promo A'));
+            $metaStorage->save($keyPromoB, new FolderMetadata(alt: 'Promo B'));
+
+            $metaListener = new MetadataSyncListener(
+                metadataStorage: $metaStorage,
+                enrichmentService: null,
+                volumeRegistry: $reg,
+                configProvider: $prov,
+            );
+            $metaListener->onItemRenamed(new ItemRenamedEvent(
+                $prov->getProfile('fly_prof_a'),
+                $flyVolA,
+                'banner.png',
+                $keyBannerA,
+                'hero.png',
+                $keyHeroA,
+                false,
+            ));
+            self::assertTrue($metaStorage->get($keyBannerA)->isEmpty());
+            self::assertTrue($metaStorage->get($keyBannerB)->isEmpty());
+            self::assertSame('Banner A', $metaStorage->get($keyHeroA)->alt);
+            self::assertSame('Banner B', $metaStorage->get($keyHeroB)->alt);
+
+            if (\function_exists('imagewebp')) {
+                $optCmd = new OptimizeImagesCommand(
+                    volumeRegistry: $reg,
+                    imageOptimizer: new ImageOptimizer(),
+                    thumbnailManager: $thumbMgr,
+                    cacheManager: $cacheMgr,
+                    scanner: new ProfileFileScanner($prov, $reg, $normalizer, $guard),
+                    metadataStorage: $metaStorage,
+                    pathNormalizer: $normalizer,
+                );
+                $cmdIn = new ArrayInput([
+                    'profile' => 'fly_prof_a',
+                    '--volume' => 'fly_a',
+                    '--allow-webp-rename' => true,
+                ]);
+                $cmdIn->setInteractive(false);
+                $cmdOut = new BufferedOutput();
+                $exitCode = $optCmd->run($cmdIn, $cmdOut);
+                self::assertSame(Command::SUCCESS, $exitCode);
+                if ($sharedFlyFs->fileExists('promo.webp')) {
+                    self::assertSame('Promo A', $metaStorage->get($keyPromoWebpA)->alt);
+                    self::assertSame('Promo B', $metaStorage->get($keyPromoWebpB)->alt);
+                }
+            }
         } finally {
             $this->removeDirectory($workDir);
         }

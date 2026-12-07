@@ -30,6 +30,7 @@ final readonly class ProfileConfig
      * @param array<string, mixed> $imageConstraints
      * @param array<string, mixed> $directUpload
      * @param array<string, mixed> $directDownload
+     * @param array<string, mixed> $userScope
      */
     public function __construct(
         public string $name,
@@ -71,6 +72,7 @@ final readonly class ProfileConfig
         public array $imageConstraints = [],
         public array $directUpload = [],
         public array $directDownload = [],
+        public array $userScope = [],
     ) {
     }
 
@@ -100,6 +102,11 @@ final readonly class ProfileConfig
     {
         return ($this->thumbnail['enabled'] ?? true) === true
             && ($this->thumbnail['driver'] ?? 'auto') !== 'none';
+    }
+
+    public function isUserScopeEnabled(): bool
+    {
+        return ($this->userScope['enabled'] ?? false) === true;
     }
 
     /**
@@ -149,6 +156,7 @@ final readonly class ProfileConfig
             imageConstraints: $this->imageConstraints,
             directUpload: $this->directUpload,
             directDownload: $this->directDownload,
+            userScope: $this->userScope,
         );
     }
 }

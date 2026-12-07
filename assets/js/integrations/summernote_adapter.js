@@ -33,12 +33,13 @@ export async function openFileManagerForSummernote(summernoteTarget, options = {
         return [];
     }
 
+    const hadInstanceData = typeof jq.data === 'function' && Boolean(jq.data('summernote'));
     try { jq.summernote('saveRange'); } catch (_) { }
     const files = await openFromAdapter(options);
     if (!Array.isArray(files) || files.length === 0) {
         return [];
     }
-    if (jq[0] && jq[0].isConnected === false) {
+    if ((jq[0] && jq[0].isConnected === false) || (hadInstanceData && !jq.data('summernote'))) {
         return [];
     }
     try { jq.summernote('restoreRange'); } catch (_) { }
@@ -80,8 +81,21 @@ export async function openFileManagerForSummernote(summernoteTarget, options = {
                 a.textContent = name;
                 a.rel = 'noopener noreferrer';
                 jq.summernote('insertNode', a);
+                if (typeof doc.createTextNode === 'function') {
+                    jq.summernote('insertNode', doc.createTextNode(' '));
+                }
             } else {
                 jq.summernote('createLink', { text: name, url, isNewWindow: false });
+                if (typeof jq.data === 'function') {
+                    try {
+                        const lastRange = jq.summernote('editor.getLastRange');
+                        if (lastRange && typeof lastRange.collapse === 'function') {
+                            lastRange.collapse(false);
+                            lastRange.select?.();
+                            jq.summernote('insertText', ' ');
+                        }
+                    } catch (_) { }
+                }
             }
             inserted.push(file);
         }

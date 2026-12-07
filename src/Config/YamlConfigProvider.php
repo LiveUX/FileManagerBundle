@@ -197,6 +197,7 @@ final class YamlConfigProvider implements ConfigProviderInterface, ResetInterfac
             imageConstraints: is_array($raw['image_constraints'] ?? null) ? $raw['image_constraints'] : [],
             directUpload: is_array($raw['direct_upload'] ?? null) ? $raw['direct_upload'] : [],
             directDownload: is_array($raw['direct_download'] ?? null) ? $raw['direct_download'] : [],
+            userScope: is_array($raw['user_scope'] ?? null) ? $raw['user_scope'] : [],
         );
     }
 

@@ -4,7 +4,7 @@
 {% set t = fmT ?? this.chromeLabels %}
 {% set tClose = t['actions.close'] %}
 {% if (caps ?? this.capabilities).allowContextMenu %}<div class="liveux-fm-ctx-menu" role="menu" hidden data-{{ ctrl }}-target="contextMenu"></div>{% endif %}
-{% set modalTitleId = 'liveux-fm-modal-title-' ~ this.instanceId %}
+{% set modalTitleId = 'liveux-fm-modal-title-' ~ (fmUid ?? ('lfm-' ~ random(100000, 999999))) %}
 <div class="liveux-fm-modal-backdrop" hidden data-{{ ctrl }}-target="modalBackdrop" data-action="mousedown->{{ ctrl }}#onModalBackdropMouseDown click->{{ ctrl }}#closeModalFromBackdrop">
 <div class="liveux-fm-modal-card" role="dialog" aria-modal="true" aria-labelledby="{{ modalTitleId }}" data-action="click->{{ ctrl }}#stopPropagation">
 <div class="liveux-fm-modal-header"><h2 class="liveux-fm-modal-title" id="{{ modalTitleId }}" data-{{ ctrl }}-target="modalTitle"></h2><button type="button" class="liveux-fm-modal-close" data-action="{{ ctrl }}#closeModal" aria-label="{{ tClose }}" title="{{ tClose }}">{{ liveux_fm_icon('close', iconSetName, 15) }}</button></div>

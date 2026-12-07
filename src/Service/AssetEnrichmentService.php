@@ -22,6 +22,7 @@ use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
+use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use Symfony\Component\Mime\MimeTypes;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Throwable;
@@ -261,7 +262,7 @@ final readonly class AssetEnrichmentService
             throw new FileManagerException('File size exceeds safe AI processing limits.', 'errors.ai_file_too_large');
         }
 
-        $tempFile = \LiveUX\FileManagerBundle\Util\PrivateTempDirectory::createTempFile('liveux_fm_ai_');
+        $tempFile = PrivateTempDirectory::createTempFile('liveux_fm_ai_');
         if ($tempFile === false) {
             throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
         }
@@ -282,11 +283,20 @@ final readonly class AssetEnrichmentService
                     throw new FileManagerException('Unable to allocate temporary file.', 'errors.temp_file_failed');
                 }
                 try {
-                    stream_copy_to_stream($stream, $out, self::MAX_SOURCE_BYTES);
+                    $copied = stream_copy_to_stream($stream, $out, self::MAX_SOURCE_BYTES + 1);
                 } finally {
                     fclose($stream);
                     fclose($out);
                 }
+                if ($copied === false) {
+                    throw new FileManagerException('Unable to read file stream.', 'errors.upload_stream_unreadable');
+                }
+            }
+
+            clearstatcache(true, $tempFile);
+            $actualTempSize = @filesize($tempFile);
+            if (!is_int($actualTempSize) || $actualTempSize <= 0 || $actualTempSize > self::MAX_SOURCE_BYTES) {
+                throw new FileManagerException('File size exceeds safe AI processing limits.', 'errors.ai_file_too_large');
             }
 
             $mime = $this->detectMime($tempFile, $filename);

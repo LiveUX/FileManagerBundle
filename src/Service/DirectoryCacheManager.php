@@ -136,6 +136,130 @@ final class DirectoryCacheManager implements ResetInterface
     }
 
     /**
+     * Batched read-only cache lookup under the same key/tag/generation scheme as `remember()` and `peek()`,
+     * collapsing N sequential PSR-6 `getItem()` / generation round-trips into chunked `getItems()` calls.
+     *
+     * @param list<string> $canonicalDirPaths
+     *
+     * @return array<string, mixed> Map of canonicalDirPath => cached data (cache hits only)
+     */
+    public function peekMany(
+        ProfileConfig $profile,
+        array $canonicalDirPaths,
+        ?string $volumeScope = null,
+        ?string $sharedGroupKey = null,
+        ?int $overrideTtl = null,
+    ): array {
+        if ($canonicalDirPaths === [] || $this->resolveTtl($profile, $overrideTtl) <= 0) {
+            return [];
+        }
+
+        $uniquePaths = array_values(array_unique($canonicalDirPaths));
+        $policyFingerprint = $this->buildProfilePolicyFingerprint($profile);
+
+        if ($this->resolvedTagAwareCache !== null) {
+            if (!$this->resolvedTagAwareCache instanceof CacheItemPoolInterface) {
+                return [];
+            }
+
+            return $this->peekManyWithTags($this->resolvedTagAwareCache, $profile, $uniquePaths, $policyFingerprint);
+        }
+
+        if ($this->cachePool === null) {
+            return [];
+        }
+
+        return $this->peekManyWithGenerations($this->cachePool, $profile, $uniquePaths, $policyFingerprint, $volumeScope, $sharedGroupKey);
+    }
+
+    /**
+     * @param list<string> $canonicalDirPaths
+     *
+     * @return array<string, mixed>
+     */
+    private function peekManyWithTags(
+        CacheItemPoolInterface $pool,
+        ProfileConfig $profile,
+        array $canonicalDirPaths,
+        string $policyFingerprint,
+    ): array {
+        $hits = [];
+        foreach (array_chunk($canonicalDirPaths, 400) as $chunk) {
+            $keyToCanonical = [];
+            foreach ($chunk as $canonicalDirPath) {
+                $keyToCanonical[$this->buildDirectoryKey($canonicalDirPath, $profile->name, $policyFingerprint)] = $canonicalDirPath;
+            }
+            foreach ($pool->getItems(array_keys($keyToCanonical)) as $key => $item) {
+                $strKey = (string) $key;
+                if (isset($keyToCanonical[$strKey]) && $item->isHit()) {
+                    $hits[$keyToCanonical[$strKey]] = $item->get();
+                }
+            }
+        }
+
+        return $hits;
+    }
+
+    /**
+     * @param list<string> $canonicalDirPaths
+     *
+     * @return array<string, mixed>
+     */
+    private function peekManyWithGenerations(
+        CacheItemPoolInterface $pool,
+        ProfileConfig $profile,
+        array $canonicalDirPaths,
+        string $policyFingerprint,
+        ?string $volumeScope,
+        ?string $sharedGroupKey,
+    ): array {
+        $profileGenKey = $this->buildProfileGenKey($profile->name);
+        $sharedGenKey = $sharedGroupKey !== null ? $this->buildDirGenKey($sharedGroupKey) : null;
+        $genKeys = [self::GLOBAL_GEN_KEY, $profileGenKey];
+        if ($sharedGenKey !== null) {
+            $genKeys[] = $sharedGenKey;
+        }
+
+        $metaByCanonical = [];
+        foreach ($canonicalDirPaths as $canonicalDirPath) {
+            $effectiveScope = $volumeScope ?? $this->extractVolumeScope($canonicalDirPath);
+            $volGenKey = $this->buildVolumeGenKey($effectiveScope);
+            $dirGenKey = $this->buildDirGenKey($canonicalDirPath);
+            $genKeys[] = $volGenKey;
+            $genKeys[] = $dirGenKey;
+            $metaByCanonical[$canonicalDirPath] = [$volGenKey, $dirGenKey];
+        }
+
+        $gens = $this->readGenerations(array_values(array_unique($genKeys)));
+        $keyToCanonical = [];
+        foreach ($metaByCanonical as $canonicalDirPath => [$volGenKey, $dirGenKey]) {
+            $canonicalDirPathStr = (string) $canonicalDirPath;
+            $cacheKey = sprintf(
+                '%s_g%s_p%s_v%s_d%s_s%s',
+                $this->buildDirectoryKey($canonicalDirPathStr, $profile->name, $policyFingerprint),
+                $gens[self::GLOBAL_GEN_KEY],
+                $gens[$profileGenKey],
+                $gens[$volGenKey],
+                $gens[$dirGenKey],
+                ($sharedGroupKey !== null && $sharedGroupKey !== $canonicalDirPathStr && $sharedGenKey !== null) ? $gens[$sharedGenKey] : '0',
+            );
+            $keyToCanonical[$cacheKey] = $canonicalDirPathStr;
+        }
+
+        $hits = [];
+        foreach (array_chunk(array_keys($keyToCanonical), 400) as $keyChunk) {
+            foreach ($pool->getItems($keyChunk) as $key => $item) {
+                $strKey = (string) $key;
+                if (isset($keyToCanonical[$strKey]) && $item->isHit()) {
+                    $hits[$keyToCanonical[$strKey]] = $item->get();
+                }
+            }
+        }
+
+        return $hits;
+    }
+
+    /**
      * Updates an already-warm cache entry in place without triggering a full reload.
      * Returns true if the entry existed and was updated, or false on cache miss / updater abort.
      *
@@ -379,7 +503,8 @@ final class DirectoryCacheManager implements ResetInterface
         $sharedTag = $sharedGroupKey !== null ? $this->buildDirectoryTag($sharedGroupKey) : null;
         $keyToCanonical = [];
         foreach (array_keys($entries) as $canonicalDirPath) {
-            $keyToCanonical[$this->buildDirectoryKey($canonicalDirPath, $profile->name, $policyFingerprint)] = $canonicalDirPath;
+            $canonicalDirPathStr = (string) $canonicalDirPath;
+            $keyToCanonical[$this->buildDirectoryKey($canonicalDirPathStr, $profile->name, $policyFingerprint)] = $canonicalDirPathStr;
         }
 
         foreach ($pool->getItems(array_keys($keyToCanonical)) as $key => $item) {
@@ -430,27 +555,29 @@ final class DirectoryCacheManager implements ResetInterface
 
         $metaByCanonical = [];
         foreach (array_keys($entries) as $canonicalDirPath) {
-            $effectiveScope = $volumeScope ?? $this->extractVolumeScope($canonicalDirPath);
+            $canonicalDirPathStr = (string) $canonicalDirPath;
+            $effectiveScope = $volumeScope ?? $this->extractVolumeScope($canonicalDirPathStr);
             $volGenKey = $this->buildVolumeGenKey($effectiveScope);
-            $dirGenKey = $this->buildDirGenKey($canonicalDirPath);
+            $dirGenKey = $this->buildDirGenKey($canonicalDirPathStr);
             $genKeys[] = $volGenKey;
             $genKeys[] = $dirGenKey;
-            $metaByCanonical[$canonicalDirPath] = [$volGenKey, $dirGenKey];
+            $metaByCanonical[$canonicalDirPathStr] = [$volGenKey, $dirGenKey];
         }
 
         $gens = $this->readGenerations(array_values(array_unique($genKeys)));
         $keyToCanonical = [];
         foreach ($metaByCanonical as $canonicalDirPath => [$volGenKey, $dirGenKey]) {
+            $canonicalDirPathStr = (string) $canonicalDirPath;
             $cacheKey = sprintf(
                 '%s_g%s_p%s_v%s_d%s_s%s',
-                $this->buildDirectoryKey($canonicalDirPath, $profile->name, $policyFingerprint),
+                $this->buildDirectoryKey($canonicalDirPathStr, $profile->name, $policyFingerprint),
                 $gens[self::GLOBAL_GEN_KEY],
                 $gens[$profileGenKey],
                 $gens[$volGenKey],
                 $gens[$dirGenKey],
-                ($sharedGroupKey !== null && $sharedGroupKey !== $canonicalDirPath && $sharedGenKey !== null) ? $gens[$sharedGenKey] : '0',
+                ($sharedGroupKey !== null && $sharedGroupKey !== $canonicalDirPathStr && $sharedGenKey !== null) ? $gens[$sharedGenKey] : '0',
             );
-            $keyToCanonical[$cacheKey] = $canonicalDirPath;
+            $keyToCanonical[$cacheKey] = $canonicalDirPathStr;
         }
 
         foreach ($pool->getItems(array_keys($keyToCanonical)) as $key => $item) {

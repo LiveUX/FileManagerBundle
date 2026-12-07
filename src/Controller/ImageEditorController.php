@@ -204,29 +204,54 @@ final readonly class ImageEditorController
                     $canonicalDirKey = null;
                     $reservedTargetPath = null;
                     $overwriteS3Head = null;
-                    if (!$volume->isLocalFilesystem() && $saveMode === 'copy') {
-                        $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
-                        $targetPath = CloudPathReservationStore::withLockedReservations(
-                            $canonicalDirKey,
-                            function (array &$reserved, int $now) use ($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, &$reservedTargetPath): string {
-                                $candidate = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, $reserved);
-                                $reservedTargetPath = $candidate;
-                                $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
-
-                                return $candidate;
-                            },
-                        );
-                    } elseif ($saveMode === 'overwrite') {
-                        $overwriteS3Head = $this->storageFactory?->headS3Object($volume, $cleanPath, $filesystem);
-                        if ($overwriteS3Head !== null && !$overwriteS3Head['exists']) {
-                            throw new FileManagerException('Original image does not exist to overwrite.', 'errors.overwrite_missing');
-                        }
-                        $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, $overwriteS3Head !== null);
-                    } else {
-                        $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true);
-                    }
-
                     try {
+                        if (!$volume->isLocalFilesystem() && $saveMode === 'copy') {
+                            $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
+                            $targetPath = CloudPathReservationStore::withLockedReservations(
+                                $canonicalDirKey,
+                                function (array &$reserved, int $now) use ($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, &$reservedTargetPath): string {
+                                    $candidate = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, $reserved);
+                                    $reservedTargetPath = $candidate;
+                                    $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
+
+                                    return $candidate;
+                                },
+                            );
+                        } elseif ($saveMode === 'overwrite') {
+                            if (!$volume->isLocalFilesystem()) {
+                                $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
+                                $normKey = CloudPathReservationStore::normalizeEntryKey($cleanPath);
+                                $overwriteStatus = CloudPathReservationStore::withLockedReservations(
+                                    $canonicalDirKey,
+                                    static function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $cleanPath, $normKey): string {
+                                        if (isset($dirLeases[$normKey]) || $filesystem->directoryExists($cleanPath)) {
+                                            return 'dir_exists';
+                                        }
+                                        if (!isset($reserved[$normKey])) {
+                                            $reserved[$normKey] = $now + 120;
+
+                                            return 'reserved';
+                                        }
+
+                                        return 'ok';
+                                    },
+                                );
+                                if ($overwriteStatus === 'dir_exists') {
+                                    throw new FileManagerException('Cannot overwrite an existing folder.', 'errors.destination_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
+                                }
+                                if ($overwriteStatus === 'reserved') {
+                                    $reservedTargetPath = $cleanPath;
+                                }
+                            }
+                            $overwriteS3Head = $this->storageFactory?->headS3Object($volume, $cleanPath, $filesystem);
+                            if ($overwriteS3Head !== null && !$overwriteS3Head['exists']) {
+                                throw new FileManagerException('Original image does not exist to overwrite.', 'errors.overwrite_missing');
+                            }
+                            $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, $overwriteS3Head !== null);
+                        } else {
+                            $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true);
+                        }
+
                         $this->fileSecurityGuard->assertAccessiblePath($targetPath, $profile);
                         if ($saveMode === 'copy') {
                             $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $targetPath, $volume->name);
@@ -266,9 +291,8 @@ final readonly class ImageEditorController
                 };
 
                 if ($this->quotaChecker !== null) {
-                    $needsCollisionLock = $volume->isLocalFilesystem() || $saveMode === 'copy' || $strictDuplicateReject;
                     $lockScope = $strictDuplicateReject ? null : $cleanDir;
-                    $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, $needsCollisionLock, $lockScope);
+                    $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, true, $lockScope);
                 } else {
                     $commitWrite();
                 }

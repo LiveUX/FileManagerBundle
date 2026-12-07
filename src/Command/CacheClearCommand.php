@@ -79,7 +79,7 @@ final class CacheClearCommand extends Command
             if ($this->volumeRegistry !== null && ($hasPathOption || $volumeFilter !== null)) {
                 try {
                     $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volumeFilter);
-                    if (ShareLinkService::volumeUsesUserIdToken($rawVolume) || ShareLinkService::volumeUsesDateTokens($rawVolume)) {
+                    if (ShareLinkService::volumeUsesUserIdToken($rawVolume, $profile) || ShareLinkService::volumeUsesDateTokens($rawVolume)) {
                         $this->cacheManager->invalidateProfile($profileName);
                         $io->success(sprintf('FileManager profile cache cleared for "%s" (volume "%s" uses runtime dynamic path tokens).', $profileName, $rawVolume->name));
 

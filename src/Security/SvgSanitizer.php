@@ -28,29 +28,34 @@ final readonly class SvgSanitizer
     private const int MAX_USE_ANALYSIS_STEPS = 5000;
     private const int MAX_USE_ID_CANDIDATES = 8;
 
+    /** @var array<string, true> */
     private const array ALLOWED_SVG_TAGS = [
-        'svg', 'g', 'defs', 'symbol', 'use', 'path', 'rect', 'circle', 'ellipse',
-        'line', 'polyline', 'polygon', 'text', 'tspan', 'textpath', 'title', 'desc',
-        'metadata', 'lineargradient', 'radialgradient', 'stop', 'pattern', 'clippath',
-        'mask', 'filter', 'fegaussianblur', 'feoffset', 'feblend', 'fecolormatrix',
-        'fecomponenttransfer', 'fefuncr', 'fefuncg', 'fefuncb', 'fefunca',
-        'fecomposite', 'feconvolvematrix', 'fediffuselighting', 'fedisplacementmap',
-        'fedistantlight', 'fedropshadow', 'feflood', 'femerge', 'femergenode',
-        'femorphology', 'fepointlight', 'fespecularlighting', 'fespotlight',
-        'fetile', 'feturbulence', 'image', 'style', 'marker', 'switch', 'view', 'a',
+        'svg' => true, 'g' => true, 'defs' => true, 'symbol' => true, 'use' => true, 'path' => true, 'rect' => true,
+        'circle' => true, 'ellipse' => true, 'line' => true, 'polyline' => true, 'polygon' => true, 'text' => true,
+        'tspan' => true, 'textpath' => true, 'title' => true, 'desc' => true, 'metadata' => true,
+        'lineargradient' => true, 'radialgradient' => true, 'stop' => true, 'pattern' => true, 'clippath' => true,
+        'mask' => true, 'filter' => true, 'fegaussianblur' => true, 'feoffset' => true, 'feblend' => true,
+        'fecolormatrix' => true, 'fecomponenttransfer' => true, 'fefuncr' => true, 'fefuncg' => true,
+        'fefuncb' => true, 'fefunca' => true, 'fecomposite' => true, 'feconvolvematrix' => true,
+        'fediffuselighting' => true, 'fedisplacementmap' => true, 'fedistantlight' => true, 'fedropshadow' => true,
+        'feflood' => true, 'femerge' => true, 'femergenode' => true, 'femorphology' => true, 'fepointlight' => true,
+        'fespecularlighting' => true, 'fespotlight' => true, 'fetile' => true, 'feturbulence' => true,
+        'image' => true, 'style' => true, 'marker' => true, 'switch' => true, 'view' => true, 'a' => true,
     ];
 
+    /** @var array<string, true> */
     private const array URI_ATTRIBUTES = [
-        'href', 'xlink:href', 'src', 'action', 'formaction',
-        'srcset', 'imagesrcset', 'ping', 'poster', 'srcdoc',
+        'href' => true, 'xlink:href' => true, 'src' => true, 'action' => true, 'formaction' => true,
+        'srcset' => true, 'imagesrcset' => true, 'ping' => true, 'poster' => true, 'srcdoc' => true,
     ];
 
+    /** @var array<string, true> */
     private const array URL_PRESENTATION_ATTRIBUTES = [
-        'filter', 'fill', 'stroke', 'clip-path', 'mask', 'mask-image', 'cursor',
-        'marker', 'marker-start', 'marker-mid', 'marker-end',
-        'background', 'background-image', 'offset-path',
-        'shape-inside', 'shape-outside', 'border-image', 'border-image-source',
-        'list-style-image', 'content', 'color-profile',
+        'filter' => true, 'fill' => true, 'stroke' => true, 'clip-path' => true, 'mask' => true, 'mask-image' => true,
+        'cursor' => true, 'marker' => true, 'marker-start' => true, 'marker-mid' => true, 'marker-end' => true,
+        'background' => true, 'background-image' => true, 'offset-path' => true, 'shape-inside' => true,
+        'shape-outside' => true, 'border-image' => true, 'border-image-source' => true, 'list-style-image' => true,
+        'content' => true, 'color-profile' => true,
     ];
 
     /**
@@ -174,7 +179,7 @@ final readonly class SvgSanitizer
         }
 
         $tag = strtolower($child->localName ?? '');
-        if (!in_array($tag, self::ALLOWED_SVG_TAGS, true)) {
+        if (!isset(self::ALLOWED_SVG_TAGS[$tag])) {
             return true;
         }
 
@@ -288,16 +293,17 @@ final readonly class SvgSanitizer
         return false;
     }
 
+    /** @var array<string, true> */
     private const array FRAGMENT_URI_ELEMENTS = [
-        'use',
-        'image',
-        'textpath',
-        'lineargradient',
-        'radialgradient',
-        'pattern',
-        'filter',
-        'clippath',
-        'mask',
+        'use' => true,
+        'image' => true,
+        'textpath' => true,
+        'lineargradient' => true,
+        'radialgradient' => true,
+        'pattern' => true,
+        'filter' => true,
+        'clippath' => true,
+        'mask' => true,
     ];
 
     private function stripCssCommentsPreservingStrings(string $css): ?string
@@ -713,8 +719,8 @@ final readonly class SvgSanitizer
     private function isDangerousAttributeValue(string $elementLocalName, string $nodeName, string $localName, string $value): bool
     {
         $isStyle = $localName === 'style';
-        $isUrlPresentation = in_array($localName, self::URL_PRESENTATION_ATTRIBUTES, true);
-        $isUriAttr = in_array($nodeName, self::URI_ATTRIBUTES, true) || in_array($localName, self::URI_ATTRIBUTES, true);
+        $isUrlPresentation = isset(self::URL_PRESENTATION_ATTRIBUTES[$localName]);
+        $isUriAttr = isset(self::URI_ATTRIBUTES[$nodeName]) || isset(self::URI_ATTRIBUTES[$localName]);
 
         $hasCssFuncToken = !$isUriAttr && (
             str_contains($value, '(')
@@ -752,7 +758,7 @@ final readonly class SvgSanitizer
             // (validated against raw trimmed value so XML char-ref tabs/newlines like `#l&#10;0` are stripped),
             // and raster base64 data URIs strictly on <image> elements (never on <a> or arbitrary nodes).
             if (str_starts_with($normalized, '#')) {
-                return !in_array($elementLocalName, self::FRAGMENT_URI_ELEMENTS, true)
+                return !isset(self::FRAGMENT_URI_ELEMENTS[$elementLocalName])
                     || preg_match('/^#[a-z0-9_.:-]+$/iD', trim($value)) !== 1;
             }
 
