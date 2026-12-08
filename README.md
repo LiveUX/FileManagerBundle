@@ -26,26 +26,13 @@ Modern, zero-dependency **File Manager, Modal-less Dropzone & Digital Asset Mana
 
 ## Core Features
 
-### Modal-less Dropzone & Multi-Tenant Isolation `(v0.3.0)`
-- **`<twig:LiveUX:FileManager:Dropzone />`:** Drag-and-drop upload widget with **5 variants** (`default`, `compact`, `minimal`, `card`, `avatar`), 1-click **"My Files"** library (`showLibrary: true`), LiveComponent sync, and custom CSS/template theming — [Docs (EN)](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/15-dropzone-and-user-scope.md) · [Döküman (TR)](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/tr/15-dropzone-ve-kullanici-izolasyonu.md).
-- **`user_scope` Multi-Tenant Folders:** Confines each authenticated user to their own folder (`id | identifier | hash`) across Local, S3/MinIO/R2/B2 & Flysystem, with `ROLE_ADMIN` root bypass.
-
-### Themes, Icons & 12 Languages
-- **9 Built-in Zero-Dependency Themes:** `bootstrap5`, `tailwind`, `shadcn`, `flowbite`, `daisyui`, `tabler`, `preline`, `material`, `unstyled` + `auto | light | dark` Dark Mode.
-- **6 MIT SVG Icon Sets & 12 Languages:** `en`, `tr`, `fr`, `de`, `es`, `ar` (full RTL), `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN`.
-
-### Full DAM & 0ms Hybrid Architecture
-- **Fast SSR + Lazy Stimulus:** Compact JSON (`compact=1`), hybrid pagination, native `<dialog>` Modal & 4-way OffCanvas, and route-scoped auto-injection (`0 KB` idle overhead).
-- **Rich Media Toolkit:** Chunked & Direct-to-S3 presigned uploads, Remote URL Import, Inline Canvas Image Editor (Crop/Rotate/Flip), PDF/Video/Audio/Code preview, Focal Point, Trash, ZIP, Duplicate Detection & Quota.
-
-### Cloud Storage, Forms, EasyAdmin & 9 Editors
-- **Flysystem v3 Multi-Volume:** Local, AWS S3, Cloudflare R2, Supabase, GCS, MinIO, Backblaze B2, Azure Blob & SFTP.
-- **Symfony Forms & EasyAdmin 4/5:** `FileManagerPickerType` (5 variants + reorderable galleries), `CollectionType` / `LiveCollectionType`, and EasyAdmin `FileManagerField`.
-- **9 Editor Adapters:** TinyMCE, CKEditor 5, Tiptap 2, Quill 2, Trix, Summernote, Editor.js, GrapesJS & Meta Lexical.
-
-### Security, AI & Developer Experience
-- **14-Layer Enterprise Security:** Symfony Voter RBAC, CSRF, symlink confinement, 55-tag SVG sanitizer, `CSP: sandbox`, signed expiring Share Links, Usage Guard & Audit Logging.
-- **Symfony AI & Agent Skills:** Optional auto-tagging/alt-text enrichment + 6 bundled AI Agent Skills (`SKILL.md` / `AGENTS.md`).
+- **Full File Manager & DAM** — Fast SSR + lazy Stimulus browser with inline image editor, previews (PDF/Video/Audio/Code), trash, ZIP, duplicate detection, and storage quotas.
+- **Modal-less Dropzone (`v0.3.0`)** — Embeddable `<twig:LiveUX:FileManager:Dropzone />` with 5 variants (`default`, `compact`, `minimal`, `card`, `avatar`), 1-click **"My Files"** library, and LiveComponent sync.
+- **Multi-Tenant User Isolation (`v0.3.0`)** — Automatic per-user folders (`user_scope`) across Local, S3/R2/MinIO & Flysystem, with `ROLE_ADMIN` root bypass.
+- **Multi-Volume Cloud Storage** — Powered by Flysystem v3: Local, AWS S3, Cloudflare R2, Supabase, Google Cloud Storage, MinIO, Backblaze B2, Azure Blob & SFTP, plus Direct-to-S3 presigned uploads.
+- **Zero-Dependency Themes & i18n** — 9 built-in themes (`shadcn`, `tailwind`, `bootstrap5`, `flowbite`, `daisyui`, `tabler`, `preline`, `material`, `unstyled`), Dark Mode, 6 SVG icon sets, and 12 languages with full RTL.
+- **Forms, EasyAdmin & 9 Editors** — `FileManagerPickerType` (5 variants + reorderable galleries), EasyAdmin 4/5 `FileManagerField`, and adapters for TinyMCE, CKEditor 5, Tiptap, Quill, Trix, Summernote, Editor.js, GrapesJS & Lexical.
+- **Enterprise Security & AI** — 14-layer defense (Voter RBAC, CSRF, symlink confinement, SVG sanitizer, signed Share Links, Usage Guard) plus optional Symfony AI tagging and 6 AI Agent Skills.
 
 ---
 
