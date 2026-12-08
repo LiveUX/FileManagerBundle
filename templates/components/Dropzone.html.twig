@@ -1,5 +1,6 @@
 {% set _profile = this.profileConfig %}
 {% set _locale = this.resolvedLocale %}
+{% set _variant = this.resolvedVariant %}
 {% set _canView = this.canView %}
 {% set _canUpload = this.canUpload %}
 {% set _endpoints = this.endpoints %}
@@ -13,8 +14,9 @@
 
 <div
     {{ attributes.defaults({
-        class: ('liveux-fm-dz' ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
+        class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
         'data-controller': 'liveux--file-manager-bundle--dropzone',
+        'data-variant': _variant,
         'data-liveux-theme': this.resolvedTheme,
         'data-fm-color-scheme': this.resolvedColorScheme,
         lang: this.bcp47Locale,

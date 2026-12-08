@@ -17,7 +17,7 @@
 
 # LiveUX FileManagerBundle
 
-Modern, high-performance **File Manager, Modal-less Dropzone & Digital Asset Manager (DAM)** for **Symfony 6.4 LTS, 7.2+ and 8.x** (PHP 8.3+) — built with **zero external CSS framework dependencies**, **14 layers of security**, **12 native languages (including Arabic RTL)**, **EasyAdmin 4/5**, and **9 rich-text & page-builder adapters**.
+Modern, zero-dependency **File Manager, Modal-less Dropzone & Digital Asset Manager (DAM)** for **Symfony 6.4 LTS, 7.2+ and 8.x** (PHP 8.3+).
 
 **Documentation (12 Languages):**
 [English](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/README.md) · [Türkçe](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/tr/README.md) · [Français](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/fr/README.md) · [Deutsch](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/de/README.md) · [Español](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/es/README.md) · [العربية](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/ar/README.md) · [Italiano](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/it/README.md) · [Português](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/pt/README.md) · [Nederlands](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/nl/README.md) · [Polski](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/pl/README.md) · [日本語](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/ja/README.md) · [简体中文](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/zh_CN/README.md) · [Changelog](https://github.com/LiveUX/FileManagerBundle/blob/main/CHANGELOG.md)
@@ -26,40 +26,26 @@ Modern, high-performance **File Manager, Modal-less Dropzone & Digital Asset Man
 
 ## Core Features
 
-### 1. Modal-less Dropzone & Personal Library *(Added in `v0.3.0`)*
-- **`<twig:LiveUX:FileManager:Dropzone />`:** Embeddable drag-and-drop upload widget directly inside Symfony Forms, B2B product pages, or Symfony UX LiveComponents — **no folder tree or modal dialog required** (`6.4 KB` gzip JS, `1.7 KB` gzip CSS).
-- **1-Click "My Files" Library (`showLibrary: true`):** Lists the user's previously uploaded files as a compact thumbnail strip so customers can reuse saved logos/artwork with a single click instead of re-uploading.
-- **100% Profile Rule Enforcement:** Inherits `volumes` (Local / S3 / MinIO / R2 / Backblaze), `direct_upload` (presigned S3 upload + server/chunked fallback + `0–100%` progress bar), `upload_allow`, `upload_max_size`, `storage_quota`, `naming.slugger`, `sanitize_svg`, CSRF, Voter RBAC, and thumbnails.
-- **Form & LiveComponent Sync:** Automatically updates the hidden `<input>` (`input` + `change` events for `data-model`) and dispatches a bubbling `liveux-fm:dropzone-select` event.
-- **Beginner Guide:** [Dropzone & User Scope (EN)](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/15-dropzone-and-user-scope.md) · [Dropzone ve Kullanıcı İzolasyonu (TR)](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/tr/15-dropzone-ve-kullanici-izolasyonu.md)
+### Modal-less Dropzone & Multi-Tenant Isolation `(v0.3.0)`
+- **`<twig:LiveUX:FileManager:Dropzone />`:** Drag-and-drop upload widget with **5 variants** (`default`, `compact`, `minimal`, `card`, `avatar`), 1-click **"My Files"** library (`showLibrary: true`), LiveComponent sync, and custom CSS/template theming — [Docs (EN)](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/15-dropzone-and-user-scope.md) · [Döküman (TR)](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/tr/15-dropzone-ve-kullanici-izolasyonu.md).
+- **`user_scope` Multi-Tenant Folders:** Confines each authenticated user to their own folder (`id | identifier | hash`) across Local, S3/MinIO/R2/B2 & Flysystem, with `ROLE_ADMIN` root bypass.
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/LiveUX/FileManagerBundle/main/docs/images/dropzone-showcase.png" alt="LiveUX FileManagerBundle v0.3.0 — Modal-less Dropzone Component (Light & Dark Mode)" width="100%">
-</p>
+### Themes, Icons & 12 Languages
+- **9 Built-in Zero-Dependency Themes:** `bootstrap5`, `tailwind`, `shadcn`, `flowbite`, `daisyui`, `tabler`, `preline`, `material`, `unstyled` + `auto | light | dark` Dark Mode.
+- **6 MIT SVG Icon Sets & 12 Languages:** `en`, `tr`, `fr`, `de`, `es`, `ar` (full RTL), `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN`.
 
-### 2. Multi-Tenant User Isolation (`user_scope`) *(Added in `v0.3.0`)*
-- **Automatic Per-User Subfolders:** Lock each logged-in Symfony `Security` user to their own private folder (e.g., `uyeler/uye-42/`) using `strategy: 'id' | 'identifier' | 'hash'`.
-- **Zero Cross-Tenant Leakage:** Enforced across **Local, AWS S3 / MinIO / R2 / B2, and custom Flysystem services** (`PrefixedFilesystemOperator`), blocking path traversal (`../`) and unauthenticated access (`403` fail-closed by default).
-- **Admin Bypass (`bypass_roles`):** Roles such as `ROLE_ADMIN` automatically bypass isolation and browse all users' folders from the volume root via `<twig:LiveUX:FileManager:Browser />`.
+### Full DAM & 0ms Hybrid Architecture
+- **Fast SSR + Lazy Stimulus:** Compact JSON (`compact=1`), hybrid pagination, native `<dialog>` Modal & 4-way OffCanvas, and route-scoped auto-injection (`0 KB` idle overhead).
+- **Rich Media Toolkit:** Chunked & Direct-to-S3 presigned uploads, Remote URL Import, Inline Canvas Image Editor (Crop/Rotate/Flip), PDF/Video/Audio/Code preview, Focal Point, Trash, ZIP, Duplicate Detection & Quota.
 
-### 3. Modern UI, Themes & Global Multilingual Support
-- **9 Zero-Dependency Built-in Themes:** `bootstrap5`, `tailwind`, `shadcn`, `flowbite` (Flowbite 4), `daisyui` (DaisyUI 5), `tabler`, `preline`, `material`, and `unstyled` + automatic/manual **Dark Mode** (`auto | light | dark`).
-- **3-Tier SVG Icon System:** **6 MIT SVG icon sets** (`classic`, `windows11`, `macos`, `linux`, `minimal`, `vscode`), 49 overridable UI icons, and 14+ folder badge icons.
-- **12 Built-in Languages + Native RTL:** `en`, `tr`, `fr`, `de`, `es`, `ar` (full RTL layout & keyboard inversion), `it`, `pt`, `nl`, `pl`, `ja`, `zh_CN` — 100% key-synchronized.
+### Cloud Storage, Forms, EasyAdmin & 9 Editors
+- **Flysystem v3 Multi-Volume:** Local, AWS S3, Cloudflare R2, Supabase, GCS, MinIO, Backblaze B2, Azure Blob & SFTP.
+- **Symfony Forms & EasyAdmin 4/5:** `FileManagerPickerType` (5 variants + reorderable galleries), `CollectionType` / `LiveCollectionType`, and EasyAdmin `FileManagerField`.
+- **9 Editor Adapters:** TinyMCE, CKEditor 5, Tiptap 2, Quill 2, Trix, Summernote, Editor.js, GrapesJS & Meta Lexical.
 
-### 4. Full DAM Toolkit & 0ms Hybrid Architecture
-- **Fast SSR + Stimulus Runtime:** Compact JSON wire protocol (`compact=1`), smart hybrid pagination (`<= 500` items 0ms client-side, `> 500` server-side), and native HTML5 `<dialog>` Top-Layer Modal & 4-way OffCanvas.
-- **Rich Media & File Operations:** Drag & Drop + `Ctrl+V` chunked uploads, Direct-to-S3 presigned multipart uploads, SSRF-safe Remote URL Import, **Inline Canvas Image Editor** (Crop/Rotate/Flip), PDF/Video/Audio/Code preview, Focal Point, Recycle Bin/Trash, ZIP download & safe unzip, Duplicate Detection, and Storage Quota.
-- **0 KB Idle Overhead:** All 4 Stimulus controllers (`browser`, `dialog`, `picker`, `dropzone`) use lazy loading + split CSS (`browser.css`, `dialog.css`, `picker.css`, `dropzone.css`) and route-scoped `DialogHost` auto-injection.
-
-### 5. Cloud Storage, Forms, EasyAdmin & 9 Rich-Text Editors
-- **Multi-Volume Flysystem v3:** Local, **AWS S3, Cloudflare R2, Supabase Storage, Google Cloud Storage (GCS), MinIO, Backblaze B2, Azure Blob, and SFTP**.
-- **Symfony Forms & EasyAdmin 4/5:** `FileManagerPickerType` (`compact`, `card`, `dropzone`, `avatar`, `input`), reorderable multi-file galleries, `CollectionType` & `LiveCollectionType`, plus native EasyAdmin `FileManagerField`.
-- **9 Built-in Editor Adapters:** **TinyMCE 5/6/7/8, CKEditor 5, Tiptap 2, Quill 2, Trix, Summernote, Editor.js, GrapesJS, and Meta Lexical**.
-
-### 6. Enterprise Security, AI & Developer Experience
-- **14-Layer Security:** Symfony `FileManagerVoter` RBAC, CSRF (`X-LiveUX-FM-CSRF`), `PathNormalizer`, `ConfinedLocalFilesystemAdapter` symlink confinement, 55-tag `SvgSanitizer`, `CSP: sandbox`, `nosniff`, HMAC-signed expiring Share Links, Usage Guard (`warn`/`block`), and Audit Logging.
-- **Symfony AI & Agent Skills:** Optional **Symfony AI** vision/text auto-tagging & alt-text enrichment + **6 bundled AI Agent Skills** (`SKILL.md` / `AGENTS.md`).
+### Security, AI & Developer Experience
+- **14-Layer Enterprise Security:** Symfony Voter RBAC, CSRF, symlink confinement, 55-tag SVG sanitizer, `CSP: sandbox`, signed expiring Share Links, Usage Guard & Audit Logging.
+- **Symfony AI & Agent Skills:** Optional auto-tagging/alt-text enrichment + 6 bundled AI Agent Skills (`SKILL.md` / `AGENTS.md`).
 
 ---
 
@@ -83,24 +69,23 @@ Modern, high-performance **File Manager, Modal-less Dropzone & Digital Asset Man
 
 ---
 
-## Quick Start (Step-by-Step for Beginners)
+## Quick Start
 
-### 1. Install via Composer
 ```bash
 composer require liveux/file-manager-bundle
 ```
 
-### 2. Import Routes (`config/routes/liveux_file_manager.yaml`)
 ```yaml
+# config/routes/liveux_file_manager.yaml
 liveux_file_manager:
     resource: '@FileManagerBundle/config/routes.php'
 ```
 
-### 3. Configure a Volume & Profile (`config/packages/liveux_file_manager.yaml`)
 ```yaml
+# config/packages/liveux_file_manager.yaml
 liveux_file_manager:
     defaults:
-        theme: shadcn # bootstrap5 | tailwind | shadcn | flowbite | daisyui | tabler | preline | material | unstyled
+        theme: shadcn
         locale: en
     volumes:
         uploads:
@@ -111,45 +96,17 @@ liveux_file_manager:
     profiles:
         default:
             volumes: [uploads]
-
-        # Optional (v0.3.0+): Per-user isolated folder for customer/member uploads
-        customer_logos:
-            volumes: [uploads]
-            upload_allow: ['image/png', 'image/svg+xml', 'application/pdf']
-            upload_max_size: '15M'
-            user_scope:
-                enabled: true
-                prefix: 'customers'
-                segment_prefix: 'user-'   # -> public/uploads/customers/user-{id}/
-                strategy: 'id'
-                bypass_roles: ['ROLE_ADMIN']
 ```
 
-### 4. Render Anywhere in Twig or Symfony Forms
 ```twig
-{# Option A: Full File Manager Browser #}
+{# Full File Manager Browser #}
 <twig:LiveUX:FileManager:Browser profile="default" height="680px" />
 
-{# Option B (v0.3.0+): Modal-less Dropzone with 1-Click "My Files" Library #}
-<twig:LiveUX:FileManager:Dropzone
-    profile="customer_logos"
-    :showLibrary="true"
-    :multiple="false"
-    name="logo_file"
-/>
+{# Modal-less Dropzone (v0.3.0) #}
+<twig:LiveUX:FileManager:Dropzone profile="default" variant="minimal" :showLibrary="true" name="attachment" />
 ```
 
-```php
-// Option C: Inside any Symfony FormType
-use LiveUX\FileManagerBundle\Form\FileManagerPickerType;
-
-$builder->add('coverImage', FileManagerPickerType::class, [
-    'profile' => 'default',
-    'variant' => 'card', // compact | card | dropzone | avatar | input
-]);
-```
-
-See the complete [Installation Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/01-requirements-and-installation.md) or the [Beginner Dropzone & User Scope Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/15-dropzone-and-user-scope.md).
+See the [Installation Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/01-requirements-and-installation.md) and [Dropzone & User Scope Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/15-dropzone-and-user-scope.md).
 
 ---
 
@@ -166,20 +123,8 @@ Explore **4 ready-to-run showcase applications** in [LiveUX/file-manager-demo](h
 
 ---
 
-## Quality & Testing
-
-```bash
-composer validate --strict
-composer test               # PHPUnit suite (636 tests, 12,446 assertions)
-composer test:js            # Frontend security & DOM audit suite (124 tests)
-composer phpstan            # PHPStan Level 8 (0 errors)
-composer cs:check           # PHP-CS-Fixer PSR-12 check
-```
-
----
-
 ## Contributing & License
 
-Contributions, bug reports, and feature requests are welcome! See our [Contributing Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/11-contributing-and-pr-guide.md).
+Contributions are welcome — see our [Contributing Guide](https://github.com/LiveUX/FileManagerBundle/blob/main/docs/en/11-contributing-and-pr-guide.md).
 
 Released under the [MIT License](https://github.com/LiveUX/FileManagerBundle/blob/main/LICENSE) · Developed by [LiveUX](https://github.com/LiveUX).

@@ -86,3 +86,14 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 ```twig
 <twig:LiveUX:FileManager:Browser profile="customer_prints" height="700px" />
 ```
+
+---
+
+## Dropzone バリアント (`variant`) とカスタムデザイン
+
+<p align="center">
+  <img src="../images/dropzone-variants.png" alt="LiveUX FileManagerBundle — 5 Dropzone Variants (default, compact, minimal, card, avatar)" width="100%">
+</p>
+
+- **5 つの組み込みバリアント:** `variant="default" | "compact" | "minimal" | "card" | "avatar"`（例: `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`）。
+- **独自デザイン:** `class` で CSS 変数（`--dz-bg`, `--dz-primary`, `--dz-border`, `--dz-radius`）を上書きするか、`templates/bundles/FileManagerBundle/components/Dropzone.html.twig` でテンプレートを上書きし、`data-controller` と Stimulus ターゲット（`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`）を保持してください。

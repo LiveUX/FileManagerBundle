@@ -106,6 +106,7 @@ Drop the component into any Twig template, standard HTML `<form>`, or Symfony UX
 | `maxFiles` | `int` | `0` | Max file count when `multiple: true` (`0` = unlimited). |
 | `showLibrary` | `bool` | `false` | Adds a compact **"My Files"** tab listing the user's previous uploads for 1-click reuse. |
 | `returnType` | `string` | `'path'` | Hidden input format: `'path'` \| `'url'` \| `'json'`. |
+| `variant` | `string` | `'default'` | Visual layout preset: `'default'` \| `'compact'` \| `'minimal'` \| `'card'` \| `'avatar'`. |
 | `label` | `?string` | `null` | Custom drop-area title. |
 | `libraryLabel` | `?string` | `null` | Custom library tab label (e.g. `"My Saved Logos"`). |
 | `theme` | `?string` | profile theme | Theme token (`shadcn`, `tailwind`, `bootstrap5`, etc.). |
@@ -114,6 +115,60 @@ Drop the component into any Twig template, standard HTML `<form>`, or Symfony UX
 | `disabled` | `bool` | `false` | Disables uploads and selection. |
 | `readonly` | `bool` | `false` | Locks edits while keeping the hidden input value submitted on POST. |
 | `class` | `string` | `''` | Extra CSS classes on the root container. |
+
+---
+
+## Dropzone Variants (`variant` Presets)
+
+Pick any of the **5 built-in variants** with a single prop to match your layout density:
+
+<p align="center">
+  <img src="../images/dropzone-variants.png" alt="LiveUX FileManagerBundle — 5 Dropzone Variants (default, compact, minimal, card, avatar)" width="100%">
+</p>
+
+| Variant | Best For | Example |
+| :--- | :--- | :--- |
+| **`default`** | Standard form fields + tabbed "My Files" library | `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="default" :showLibrary="true" name="file" />` |
+| **`compact`** | Tight form columns & multi-slot print areas (single horizontal row) | `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="compact" name="pen_logo" />` |
+| **`minimal`** | Ultra-clean borderless inline uploader (table cells / compact mobile rows) | `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="attachment" />` |
+| **`card`** | Prominent visual preview card (cover images / artwork) | `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="card" :showLibrary="true" name="cover" />` |
+| **`avatar`** | Circular profile picture or brand-mark uploader | `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="avatar" name="company_logo" />` |
+
+---
+
+## How to Build Your Own Custom Dropzone Design (3 Levels)
+
+### Level 1: CSS Custom Properties (Fastest)
+Pass a custom `class` and override `--dz-*` tokens to match your brand palette and border radius:
+
+```twig
+<twig:LiveUX:FileManager:Dropzone profile="customer_prints" class="my-brand-dz" name="logo" />
+```
+
+```css
+.my-brand-dz {
+    --dz-bg: #f8fafc;
+    --dz-border: #cbd5e1;
+    --dz-primary: #2563eb;
+    --dz-primary-fg: #ffffff;
+    --dz-radius: 1rem;
+}
+```
+
+### Level 2: Symfony Twig Template Override
+Create `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` by copying the bundle's `templates/components/Dropzone.html.twig`, and restyle the markup with Tailwind, Bootstrap, or your own design system. Keep the `data-controller`, `data-action`, and `data-liveux--file-manager-bundle--dropzone-target` attributes intact so uploads, Direct-to-S3, progress bars, and the library strip keep working automatically.
+
+### Level 3: Headless (100% Custom Markup + Built-in Stimulus Engine)
+Attach `data-controller="liveux--file-manager-bundle--dropzone"` to your own HTML and include only the Stimulus targets you need:
+
+| Target | Purpose |
+| :--- | :--- |
+| `input` *(Required)* | Hidden `<input>` storing the selected/uploaded value |
+| `dropArea` & `fileInput` *(Required)* | Clickable drag-and-drop area + hidden `<input type="file">` |
+| `progressBox`, `progressBar`, `progressPct`, `progressName` *(Optional)* | Live `0–100%` upload progress indicator |
+| `selectedList` *(Optional)* | Selected file preview / remove chips |
+| `libraryPanel`, `libraryGrid`, `libraryCount` *(Optional)* | Personal library strip when `showLibrary: true` |
+| `alert` *(Optional)* | Validation & upload error banner |
 
 ---
 

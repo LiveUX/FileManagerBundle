@@ -86,3 +86,14 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 ```twig
 <twig:LiveUX:FileManager:Browser profile="customer_prints" height="700px" />
 ```
+
+---
+
+## Dropzone 样式变体 (`variant`) 与自定义设计
+
+<p align="center">
+  <img src="../images/dropzone-variants.png" alt="LiveUX FileManagerBundle — 5 Dropzone Variants (default, compact, minimal, card, avatar)" width="100%">
+</p>
+
+- **5 种内置变体：** `variant="default" | "compact" | "minimal" | "card" | "avatar"`（例如 `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`）。
+- **自定义外观：** 通过 `class` 覆盖 CSS 变量（`--dz-bg`、`--dz-primary`、`--dz-border`、`--dz-radius`），或在 `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` 中重写模板并保留 `data-controller` 与 Stimulus targets（`input`、`dropArea`、`fileInput`、`progressBox`、`selectedList`、`libraryGrid`）。

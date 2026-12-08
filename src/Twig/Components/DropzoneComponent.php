@@ -35,6 +35,8 @@ final class DropzoneComponent
 
     private const array ALLOWED_RETURN_TYPES = ['path', 'url', 'json'];
 
+    private const array ALLOWED_VARIANTS = ['default', 'compact', 'minimal', 'card', 'avatar'];
+
     private const array I18N_FALLBACKS = [
         'dropzone_widget.tab_upload' => 'Upload',
         'dropzone_widget.tab_library' => 'My Files',
@@ -86,6 +88,8 @@ final class DropzoneComponent
     public bool $showLibrary = false;
 
     public string $returnType = 'path';
+
+    public string $variant = 'default';
 
     public ?string $locale = null;
 
@@ -259,6 +263,13 @@ final class DropzoneComponent
         $normalized = strtolower(trim($this->returnType));
 
         return in_array($normalized, self::ALLOWED_RETURN_TYPES, true) ? $normalized : 'path';
+    }
+
+    public function getResolvedVariant(): string
+    {
+        $normalized = strtolower(trim($this->variant));
+
+        return in_array($normalized, self::ALLOWED_VARIANTS, true) ? $normalized : 'default';
     }
 
     public function getResolvedLocale(): string

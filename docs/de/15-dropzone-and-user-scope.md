@@ -86,3 +86,14 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 ```twig
 <twig:LiveUX:FileManager:Browser profile="customer_prints" height="700px" />
 ```
+
+---
+
+## Dropzone-Varianten (`variant`) & eigenes Design
+
+<p align="center">
+  <img src="../images/dropzone-variants.png" alt="LiveUX FileManagerBundle — 5 Dropzone Variants (default, compact, minimal, card, avatar)" width="100%">
+</p>
+
+- **5 fertige Varianten:** `variant="default" | "compact" | "minimal" | "card" | "avatar"` (z. B. `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`).
+- **Eigenes Design:** Überschreiben Sie CSS-Tokens (`--dz-bg`, `--dz-primary`, `--dz-border`, `--dz-radius`) über `class`, oder erstellen Sie `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` und behalten Sie `data-controller` sowie die Stimulus-Targets (`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`) bei.

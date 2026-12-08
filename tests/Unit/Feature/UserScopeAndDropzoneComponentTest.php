@@ -285,9 +285,14 @@ final class UserScopeAndDropzoneComponentTest extends TestCase
         $dz->showLibrary = true;
         $dz->multiple = false;
         $dz->locale = 'tr';
+        $dz->variant = 'minimal';
 
         self::assertTrue($dz->canView());
         self::assertTrue($dz->canUpload());
+        self::assertSame('minimal', $dz->getResolvedVariant());
+        $dz->variant = 'unknown-style';
+        self::assertSame('default', $dz->getResolvedVariant());
+        $dz->variant = 'minimal';
         self::assertSame('baski', $dz->getResolvedVolumeName());
         self::assertSame('image/png,image/svg+xml,application/pdf', $dz->getAcceptAttribute());
         self::assertSame(10 * 1024 * 1024, $dz->getMaxUploadBytes());
@@ -313,6 +318,8 @@ final class UserScopeAndDropzoneComponentTest extends TestCase
             },
         ]);
         self::assertStringContainsString('data-controller="liveux--file-manager-bundle--dropzone"', $html);
+        self::assertStringContainsString('data-variant="minimal"', $html);
+        self::assertStringContainsString('liveux-fm-dz--minimal', $html);
         self::assertStringContainsString('name="baski_dosya"', $html);
         self::assertStringContainsString('liveux-fm-dz-tabs', $html);
         self::assertStringContainsString('liveux-fm-dz-library', $html);

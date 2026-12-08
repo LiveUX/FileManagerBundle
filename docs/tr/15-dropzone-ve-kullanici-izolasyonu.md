@@ -119,6 +119,7 @@ Form gönderildiğinde (`POST`), `baski_kutu` ve `baski_termos` alanlarında se�
 | `maxFiles` | `int` | `0` | `multiple: true` iken en fazla kaç dosya seçilebileceği (`0` = sınırsız). |
 | `showLibrary` | `bool` | `false` | `true` ise kullanıcının kendi klasöründeki önceki dosyalar sekme olarak listelenir. |
 | `returnType` | `string` | `'path'` | Hidden input'a yazılacak değer formatı: `'path'` \| `'url'` \| `'json'`. |
+| `variant` | `string` | `'default'` | Hazır görünüm çeşidi: `'default'` \| `'compact'` \| `'minimal'` \| `'card'` \| `'avatar'`. |
 | `label` | `?string` | `null` | Sürükle-bırak alanındaki özel başlık metni. |
 | `libraryLabel` | `?string` | `null` | Kütüphane sekmesinin özel adı (örn. `"Kayıtlı Logolarım"`). |
 | `theme` | `?string` | profil teması | Tema adı (`shadcn`, `tailwind`, `bootstrap5` vb.). |
@@ -127,6 +128,66 @@ Form gönderildiğinde (`POST`), `baski_kutu` ve `baski_termos` alanlarında se�
 | `disabled` | `bool` | `false` | Alanı tamamen devre dışı bırakır. |
 | `readonly` | `bool` | `false` | Değişikliği engeller ama mevcut değeri form POST'unda korur. |
 | `class` | `string` | `''` | Kök elemana eklenecek özel CSS sınıfları. |
+
+---
+
+## Dropzone Çeşitleri (`variant` Seçenekleri)
+
+Sayfanızın tasarımına ve alan genişliğine göre **5 hazır varyanttan** birini tek parametreyle seçebilirsiniz:
+
+<p align="center">
+  <img src="../images/dropzone-variants.png" alt="LiveUX FileManagerBundle — 5 Dropzone Varyantı (default, compact, minimal, card, avatar)" width="100%">
+</p>
+
+| Varyant | Ne Zaman Kullanılır? | Örnek Twig Kullanımı |
+| :--- | :--- | :--- |
+| **`default`** | Standart form alanı + sekmeli "Kayıtlı Dosyalarım" | `<twig:LiveUX:FileManager:Dropzone profile="uye_baski" variant="default" :showLibrary="true" name="dosya" />` |
+| **`compact`** | Dar kolonlar ve çoklu baskı alanları (tek satır yatay bar) | `<twig:LiveUX:FileManager:Dropzone profile="uye_baski" variant="compact" name="kalem_logo" />` |
+| **`minimal`** | Çerçevesiz, ultra sade satır içi yükleyici (tablo hücresi / mobil form) | `<twig:LiveUX:FileManager:Dropzone profile="uye_baski" variant="minimal" name="ek_dosya" />` |
+| **`card`** | Büyük görsel önizleme kartı (kapak fotoğrafı / ürün baskı görseli) | `<twig:LiveUX:FileManager:Dropzone profile="uye_baski" variant="card" :showLibrary="true" name="kapak" />` |
+| **`avatar`** | Dairesel profil fotoğrafı veya marka logosu yükleyici | `<twig:LiveUX:FileManager:Dropzone profile="uye_baski" variant="avatar" name="firma_logo" />` |
+
+---
+
+## Kendi Özel Dropzone Tasarımınızı Nasıl Yaparsınız? (3 Seviye)
+
+Hazır varyantlar yerine tamamen kendi marka kimliğinize uygun bir tasarım yapmak için **3 farklı seviye** sunulur:
+
+### Seviye 1: CSS Değişkenleri ile Hızlı Özelleştirme (En Kolay)
+Bileşene kendi `class` değerinizi verip `--dz-*` değişkenlerini ezerek renkleri, köşeleri ve çerçeveyi 5 satır CSS ile değiştirebilirsiniz:
+
+```twig
+<twig:LiveUX:FileManager:Dropzone profile="uye_baski" class="benim-dropzone" name="logo" />
+```
+
+```css
+.benim-dropzone {
+    --dz-bg: #f8fafc;
+    --dz-border: #cbd5e1;
+    --dz-primary: #2563eb;
+    --dz-primary-fg: #ffffff;
+    --dz-radius: 1rem;
+}
+```
+
+### Seviye 2: Twig Şablonunu Ezme (Template Override)
+Symfony'nin standart bundle şablon ezme mekanizmasıyla kendi HTML yapınızı oluşturabilirsiniz:
+
+1. `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` dosyasını oluşturun.
+2. Bundle içindeki `templates/components/Dropzone.html.twig` dosyasını kopyalayın ve Tailwind, Bootstrap veya kendi HTML/CSS sınıflarınızla dilediğiniz gibi düzenleyin.
+3. Yalnızca `data-controller`, `data-action` ve `data-liveux--file-manager-bundle--dropzone-target` özniteliklerini korumanız yeterlidir — tüm yükleme, S3 presign, progress bar ve kütüphane mantığı otomatik çalışmaya devam eder.
+
+### Seviye 3: Headless (Sıfırdan %100 Özel HTML + Hazır Stimulus Motoru)
+Kendi şablonunuzda doğrudan Stimulus controller'ı (`liveux--file-manager-bundle--dropzone`) bağlayarak yalnızca ihtiyacınız olan hedefleri (`target`) koyabilirsiniz:
+
+| Zorunlu / Opsiyonel Target | Görevi |
+| :--- | :--- |
+| `input` *(Zorunlu)* | Seçilen/yüklenen dosya yolunu tutan `<input type="hidden">` |
+| `dropArea` & `fileInput` *(Zorunlu)* | Sürükle-bırak bölgesi ve gizli `<input type="file">` |
+| `progressBox`, `progressBar`, `progressPct`, `progressName` *(Opsiyonel)* | `%0–100` canlı yükleme çubuğu |
+| `selectedList` *(Opsiyonel)* | Seçili dosyaların önizleme/kaldırma listesi |
+| `libraryPanel`, `libraryGrid`, `libraryCount` *(Opsiyonel)* | `showLibrary: true` için kullanıcının önceki dosyaları |
+| `alert` *(Opsiyonel)* | Hata mesajı (boyut aşımı, izin verilmeyen dosya türü vb.) |
 
 ---
 
