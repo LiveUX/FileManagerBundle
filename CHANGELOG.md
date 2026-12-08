@@ -9,6 +9,12 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+### Added
+- **5 Dropzone Layout Variants (`variant` prop):** Added `default`, `compact`, `minimal`, `card`, and `avatar` presets to `<twig:LiveUX:FileManager:Dropzone />` (`DropzoneComponent`, `Dropzone.html.twig`, `dropzone.css`) for tight form rows, table cells, media cards, and circular brand/avatar uploaders.
+- **12-Language Dropzone & `user_scope` Guides + Variants Showcase:** Published beginner-friendly Chapter 15 guides across all 12 documentation languages (`en`, `tr`, `ar`, `de`, `es`, `fr`, `it`, `ja`, `nl`, `pl`, `pt`, `zh_CN`) with `docs/images/dropzone-variants.png` and a 3-level custom Dropzone styling guide (CSS `--dz-*` tokens, Twig template override, and headless Stimulus target contract).
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

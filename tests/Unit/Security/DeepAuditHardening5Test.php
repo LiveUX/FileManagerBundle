@@ -36,7 +36,7 @@ final class DeepAuditHardening5Test extends TestCase
 {
     public function testBundleVersionCompilerPassPriorityAndAutoInjectDisabling(): void
     {
-        self::assertSame('0.3.0', FileManagerBundle::VERSION);
+        self::assertSame('0.3.1', FileManagerBundle::VERSION);
 
         $bundle = new FileManagerBundle();
         $container = new ContainerBuilder();
