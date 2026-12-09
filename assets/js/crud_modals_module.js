@@ -443,7 +443,7 @@ function buildShortcutsHtml(ctrl) {
 
 function buildAboutHtml(ctrl) {
     const esc = (v) => ctrl.escapeHtml(v);
-    const version = esc(ctrl.bundleVersionValue || '0.3.1');
+    const version = esc(ctrl.bundleVersionValue || '0.3.2');
     return `<div class="liveux-fm-about-hero">
         <div class="liveux-fm-about-hero-row">
             <span class="liveux-fm-about-logo" role="img" aria-label="LiveUX for Symfony"></span>

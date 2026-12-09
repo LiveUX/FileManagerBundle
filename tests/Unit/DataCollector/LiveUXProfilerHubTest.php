@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Tests\Unit\DataCollector;
 use LiveUX\FileManagerBundle\DataCollector\LiveUXHubDataCollector;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\LiveUXProfilerHubPass;
 use PHPUnit\Framework\TestCase;
+use stdClass;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\HttpFoundation\Request;
@@ -17,27 +18,27 @@ final class LiveUXProfilerHubTest extends TestCase
     public function testPassRegistersSingleHubAggregatingAllTaggedPanelsIdempotently(): void
     {
         $container = new ContainerBuilder();
-        $container->setDefinition('profiler', new Definition(\stdClass::class));
+        $container->setDefinition('profiler', new Definition(stdClass::class));
 
-        $container->setDefinition('collector.netgsm', (new Definition(\stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
+        $container->setDefinition('collector.netgsm', (new Definition(stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
             'id' => 'liveux_netgsm',
             'label' => 'Netgsm',
             'template' => '@LiveUXNetgsm/data_collector/netgsm.html.twig',
             'priority' => 10,
         ]));
-        $container->setDefinition('collector.fm', (new Definition(\stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
+        $container->setDefinition('collector.fm', (new Definition(stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
             'id' => 'liveux_file_manager',
             'label' => 'FileManager',
             'template' => '@LiveUXFileManager/data_collector/file_manager.html.twig',
             'priority' => 40,
         ]));
-        $container->setDefinition('collector.pb', (new Definition(\stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
+        $container->setDefinition('collector.pb', (new Definition(stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
             'id' => 'liveux_page_builder',
             'label' => 'PageBuilder',
             'template' => '@LiveUXPageBuilder/profiler/page_builder.html.twig',
             'priority' => 30,
         ]));
-        $container->setDefinition('collector.mb', (new Definition(\stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
+        $container->setDefinition('collector.mb', (new Definition(stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
             'id' => 'liveux_menu_builder',
             'label' => 'MenuBuilder',
             'template' => '@LiveUXMenuBuilder/profiler/menu_builder.html.twig',
@@ -66,7 +67,7 @@ final class LiveUXProfilerHubTest extends TestCase
     public function testPassSkipsWhenProfilerServiceIsAbsent(): void
     {
         $container = new ContainerBuilder();
-        $container->setDefinition('collector.fm', (new Definition(\stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
+        $container->setDefinition('collector.fm', (new Definition(stdClass::class))->addTag(LiveUXProfilerHubPass::PANEL_TAG, [
             'id' => 'liveux_file_manager',
             'label' => 'FileManager',
             'template' => '@LiveUXFileManager/data_collector/file_manager.html.twig',
@@ -88,7 +89,7 @@ final class LiveUXProfilerHubTest extends TestCase
         self::assertSame('liveux', $hub->getName());
         self::assertCount(1, $hub->getPanels());
 
-        $custom = new class () {
+        $custom = new class {
             /** @return array<string, mixed> */
             public function getLiveuxProfilerSummary(): array
             {
@@ -113,7 +114,7 @@ final class LiveUXProfilerHubTest extends TestCase
         self::assertSame('3', $summary['badge']);
         self::assertSame([['label' => 'Errors', 'value' => '1', 'status' => 'red']], $summary['metrics']);
 
-        $fallback = $hub->summarize(new \stdClass(), 'UnknownBundle');
+        $fallback = $hub->summarize(new stdClass(), 'UnknownBundle');
         self::assertSame('UnknownBundle', $fallback['label']);
         self::assertSame('normal', $fallback['status']);
         self::assertNull($fallback['badge']);

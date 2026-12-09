@@ -75,7 +75,6 @@ final class LiveUXHubDataCollector extends DataCollector
     public function summarize(object $collector, string $fallbackLabel): array
     {
         if (method_exists($collector, 'getLiveuxProfilerSummary')) {
-            /** @var mixed $raw */
             $raw = $collector->getLiveuxProfilerSummary();
             if (is_array($raw)) {
                 return $this->normalizeSummary($raw, $fallbackLabel);
