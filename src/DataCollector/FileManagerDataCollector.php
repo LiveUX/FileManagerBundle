@@ -119,6 +119,39 @@ final class FileManagerDataCollector extends AbstractDataCollector
         return is_array($this->data['iconSets'] ?? null) ? array_values($this->data['iconSets']) : [];
     }
 
+    /**
+     * @return array{
+     *     label: string,
+     *     shortLabel: string,
+     *     version: string,
+     *     count: int,
+     *     badge: string,
+     *     status: string,
+     *     metrics: list<array{label: string, value: string}>,
+     * }
+     */
+    public function getLiveuxProfilerSummary(): array
+    {
+        $profilesCount = count($this->getProfiles());
+        $volumesCount = count($this->getVolumes());
+        $diagnostics = $this->getDiagnostics();
+        $activeDriver = is_string($diagnostics['activeDriver'] ?? null) ? $diagnostics['activeDriver'] : 'none';
+
+        return [
+            'label' => 'FileManager',
+            'shortLabel' => 'FM',
+            'version' => $this->getVersion(),
+            'count' => $profilesCount,
+            'badge' => (string) $profilesCount,
+            'status' => 'normal',
+            'metrics' => [
+                ['label' => 'Profiles', 'value' => (string) $profilesCount],
+                ['label' => 'Volumes', 'value' => (string) $volumesCount],
+                ['label' => 'Thumb Driver', 'value' => $activeDriver],
+            ],
+        ];
+    }
+
     /** @var array{activeDriver: string, imagick: bool, gd: bool, webp: bool}|null */
     private static ?array $cachedThumbnailDiagnostics = null;
 

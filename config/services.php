@@ -406,5 +406,11 @@ return static function (ContainerConfigurator $container): void {
         ->tag('data_collector', [
             'id' => 'liveux_file_manager',
             'template' => '@LiveUXFileManager/data_collector/file_manager.html.twig',
+        ])
+        ->tag('liveux.profiler_panel', [
+            'id' => 'liveux_file_manager',
+            'label' => 'FileManager',
+            'template' => '@LiveUXFileManager/data_collector/file_manager.html.twig',
+            'priority' => 40,
         ]);
 };

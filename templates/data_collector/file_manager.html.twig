@@ -3,41 +3,47 @@
 {% block fm_collector_svg %}<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>{% endblock %}
 
 {% block toolbar %}
-    {% set icon %}
-        {{ block('fm_collector_svg') }}
-        <span class="sf-toolbar-value">{{ collector.profiles|length }}</span>
-        <span class="sf-toolbar-label">FM</span>
-    {% endset %}
+    {% set liveux_hub_active = (profile is defined and profile and profile.hasCollector('liveux')) or (templates is defined and templates.liveux is defined) %}
+    {% if not liveux_hub_active %}
+        {% set icon %}
+            {{ block('fm_collector_svg') }}
+            <span class="sf-toolbar-value">{{ collector.profiles|length }}</span>
+            <span class="sf-toolbar-label">FM</span>
+        {% endset %}
 
-    {% set text %}
-        <div class="sf-toolbar-info-piece">
-            <b>LiveUX FileManager</b>
-            <span>v{{ collector.version }}</span>
-        </div>
-        <div class="sf-toolbar-info-piece">
-            <b>Profiles</b>
-            <span class="sf-toolbar-status">{{ collector.profiles|length }}</span>
-        </div>
-        <div class="sf-toolbar-info-piece">
-            <b>Volumes</b>
-            <span class="sf-toolbar-status">{{ collector.volumes|length }}</span>
-        </div>
-        <div class="sf-toolbar-info-piece">
-            <b>Thumb Driver</b>
-            <span class="sf-toolbar-status">{{ collector.diagnostics.activeDriver|default('none') }}</span>
-        </div>
-    {% endset %}
+        {% set text %}
+            <div class="sf-toolbar-info-piece">
+                <b>LiveUX FileManager</b>
+                <span>v{{ collector.version }}</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>Profiles</b>
+                <span class="sf-toolbar-status">{{ collector.profiles|length }}</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>Volumes</b>
+                <span class="sf-toolbar-status">{{ collector.volumes|length }}</span>
+            </div>
+            <div class="sf-toolbar-info-piece">
+                <b>Thumb Driver</b>
+                <span class="sf-toolbar-status">{{ collector.diagnostics.activeDriver|default('none') }}</span>
+            </div>
+        {% endset %}
 
-    {{ include('@WebProfiler/Profiler/toolbar_item.html.twig', { link: true }) }}
+        {{ include('@WebProfiler/Profiler/toolbar_item.html.twig', { link: true }) }}
+    {% endif %}
 {% endblock %}
 
 {% block menu %}
-    <span class="label">
-        <span class="icon">
-            {{ block('fm_collector_svg') }}
+    {% set liveux_hub_active = (profile is defined and profile and profile.hasCollector('liveux')) or (templates is defined and templates.liveux is defined) %}
+    {% if not liveux_hub_active %}
+        <span class="label">
+            <span class="icon">
+                {{ block('fm_collector_svg') }}
+            </span>
+            <strong>LiveUX FileManager</strong>
         </span>
-        <strong>LiveUX FileManager</strong>
-    </span>
+    {% endif %}
 {% endblock %}
 
 {% block panel %}

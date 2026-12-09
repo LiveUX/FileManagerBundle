@@ -11,6 +11,7 @@ use LiveUX\FileManagerBundle\Bridge\SymfonyAI\SymfonyAiAssetEnricher;
 use LiveUX\FileManagerBundle\Controller\ApiController;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\DetectExternalVotersPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\FlysystemServiceLocatorPass;
+use LiveUX\FileManagerBundle\DependencyInjection\Compiler\LiveUXProfilerHubPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Configuration;
 use LiveUX\FileManagerBundle\EventListener\AutoInjectDialogHostSubscriber;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
@@ -34,7 +35,7 @@ use Throwable;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.3.1';
+    public const string VERSION = '0.3.2';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -48,6 +49,7 @@ final class FileManagerBundle extends AbstractBundle
         parent::build($container);
         $container->addCompilerPass(new FlysystemServiceLocatorPass());
         $container->addCompilerPass(new DetectExternalVotersPass(), PassConfig::TYPE_BEFORE_REMOVING, 10);
+        $container->addCompilerPass(new LiveUXProfilerHubPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 10);
     }
 
     public function configure(DefinitionConfigurator $definition): void
