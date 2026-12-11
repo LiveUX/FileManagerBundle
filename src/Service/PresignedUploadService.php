@@ -260,6 +260,12 @@ final readonly class PresignedUploadService
         }
 
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $claimedVolume);
+        if ($volume->driver !== 'AwsS3') {
+            throw new FileManagerException(sprintf('Presigned direct uploads are only supported on AwsS3 volumes (got "%s").', $volume->driver), 'errors.direct_upload_unsupported');
+        }
+        if (!hash_equals($claims['px'], $this->resolveVolumePrefix($volume))) {
+            throw new AccessDeniedException('Direct upload scope mismatch.', 'errors.access_denied');
+        }
         $relativePath = $this->pathNormalizer->normalize($claims['path']);
         $this->securityGuard->assertAccessiblePath($relativePath, $profile);
         $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
@@ -466,6 +472,12 @@ final readonly class PresignedUploadService
         }
 
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $claimedVolume);
+        if ($volume->driver !== 'AwsS3') {
+            throw new FileManagerException(sprintf('Presigned direct uploads are only supported on AwsS3 volumes (got "%s").', $volume->driver), 'errors.direct_upload_unsupported');
+        }
+        if (!hash_equals($claims['px'], $this->resolveVolumePrefix($volume))) {
+            throw new AccessDeniedException('Direct upload scope mismatch.', 'errors.access_denied');
+        }
         $relativePath = $this->pathNormalizer->normalize($claims['path']);
         $this->securityGuard->assertAccessiblePath($relativePath, $profile);
         $this->assertUploadAuthorized($profile, $relativePath, $volume->name);
@@ -1901,7 +1913,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @return array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool}
+     * @return array{mode: string, uid: string, p: string, v: string, px: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool}
      */
     private function buildCompletionClaims(
         string $mode,
@@ -1924,6 +1936,7 @@ final readonly class PresignedUploadService
             'uid' => $uploadId,
             'p' => $profile->name,
             'v' => $volume->name,
+            'px' => $this->resolveVolumePrefix($volume),
             'u' => $userScope,
             'path' => $relativePath,
             'dir' => $baseDir,
@@ -2094,7 +2107,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @param array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag?: string, existed?: bool} $claims
+     * @param array{mode: string, uid: string, p: string, v: string, px: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag?: string, existed?: bool} $claims
      */
     private function signCompletionToken(array $claims): string
     {
@@ -2105,7 +2118,7 @@ final readonly class PresignedUploadService
     }
 
     /**
-     * @return array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool}
+     * @return array{mode: string, uid: string, p: string, v: string, px: string, u: string, path: string, dir: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts: int, etag: string, existed: bool}
      */
     private function verifyCompletionToken(string $token, string $expectedProfile): array
     {
@@ -2114,7 +2127,7 @@ final readonly class PresignedUploadService
             throw new AccessDeniedException('Malformed direct upload completion claims.', 'errors.access_denied');
         }
 
-        /** @var array{mode: string, uid: string, p: string, v: string, u: string, path: string, dir?: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts?: int, etag?: string, existed?: bool} $claims */
+        /** @var array{mode: string, uid: string, p: string, v: string, px?: string, u: string, path: string, dir?: string, size: int, mime: string, exp: int, iat: int, jti: string, ow: bool, parts?: int, etag?: string, existed?: bool} $claims */
         if ($claims['p'] !== $expectedProfile) {
             throw new AccessDeniedException('Direct upload profile mismatch.', 'errors.access_denied');
         }
@@ -2132,6 +2145,7 @@ final readonly class PresignedUploadService
             'uid' => $claims['uid'],
             'p' => $claims['p'],
             'v' => $claims['v'],
+            'px' => $claims['px'] ?? '',
             'u' => $claims['u'],
             'path' => $claims['path'],
             'dir' => $claims['dir'] ?? PathNormalizer::dirnameUtf8($claims['path']),
@@ -2174,6 +2188,7 @@ final readonly class PresignedUploadService
             && is_string($claims['uid'] ?? null)
             && is_string($claims['p'] ?? null)
             && is_string($claims['v'] ?? null)
+            && (!array_key_exists('px', $claims) || is_string($claims['px']))
             && is_string($claims['u'] ?? null)
             && is_string($claims['path'] ?? null)
             && (!array_key_exists('dir', $claims) || is_string($claims['dir']))
@@ -2187,6 +2202,13 @@ final readonly class PresignedUploadService
             && (!array_key_exists('parts', $claims) || (is_int($claims['parts']) && $claims['parts'] >= 0 && $claims['parts'] <= self::MAX_MULTIPART_PARTS))
             && (!array_key_exists('etag', $claims) || is_string($claims['etag']))
             && (!array_key_exists('existed', $claims) || is_bool($claims['existed']));
+    }
+
+    private function resolveVolumePrefix(VolumeConfig $volume): string
+    {
+        $raw = $volume->driverOptions['prefix'] ?? '';
+
+        return is_string($raw) ? trim(str_replace('\\', '/', $raw), '/') : '';
     }
 
     private function resolveCurrentUserScope(): string

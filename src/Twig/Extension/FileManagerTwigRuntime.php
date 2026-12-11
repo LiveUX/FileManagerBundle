@@ -186,9 +186,11 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
         }
     }
 
-    private function resolveDynamicScopeKey(): string
+    private function resolveDynamicScopeKey(?string $profileName = null): string
     {
-        return $this->getVolumeRegistry()?->getDynamicScopeKey() ?? '';
+        $profile = $profileName !== null ? $this->resolveProfileConfig($profileName) : null;
+
+        return $this->getVolumeRegistry()?->getDynamicScopeKey($profile) ?? '';
     }
 
     private function resolveProfileConfig(string $profileName): ?ProfileConfig
@@ -400,7 +402,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
             return ['name' => $itemStr !== '' ? self::sanitizeDisplayName($itemStr) : '', 'href' => null, 'imgSrc' => null];
         }
 
-        $cacheKey = $itemStr . "\0" . $profile . "\0" . ($volume ?? "\x01") . "\0" . ($preview ? '1' : '0') . ($preferThumbnail ? '1' : '0') . "\0" . $this->resolveRequestContextKey() . "\0" . $this->resolveDynamicScopeKey();
+        $cacheKey = $itemStr . "\0" . $profile . "\0" . ($volume ?? "\x01") . "\0" . ($preview ? '1' : '0') . ($preferThumbnail ? '1' : '0') . "\0" . $this->resolveRequestContextKey() . "\0" . $this->resolveDynamicScopeKey($profile);
         if (isset($this->describedItemCache[$cacheKey])) {
             return $this->describedItemCache[$cacheKey];
         }
@@ -998,7 +1000,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
      */
     private function resolveAllPublicUrlPrefixes(string $profileName): array
     {
-        $cacheKey = $profileName . "\0" . $this->resolveDynamicScopeKey();
+        $cacheKey = $profileName . "\0" . $this->resolveDynamicScopeKey($profileName);
         if (isset($this->allPublicUrlPrefixesCache[$cacheKey])) {
             return $this->allPublicUrlPrefixesCache[$cacheKey];
         }
@@ -1057,7 +1059,7 @@ final class FileManagerTwigRuntime implements RuntimeExtensionInterface, ResetIn
 
     private function resolvePublicUrlPrefix(string $profileName, ?string $volumeName): ?string
     {
-        $cacheKey = $profileName . "\0" . ($volumeName ?? "\x01") . "\0" . $this->resolveDynamicScopeKey();
+        $cacheKey = $profileName . "\0" . ($volumeName ?? "\x01") . "\0" . $this->resolveDynamicScopeKey($profileName);
         if (array_key_exists($cacheKey, $this->publicUrlPrefixCache)) {
             return $this->publicUrlPrefixCache[$cacheKey];
         }

@@ -316,6 +316,8 @@ final class PathNormalizer implements ResetInterface
     ): array {
         $cleanRel = $this->normalize($relativePath);
         $sourceService = trim((string) ($sourceVolume->driverOptions['service'] ?? ''));
+        $sourcePrefix = $this->normalizeFlysystemServicePrefix($sourceVolume);
+        $physicalPath = $sourcePrefix === '' ? $cleanRel : ($cleanRel === '' ? $sourcePrefix : $sourcePrefix . '/' . $cleanRel);
         $keys = [];
         $addKey = static function (string $key) use (&$keys): void {
             if ($key !== '' && !in_array($key, $keys, true)) {
@@ -328,8 +330,12 @@ final class PathNormalizer implements ResetInterface
                 if (strtolower($targetVol->driver) !== 'flysystemservice') {
                     continue;
                 }
-                if (trim((string) ($targetVol->driverOptions['service'] ?? '')) === $sourceService) {
-                    $addKey($this->buildCanonicalKey($targetVol, $cleanRel, $targetBasePath));
+                if (trim((string) ($targetVol->driverOptions['service'] ?? '')) !== $sourceService) {
+                    continue;
+                }
+                $translatedRel = $this->translatePathIntoPrefix($physicalPath, $this->normalizeFlysystemServicePrefix($targetVol));
+                if ($translatedRel !== null) {
+                    $addKey($this->buildCanonicalKey($targetVol, $translatedRel, $targetBasePath));
                 }
             }
         }
@@ -402,14 +408,24 @@ final class PathNormalizer implements ResetInterface
             $srcSvc = trim((string) ($sourceVolume->driverOptions['service'] ?? ''));
             $dstSvc = trim((string) ($destVolume->driverOptions['service'] ?? ''));
             if ($srcSvc !== '' && $srcSvc === $dstSvc) {
+                $srcPrefix = $this->normalizeFlysystemServicePrefix($sourceVolume);
+                $dstPrefix = $this->normalizeFlysystemServicePrefix($destVolume);
+                $physOld = $srcPrefix === '' ? $cleanOld : ($cleanOld === '' ? $srcPrefix : $srcPrefix . '/' . $cleanOld);
+                $physNew = $dstPrefix === '' ? $cleanNew : ($cleanNew === '' ? $dstPrefix : $dstPrefix . '/' . $cleanNew);
                 foreach ($targetVolumes as $targetVol) {
                     if (strtolower($targetVol->driver) !== 'flysystemservice') {
                         continue;
                     }
-                    if (trim((string) ($targetVol->driverOptions['service'] ?? '')) === $srcSvc) {
+                    if (trim((string) ($targetVol->driverOptions['service'] ?? '')) !== $srcSvc) {
+                        continue;
+                    }
+                    $targetPrefix = $this->normalizeFlysystemServicePrefix($targetVol);
+                    $relOld = $this->translatePathIntoPrefix($physOld, $targetPrefix);
+                    $relNew = $this->translatePathIntoPrefix($physNew, $targetPrefix);
+                    if ($relOld !== null && $relNew !== null) {
                         $addPair(
-                            $this->buildCanonicalKey($targetVol, $cleanOld, $targetBasePath),
-                            $this->buildCanonicalKey($targetVol, $cleanNew, $targetBasePath),
+                            $this->buildCanonicalKey($targetVol, $relOld, $targetBasePath),
+                            $this->buildCanonicalKey($targetVol, $relNew, $targetBasePath),
                         );
                     }
                 }
@@ -483,7 +499,9 @@ final class PathNormalizer implements ResetInterface
             $resolved = UnicodeHelper::toNfc($relativeToBase === '' ? 'local::' : 'local::' . $relativeToBase);
         } elseif ($volume->driver === 'FlysystemService' && $service !== '') {
             $serviceScope = substr(hash('sha256', $service), 0, 12);
-            $resolved = UnicodeHelper::toNfc(sprintf('flysystemservice::%s:%s', $serviceScope, $volume->name));
+            $cleanPrefix = $prefix !== '' ? $this->normalize($prefix) : '';
+            $base = sprintf('flysystemservice::%s:%s', $serviceScope, $volume->name);
+            $resolved = UnicodeHelper::toNfc($cleanPrefix === '' ? $base : $base . '/' . $cleanPrefix);
         } else {
             $resolved = UnicodeHelper::toNfc(sprintf('%s::%s', strtolower($volume->driver), $volume->name));
         }
@@ -923,5 +941,27 @@ final class PathNormalizer implements ResetInterface
         }
 
         return $values;
+    }
+
+    private function normalizeFlysystemServicePrefix(VolumeConfig $volume): string
+    {
+        $raw = is_string($volume->driverOptions['prefix'] ?? null) ? $volume->driverOptions['prefix'] : '';
+
+        return $raw !== '' ? $this->normalize($raw) : '';
+    }
+
+    private function translatePathIntoPrefix(string $physicalPath, string $targetPrefix): ?string
+    {
+        if ($targetPrefix === '') {
+            return $physicalPath;
+        }
+        if ($physicalPath === $targetPrefix) {
+            return '';
+        }
+        if (str_starts_with($physicalPath, $targetPrefix . '/')) {
+            return substr($physicalPath, strlen($targetPrefix) + 1);
+        }
+
+        return null;
     }
 }

@@ -10,7 +10,6 @@ use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
-use LiveUX\FileManagerBundle\Exception\InvalidPathException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
@@ -142,15 +141,17 @@ final class ThumbnailClearCommand extends Command
             }
 
             try {
-                $deleted += $this->clearScopedProfileThumbnails($profile, $volumeFilter, $subPath, $dryRun, $io);
-                $matchedAnyVolume = true;
-            } catch (InvalidPathException $e) {
-                throw $e;
+                $targetVolumes = $this->scanner->resolveTargetVolumes($profile, $volumeFilter);
             } catch (FileManagerException $e) {
-                if ($profileName !== null) {
-                    throw $e;
+                if ($profileName === null && $volumeFilter !== null) {
+                    continue;
                 }
+
+                throw $e;
             }
+
+            $matchedAnyVolume = true;
+            $deleted += $this->clearScopedProfileThumbnails($profile, $targetVolumes, $subPath, $dryRun, $io);
         }
 
         if ($wholeDirCandidates !== []) {
@@ -171,18 +172,21 @@ final class ThumbnailClearCommand extends Command
         return $deleted;
     }
 
+    /**
+     * @param list<VolumeConfig> $targetVolumes
+     */
     private function clearScopedProfileThumbnails(
         ProfileConfig $profile,
-        ?string $volumeFilter,
+        array $targetVolumes,
         string $subPath,
         bool $dryRun,
         ?SymfonyStyle $io = null,
     ): int {
         $deleted = 0;
-        foreach ($this->scanner->resolveTargetVolumes($profile, $volumeFilter) as $volume) {
+        foreach ($targetVolumes as $volume) {
             if ($this->scanner->volumeUsesUserIdToken($profile, $volume->name)) {
                 $io?->note(sprintf(
-                    'Skipped profile "%s" volume "%s": uses {user_id} placeholder.',
+                    'Skipped profile "%s" volume "%s": uses user_scope / {user_id} isolation.',
                     $profile->name,
                     $volume->name,
                 ));
@@ -333,7 +337,7 @@ final class ThumbnailClearCommand extends Command
         foreach ($targetDirs as $dirKey => $cacheDir) {
             if (isset($unsafeDirs[$dirKey])) {
                 $io->warning(sprintf(
-                    'Skipping orphan cleanup for "%s": profile "%s" uses dynamic path tokens ({user_id}/{Y}/{m}/{d}) and cannot be safely enumerated in CLI.',
+                    'Skipping orphan cleanup for "%s": profile "%s" uses user_scope or dynamic path tokens ({user_id}/{Y}/{m}/{d}) and cannot be safely enumerated in CLI.',
                     $cacheDir,
                     $unsafeDirs[$dirKey],
                 ));
@@ -410,6 +414,10 @@ final class ThumbnailClearCommand extends Command
 
     private function profileUsesDynamicVolumeTokens(ProfileConfig $profile): bool
     {
+        if ($profile->isUserScopeEnabled()) {
+            return true;
+        }
+
         if ($profile->volumes === []) {
             $prefix = is_string($profile->driverOptions['prefix'] ?? null) ? $profile->driverOptions['prefix'] : '';
 

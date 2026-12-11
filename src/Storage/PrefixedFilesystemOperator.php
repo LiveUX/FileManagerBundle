@@ -22,7 +22,26 @@ final readonly class PrefixedFilesystemOperator implements FilesystemOperator
         private FilesystemOperator $inner,
         string $prefix,
     ) {
-        $this->prefix = trim(str_replace('\\', '/', $prefix), '/');
+        if (str_contains($prefix, "\0")) {
+            throw PathTraversalDetected::forPath($prefix);
+        }
+
+        $clean = trim(str_replace('\\', '/', $prefix), '/');
+        if ($clean !== '') {
+            $segments = [];
+            foreach (explode('/', $clean) as $segment) {
+                if ($segment === '') {
+                    continue;
+                }
+                if ($segment === '.' || $segment === '..') {
+                    throw PathTraversalDetected::forPath($prefix);
+                }
+                $segments[] = $segment;
+            }
+            $clean = implode('/', $segments);
+        }
+
+        $this->prefix = $clean;
     }
 
     public function fileExists(string $location): bool

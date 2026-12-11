@@ -256,6 +256,7 @@ return static function (ContainerConfigurator $container): void {
 
     // Twig Components, Extension & Form Types
     $services->set(BrowserComponent::class)
+        ->share(false)
         ->args([
             '$trashManager' => null,
             '$thumbnailManager' => null,
@@ -274,7 +275,9 @@ return static function (ContainerConfigurator $container): void {
                 'cloudErrorClassifier' => service(CloudErrorClassifier::class)->nullOnInvalid(),
             ]),
         ]);
-    $services->set(DropzoneComponent::class);
+    $services->set(DropzoneComponent::class)
+        ->share(false)
+        ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(FileManagerTwigRuntime::class)
         ->args([
             '$iconSetRegistry' => null,

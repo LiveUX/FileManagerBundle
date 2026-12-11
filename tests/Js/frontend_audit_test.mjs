@@ -10703,24 +10703,38 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
             'errors.file_too_large': 'Max %max%',
             'errors.file_type_denied': 'Denied',
             'dropzone_widget.remove': 'Remove',
+            'units.b': 'B',
+            'units.kb': 'KB',
+            'units.mb': 'MB',
+            'units.gb': 'GB',
         };
 
         dz.connect();
 
-        // 1. Pre-flight validation
+        // 1. Pre-flight validation (including Direct S3 > server maxSizeValue allowed when directUpload enabled)
         assert.equal(dz._validateFile({ name: 'bad.html', type: 'text/html', size: 10 }), 'Denied');
-        assert.equal(dz._validateFile({ name: 'huge.png', type: 'image/png', size: 9_000_000 }), 'Max 5M');
+        assert.equal(dz._validateFile({ name: 'huge-direct.png', type: 'image/png', size: 9_000_000 }), null, 'Direct S3 eligible file within directUpload.maxSize must pass _validateFile');
+        assert.equal(dz._validateFile({ name: 'too-huge.png', type: 'image/png', size: 15_000_000 }), 'Max 9.5 MB');
         assert.equal(dz._validateFile({ name: 'logo.png', type: 'image/png', size: 500 }), null);
 
-        // 2. Library load + XSS escaping + 1-click select without re-uploading
+        // 1b. openFileDialog() ignores synthetic bubbling click from fileInputTarget (no infinite recursion)
+        let fileClickCount = 0;
+        dz.fileInputTarget.click = () => { fileClickCount += 1; };
+        dz.openFileDialog({ target: dz.fileInputTarget });
+        assert.equal(fileClickCount, 0, 'openFileDialog must ignore clicks originating from fileInputTarget');
+
+        // 2. Library load (ApiController::list data.items contract + folder filtering + sortBy=date + XSS escaping + 1-click select)
+        let seenListUrl = '';
         globalThis.fetch = async (url) => {
             if (String(url).includes('/_fm/api/list')) {
+                seenListUrl = String(url);
                 return {
                     ok: true,
                     json: async () => ({
-                        files: [
-                            { p: 'logo-1.png', n: '<img src=x onerror=alert(1)>.png', e: 'png', img: true, s: 1200, sf: '1.2 KB' },
-                            { p: '../escape.png', n: 'escape.png', e: 'png', img: true },
+                        items: [
+                            { kind: 'folder', path: 'sub', name: 'sub' },
+                            { kind: 'file', path: 'logo-1.png', name: '<img src=x onerror=alert(1)>.png', extension: 'png', isImage: true, size: 1536, lastModified: 1700000123 },
+                            { kind: 'file', path: '../escape.png', name: 'escape.png', extension: 'png', isImage: true },
                         ],
                     }),
                 };
@@ -10729,7 +10743,11 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         };
 
         await dz.loadLibrary();
-        assert.equal(dz._libraryItems.length, 1, 'Traversal path ../escape.png must be filtered out');
+        assert.match(seenListUrl, /sortBy=date/, 'loadLibrary must request sortBy=date');
+        assert.equal(dz._libraryItems.length, 1, 'Folders and traversal paths must be filtered out');
+        assert.equal(dz._libraryItems[0].sizeFormatted, '1.5 KB');
+        assert.match(dz._libraryItems[0].thumbUrl, /v=1700000123/);
+        assert.equal(dz._libraryItems[0].thumbUrl.includes('w=160'), false);
         assert.equal(dz.libraryGridTarget.innerHTML.includes('<img src=x'), false, 'Filename must be HTML-escaped');
         assert.equal(dz.libraryCountTarget.textContent, '1');
 
@@ -10740,13 +10758,32 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         assert.equal(dispatchedEvents.at(-1).detail.source, 'library');
         assert.equal(dispatchedEvents.at(-1).detail.value, 'logo-1.png');
 
-        // 3. Direct S3 upload failure falls back to server upload with 0-100% progress
+        // 2b. returnType='json' with multiple=true does not double-encode & hydrates cleanly
+        dz.returnTypeValue = 'json';
+        dz.multipleValue = true;
+        dz._selectedItems = [];
+        dz._applySelection(dz._libraryItems[0], 'library');
+        const parsedJsonVal = JSON.parse(dz.inputTarget.value);
+        assert.equal(Array.isArray(parsedJsonVal), true);
+        assert.equal(typeof parsedJsonVal[0], 'object', 'returnType=json multiple must store objects, not double-encoded JSON strings');
+        assert.equal(parsedJsonVal[0].path, 'logo-1.png');
+        dz._selectedItems = [];
+        dz._hydrateFromInput();
+        assert.equal(dz._selectedItems.length, 1);
+        assert.equal(dz._selectedItems[0].path, 'logo-1.png');
+        dz.returnTypeValue = 'path';
+        dz.multipleValue = false;
+
+        // 3. Direct S3 upload uses X-LiveUX-FM-CSRF, skips host/content-length, and falls back to server upload with 0-100% progress
         const progressUpdates = [];
         const origUpdate = dz._updateProgress.bind(dz);
         dz._updateProgress = (name, pct) => { progressUpdates.push(pct); origUpdate(name, pct); };
 
-        globalThis.fetch = async (url) => {
+        let presignCsrfHeader = null;
+        let serverCsrfHeader = null;
+        globalThis.fetch = async (url, opts) => {
             if (String(url).includes('/_fm/presign')) {
+                presignCsrfHeader = opts?.headers?.['X-LiveUX-FM-CSRF'] || null;
                 return { ok: false, status: 422, json: async () => ({ ok: false, error: 'Use server' }) };
             }
             return { ok: true, json: async () => ({ ok: true }) };
@@ -10756,6 +10793,7 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
             open(m, u) { this.method = m; this.url = u; }
             setRequestHeader(k, v) { this.headers[k] = v; }
             send() {
+                serverCsrfHeader = this.headers['X-LiveUX-FM-CSRF'] || null;
                 if (typeof this.upload.onprogress === 'function') {
                     this.upload.onprogress({ lengthComputable: true, loaded: 50, total: 100 });
                 }
@@ -10767,25 +10805,50 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         };
 
         await dz._handleFiles([{ name: 'uploaded-logo.png', type: 'image/png', size: 500 }]);
+        assert.equal(presignCsrfHeader, 'tok123', 'Presign request must send X-LiveUX-FM-CSRF header');
+        assert.equal(serverCsrfHeader, 'tok123', 'Server upload must send X-LiveUX-FM-CSRF header');
         assert.equal(dz.inputTarget.value, 'uploaded-logo.png');
         assert.equal(dispatchedEvents.at(-1).detail.source, 'upload');
         assert.equal(progressUpdates.includes(50), true);
         assert.equal(progressUpdates.includes(100), true);
 
-        // 4. disconnect() aborts active XHR and sends keepalive presign abort
+        // 3a. publicUrlPrefixValue resolves public URL consistently for uploaded items
+        dz.publicUrlPrefixValue = '/uploads/baski/uyeler/uye-42';
+        const extractedPublic = dz._extractUploadedItem({ item: { path: 'sub/logo.png', name: 'logo.png', size: 120 } }, null);
+        assert.equal(extractedPublic.url, '/uploads/baski/uyeler/uye-42/sub/logo.png');
+
+        // 3a2. pathValueChanged invalidates _libraryLoaded, _prependToLibrary guards unloaded state, and sibling upload sync updates loaded library
+        dz._libraryLoaded = false;
+        dz._libraryItems = [];
+        dz._prependToLibrary({ path: 'ignored-unloaded.png', name: 'ignored-unloaded.png' });
+        assert.equal(dz._libraryItems.length, 0, '_prependToLibrary must not mutate unloaded library');
+        dz._libraryLoaded = true;
+        dz._handleSiblingUploaded({ detail: { sourceEl: {}, profile: 'uye_baski', volume: 'baski', path: '', item: { path: 'sibling-logo.png', name: 'sibling-logo.png', isImage: true } } });
+        assert.equal(dz._libraryItems[0]?.path, 'sibling-logo.png', 'Sibling upload event must prepend to matching loaded library');
+        dz.pathValueChanged();
+        assert.equal(dz._libraryLoaded, false, 'pathValueChanged must invalidate _libraryLoaded');
+
+        // 3b. _putBlobToSignedUrl rejects relative paths & data: URLs
+        await assert.rejects(() => dz._putBlobToSignedUrl('/same-origin/upload', {}, {}, null));
+        await assert.rejects(() => dz._putBlobToSignedUrl('data:image/png;base64,AAAA', {}, {}, null));
+
+        // 4. disconnect() aborts active XHR and sends keepalive presign abort with X-LiveUX-FM-CSRF
         let xhrAborted = false;
         let abortKeepalive = false;
+        let abortCsrfHeader = null;
         dz._activeXhr = { abort: () => { xhrAborted = true; } };
         dz._activePresignToken = 'tok-abort';
         globalThis.fetch = async (url, opts) => {
             if (String(url).includes('/_fm/presign/abort')) {
                 abortKeepalive = Boolean(opts?.keepalive);
+                abortCsrfHeader = opts?.headers?.['X-LiveUX-FM-CSRF'] || null;
             }
             return { ok: true, json: async () => ({ ok: true }) };
         };
         dz.disconnect();
         assert.equal(xhrAborted, true);
         assert.equal(abortKeepalive, true);
+        assert.equal(abortCsrfHeader, 'tok123');
     } finally {
         globalThis.fetch = prevFetch;
         globalThis.XMLHttpRequest = prevXhr;

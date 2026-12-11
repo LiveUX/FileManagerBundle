@@ -872,6 +872,10 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             return $this->matchesS3DynamicTemplate($otherProfile, $mutatedVolume);
         }
 
+        if (strtolower($mutatedVolume->driver) === 'flysystemservice') {
+            return $this->matchesFlysystemServiceDynamicTemplate($otherProfile, $mutatedVolume);
+        }
+
         return false;
     }
 
@@ -899,6 +903,28 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
                 if ($idx < $lastIdx && $segment !== '') {
                     $cursor = $cursor === '' ? $segment : $cursor . '/' . $segment;
+                }
+            }
+        } elseif (str_starts_with($rootCanonical, 's3::') || str_starts_with($rootCanonical, 'flysystemservice::')) {
+            $scheme = str_starts_with($rootCanonical, 's3::') ? 's3::' : 'flysystemservice::';
+            $rest = substr($rootCanonical, strlen($scheme));
+            $firstSlash = strpos($rest, '/');
+            if ($firstSlash !== false) {
+                $baseSeg = substr($rest, 0, $firstSlash);
+                $subRel = trim(substr($rest, $firstSlash + 1), '/');
+                if ($subRel !== '') {
+                    $segments = explode('/', $subRel);
+                    $lastIdx = count($segments) - 1;
+                    $cursor = $baseSeg;
+                    $invalQuota = $flags === null ? true : $flags['quota'];
+                    $invalQuotaDetail = $flags === null ? true : $flags['quotaDetail'];
+                    $invalDuplicate = $flags === null ? true : $flags['duplicate'];
+                    foreach ($segments as $idx => $segment) {
+                        $this->invalidateRootCachesByPrefix($scheme . $cursor . '/', $scheme . $cursor, $invalQuota, $invalQuotaDetail, $invalDuplicate);
+                        if ($idx < $lastIdx && $segment !== '') {
+                            $cursor .= '/' . $segment;
+                        }
+                    }
                 }
             }
         }
@@ -1127,7 +1153,79 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
         if (strtolower($mutatedVolume->driver) === 'awss3') {
             $this->invalidateS3DynamicTemplatesForProfile($profile, $mutatedVolume);
+
+            return;
         }
+
+        if (strtolower($mutatedVolume->driver) === 'flysystemservice' && $this->matchesFlysystemServiceDynamicTemplate($profile, $mutatedVolume)) {
+            $this->invalidateProfileKey($profile->name);
+        }
+    }
+
+    private function matchesFlysystemServiceDynamicTemplate(
+        ProfileConfig $profile,
+        VolumeConfig $mutatedVolume,
+    ): bool {
+        if ($this->configProvider === null) {
+            return false;
+        }
+
+        $mutatedService = trim((string) ($mutatedVolume->driverOptions['service'] ?? ''));
+        if ($mutatedService === '') {
+            return false;
+        }
+        $mutatedPrefix = trim(str_replace('\\', '/', (string) ($mutatedVolume->driverOptions['prefix'] ?? '')), '/');
+
+        $rawVolumes = $profile->volumes !== [] ? $profile->volumes : [$profile->name];
+        foreach ($rawVolumes as $volName) {
+            $rawOptions = null;
+            if ($profile->volumes === []) {
+                $rawOptions = strtolower($profile->driver) === 'flysystemservice' ? $profile->driverOptions : null;
+            } elseif ($this->configProvider->hasVolume($volName)) {
+                $rawVol = $this->configProvider->getVolume($volName);
+                $rawOptions = strtolower($rawVol->driver) === 'flysystemservice' ? $rawVol->driverOptions : null;
+            }
+            if (!is_array($rawOptions)) {
+                continue;
+            }
+            $candService = trim((string) ($rawOptions['service'] ?? ''));
+            $rawPrefix = (string) ($rawOptions['prefix'] ?? '');
+            $hasToken = str_contains($rawPrefix, '{');
+            if ($candService !== $mutatedService || (!$hasToken && !$profile->isUserScopeEnabled())) {
+                continue;
+            }
+            if (!$hasToken) {
+                $scopePrefix = trim(str_replace('\\', '/', (string) ($profile->userScope['prefix'] ?? '')), '/');
+                $basePrefix = trim(str_replace('\\', '/', $rawPrefix), '/');
+                $staticPrefix = $basePrefix !== '' && $scopePrefix !== ''
+                    ? $basePrefix . '/' . $scopePrefix
+                    : ($basePrefix !== '' ? $basePrefix : $scopePrefix);
+                if (
+                    $mutatedPrefix === ''
+                    || $staticPrefix === ''
+                    || $staticPrefix === $mutatedPrefix
+                    || str_starts_with($staticPrefix, $mutatedPrefix . '/')
+                    || str_starts_with($mutatedPrefix, $staticPrefix . '/')
+                ) {
+                    return true;
+                }
+                continue;
+            }
+            $rawBeforeToken = str_replace('\\', '/', explode('{', $rawPrefix, 2)[0]);
+            $endsWithSlash = str_ends_with($rawBeforeToken, '/');
+            $staticPrefix = trim($rawBeforeToken, '/');
+            if (
+                $mutatedPrefix === ''
+                || $staticPrefix === ''
+                || $staticPrefix === $mutatedPrefix
+                || str_starts_with($staticPrefix, $mutatedPrefix . '/')
+                || ($endsWithSlash ? str_starts_with($mutatedPrefix, $staticPrefix . '/') : str_starts_with($mutatedPrefix, $staticPrefix))
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function invalidateLocalDynamicTemplatesForProfile(
@@ -1157,7 +1255,23 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 $rawVol = $this->configProvider->getVolume($volName);
                 $rawPath = $rawVol->isLocalFilesystem() ? $rawVol->path : null;
             }
-            if (!is_string($rawPath) || !str_contains($rawPath, '{')) {
+            if (!is_string($rawPath)) {
+                continue;
+            }
+            $hasToken = str_contains($rawPath, '{');
+            if (!$hasToken && !$profile->isUserScopeEnabled()) {
+                continue;
+            }
+            if (!$hasToken) {
+                $scopePrefix = trim(str_replace('\\', '/', (string) ($profile->userScope['prefix'] ?? '')), '/');
+                $effectiveBase = $scopePrefix !== '' ? rtrim($rawPath, '/\\') . '/' . $scopePrefix : rtrim($rawPath, '/\\');
+                $normBase = $this->normalizePhysicalPath($effectiveBase);
+                if (
+                    $normBase !== ''
+                    && ($normBase === $mutatedNorm || str_starts_with($normBase, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normBase . '/'))
+                ) {
+                    return true;
+                }
                 continue;
             }
             $staticPrefix = explode('{', $rawPath, 2)[0];
@@ -1230,7 +1344,25 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             $candBucket = trim((string) ($rawOptions['bucket'] ?? ''));
             $candEndpoint = PathNormalizer::normalizeS3Endpoint((string) ($rawOptions['endpoint'] ?? ''));
             $rawPrefix = (string) ($rawOptions['prefix'] ?? '');
-            if ($candBucket !== $mutatedBucket || $candEndpoint !== $mutatedEndpoint || !str_contains($rawPrefix, '{')) {
+            $hasToken = str_contains($rawPrefix, '{');
+            if ($candBucket !== $mutatedBucket || $candEndpoint !== $mutatedEndpoint || (!$hasToken && !$profile->isUserScopeEnabled())) {
+                continue;
+            }
+            if (!$hasToken) {
+                $scopePrefix = trim(str_replace('\\', '/', (string) ($profile->userScope['prefix'] ?? '')), '/');
+                $basePrefix = trim(str_replace('\\', '/', $rawPrefix), '/');
+                $staticPrefix = $basePrefix !== '' && $scopePrefix !== ''
+                    ? $basePrefix . '/' . $scopePrefix
+                    : ($basePrefix !== '' ? $basePrefix : $scopePrefix);
+                if (
+                    $mutatedPrefix === ''
+                    || $staticPrefix === ''
+                    || $staticPrefix === $mutatedPrefix
+                    || str_starts_with($staticPrefix, $mutatedPrefix . '/')
+                    || str_starts_with($mutatedPrefix, $staticPrefix . '/')
+                ) {
+                    return true;
+                }
                 continue;
             }
             $rawBeforeToken = str_replace('\\', '/', explode('{', $rawPrefix, 2)[0]);
@@ -1329,8 +1461,18 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
 
         $serviceA = trim((string) ($a->driverOptions['service'] ?? ''));
         $serviceB = trim((string) ($b->driverOptions['service'] ?? ''));
+        if ($serviceA === '' || $serviceA !== $serviceB) {
+            return false;
+        }
 
-        return $serviceA !== '' && $serviceA === $serviceB;
+        $prefixA = trim(str_replace('\\', '/', (string) ($a->driverOptions['prefix'] ?? '')), '/');
+        $prefixB = trim(str_replace('\\', '/', (string) ($b->driverOptions['prefix'] ?? '')), '/');
+
+        return $prefixA === ''
+            || $prefixB === ''
+            || $prefixA === $prefixB
+            || str_starts_with($prefixA, $prefixB . '/')
+            || str_starts_with($prefixB, $prefixA . '/');
     }
 
     private function extractParentCanonical(string $canonicalPath): string

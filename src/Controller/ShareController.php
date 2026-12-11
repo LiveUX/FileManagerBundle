@@ -87,6 +87,7 @@ final readonly class ShareController
             || is_array($q['inline'] ?? null)
             || is_array($q['v'] ?? null)
             || is_array($q['u'] ?? null)
+            || is_array($q['s'] ?? null)
             || is_array($q['d'] ?? null)
             || is_array($q['_expiration'] ?? null)
             || is_array($q['_hash'] ?? null)
@@ -103,8 +104,9 @@ final readonly class ShareController
         try {
             $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volStr);
             $signedUser = $this->resolveSignedUserContext($request, $rawVolume, $profile);
+            $signedScope = $this->resolveSignedScopeContext($request, $rawVolume, $profile);
             $signedDate = $this->resolveSignedDateContext($request, $rawVolume);
-            $resolvedVolume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $rawVolume->name, $signedDate, $signedUser);
+            $resolvedVolume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $rawVolume->name, $signedDate, $signedUser, $signedScope);
             if ($resolvedVolume->isLocalFilesystem() && ($resolvedVolume->path === null || $resolvedVolume->path === '' || !is_dir($resolvedVolume->path))) {
                 throw new NotFoundHttpException($this->messageTranslator->trans('errors.file_not_found', [], $locale, 'File not found.'));
             }
@@ -115,12 +117,12 @@ final readonly class ShareController
         }
 
         $filesystem = null;
-        $getFilesystem = function () use ($profile, $rawVolume, $signedDate, $signedUser, $locale, &$filesystem): FilesystemOperator {
+        $getFilesystem = function () use ($profile, $rawVolume, $signedDate, $signedUser, $signedScope, $locale, &$filesystem): FilesystemOperator {
             if ($filesystem !== null) {
                 return $filesystem;
             }
             try {
-                return $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $rawVolume->name, $signedDate, $signedUser);
+                return $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $rawVolume->name, $signedDate, $signedUser, $signedScope);
             } catch (AccessDeniedException $e) {
                 throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
             } catch (FileManagerException $e) {
@@ -209,6 +211,25 @@ final readonly class ShareController
         }
 
         return $signedUser;
+    }
+
+    private function resolveSignedScopeContext(Request $request, VolumeConfig $rawVolume, ProfileConfig $profile): ?string
+    {
+        if (!$profile->isUserScopeEnabled() || !ShareLinkService::volumeUsesUserIdToken($rawVolume, null)) {
+            return null;
+        }
+
+        $q = $request->query->all();
+        $signedScope = $q['s'] ?? null;
+        if ($signedScope === DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL) {
+            return DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL;
+        }
+
+        if (!is_string($signedScope) || trim($signedScope) === '' || preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $signedScope) !== 1) {
+            throw new AccessDeniedException('Invalid or missing user scope in share link.', 'errors.share_link_invalid');
+        }
+
+        return $signedScope;
     }
 
     private function resolveSignedDateContext(Request $request, VolumeConfig $rawVolume): ?DateTimeImmutable

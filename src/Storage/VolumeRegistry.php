@@ -243,10 +243,11 @@ final class VolumeRegistry implements ResetInterface
         ?string $volumeName = null,
         ?DateTimeImmutable $fixedDate = null,
         ?string $overrideUserId = null,
+        ?string $overrideScopeKey = null,
     ): VolumeConfig {
         $raw = $this->getRawVolumeForProfile($profile, $volumeName);
 
-        return $this->resolveDynamicVolume($raw, $fixedDate, $overrideUserId, $profile);
+        return $this->resolveDynamicVolume($raw, $fixedDate, $overrideUserId, $profile, $overrideScopeKey);
     }
 
     public function getFilesystem(ProfileConfig $profile, ?string $volumeName = null): FilesystemOperator
@@ -259,9 +260,10 @@ final class VolumeRegistry implements ResetInterface
         ?string $volumeName = null,
         ?DateTimeImmutable $fixedDate = null,
         ?string $overrideUserId = null,
+        ?string $overrideScopeKey = null,
     ): FilesystemOperator {
         return $this->storageFactory->create(
-            $this->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate, $overrideUserId),
+            $this->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate, $overrideUserId, $overrideScopeKey),
         );
     }
 
@@ -270,20 +272,22 @@ final class VolumeRegistry implements ResetInterface
         ?DateTimeImmutable $fixedDate = null,
         ?string $overrideUserId = null,
         ?ProfileConfig $profile = null,
+        ?string $overrideScopeKey = null,
     ): VolumeConfig {
         $hasDynamicPath = $volume->path !== null && DynamicPathResolver::containsDynamicTokens($volume->path);
         $hasDynamicUrl = $volume->urlPrefix !== null && DynamicPathResolver::containsDynamicTokens($volume->urlPrefix);
         $rawPrefix = $volume->driverOptions['prefix'] ?? null;
         $hasDynamicPrefix = is_string($rawPrefix) && DynamicPathResolver::containsDynamicTokens($rawPrefix);
+        $effectiveScopeOverride = $overrideScopeKey ?? $overrideUserId;
         $scopeSubpath = $profile !== null && $profile->isUserScopeEnabled()
-            ? $this->pathResolver->resolveUserScopeSubpath($profile, $overrideUserId)
+            ? $this->pathResolver->resolveUserScopeSubpath($profile, $effectiveScopeOverride)
             : null;
 
         if (!$hasDynamicPath && !$hasDynamicUrl && !$hasDynamicPrefix && $scopeSubpath === null) {
             return $volume;
         }
 
-        if ($fixedDate !== null || $overrideUserId !== null) {
+        if ($fixedDate !== null || $overrideUserId !== null || $overrideScopeKey !== null) {
             $resolved = $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, $fixedDate, $overrideUserId);
 
             return $scopeSubpath !== null ? $this->applyUserScopeToVolume($resolved, $scopeSubpath) : $resolved;

@@ -9,6 +9,28 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-11
+
+### Security
+- **Cross-Tenant Thumbnail & Presigned Upload Hardening:** Fixed `ApiController::clearProfileThumbnailsSafely()` to resolve scoped user volumes instead of raw unscoped CLI volumes on `user_scope` profiles; cryptographically bound resolved volume prefixes (`px` claim) into `PresignedUploadService` completion tokens and re-verified `$volume->driver === 'AwsS3'` in both `complete()` and `abort()`.
+- **Multi-Tenant `user_scope` & `FlysystemService` Isolation:** Hardened `PathNormalizer::buildCanonicalKey()`, `PrefixedFilesystemOperator`, `ShareLinkService`, `ShareController`, `FileOperationsService`, `TrashManager`, and `FileManagerPickerType` across `LocalFileSystem`, `AwsS3`, and `FlysystemService` volumes.
+- **Fail-Closed Dropzone Authorization & Traversal Guards:** Enforced strict path validation and fail-closed rendering in `DropzoneComponent` / `Dropzone.html.twig` (no Stimulus controller or CSRF token emitted when unauthorized), plus same-origin/scheme URL guards in `dropzone_controller.js`.
+- **CLI Commands on `user_scope` Profiles:** Updated `DoctorCommand`, `DuplicatesCommand`, `OptimizeImagesCommand`, `ThumbnailClearCommand`, `TrashPurgeCommand`, and `ProfileFileScanner` to safely operate across user-scoped profiles in unauthenticated CLI contexts.
+- **Explicit Non-Shared Twig Component DI Scope:** Marked `BrowserComponent` and `DropzoneComponent` `->share(false)` in `config/services.php` for FrankenPHP / RoadRunner worker isolation.
+
+### Fixed
+- **Dropzone Chunk & Direct Upload Parity (`DropzoneComponent`):** Prioritized `$volume->uploadMaxSize` in `getDirectUploadConfig()` (matching `PresignedUploadService`) and clamped `getChunkConfig()` to `80%` of PHP's `upload_max_filesize` / `post_max_size` (matching `BrowserComponent`).
+- **Dropzone Multi-Instance & Async Race Fixes (`dropzone_controller.js`, `DropzoneComponent`):**
+  - Replaced sequential instance IDs with cryptographically random per-instance DOM IDs to eliminate collisions on LiveComponent / Turbo Frame partial re-renders.
+  - Added `liveux-fm:dropzone-uploaded` sibling library sync with buffering during in-flight `loadLibrary()` requests, guarded `_prependToLibrary()` when unloaded, and aborted stale in-flight fetches on `path`/`volume` scope changes.
+  - Fixed `returnType="json"` with `multiple="true"` double-encoding, `publicUrlPrefix` resolution, `?`/`&` query-string URL builders, and `data-fm-readonly="true"` state sync.
+- **Accessibility & CSS Polish:** Added `aria-label` to Dropzone `role="progressbar"` (WCAG 4.1.2) and `.liveux-fm-dz-lib-card:disabled` styling.
+
+### Performance
+- **Concurrent Dropzone Library Fetch Coalescing (`dropzone_controller.js`):** Deduplicated concurrent non-forced `GET /api/list` calls across multiple Dropzone instances sharing the same `(profile, volume, path, locale)` on a page.
+- **Bounded Worker Generation Cache (`DirectoryCacheManager`):** Capped `$this->requestGenCache` at `MAX_MEMOIZED_GENS` inside `bumpGeneration()` and `bumpGenerationsBatch()` to prevent unbounded memory growth in long-running workers.
+- **Batch Cache & Metadata Listeners:** Hardened `CacheInvalidationListener`, `MetadataSyncListener`, `ThumbnailCleanupListener`, `DirectoryLister`, and `StorageQuotaChecker` for scoped cache invalidation without redundant scans.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added

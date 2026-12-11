@@ -344,6 +344,13 @@ final class ApiController implements ResetInterface
             $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $volStr);
             $cleanPath = $this->pathNormalizer->normalize($rawPath);
             $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
+        } catch (AccessDeniedException $e) {
+            $locale = $this->messageTranslator->resolveLocale($request, $profile);
+
+            return $this->plainTextErrorResponse(
+                $this->messageTranslator->translateException($e, $locale),
+                Response::HTTP_FORBIDDEN,
+            );
         } catch (FileManagerException $e) {
             $locale = $this->messageTranslator->resolveLocale($request, $profile);
 
@@ -1579,7 +1586,7 @@ final class ApiController implements ResetInterface
                 return;
             }
             $thumbManager = $this->getThumbnailManager();
-            foreach ($scanner->resolveTargetVolumes($profile, null) as $vol) {
+            foreach ($this->volumeRegistry->getVolumesForProfile($profile) as $vol) {
                 $deletedCount = 0;
                 foreach ($scanner->iterateRasterImages($profile, $vol, '', FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS) as $img) {
                     if (++$deletedCount > 5000) {

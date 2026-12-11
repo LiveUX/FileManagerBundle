@@ -9,6 +9,7 @@ use League\Flysystem\Local\LocalFilesystemAdapter;
 use League\Flysystem\PathTraversalDetected;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Config\YamlConfigProvider;
 use LiveUX\FileManagerBundle\Controller\DownloadController;
 use LiveUX\FileManagerBundle\DependencyInjection\Configuration;
@@ -17,7 +18,9 @@ use LiveUX\FileManagerBundle\Exception\InvalidPathException;
 use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
+use LiveUX\FileManagerBundle\Service\ProfileFileScanner;
 use LiveUX\FileManagerBundle\Service\ShareLinkService;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\PrefixedFilesystemOperator;
@@ -294,6 +297,7 @@ final class UserScopeAndDropzoneComponentTest extends TestCase
         self::assertSame('default', $dz->getResolvedVariant());
         $dz->variant = 'minimal';
         self::assertSame('baski', $dz->getResolvedVolumeName());
+        self::assertSame('/uploads/baski/uyeler/uye-42', $dz->getPublicUrlPrefix());
         self::assertSame('image/png,image/svg+xml,application/pdf', $dz->getAcceptAttribute());
         self::assertSame(10 * 1024 * 1024, $dz->getMaxUploadBytes());
         self::assertSame('10M', $dz->getMaxUploadLabel());
@@ -320,11 +324,12 @@ final class UserScopeAndDropzoneComponentTest extends TestCase
         self::assertStringContainsString('data-controller="liveux--file-manager-bundle--dropzone"', $html);
         self::assertStringContainsString('data-variant="minimal"', $html);
         self::assertStringContainsString('liveux-fm-dz--minimal', $html);
+        self::assertStringContainsString('data-live-ignore', $html);
         self::assertStringContainsString('name="baski_dosya"', $html);
         self::assertStringContainsString('liveux-fm-dz-tabs', $html);
         self::assertStringContainsString('liveux-fm-dz-library', $html);
 
-        // 2. Unauthenticated user -> graceful access denied (no exception crash)
+        // 2. Unauthenticated user -> graceful access denied (no exception crash) and no data-controller/CSRF leaked
         $anonRegistry = new VolumeRegistry($provider, new FlysystemStorageFactory(new DynamicPathResolver()), new DynamicPathResolver($this->createFakeSecurity(null, [])));
         $dzAnon = new DropzoneComponent(
             configProvider: $provider,
@@ -339,6 +344,89 @@ final class UserScopeAndDropzoneComponentTest extends TestCase
         self::assertTrue($dzAnon->isAccessDenied());
         self::assertFalse($dzAnon->canView());
         self::assertFalse($dzAnon->canUpload());
+
+        $anonHtml = $twig->render('components/Dropzone.html.twig', [
+            'this' => $dzAnon,
+            'attributes' => new class {
+                /** @param array<string, mixed> $defaults */
+                public function defaults(array $defaults): Markup
+                {
+                    $parts = [];
+                    foreach ($defaults as $k => $v) {
+                        $parts[] = $k . '="' . htmlspecialchars((string) $v, ENT_QUOTES) . '"';
+                    }
+
+                    return new Markup(implode(' ', $parts), 'UTF-8');
+                }
+            },
+        ]);
+        self::assertStringNotContainsString('data-controller=', $anonHtml);
+        self::assertStringNotContainsString('csrf-token-value', $anonHtml);
+
+        // 3. Traversal path fails closed instead of silently falling back to root & getInputId() is collision-resistant across resets
+        $dz->path = '../secret';
+        self::assertFalse($dz->canView());
+        $firstId = $dz->getInputId();
+        self::assertMatchesRegularExpression('/^liveux-fm-dz-[0-9a-f]{8}$/', $firstId);
+        $dz->reset();
+        $secondId = $dz->getInputId();
+        self::assertMatchesRegularExpression('/^liveux-fm-dz-[0-9a-f]{8}$/', $secondId);
+        self::assertNotSame($firstId, $secondId);
+
+        // 4. ProfileFileScanner::resolveTargetVolumes() returns raw volumes on user_scope profiles without crashing under CLI (unauthenticated)
+        $cliScanner = new ProfileFileScanner($provider, $anonRegistry, new PathNormalizer());
+        $cliVols = $cliScanner->resolveTargetVolumes($provider->getProfile('uye_baski'), null);
+        self::assertCount(1, $cliVols);
+        self::assertSame('baski', $cliVols[0]->name);
+        self::assertTrue($cliScanner->volumeUsesUserIdToken($provider->getProfile('uye_baski'), 'baski'));
+    }
+
+    public function testFlysystemServiceUserScopeCanonicalKeyAndCacheScopeIsolation(): void
+    {
+        $normalizer = new PathNormalizer();
+        $vol42 = new VolumeConfig(
+            name: 'custom_fs',
+            label: 'Custom FS',
+            group: 'network',
+            driver: 'FlysystemService',
+            driverOptions: ['service' => 'app.custom_storage', 'prefix' => 'uyeler/uye-42'],
+        );
+        $vol99 = new VolumeConfig(
+            name: 'custom_fs',
+            label: 'Custom FS',
+            group: 'network',
+            driver: 'FlysystemService',
+            driverOptions: ['service' => 'app.custom_storage', 'prefix' => 'uyeler/uye-99'],
+        );
+        $volAdmin = new VolumeConfig(
+            name: 'custom_fs',
+            label: 'Custom FS',
+            group: 'network',
+            driver: 'FlysystemService',
+            driverOptions: ['service' => 'app.custom_storage', 'prefix' => ''],
+        );
+
+        $key42 = $normalizer->buildCanonicalKey($vol42, 'avatar.jpg', '');
+        $key99 = $normalizer->buildCanonicalKey($vol99, 'avatar.jpg', '');
+        self::assertNotSame($key42, $key99, 'Tenant 42 and Tenant 99 must have distinct FlysystemService canonical keys');
+        self::assertStringContainsString('/uyeler/uye-42/avatar.jpg', $key42);
+        self::assertStringContainsString('/uyeler/uye-99/avatar.jpg', $key99);
+
+        // Sibling key resolution translates into admin root without leaking into tenant 99
+        $resolved = $normalizer->resolveFlysystemServiceCanonicalKeysForTarget($vol42, 'avatar.jpg', '', [$vol99, $volAdmin]);
+        self::assertContains($normalizer->buildCanonicalKey($volAdmin, 'uyeler/uye-42/avatar.jpg', ''), $resolved);
+        self::assertNotContains($key99, $resolved);
+
+        // DirectoryCacheManager assigns isolated flysystemservice_sub:: volume scopes
+        $cache = new DirectoryCacheManager();
+        $scope42 = $cache->resolveVolumeScopeForRoot($normalizer->buildCanonicalKey($vol42, '', ''));
+        $scope99 = $cache->resolveVolumeScopeForRoot($normalizer->buildCanonicalKey($vol99, '', ''));
+        self::assertStringStartsWith('flysystemservice_sub::', $scope42);
+        self::assertNotSame($scope42, $scope99);
+
+        // PrefixedFilesystemOperator rejects traversal in constructor prefix
+        $this->expectException(PathTraversalDetected::class);
+        new PrefixedFilesystemOperator(new Filesystem(new LocalFilesystemAdapter($this->tempDir)), '../escape');
     }
 
     /**

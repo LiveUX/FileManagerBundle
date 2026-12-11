@@ -704,6 +704,13 @@ final class DirectoryCacheManager implements ResetInterface
             }
         }
 
+        if (str_starts_with($volumeCanonicalRoot, 'flysystemservice::')) {
+            $rest = substr($volumeCanonicalRoot, 18);
+            if (str_contains($rest, '/')) {
+                return 'flysystemservice_sub::' . $rest;
+            }
+        }
+
         return $this->extractVolumeScope($volumeCanonicalRoot);
     }
 
@@ -980,6 +987,13 @@ final class DirectoryCacheManager implements ResetInterface
 
             return 's3::' . $bucketSeg;
         }
+        if (str_starts_with($volumeScope, 'flysystemservice_sub::')) {
+            $rest = substr($volumeScope, 22);
+            $firstSlash = strpos($rest, '/');
+            $rootSeg = $firstSlash === false ? $rest : substr($rest, 0, $firstSlash);
+
+            return 'flysystemservice::' . $rootSeg;
+        }
 
         return null;
     }
@@ -1191,6 +1205,9 @@ final class DirectoryCacheManager implements ResetInterface
         // cannot reset the generation back to '0' and resurrect stale pre-mutation entries.
         $item->expiresAfter(2_592_000);
         $this->cachePool->save($item);
+        if (count($this->requestGenCache) >= self::MAX_MEMOIZED_GENS) {
+            $this->requestGenCache = [];
+        }
         $this->requestGenCache[$key] = $next;
     }
 
@@ -1210,6 +1227,9 @@ final class DirectoryCacheManager implements ResetInterface
             return;
         }
 
+        if (count($this->requestGenCache) + count($uniqueKeys) > self::MAX_MEMOIZED_GENS) {
+            $this->requestGenCache = [];
+        }
         $next = 'r' . bin2hex(random_bytes(8));
         foreach ($this->cachePool->getItems($uniqueKeys) as $key => $item) {
             $strKey = (string) $key;

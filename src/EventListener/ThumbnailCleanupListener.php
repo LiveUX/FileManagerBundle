@@ -241,7 +241,11 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
             . '|' . (string) ($thumb['height'] ?? 240)
             . '|' . (string) ($thumb['fit'] ?? 'contain')
             . '|' . (string) ($thumb['quality'] ?? 80)
-            . '|' . (string) ($thumb['format'] ?? 'webp');
+            . '|' . (string) ($thumb['format'] ?? 'webp')
+            . '|' . ($triggerProfile->isUserScopeEnabled() ? '1' : '0')
+            . '|' . (string) ($triggerProfile->userScope['prefix'] ?? '')
+            . '|' . (string) ($triggerProfile->userScope['segment_prefix'] ?? '')
+            . '|' . (string) ($triggerProfile->userScope['strategy'] ?? 'id');
         if (isset($this->uniqueThumbnailProfilesCache[$triggerKey])) {
             return $this->uniqueThumbnailProfilesCache[$triggerKey];
         }
@@ -271,6 +275,10 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
                 $profile->volumes === []
                     ? (strtolower($profile->driver) === 'flysystemservice' ? $profile->name : $profile->path)
                     : '',
+                $profile->isUserScopeEnabled() ? '1' : '0',
+                (string) ($profile->userScope['prefix'] ?? ''),
+                (string) ($profile->userScope['segment_prefix'] ?? ''),
+                (string) ($profile->userScope['strategy'] ?? 'id'),
             ]);
             if (isset($seen[$sig])) {
                 return;
@@ -363,7 +371,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
      */
     private function resolveTargetProfileVolumes(ProfileConfig $profile): array
     {
-        $scope = $this->volumeRegistry?->getDynamicScopeKey() ?? '';
+        $scope = $this->volumeRegistry?->getDynamicScopeKey($profile) ?? '';
         $this->targetProfileVolumesCache ??= new WeakMap();
         if (isset($this->targetProfileVolumesCache[$profile]) && $this->targetProfileVolumesCache[$profile]['scope'] === $scope) {
             return $this->targetProfileVolumesCache[$profile]['volumes'];

@@ -1008,6 +1008,7 @@ export default class extends Controller {
             }
             this._disconnectCleanups.clear();
         }
+        this.runActiveDragCleanup();
         this.dragging = null;
         this.hideDropOverlay();
         for (const k of 'abortController trashAbortController treeAbortController searchAbortController zipAbortController'.split(' ')) {
@@ -1341,6 +1342,7 @@ export default class extends Controller {
         clearTimeout(this._treeSearchTimer);
         this._treeSearchTimer = null;
         this.cancelScheduledRender?.('_treeRenderRaf');
+        this.runActiveDragCleanup();
         this.dragging = null;
         this.hideDropOverlay();
         this.hideContextMenu();
@@ -3136,6 +3138,7 @@ export default class extends Controller {
         this._hoverPrefetchTimer = null;
         this.hideContextMenu();
         this.closeSettingsPopover();
+        this.runActiveDragCleanup();
         this.dragging = null;
         this.hideDropOverlay();
         this.cancelSearchTimers();

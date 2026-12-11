@@ -9,6 +9,7 @@ use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\DependencyInjection\Configuration;
+use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\FileManagerBundle;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
 use LiveUX\FileManagerBundle\Model\DirectoryListing;
@@ -793,6 +794,8 @@ final class BrowserComponent
                         sortBy: $this->sortBy,
                         sortDirection: $this->sortDirection,
                     );
+                } catch (FileManagerException $e) {
+                    throw $e;
                 } catch (FilesystemException|RuntimeException $e) {
                     $this->recordInitialStorageError($e, 'ssr_list');
                     $this->cachedListing = new DirectoryListing(
@@ -2462,6 +2465,8 @@ final class BrowserComponent
                 $this->cachedInitialTree = $compact;
                 $this->cachedInitialFolderBadgeKeysAll = null;
                 $this->cachedInitialFolderBadgeKeysBuiltin = null;
+            } catch (FileManagerException $e) {
+                throw $e;
             } catch (FilesystemException|RuntimeException $e) {
                 $this->recordInitialStorageError($e, 'ssr_tree');
                 $this->cachedInitialTree = [];
@@ -2513,6 +2518,8 @@ final class BrowserComponent
                     hybridLimit: self::HYBRID_CLIENT_THRESHOLD,
                     hybridFallbackPerPage: max(1, $this->perPage),
                 );
+            } catch (FileManagerException $e) {
+                throw $e;
             } catch (FilesystemException|RuntimeException $e) {
                 $this->recordInitialStorageError($e, 'ssr_list');
                 $this->cachedFullListing = new DirectoryListing(
@@ -2804,6 +2811,8 @@ final class BrowserComponent
 
         try {
             $summary = $quotaChecker->getQuotaSummary($profile, $this->volume);
+        } catch (FileManagerException $e) {
+            throw $e;
         } catch (FilesystemException|RuntimeException $e) {
             $this->recordInitialStorageError($e, 'ssr_quota');
             $summary = [

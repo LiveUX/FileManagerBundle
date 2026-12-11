@@ -1063,14 +1063,18 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         if ($registry === null) {
             return [];
         }
-        $scope = $registry->getDynamicScopeKey();
+        $scope = $registry->getDynamicScopeKey($profile);
         $this->profileVolumesCache ??= new WeakMap();
         if (isset($this->profileVolumesCache[$profile]) && $this->profileVolumesCache[$profile]['scope'] === $scope) {
             return $this->profileVolumesCache[$profile]['volumes'];
         }
         $volumes = [];
-        foreach ($registry->getVolumesForProfile($profile) as $vol) {
-            $volumes[] = $vol;
+        try {
+            foreach ($registry->getVolumesForProfile($profile) as $vol) {
+                $volumes[] = $vol;
+            }
+        } catch (Throwable) {
+            return [];
         }
         $this->profileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $volumes];
 

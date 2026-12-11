@@ -53,6 +53,14 @@ final readonly class ProfileFileScanner
      */
     public function resolveTargetVolumes(ProfileConfig $profile, ?string $volumeFilter): array
     {
+        if ($profile->isUserScopeEnabled()) {
+            if ($volumeFilter !== null && trim($volumeFilter) !== '') {
+                return [$this->volumeRegistry->getRawVolumeForProfile($profile, trim($volumeFilter))];
+            }
+
+            return $this->volumeRegistry->getRawVolumesForProfile($profile);
+        }
+
         if ($volumeFilter !== null && trim($volumeFilter) !== '') {
             return [$this->volumeRegistry->getVolumeForProfile($profile, trim($volumeFilter))];
         }

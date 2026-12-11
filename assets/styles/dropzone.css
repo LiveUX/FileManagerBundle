@@ -29,7 +29,26 @@
     box-sizing: border-box;
 }
 
-.liveux-fm-dz[data-fm-color-scheme="dark"],
+.liveux-fm-dz [hidden] {
+    display: none !important;
+}
+
+.liveux-fm-dz-ui {
+    display: contents;
+}
+
+.liveux-fm-dz[data-fm-color-scheme="dark"] {
+    --dz-bg: #09090b;
+    --dz-fg: #fafafa;
+    --dz-muted: #18181b;
+    --dz-muted-fg: #a1a1aa;
+    --dz-border: #27272a;
+    --dz-ring: #d4d4d8;
+    --dz-primary: #fafafa;
+    --dz-primary-fg: #18181b;
+    --dz-destructive: #ef4444;
+}
+
 .dark .liveux-fm-dz:not([data-fm-color-scheme="light"]) {
     --dz-bg: var(--background, #09090b);
     --dz-fg: var(--foreground, #fafafa);
@@ -44,15 +63,15 @@
 
 @media (prefers-color-scheme: dark) {
     .liveux-fm-dz[data-fm-color-scheme="auto"] {
-        --dz-bg: var(--background, #09090b);
-        --dz-fg: var(--foreground, #fafafa);
-        --dz-muted: var(--muted, #18181b);
-        --dz-muted-fg: var(--muted-foreground, #a1a1aa);
-        --dz-border: var(--border, #27272a);
-        --dz-ring: var(--ring, #d4d4d8);
-        --dz-primary: var(--primary, #fafafa);
-        --dz-primary-fg: var(--primary-foreground, #18181b);
-        --dz-destructive: var(--destructive, #ef4444);
+        --dz-bg: #09090b;
+        --dz-fg: #fafafa;
+        --dz-muted: #18181b;
+        --dz-muted-fg: #a1a1aa;
+        --dz-border: #27272a;
+        --dz-ring: #d4d4d8;
+        --dz-primary: #fafafa;
+        --dz-primary-fg: #18181b;
+        --dz-destructive: #ef4444;
     }
 }
 
@@ -67,6 +86,23 @@
     padding: 0.2rem;
     background: var(--dz-muted);
     border-radius: calc(var(--dz-radius) - 0.125rem);
+}
+
+.liveux-fm-dz-tablist {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    min-width: 0;
+}
+
+.liveux-fm-dz-tab:focus-visible,
+.liveux-fm-dz-refresh:focus-visible,
+.liveux-fm-dz-cancel:focus-visible,
+.liveux-fm-dz-lib-card:focus-visible,
+.liveux-fm-dz-sel-remove:focus-visible {
+    outline: 2px solid var(--dz-ring);
+    outline-offset: 2px;
 }
 
 .liveux-fm-dz-tab {
@@ -270,6 +306,11 @@
     border-color: var(--dz-primary);
 }
 
+.liveux-fm-dz-lib-card:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
 .liveux-fm-dz-lib-card.is-selected {
     border-color: var(--dz-primary);
     box-shadow: 0 0 0 1px var(--dz-primary);
@@ -304,7 +345,7 @@
 .liveux-fm-dz-lib-check {
     position: absolute;
     top: 0.25rem;
-    right: 0.25rem;
+    inset-inline-end: 0.25rem;
     width: 1.125rem;
     height: 1.125rem;
     border-radius: 999px;
@@ -561,7 +602,7 @@
 .liveux-fm-dz--card .liveux-fm-dz-sel-remove {
     position: absolute;
     top: 0.625rem;
-    right: 0.625rem;
+    inset-inline-end: 0.625rem;
     background: var(--dz-bg);
     border: 1px solid var(--dz-border);
     border-radius: 999px;
@@ -596,8 +637,15 @@
     border-radius: 999px;
 }
 
+.liveux-fm-dz--avatar .liveux-fm-dz-selected {
+    min-width: 0;
+    max-width: 100%;
+}
+
 .liveux-fm-dz--avatar .liveux-fm-dz-sel-item {
-    padding: 0.25rem 0.5rem 0.25rem 0.25rem;
+    padding-block: 0.25rem;
+    padding-inline-start: 0.25rem;
+    padding-inline-end: 0.5rem;
     border-radius: 999px;
 }
 

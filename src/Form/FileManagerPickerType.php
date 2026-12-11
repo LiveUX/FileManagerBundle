@@ -392,7 +392,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             return [];
         }
 
-        $scopeKey = $profile->name . "\0" . ($this->volumeRegistry?->getDynamicScopeKey() ?? '');
+        $scopeKey = $profile->name . "\0" . ($this->volumeRegistry?->getDynamicScopeKey($profile) ?? '');
         if (isset($this->profileUrlPrefixesCache[$scopeKey])) {
             return $this->profileUrlPrefixesCache[$scopeKey];
         }
@@ -1056,7 +1056,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             return '';
         }
 
-        $cacheKey = $profileName . '|' . ($volumeName ?? '') . '|' . ($this->volumeRegistry?->getDynamicScopeKey() ?? '');
+        $cacheKey = $profileName . '|' . ($volumeName ?? '') . '|' . ($this->volumeRegistry?->getDynamicScopeKey($profile) ?? '');
         if (isset($this->previewUrlPrefixCache[$cacheKey])) {
             return $this->previewUrlPrefixCache[$cacheKey];
         }

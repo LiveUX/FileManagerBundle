@@ -2032,6 +2032,8 @@ final readonly class FileOperationsService
     /**
      * Pre-validates all items of a bulk move or copy batch before mutating any item.
      *
+     * @deprecated since 0.3.2, superseded by moveOrCopyBatch() atomic validation.
+     *
      * @param list<string> $sourcePaths
      */
     public function preValidateBulkMoveItems(

@@ -308,6 +308,19 @@ final class StorageQuotaChecker implements ResetInterface
             return str_starts_with($tgtParts[3], $ancParts[3] . '/');
         }
 
+        if (str_starts_with($ancestorScope, 'flysystemservice|') && str_starts_with($targetScope, 'flysystemservice|')) {
+            $ancParts = explode('|', $ancestorScope, 3);
+            $tgtParts = explode('|', $targetScope, 3);
+            if (count($ancParts) !== 3 || count($tgtParts) !== 3 || $ancParts[1] !== $tgtParts[1]) {
+                return false;
+            }
+            if ($ancParts[2] === '') {
+                return $tgtParts[2] !== '';
+            }
+
+            return str_starts_with($tgtParts[2], $ancParts[2] . '/');
+        }
+
         return false;
     }
 
@@ -372,6 +385,16 @@ final class StorageQuotaChecker implements ResetInterface
             return 's3|' . $endpoint . '|' . $bucket . '|' . $combinedPrefix;
         }
 
+        if (strtolower($volume->driver) === 'flysystemservice') {
+            $service = trim((string) ($volume->driverOptions['service'] ?? ''));
+            if ($service !== '') {
+                $prefix = trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/');
+                $combinedPrefix = trim($prefix . ($prefix !== '' && $cleanScope !== '' ? '/' : '') . $cleanScope, '/');
+
+                return 'flysystemservice|' . $service . '|' . $combinedPrefix;
+            }
+        }
+
         return $this->resolvePhysicalLockScope($profile, $volume) . '|dir:' . $cleanScope;
     }
 
@@ -397,7 +420,9 @@ final class StorageQuotaChecker implements ResetInterface
         if (strtolower($volume->driver) === 'flysystemservice') {
             $service = trim((string) ($volume->driverOptions['service'] ?? ''));
             if ($service !== '') {
-                return 'flysystemservice|' . $service;
+                $prefix = trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/');
+
+                return 'flysystemservice|' . $service . '|' . $prefix;
             }
         }
 

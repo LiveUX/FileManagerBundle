@@ -12,6 +12,7 @@ use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
 use LiveUX\FileManagerBundle\Security\FileManagerAuthorizer;
 use LiveUX\FileManagerBundle\Security\FileManagerPermissions;
+use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
@@ -19,6 +20,7 @@ use LiveUX\FileManagerBundle\Theme\FileManagerThemes;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Symfony\UX\TwigComponent\Attribute\AsTwigComponent;
 use Throwable;
 
@@ -29,9 +31,11 @@ use Throwable;
  *   <twig:LiveUX:FileManager:Dropzone profile="uye_baski" :showLibrary="true" :multiple="false" name="baski_dosya" />
  */
 #[AsTwigComponent('LiveUX:FileManager:Dropzone', template: '@LiveUXFileManager/components/Dropzone.html.twig')]
-final class DropzoneComponent
+final class DropzoneComponent implements ResetInterface
 {
-    private const array RTL_LOCALES = ['ar', 'he', 'fa', 'ur'];
+    private const array RTL_LOCALES = [
+        'ar', 'arc', 'ckb', 'dv', 'fa', 'he', 'iw', 'khw', 'ks', 'ps', 'sd', 'syr', 'ug', 'ur', 'yi',
+    ];
 
     private const array ALLOWED_RETURN_TYPES = ['path', 'url', 'json'];
 
@@ -46,22 +50,17 @@ final class DropzoneComponent
         'dropzone_widget.uploading' => 'Uploading...',
         'dropzone_widget.cancel_upload' => 'Cancel',
         'dropzone_widget.remove' => 'Remove',
-        'dropzone_widget.clear' => 'Clear',
-        'dropzone_widget.select' => 'Select',
-        'dropzone_widget.selected' => 'Selected',
         'dropzone_widget.refresh' => 'Refresh',
         'dropzone_widget.library_empty' => 'No uploaded files yet.',
         'dropzone_widget.library_loading' => 'Loading files...',
         'dropzone_widget.library_error' => 'Could not load files.',
         'dropzone_widget.max_files_reached' => 'Maximum %max% files allowed.',
-        'dropzone_widget.readonly_notice' => 'Read-only field.',
         'dropzone_widget.access_denied' => 'Sign in to upload or select files.',
         'errors.upload_failed' => 'Upload failed.',
         'errors.upload_network' => 'Network error during upload.',
         'errors.cloud_cors_failed' => 'Direct cloud upload failed.',
         'errors.file_too_large' => 'File exceeds the maximum allowed size (%max%).',
         'errors.file_type_denied' => 'This file type is not allowed.',
-        'errors.access_denied' => 'Access denied.',
         'units.b' => 'B',
         'units.kb' => 'KB',
         'units.mb' => 'MB',
@@ -78,7 +77,7 @@ final class DropzoneComponent
 
     public ?string $id = null;
 
-    /** @var string|list<string>|null */
+    /** @var string|array<int|string, mixed>|null */
     public string|array|null $value = null;
 
     public bool $multiple = false;
@@ -107,9 +106,7 @@ final class DropzoneComponent
 
     public string $class = '';
 
-    private static int $instanceCounter = 0;
-
-    private ?int $instanceId = null;
+    private ?string $generatedId = null;
 
     private ?ProfileConfig $cachedProfile = null;
 
@@ -117,7 +114,13 @@ final class DropzoneComponent
 
     private ?VolumeConfig $cachedVolume = null;
 
+    private ?string $cachedVolumeRequest = null;
+
     private bool $volumeResolved = false;
+
+    private ?string $cachedCleanPath = null;
+
+    private ?string $cachedRawPath = null;
 
     private bool $accessDenied = false;
 
@@ -132,13 +135,22 @@ final class DropzoneComponent
         private readonly MessageTranslator $messageTranslator = new MessageTranslator(),
         ?FileManagerAuthorizer $authorizer = null,
         ?AuthorizationCheckerInterface $authChecker = null,
+        private readonly FileSecurityGuard $fileSecurityGuard = new FileSecurityGuard(),
     ) {
         $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
     }
 
-    public function getInstanceId(): int
+    public function reset(): void
     {
-        return $this->instanceId ??= ++self::$instanceCounter;
+        $this->generatedId = null;
+        $this->cachedProfile = null;
+        $this->cachedProfileName = null;
+        $this->cachedVolume = null;
+        $this->cachedVolumeRequest = null;
+        $this->volumeResolved = false;
+        $this->cachedCleanPath = null;
+        $this->cachedRawPath = null;
+        $this->accessDenied = false;
     }
 
     public function getInputId(): string
@@ -147,7 +159,7 @@ final class DropzoneComponent
             return trim($this->id);
         }
 
-        return 'liveux-fm-dz-' . $this->getInstanceId();
+        return $this->generatedId ??= 'liveux-fm-dz-' . bin2hex(random_bytes(4));
     }
 
     public function getProfileConfig(): ProfileConfig
@@ -159,7 +171,10 @@ final class DropzoneComponent
         $this->cachedProfile = $this->configProvider->getProfile($this->profile);
         $this->cachedProfileName = $this->profile;
         $this->cachedVolume = null;
+        $this->cachedVolumeRequest = null;
         $this->volumeResolved = false;
+        $this->cachedCleanPath = null;
+        $this->cachedRawPath = null;
         $this->accessDenied = false;
 
         return $this->cachedProfile;
@@ -167,13 +182,14 @@ final class DropzoneComponent
 
     public function getResolvedVolume(): ?VolumeConfig
     {
-        if ($this->volumeResolved) {
+        $requested = is_string($this->volume) && trim($this->volume) !== '' ? trim($this->volume) : null;
+        if ($this->volumeResolved && $this->cachedVolumeRequest === $requested && $this->cachedProfileName === $this->profile) {
             return $this->cachedVolume;
         }
 
         $this->volumeResolved = true;
+        $this->cachedVolumeRequest = $requested;
         $profile = $this->getProfileConfig();
-        $requested = is_string($this->volume) && trim($this->volume) !== '' ? trim($this->volume) : null;
 
         try {
             $this->cachedVolume = $this->volumeRegistry->getVolumeForProfile($profile, $requested);
@@ -181,6 +197,7 @@ final class DropzoneComponent
             $this->accessDenied = true;
             $this->cachedVolume = null;
         } catch (FileManagerException) {
+            $this->accessDenied = true;
             $this->cachedVolume = null;
         }
 
@@ -203,15 +220,39 @@ final class DropzoneComponent
         return $profile->volumes[0] ?? '';
     }
 
+    public function getPublicUrlPrefix(): string
+    {
+        $resolved = $this->getResolvedVolume();
+        if ($resolved === null || $resolved->private) {
+            return '';
+        }
+
+        return rtrim((string) ($resolved->urlPrefix ?? ''), '/');
+    }
+
     public function getCleanPath(): string
     {
+        if ($this->cachedCleanPath !== null && $this->cachedRawPath === $this->path && $this->cachedProfileName === $this->profile) {
+            return $this->cachedCleanPath;
+        }
+
+        $this->cachedRawPath = $this->path;
         if (trim($this->path) === '') {
+            $this->cachedCleanPath = '';
+
             return '';
         }
 
         try {
-            return $this->pathNormalizer->normalize($this->path);
+            $clean = $this->pathNormalizer->normalize($this->path);
+            $this->fileSecurityGuard->assertAccessiblePath($clean, $this->getProfileConfig());
+            $this->cachedCleanPath = $clean;
+
+            return $clean;
         } catch (FileManagerException) {
+            $this->accessDenied = true;
+            $this->cachedCleanPath = '';
+
             return '';
         }
     }
@@ -219,23 +260,24 @@ final class DropzoneComponent
     public function isAccessDenied(): bool
     {
         $this->getResolvedVolume();
+        $this->getCleanPath();
 
         return $this->accessDenied;
     }
 
     public function canView(): bool
     {
-        if ($this->isAccessDenied()) {
+        $volume = $this->getResolvedVolume();
+        $cleanPath = $this->getCleanPath();
+        if ($this->accessDenied || $volume === null) {
             return false;
         }
 
-        $profile = $this->getProfileConfig();
-
-        return $this->authorizer->isGranted(
-            $profile,
+        return $this->authorizer->isPathAndAncestorsGranted(
+            $this->getProfileConfig(),
             FileManagerPermissions::VIEW,
-            $this->getCleanPath(),
-            $this->getResolvedVolumeName() !== '' ? $this->getResolvedVolumeName() : null,
+            $cleanPath,
+            $volume->name,
         );
     }
 
@@ -250,11 +292,16 @@ final class DropzoneComponent
             return false;
         }
 
-        return $this->authorizer->isGranted(
+        $volume = $this->getResolvedVolume();
+        if ($volume === null) {
+            return false;
+        }
+
+        return $this->authorizer->isPathAndAncestorsGranted(
             $profile,
             FileManagerPermissions::UPLOAD,
             $this->getCleanPath(),
-            $this->getResolvedVolumeName() !== '' ? $this->getResolvedVolumeName() : null,
+            $volume->name,
         );
     }
 
@@ -376,7 +423,14 @@ final class DropzoneComponent
         $profile = $this->getProfileConfig();
         $enabled = ($profile->chunkUpload['enabled'] ?? true) === true;
         $rawSize = ByteSizeParser::parse((string) ($profile->chunkUpload['chunk_size'] ?? '2M'));
-        $size = max(262144, $rawSize > 0 ? $rawSize : 2097152);
+        $configured = $rawSize > 0 ? $rawSize : 2097152;
+        $serverLimits = array_filter([
+            ByteSizeParser::parse((string) ini_get('upload_max_filesize')),
+            ByteSizeParser::parse((string) ini_get('post_max_size')),
+        ], static fn (int $bytes): bool => $bytes > 0);
+        $size = $serverLimits !== []
+            ? max(262144, min($configured, (int) floor(min($serverLimits) * 0.80)))
+            : max(262144, $configured);
 
         return [
             'enabled' => $enabled,
@@ -409,8 +463,11 @@ final class DropzoneComponent
             && ($cfg['enabled'] ?? false) === true;
 
         $minSize = max(0, ByteSizeParser::parse((string) ($cfg['min_size'] ?? '5M')));
+        $volMax = ($volume !== null && $volume->uploadMaxSize !== null && trim($volume->uploadMaxSize) !== '')
+            ? ByteSizeParser::parse($volume->uploadMaxSize)
+            : 0;
         $rawMax = ByteSizeParser::parse((string) ($cfg['max_size'] ?? '5G'));
-        $maxSize = $rawMax > 0 ? $rawMax : 5368709120;
+        $maxSize = $volMax > 0 ? $volMax : ($rawMax > 0 ? $rawMax : 5368709120);
         $rawThreshold = ByteSizeParser::parse((string) ($cfg['multipart_threshold'] ?? '20M'));
         $multipartThreshold = max(5242880, $rawThreshold > 0 ? $rawThreshold : 20971520);
         $rawPart = ByteSizeParser::parse((string) ($cfg['part_size'] ?? '10M'));
@@ -458,8 +515,15 @@ final class DropzoneComponent
         }
 
         if (is_array($this->value)) {
+            if ($this->getResolvedReturnType() === 'json') {
+                return $this->value === [] ? '' : (json_encode($this->value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '');
+            }
+
             $clean = [];
             foreach ($this->value as $entry) {
+                if (!is_string($entry)) {
+                    continue;
+                }
                 $trimmed = trim($entry);
                 if ($trimmed !== '') {
                     $clean[] = $trimmed;

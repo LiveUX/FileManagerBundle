@@ -9,6 +9,7 @@ use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\ImageOptimizer;
+use LiveUX\FileManagerBundle\Service\ShareLinkService;
 use LiveUX\FileManagerBundle\Service\ZipArchiveService;
 use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailManager;
@@ -76,18 +77,18 @@ final class DoctorCommand extends Command
         foreach ($this->configProvider->getProfileNames() as $profileName) {
             $profile = $this->configProvider->getProfile($profileName);
             try {
-                $volumes = $this->volumeRegistry->getVolumesForProfile($profile);
+                $rawVolumes = $this->volumeRegistry->getRawVolumesForProfile($profile);
             } catch (Throwable $e) {
                 $hasErrors = true;
                 $rows[] = [$profileName, '-', '-', '-', 'ERROR', (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage())];
                 continue;
             }
-            foreach ($volumes as $volume) {
-                [$status, $detail] = $this->inspectVolume($profile, $volume, $checkRemote);
+            foreach ($rawVolumes as $rawVolume) {
+                [$status, $detail] = $this->inspectVolume($profile, $rawVolume, $checkRemote);
                 if ($status === 'ERROR') {
                     $hasErrors = true;
                 }
-                $rows[] = [$profileName, $volume->name, $volume->group, $volume->driver, $status, $detail];
+                $rows[] = [$profileName, $rawVolume->name, $rawVolume->group, $rawVolume->driver, $status, $detail];
             }
         }
 
@@ -112,16 +113,21 @@ final class DoctorCommand extends Command
     /**
      * @return array{0: string, 1: string}
      */
-    private function inspectVolume(ProfileConfig $profile, VolumeConfig $volume, bool $checkRemote): array
+    private function inspectVolume(ProfileConfig $profile, VolumeConfig $rawConfig, bool $checkRemote): array
     {
-        $rawConfig = $this->volumeRegistry->getRawVolumeForProfile($profile, $volume->name);
-        $isDynamicUser = $this->volumeUsesDynamicUserIdToken($profile, $rawConfig);
-        $targetSource = $isDynamicUser ? $rawConfig : $volume;
-        $target = (string) ($targetSource->path ?? ($targetSource->driverOptions['bucket'] ?? ($targetSource->driverOptions['service'] ?? $targetSource->driver)));
+        if (ShareLinkService::volumeUsesUserIdToken($rawConfig, $profile)) {
+            $target = (string) ($rawConfig->path ?? ($rawConfig->driverOptions['bucket'] ?? ($rawConfig->driverOptions['service'] ?? $rawConfig->driver)));
 
-        if ($isDynamicUser) {
-            return ['INFO', sprintf('%s (uses runtime {user_id} token — skipped live probe in CLI)', $target)];
+            return ['INFO', sprintf('%s (uses runtime user_scope / {user_id} isolation — skipped live probe in CLI)', $target)];
         }
+
+        try {
+            $volume = $this->volumeRegistry->resolveRawVolume($rawConfig, $profile);
+        } catch (Throwable $e) {
+            return ['ERROR', (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage())];
+        }
+
+        $target = (string) ($volume->path ?? ($volume->driverOptions['bucket'] ?? ($volume->driverOptions['service'] ?? $volume->driver)));
 
         if ($volume->driver === 'LocalFileSystem') {
             if ($volume->path === null || trim($volume->path) === '') {
@@ -141,28 +147,6 @@ final class DoctorCommand extends Command
         }
 
         return $this->probeRemoteVolume($profile, $volume, $target);
-    }
-
-    private function volumeUsesDynamicUserIdToken(ProfileConfig $profile, VolumeConfig $rawConfig): bool
-    {
-        $candidates = [
-            $rawConfig->path,
-            $rawConfig->urlPrefix,
-            $rawConfig->driverOptions['prefix'] ?? null,
-        ];
-        if ($profile->volumes === []) {
-            $candidates[] = $profile->path;
-            $candidates[] = $profile->urlPrefix;
-            $candidates[] = $profile->driverOptions['prefix'] ?? null;
-        }
-
-        foreach ($candidates as $val) {
-            if (is_string($val) && str_contains($val, '{user_id}')) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private function findNearestExistingAncestor(string $path): ?string

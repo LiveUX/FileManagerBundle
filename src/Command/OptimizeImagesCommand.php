@@ -831,7 +831,7 @@ final class OptimizeImagesCommand extends Command
             try {
                 $otherVolumes = $this->volumeRegistry->getVolumesForProfile($otherProfile);
             } catch (Throwable) {
-                continue;
+                $otherVolumes = [];
             }
 
             foreach ($otherVolumes as $otherVolume) {
@@ -864,7 +864,25 @@ final class OptimizeImagesCommand extends Command
                 return;
             }
             foreach ($rawVolumes as $rawVol) {
-                if (!$rawVol->isLocalFilesystem() || !is_string($rawVol->path) || !str_contains($rawVol->path, '{')) {
+                if (!$rawVol->isLocalFilesystem() || !is_string($rawVol->path)) {
+                    continue;
+                }
+                $hasToken = str_contains($rawVol->path, '{');
+                if (!$hasToken && !$otherProfile->isUserScopeEnabled()) {
+                    continue;
+                }
+                if (!$hasToken) {
+                    $scopePrefix = trim(str_replace('\\', '/', (string) ($otherProfile->userScope['prefix'] ?? '')), '/');
+                    $effectiveBase = $scopePrefix !== '' ? rtrim($rawVol->path, '/\\') . '/' . $scopePrefix : rtrim($rawVol->path, '/\\');
+                    $normBase = $this->normalizeComparablePath($effectiveBase);
+                    if (
+                        $normBase !== ''
+                        && ($normBase === $mutatedNorm || str_starts_with($normBase, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normBase . '/'))
+                    ) {
+                        $this->cacheManager->invalidateProfile($otherProfile->name);
+
+                        return;
+                    }
                     continue;
                 }
                 if ($this->localDynamicTemplateOverlaps($rawVol->path, $mutatedNorm)) {
@@ -891,7 +909,81 @@ final class OptimizeImagesCommand extends Command
                 $candBucket = trim((string) ($rawVol->driverOptions['bucket'] ?? ''));
                 $candEp = PathNormalizer::normalizeS3Endpoint((string) ($rawVol->driverOptions['endpoint'] ?? ''));
                 $rawPref = (string) ($rawVol->driverOptions['prefix'] ?? '');
-                if ($candBucket !== $mutBucket || $candEp !== $mutEp || !str_contains($rawPref, '{')) {
+                $hasToken = str_contains($rawPref, '{');
+                if ($candBucket !== $mutBucket || $candEp !== $mutEp || (!$hasToken && !$otherProfile->isUserScopeEnabled())) {
+                    continue;
+                }
+                if (!$hasToken) {
+                    $scopePrefix = trim(str_replace('\\', '/', (string) ($otherProfile->userScope['prefix'] ?? '')), '/');
+                    $basePrefix = trim(str_replace('\\', '/', $rawPref), '/');
+                    $staticPref = $basePrefix !== '' && $scopePrefix !== ''
+                        ? $basePrefix . '/' . $scopePrefix
+                        : ($basePrefix !== '' ? $basePrefix : $scopePrefix);
+                    if (
+                        $mutPref === ''
+                        || $staticPref === ''
+                        || $staticPref === $mutPref
+                        || str_starts_with($staticPref, $mutPref . '/')
+                        || str_starts_with($mutPref, $staticPref . '/')
+                    ) {
+                        $this->cacheManager->invalidateProfile($otherProfile->name);
+
+                        return;
+                    }
+                    continue;
+                }
+                $rawBeforeToken = str_replace('\\', '/', explode('{', $rawPref, 2)[0]);
+                $endsWithSlash = str_ends_with($rawBeforeToken, '/');
+                $staticPref = trim($rawBeforeToken, '/');
+                if (
+                    $mutPref === ''
+                    || $staticPref === ''
+                    || $staticPref === $mutPref
+                    || str_starts_with($staticPref, $mutPref . '/')
+                    || ($endsWithSlash ? str_starts_with($mutPref, $staticPref . '/') : str_starts_with($mutPref, $staticPref))
+                ) {
+                    $this->cacheManager->invalidateProfile($otherProfile->name);
+
+                    return;
+                }
+            }
+
+            return;
+        }
+
+        if (strtolower($mutatedVolume->driver) === 'flysystemservice') {
+            $mutService = trim((string) ($mutatedVolume->driverOptions['service'] ?? ''));
+            if ($mutService === '') {
+                return;
+            }
+            $mutPref = trim(str_replace('\\', '/', (string) ($mutatedVolume->driverOptions['prefix'] ?? '')), '/');
+            foreach ($rawVolumes as $rawVol) {
+                if (strtolower($rawVol->driver) !== 'flysystemservice') {
+                    continue;
+                }
+                $candService = trim((string) ($rawVol->driverOptions['service'] ?? ''));
+                $rawPref = (string) ($rawVol->driverOptions['prefix'] ?? '');
+                $hasToken = str_contains($rawPref, '{');
+                if ($candService !== $mutService || (!$hasToken && !$otherProfile->isUserScopeEnabled())) {
+                    continue;
+                }
+                if (!$hasToken) {
+                    $scopePrefix = trim(str_replace('\\', '/', (string) ($otherProfile->userScope['prefix'] ?? '')), '/');
+                    $basePrefix = trim(str_replace('\\', '/', $rawPref), '/');
+                    $staticPref = $basePrefix !== '' && $scopePrefix !== ''
+                        ? $basePrefix . '/' . $scopePrefix
+                        : ($basePrefix !== '' ? $basePrefix : $scopePrefix);
+                    if (
+                        $mutPref === ''
+                        || $staticPref === ''
+                        || $staticPref === $mutPref
+                        || str_starts_with($staticPref, $mutPref . '/')
+                        || str_starts_with($mutPref, $staticPref . '/')
+                    ) {
+                        $this->cacheManager->invalidateProfile($otherProfile->name);
+
+                        return;
+                    }
                     continue;
                 }
                 $rawBeforeToken = str_replace('\\', '/', explode('{', $rawPref, 2)[0]);
@@ -949,7 +1041,11 @@ final class OptimizeImagesCommand extends Command
                 trim((string) ($volume->driverOptions['bucket'] ?? '')),
                 trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
             ]),
-            'flysystemservice' => 'flysystemservice|' . ($serviceId !== '' ? $serviceId : $volume->name),
+            'flysystemservice' => implode('|', [
+                'flysystemservice',
+                $serviceId !== '' ? $serviceId : $volume->name,
+                trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
+            ]),
             default => $driver . '|' . $volume->name,
         };
     }
@@ -1198,7 +1294,7 @@ final class OptimizeImagesCommand extends Command
      */
     private function resolveProfileVolumesSafely(ProfileConfig $profile): array
     {
-        $scope = $this->volumeRegistry->getDynamicScopeKey();
+        $scope = $this->volumeRegistry->getDynamicScopeKey($profile);
         $this->profileVolumesCache ??= new WeakMap();
         if (isset($this->profileVolumesCache[$profile]) && $this->profileVolumesCache[$profile]['scope'] === $scope) {
             return $this->profileVolumesCache[$profile]['volumes'];

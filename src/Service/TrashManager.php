@@ -1557,7 +1557,9 @@ final class TrashManager implements ResetInterface
         if (strtolower($volume->driver) === 'flysystemservice') {
             $service = trim((string) ($volume->driverOptions['service'] ?? ''));
             if ($service !== '') {
-                return 'flysystemservice|' . $service . '|' . $trashDir;
+                $prefix = trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/');
+
+                return 'flysystemservice|' . $service . '|' . $prefix . '|' . $trashDir;
             }
         }
 

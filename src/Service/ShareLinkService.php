@@ -81,21 +81,25 @@ final readonly class ShareLinkService
 
         $now = new DateTimeImmutable();
         $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volumeName);
-        $usesUserToken = self::volumeUsesUserIdToken($rawVolume, $profile);
+        $usesRawUserToken = self::volumeUsesUserIdToken($rawVolume, null);
+        $usesUserScope = $profile->isUserScopeEnabled();
+        $usesUserToken = $usesRawUserToken || $usesUserScope;
         $usesDateToken = self::volumeUsesDateTokens($rawVolume);
         $resolvedUserId = null;
-        if ($usesUserToken) {
-            if ($profile->isUserScopeEnabled()) {
-                $scopedKey = $this->pathResolver->getCurrentUserKeyForProfile($profile);
-                $resolvedUserId = $scopedKey ?? (self::volumeUsesUserIdToken($rawVolume, null)
-                    ? $this->pathResolver->getCurrentUserId()
-                    : DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL);
-            } else {
-                $resolvedUserId = $this->pathResolver->getCurrentUserId();
-            }
+        $resolvedScopeKey = null;
+        if ($usesRawUserToken && $usesUserScope) {
+            $resolvedUserId = $this->pathResolver->getCurrentUserId();
+            $resolvedScopeKey = $this->pathResolver->getCurrentUserKeyForProfile($profile)
+                ?? DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL;
+        } elseif ($usesUserScope) {
+            $resolvedUserId = $this->pathResolver->getCurrentUserKeyForProfile($profile)
+                ?? DynamicPathResolver::USER_SCOPE_BYPASS_SENTINEL;
+            $resolvedScopeKey = $resolvedUserId;
+        } elseif ($usesRawUserToken) {
+            $resolvedUserId = $this->pathResolver->getCurrentUserId();
         }
         $volume = ($usesUserToken || $usesDateToken)
-            ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $rawVolume->name, $usesDateToken ? $now : null, $resolvedUserId)
+            ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $rawVolume->name, $usesDateToken ? $now : null, $resolvedUserId, $resolvedScopeKey)
             : $this->volumeRegistry->getVolumeForProfile($profile, $rawVolume->name);
         $this->assertShareGranted($profile, $cleanPath, $volume->name);
 
@@ -112,7 +116,7 @@ final readonly class ShareLinkService
             $exists = is_array($localStat);
         } else {
             $filesystem = ($usesUserToken || $usesDateToken)
-                ? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $usesDateToken ? $now : null, $resolvedUserId)
+                ? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $usesDateToken ? $now : null, $resolvedUserId, $resolvedScopeKey)
                 : $this->volumeRegistry->getFilesystem($profile, $volume->name);
             $localReal = $this->volumeRegistry->resolveManagedLocalFile($volume, $filesystem, $cleanPath);
             $localStat = $localReal !== null ? @stat($localReal) : false;
@@ -154,6 +158,9 @@ final readonly class ShareLinkService
         // using the exact same snapshot ($now) so midnight rollovers cannot break share links.
         if ($usesUserToken) {
             $params['u'] = $resolvedUserId;
+        }
+        if ($usesRawUserToken && $usesUserScope && $resolvedScopeKey !== null) {
+            $params['s'] = $resolvedScopeKey;
         }
         if ($usesDateToken) {
             $params['d'] = $now->format('Y-m-d');

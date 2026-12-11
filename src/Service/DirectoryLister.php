@@ -813,6 +813,8 @@ final class DirectoryLister implements ResetInterface
                 $volume->cacheTtl,
                 $volumeScope,
             );
+        } catch (AccessDeniedException $e) {
+            throw $e;
         } catch (Throwable) {
             return [];
         }
@@ -829,6 +831,8 @@ final class DirectoryLister implements ResetInterface
                     $volumeScope,
                 );
                 $nodes = $refreshed['data'];
+            } catch (AccessDeniedException $e) {
+                throw $e;
             } catch (Throwable) {
                 return [];
             }

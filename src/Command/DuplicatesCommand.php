@@ -200,7 +200,11 @@ final class DuplicatesCommand extends Command
                 trim((string) ($volume->driverOptions['bucket'] ?? '')),
                 trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
             ]),
-            'flysystemservice' => 'flysystemservice|' . ($serviceId !== '' ? $serviceId : $volume->name),
+            'flysystemservice' => implode('|', [
+                'flysystemservice',
+                $serviceId !== '' ? $serviceId : $volume->name,
+                trim(str_replace('\\', '/', (string) ($volume->driverOptions['prefix'] ?? '')), '/'),
+            ]),
             default => $driver . '|' . $volume->name,
         };
     }
