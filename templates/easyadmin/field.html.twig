@@ -1,10 +1,11 @@
 {# EasyAdmin index & detail display template for FileManagerField -#}
 {%- set items = liveux_fm_normalize_field_items(field.value) -%}
+{%- set eaFormOpts = (field.formTypeOptions is defined and field.formTypeOptions is iterable) ? field.formTypeOptions : {} -%}
 {%- set eaOpts = (field.customOptions is defined and field.customOptions is not null) ? field.customOptions : null -%}
-{%- set eaProfileRaw = eaOpts is not null ? eaOpts.get('profile') : null -%}
+{%- set eaProfileRaw = eaFormOpts.profile is defined ? eaFormOpts.profile : (eaOpts is not null ? eaOpts.get('profile') : null) -%}
 {%- set eaProfile = eaProfileRaw is not empty ? eaProfileRaw : 'default' -%}
-{%- set eaVolume = eaOpts is not null ? eaOpts.get('volume') : null -%}
-{%- set eaPreviewRaw = eaOpts is not null ? eaOpts.get('preview') : null -%}
+{%- set eaVolume = eaFormOpts.volume is defined ? eaFormOpts.volume : (eaOpts is not null ? eaOpts.get('volume') : null) -%}
+{%- set eaPreviewRaw = eaFormOpts.preview is defined ? eaFormOpts.preview : (eaOpts is not null ? eaOpts.get('preview') : null) -%}
 {%- set eaPreview = eaPreviewRaw is not null ? eaPreviewRaw : true -%}
 {%- if items is empty -%}
 <span class="badge bg-secondary">—</span>

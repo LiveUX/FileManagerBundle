@@ -15,6 +15,7 @@ use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\FileManagerBundle;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
+use LiveUX\FileManagerBundle\Model\DirectoryListing;
 use LiveUX\FileManagerBundle\Model\FileItem;
 use LiveUX\FileManagerBundle\Model\FolderItem;
 use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
@@ -519,7 +520,17 @@ final class ApiController implements ResetInterface
             $perPage = $all
                 ? ($hybridLimit ?? 10000)
                 : $requestedPerPage;
-            $typeFilter = ($all && !$recursive && $hybridLimit === null) ? 'all' : $this->scalarString($q, 'type', 'all');
+            $rawTypeFilter = ($all && !$recursive && $hybridLimit === null) ? 'all' : $this->scalarString($q, 'type', 'all');
+            $typeFilter = strtolower(trim($rawTypeFilter));
+            $filesOnly = $this->scalarBool($q, 'filesOnly', false);
+            $emptyByFilterConflict = false;
+            if ($filesOnly) {
+                if ($typeFilter === 'all' || $typeFilter === '') {
+                    $typeFilter = 'file';
+                } elseif ($typeFilter === 'folder') {
+                    $emptyByFilterConflict = true;
+                }
+            }
             $search = ($all && !$recursive && $hybridLimit === null) ? '' : $this->scalarString($q, 'search', '');
             $sortBy = $this->scalarString($q, 'sortBy', 'name');
             $sortDir = $this->scalarString($q, 'sortDir', 'asc');
@@ -570,29 +581,60 @@ final class ApiController implements ResetInterface
                 && $allowTreeRefresh
                 && $this->getDirectoryLister()->wasDirectoryPrewarmedInRequest($profile, $vol, $cleanPath);
             $hybridFallbackSize = max(1, $requestedPerPage ?? (int) ($profile->ui['per_page'] ?? 24));
-            $listing = ($recursive && trim($search) !== '')
-                ? $this->getDirectoryLister()->searchRecursive($profile, $vol->name, $cleanPath, $search, $typeFilter, 300, $sortBy, $sortDir)
-                : $this->getDirectoryLister()->list(
-                    profile: $profile,
-                    volumeName: $vol->name,
-                    path: $cleanPath,
-                    page: $page,
-                    perPage: $perPage,
-                    typeFilter: $typeFilter,
-                    search: $search,
-                    sortBy: $sortBy,
-                    sortDirection: $sortDir,
-                    forceRefresh: $forceRefresh && !$skipRedundantCloudRefresh,
-                    treeAlreadyRefreshed: $treeAlreadyRefreshed,
-                    hybridLimit: $hybridLimit,
-                    hybridFallbackPerPage: $hybridFallbackSize,
+            $useRecursiveListing = $recursive && (trim($search) !== '' || $filesOnly || $typeFilter === 'file');
+            if ($emptyByFilterConflict) {
+                $listing = new DirectoryListing(
+                    items: [],
+                    total: 0,
+                    page: 1,
+                    perPage: max(1, $requestedPerPage ?? $hybridFallbackSize),
+                    totalPages: 1,
+                    fromCache: false,
+                    durationMs: 0.0,
+                    serverPaginated: !$all,
                 );
+            } else {
+                $listing = $useRecursiveListing
+                    ? $this->getDirectoryLister()->searchRecursive(
+                        profile: $profile,
+                        volumeName: $vol->name,
+                        basePath: $cleanPath,
+                        search: $search,
+                        typeFilter: $typeFilter,
+                        maxResults: 300,
+                        sortBy: $sortBy,
+                        sortDirection: $sortDir,
+                        forceRefresh: $forceRefresh && !$skipRedundantCloudRefresh,
+                    )
+                    : $this->getDirectoryLister()->list(
+                        profile: $profile,
+                        volumeName: $vol->name,
+                        path: $cleanPath,
+                        page: $page,
+                        perPage: $perPage,
+                        typeFilter: $typeFilter,
+                        search: $search,
+                        sortBy: $sortBy,
+                        sortDirection: $sortDir,
+                        forceRefresh: $forceRefresh && !$skipRedundantCloudRefresh,
+                        treeAlreadyRefreshed: $treeAlreadyRefreshed,
+                        hybridLimit: $hybridLimit,
+                        hybridFallbackPerPage: $hybridFallbackSize,
+                    );
+            }
 
             $serverPaginated = (!$all && !$recursive) || $listing->serverPaginated;
             $responseItems = $listing->items;
             $responsePage = $listing->page;
             $responsePerPage = $listing->perPage;
             $responseTotalPages = $listing->totalPages;
+            if ($useRecursiveListing && !$emptyByFilterConflict && $requestedPerPage !== null && !$all && ($filesOnly || $typeFilter === 'file') && trim($search) === '') {
+                $responsePerPage = max(1, $requestedPerPage);
+                $responseTotalPages = max(1, (int) ceil($listing->total / $responsePerPage));
+                $responsePage = min(max(1, $page), $responseTotalPages);
+                $responseItems = array_slice($listing->items, ($responsePage - 1) * $responsePerPage, $responsePerPage);
+                $serverPaginated = true;
+            }
 
             $hasFileItems = false;
             foreach ($responseItems as $item) {
@@ -637,7 +679,7 @@ final class ApiController implements ResetInterface
                 'volumeLabel' => $vol->label,
                 'path' => $cleanPath,
                 'fallbackApplied' => $fallbackApplied,
-                'recursive' => $recursive && trim($search) !== '',
+                'recursive' => $useRecursiveListing,
                 'serverPaginated' => $serverPaginated,
                 'filterApplied' => $serverPaginated,
                 'breadcrumbs' => $this->buildBreadcrumbs($cleanPath),
@@ -2152,14 +2194,17 @@ final class ApiController implements ResetInterface
         $hasVolatileMeta = $hasFromCache || $hasDurationMs;
         $baseJson = '';
 
+        $encodeFlags = JsonResponse::DEFAULT_ENCODING_OPTIONS | JSON_INVALID_UTF8_SUBSTITUTE;
         if (!$hasVolatileMeta) {
-            $json = (string) json_encode($data, JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $encoded = json_encode($data, $encodeFlags);
+            $json = is_string($encoded) ? $encoded : '{}';
             $etag = sha1($json);
             $response = new JsonResponse($json, Response::HTTP_OK, [], true);
         } else {
             $etagData = $data;
             unset($etagData['durationMs'], $etagData['fromCache']);
-            $baseJson = (string) json_encode($etagData, JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $encodedBase = json_encode($etagData, $encodeFlags);
+            $baseJson = is_string($encodedBase) ? $encodedBase : '{}';
             $etag = sha1($baseJson);
             $response = new JsonResponse(null, Response::HTTP_OK);
         }
@@ -2188,16 +2233,19 @@ final class ApiController implements ResetInterface
      */
     private function spliceVolatileJsonFields(string $baseJson, array $data, bool $hasFromCache, bool $hasDurationMs): string
     {
+        $encodeFlags = JsonResponse::DEFAULT_ENCODING_OPTIONS | JSON_INVALID_UTF8_SUBSTITUTE;
         $extras = [];
         if ($hasFromCache) {
-            $extras[] = '"fromCache":' . json_encode($data['fromCache'], JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $extras[] = '"fromCache":' . json_encode($data['fromCache'], $encodeFlags);
         }
         if ($hasDurationMs) {
-            $extras[] = '"durationMs":' . json_encode($data['durationMs'], JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $extras[] = '"durationMs":' . json_encode($data['durationMs'], $encodeFlags);
         }
 
         if ($extras === [] || !str_starts_with($baseJson, '{') || !str_ends_with($baseJson, '}')) {
-            return (string) json_encode($data, JsonResponse::DEFAULT_ENCODING_OPTIONS);
+            $fallback = json_encode($data, $encodeFlags);
+
+            return is_string($fallback) ? $fallback : '{}';
         }
 
         $extraCsv = implode(',', $extras);

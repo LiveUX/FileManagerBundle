@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Cartella di destinazione non valida: esiste già un file nel percorso principale."
     file_exists: "Il file di destinazione esiste già e non può essere sovrascritto."
     operation_failed: "Impossibile completare l'operazione richiesta sul file."
+    rollback_token_expired: "La sessione di annullamento del caricamento è scaduta."
 
 dropzone_widget:
     tab_upload: "Carica"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Massimo %max% file consentiti."
     readonly_notice: "Campo di sola lettura."
     access_denied: "Accedi per caricare o selezionare file."
+    queued: "In attesa di invio"
+    uploaded_pending_submit: "Caricato"
+    upload_partial_error: "Alcuni file non sono stati caricati. Rimuovi o correggi i file non riusciti e riprova."
+    uploading_before_submit: "Caricamento dei file prima dell’invio..."

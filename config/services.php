@@ -63,6 +63,7 @@ use LiveUX\FileManagerBundle\Service\ShareLinkService;
 use LiveUX\FileManagerBundle\Service\StorageQuotaChecker;
 use LiveUX\FileManagerBundle\Service\TrashManager;
 use LiveUX\FileManagerBundle\Service\UploadManager;
+use LiveUX\FileManagerBundle\Service\UploadRollbackService;
 use LiveUX\FileManagerBundle\Service\ZipArchiveService;
 use LiveUX\FileManagerBundle\Storage\FlysystemStorageFactory;
 use LiveUX\FileManagerBundle\Storage\StorageFactoryInterface;
@@ -160,6 +161,9 @@ return static function (ContainerConfigurator $container): void {
         ->tag('kernel.reset', ['method' => 'reset']);
     $services->set(ProfileFileScanner::class);
     $services->set(UploadManager::class);
+    $services->set(UploadRollbackService::class)
+        ->arg('$signingSecret', param('kernel.secret'))
+        ->arg('$replayCache', service('cache.app')->nullOnInvalid());
     $services->set(PresignedUploadService::class)
         ->arg('$signingSecret', param('kernel.secret'))
         ->arg('$replayCache', service('cache.app')->nullOnInvalid())
@@ -276,8 +280,7 @@ return static function (ContainerConfigurator $container): void {
             ]),
         ]);
     $services->set(DropzoneComponent::class)
-        ->share(false)
-        ->tag('kernel.reset', ['method' => 'reset']);
+        ->share(false);
     $services->set(FileManagerTwigRuntime::class)
         ->args([
             '$iconSetRegistry' => null,

@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Invalid target directory: a file already exists at the parent path."
     file_exists: "Target file already exists and cannot be overwritten."
     operation_failed: "The requested file operation could not be completed."
+    rollback_token_expired: "Upload rollback session has expired."
 dropzone_widget:
     tab_upload: "Upload"
     tab_library: "My Files"
@@ -539,3 +540,7 @@ dropzone_widget:
     max_files_reached: "Maximum %max% files allowed."
     readonly_notice: "Read-only field."
     access_denied: "Sign in to upload or select files."
+    queued: "Pending upload"
+    uploaded_pending_submit: "Uploaded"
+    upload_partial_error: "Some files failed to upload. Please fix or remove failed files and try again."
+    uploading_before_submit: "Uploading files before submitting..."

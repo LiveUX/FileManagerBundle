@@ -143,9 +143,31 @@ final class StorageQuotaChecker implements ResetInterface
             );
         }
 
-        $volumeLockKeys = $this->collectOverlappingVolumeLockKeys($profile, $volumeScope, null);
+        $lockPlan = $this->collectHierarchicalVolumeLockPlan($profile, $volumeScope);
 
-        return $this->withExclusiveVolumeLocks($volumeLockKeys, $callback);
+        return $this->withHierarchicalVolumeLocks($lockPlan, $callback);
+    }
+
+    /**
+     * @param list<array{key: string, mode: 'ex'|'sh'}> $lockPlan
+     * @param callable(): T                             $callback
+     *
+     * @template T
+     *
+     * @return T
+     */
+    private function withHierarchicalVolumeLocks(array $lockPlan, callable $callback): mixed
+    {
+        $runner = $callback;
+        foreach (array_reverse($lockPlan) as $step) {
+            $next = $runner;
+            $key = $step['key'];
+            $runner = $step['mode'] === 'sh'
+                ? fn (): mixed => $this->withSharedVolumeLock($key, $next)
+                : fn (): mixed => $this->withExclusiveVolumeLock($key, $next);
+        }
+
+        return $runner();
     }
 
     /**
@@ -162,25 +184,6 @@ final class StorageQuotaChecker implements ResetInterface
         foreach (array_reverse($volumeLockKeys) as $lockKey) {
             $next = $runner;
             $runner = fn (): mixed => $this->withSharedVolumeLock($lockKey, $next);
-        }
-
-        return $runner();
-    }
-
-    /**
-     * @param list<string>  $volumeLockKeys
-     * @param callable(): T $callback
-     *
-     * @template T
-     *
-     * @return T
-     */
-    private function withExclusiveVolumeLocks(array $volumeLockKeys, callable $callback): mixed
-    {
-        $runner = $callback;
-        foreach (array_reverse($volumeLockKeys) as $lockKey) {
-            $next = $runner;
-            $runner = fn (): mixed => $this->withExclusiveVolumeLock($lockKey, $next);
         }
 
         return $runner();
@@ -250,6 +253,49 @@ final class StorageQuotaChecker implements ResetInterface
     }
 
     /**
+     * Builds a deadlock-free hierarchical lock plan for volume-wide writes:
+     * strict ancestor volumes take `LOCK_SH` (allowing isolated `user_scope` tenants to run in parallel),
+     * while the target volume and any strict descendant volumes take `LOCK_EX` (serializing unscoped
+     * admin writes cleanly against in-flight tenant operations). Locks are ordered globally by key.
+     *
+     * @return list<array{key: string, mode: 'ex'|'sh'}>
+     */
+    private function collectHierarchicalVolumeLockPlan(ProfileConfig $profile, string $lockScope): array
+    {
+        /** @var array<string, 'ex'|'sh'> $byKey */
+        $byKey = [];
+        $register = static function (array &$map, string $key, string $mode): void {
+            if (!isset($map[$key]) || $mode === 'ex') {
+                $map[$key] = $mode;
+            }
+        };
+
+        $selfKey = 'quota_' . substr(hash('sha256', $lockScope), 0, 3);
+        $register($byKey, $selfKey, 'ex');
+
+        foreach ($this->volumeRegistry->getAllResolvedVolumes() as $candidateVolume) {
+            $otherScope = $this->resolvePhysicalLockScope($profile, $candidateVolume);
+            if ($otherScope === $lockScope) {
+                continue;
+            }
+            $otherKey = 'quota_' . substr(hash('sha256', $otherScope), 0, 3);
+            if ($this->isPhysicalScopeAncestorOrEqual($otherScope, $lockScope)) {
+                $register($byKey, $otherKey, 'sh');
+            } elseif ($this->isPhysicalScopeAncestorOrEqual($lockScope, $otherScope)) {
+                $register($byKey, $otherKey, 'ex');
+            }
+        }
+
+        ksort($byKey, SORT_STRING);
+        $plan = [];
+        foreach ($byKey as $key => $mode) {
+            $plan[] = ['key' => $key, 'mode' => $mode];
+        }
+
+        return $plan;
+    }
+
+    /**
      * @return list<string>
      */
     private function collectOverlappingVolumeLockKeys(
@@ -272,10 +318,70 @@ final class StorageQuotaChecker implements ResetInterface
             }
         }
 
+        if ($dirScope !== null && $this->volumeRegistry->hasDynamicOrUserScopedProfiles()) {
+            $this->appendIntermediateQuotaLockKeys($lockScope, $dirScope, $keys);
+        }
+
         $unique = array_values(array_unique($keys));
         sort($unique, SORT_STRING);
 
         return $unique;
+    }
+
+    /**
+     * Adds `quota_*` lock keys for every intermediate physical scope between `$rootScope` and `$dirScope`
+     * so unscoped admin directory-scoped writes acquire `LOCK_SH` on any nested `user_scope` / dynamic
+     * tenant root and serialize cleanly against that tenant's exclusive quota/zip/dedup lock.
+     *
+     * @param list<string> $keys
+     */
+    private function appendIntermediateQuotaLockKeys(string $rootScope, string $dirScope, array &$keys): void
+    {
+        if ($rootScope === $dirScope || !$this->isPhysicalScopeAncestorOrEqual($rootScope, $dirScope)) {
+            return;
+        }
+
+        $basePrefix = '';
+        $tail = '';
+        if (str_starts_with($rootScope, 'local|') && str_starts_with($dirScope, 'local|')) {
+            $rootPath = substr($rootScope, 6);
+            $dirPath = substr($dirScope, 6);
+            $basePrefix = 'local|' . $rootPath;
+            $tail = ltrim(substr($dirPath, strlen($rootPath)), '/');
+        } elseif (str_starts_with($rootScope, 's3|') && str_starts_with($dirScope, 's3|')) {
+            $rParts = explode('|', $rootScope, 4);
+            $dParts = explode('|', $dirScope, 4);
+            if (count($rParts) !== 4 || count($dParts) !== 4) {
+                return;
+            }
+            $basePrefix = 's3|' . $rParts[1] . '|' . $rParts[2] . '|' . $rParts[3];
+            $tail = ltrim(substr($dParts[3], strlen($rParts[3])), '/');
+        } elseif (str_starts_with($rootScope, 'flysystemservice|') && str_starts_with($dirScope, 'flysystemservice|')) {
+            $rParts = explode('|', $rootScope, 3);
+            $dParts = explode('|', $dirScope, 3);
+            if (count($rParts) !== 3 || count($dParts) !== 3) {
+                return;
+            }
+            $basePrefix = 'flysystemservice|' . $rParts[1] . '|' . $rParts[2];
+            $tail = ltrim(substr($dParts[2], strlen($rParts[2])), '/');
+        } else {
+            return;
+        }
+
+        if ($tail === '') {
+            return;
+        }
+
+        $running = $basePrefix;
+        $needsLeadingSlash = !str_ends_with($running, '|') && !str_ends_with($running, '/');
+        foreach (explode('/', $tail) as $segment) {
+            if ($segment === '') {
+                continue;
+            }
+            $running .= ($needsLeadingSlash ? '/' : '') . $segment;
+            $needsLeadingSlash = true;
+            $keys[] = 'quota_' . substr(hash('sha256', $running), 0, 3);
+        }
     }
 
     private function isPhysicalScopeAncestorOrEqual(string $ancestorScope, string $targetScope): bool

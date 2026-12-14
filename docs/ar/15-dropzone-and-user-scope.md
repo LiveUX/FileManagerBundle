@@ -96,4 +96,5 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 </p>
 
 - **5 أشكال جاهزة:** `variant="default" | "compact" | "minimal" | "card" | "avatar"` (مثال: `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`).
-- **تخصيص التصميم:** عدّل متغيرات CSS (`--dz-bg`, `--dz-primary`, `--dz-border`, `--dz-radius`) عبر `class`، أو تجاوز القالب في `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` مع الحفاظ على `data-controller` وأهداف Stimulus (`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`).
+- **تخصيص التصميم:** عدّل متغيرات CSS (`--liveux-fm-dz-bg`, `--liveux-fm-dz-primary`, `--liveux-fm-dz-border`, `--liveux-fm-dz-radius`) عبر `class`، أو تجاوز القالب في `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` مع الحفاظ على `data-controller` وأهداف Stimulus (`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`).
+- **الرفع المؤجل عند الإرسال والتراجع الآمن (`v0.3.5`):** استخدم `:autoUpload="false"` لتخزين الملفات في قائمة انتظار محلية (`0` بايت عند الاختيار) مع معاينات محلية، والاعتراض التلقائي لإرسال `<form>` أو استدعاء `uploadPending()` و`rollbackSessionUploads()` (رموز HMAC لمرة واحدة)، وحذف فعلي مستقل عن المحرك عبر `UploadRollbackService::deleteByProfilePath()`.

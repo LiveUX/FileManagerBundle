@@ -31,6 +31,7 @@ use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\StreamedResponse;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 use Symfony\Component\HttpKernel\Exception\GoneHttpException;
@@ -421,6 +422,7 @@ final readonly class ShareController
         $response->headers->set('X-Content-Type-Options', 'nosniff');
         $response->headers->set('Referrer-Policy', 'no-referrer');
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('X-Robots-Tag', 'noindex, nofollow');
 
         if ($response->getStatusCode() === Response::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE) {
@@ -525,6 +527,7 @@ final readonly class ShareController
 
         $redirect = new RedirectResponse($url, Response::HTTP_FOUND);
         $redirect->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $redirect->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $redirect->headers->set('Referrer-Policy', 'no-referrer');
         $redirect->headers->set('X-Content-Type-Options', 'nosniff');
         $redirect->headers->set('X-Robots-Tag', 'noindex, nofollow');

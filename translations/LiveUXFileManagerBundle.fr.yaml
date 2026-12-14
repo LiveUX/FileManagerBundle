@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Dossier cible invalide : un fichier existe déjà au chemin parent."
     file_exists: "Le fichier cible existe déjà et ne peut pas être écrasé."
     operation_failed: "L'opération demandée sur le fichier n'a pas pu être effectuée."
+    rollback_token_expired: "La session d’annulation du téléversement a expiré."
 
 dropzone_widget:
     tab_upload: "Téléverser"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Maximum %max% fichiers autorisés."
     readonly_notice: "Champ en lecture seule."
     access_denied: "Connectez-vous pour téléverser ou sélectionner des fichiers."
+    queued: "En attente d’envoi"
+    uploaded_pending_submit: "Téléversé"
+    upload_partial_error: "Certains fichiers n’ont pas pu être téléversés. Veuillez corriger ou retirer les fichiers en échec puis réessayer."
+    uploading_before_submit: "Téléversement des fichiers avant l’envoi..."

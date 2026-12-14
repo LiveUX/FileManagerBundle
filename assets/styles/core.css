@@ -254,6 +254,7 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
 /* Automatic & Explicit Dark Mode ([data-bs-theme="dark"], .dark, [data-theme="dark"], [data-fm-color-scheme="dark"]) */
 :is([data-bs-theme="dark"], .dark, [data-theme="dark"]) :is(.liveux-fm-root, .liveux-fm-picker, dialog.liveux-fm-dialog):not([data-fm-color-scheme="light"]),
 :is(.liveux-fm-root, .liveux-fm-picker, dialog.liveux-fm-dialog)[data-fm-color-scheme="dark"] {
+    color-scheme: dark;
     --liveux-fm-bg: #0f172a;
     --liveux-fm-surface-muted: #111c33;
     --liveux-fm-surface-subtle: #1e293b;
@@ -289,6 +290,10 @@ dialog.liveux-fm-dialog [data-liveux-theme="unstyled"],
     --liveux-fm-shadow-modal: 0 22px 54px rgba(0, 0, 0, 0.55);
 }
 /* @liveux-slice:dark-root-tokens-end */
+
+:is(.liveux-fm-root, .liveux-fm-picker, dialog.liveux-fm-dialog)[data-fm-color-scheme="light"] {
+    color-scheme: light;
+}
 
 /* Dark Mode Overrides for All Theme Variants (Applies to Both Browser & FormType Pickers) */
 :is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-root:not([data-fm-color-scheme="light"]) [data-liveux-theme="tailwind"],

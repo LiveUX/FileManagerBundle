@@ -58,7 +58,10 @@ jobs:
                     "symfony/form:${{ matrix.symfony }}" \
                     "symfony/framework-bundle:${{ matrix.symfony }}" \
                     "symfony/http-foundation:${{ matrix.symfony }}" \
+                    "symfony/http-kernel:${{ matrix.symfony }}" \
                     "symfony/mime:${{ matrix.symfony }}" \
+                    "symfony/options-resolver:${{ matrix.symfony }}" \
+                    "symfony/routing:${{ matrix.symfony }}" \
                     "symfony/security-core:${{ matrix.symfony }}" \
                     "symfony/security-csrf:${{ matrix.symfony }}" \
                     "symfony/string:${{ matrix.symfony }}" \

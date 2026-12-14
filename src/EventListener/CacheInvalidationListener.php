@@ -985,11 +985,15 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             $profileQuotaDetail = $this->isQuotaDetailEnabled($profile);
             $profileDuplicate = $this->isDuplicateDetectionEnabled($profile);
             $candidates = $this->resolveProfileCandidateVolumes($profile);
+            /** @var array<string, VolumeConfig> $matchedExactCandidates */
+            $matchedExactCandidates = [];
             foreach ($candidates as $candidate) {
                 $candRoot = $this->pathNormalizer->buildCanonicalKey($candidate, '', $profileBase);
                 if ($candRoot === $mutatedRootCanonical) {
                     if ($this->hasDistinctOverlappingLocalPaths($mutatedVolume, $candidate)) {
                         $this->invalidateProfileKey($profileName);
+                    } else {
+                        $matchedExactCandidates[$candidate->name] = $candidate;
                     }
                     continue;
                 }
@@ -1009,7 +1013,12 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     }
                 }
             }
-            $this->invalidateDynamicTenantTemplatesForProfile($profile, $mutatedVolume);
+            /** @var array<string, true> $matchedExactVolumeNames */
+            $matchedExactVolumeNames = array_fill_keys(array_keys($matchedExactCandidates), true);
+            $this->invalidateDynamicTenantTemplatesForProfile($profile, $mutatedVolume, $matchedExactVolumeNames);
+            if ($matchedExactCandidates !== [] && $profile->isUserScopeEnabled()) {
+                $this->invalidateUnscopedAdminRootCaches($profile, $matchedExactCandidates, $profileBase, $profileQuota, $profileQuotaDetail, $profileDuplicate);
+            }
         }
 
         foreach ($overlapping as $candRoot => $entry) {
@@ -1136,35 +1145,131 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
      * When a static admin volume (e.g. `/uploads/users` or S3 prefix `users`) mutates a directory
      * overlapping a dynamic `{user_id}` / `{Y}/{m}/{d}` template volume (local OR AwsS3),
      * invalidates that profile's cache scope so affected tenant trees/quotas never stay stale.
+     *
+     * @param array<string, true> $matchedExactVolumeNames
      */
     private function invalidateDynamicTenantTemplatesForProfile(
         ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
+        array $matchedExactVolumeNames = [],
     ): void {
         if ($this->configProvider === null) {
             return;
         }
 
         if ($mutatedVolume->isLocalFilesystem() && $mutatedVolume->path !== null) {
-            $this->invalidateLocalDynamicTemplatesForProfile($profile, $mutatedVolume->path);
+            $this->invalidateLocalDynamicTemplatesForProfile($profile, $mutatedVolume->path, $matchedExactVolumeNames);
 
             return;
         }
 
         if (strtolower($mutatedVolume->driver) === 'awss3') {
-            $this->invalidateS3DynamicTemplatesForProfile($profile, $mutatedVolume);
+            $this->invalidateS3DynamicTemplatesForProfile($profile, $mutatedVolume, $matchedExactVolumeNames);
 
             return;
         }
 
-        if (strtolower($mutatedVolume->driver) === 'flysystemservice' && $this->matchesFlysystemServiceDynamicTemplate($profile, $mutatedVolume)) {
+        if (strtolower($mutatedVolume->driver) === 'flysystemservice' && $this->matchesFlysystemServiceDynamicTemplate($profile, $mutatedVolume, $matchedExactVolumeNames)) {
             $this->invalidateProfileKey($profile->name);
         }
     }
 
+    /**
+     * Keeps an admin's bypassed root tree/quota/duplicate/intermediate-dir caches fresh on user_scope profiles
+     * without wiping unrelated tenants' caches via invalidateProfile().
+     *
+     * @param array<string, VolumeConfig> $matchedExactCandidates
+     */
+    private function invalidateUnscopedAdminRootCaches(
+        ProfileConfig $profile,
+        array $matchedExactCandidates,
+        string $profileBase,
+        bool $quota,
+        bool $quotaDetail,
+        bool $duplicate,
+    ): void {
+        foreach ($matchedExactCandidates as $candidate) {
+            $rawVol = $this->resolveUnscopedRawVolumeForProfile($profile, $candidate->name);
+            if ($rawVol === null) {
+                continue;
+            }
+            if (
+                ($rawVol->path !== null && str_contains($rawVol->path, '{'))
+                || (is_string($rawVol->driverOptions['prefix'] ?? null) && str_contains($rawVol->driverOptions['prefix'], '{'))
+            ) {
+                continue;
+            }
+
+            $unscopedRoot = $this->pathNormalizer->buildCanonicalKey($rawVol, '', $profileBase);
+            $candRoot = $this->pathNormalizer->buildCanonicalKey($candidate, '', $profileBase);
+            if ($unscopedRoot === $candRoot) {
+                continue;
+            }
+
+            $this->invalidateScopedVolume($rawVol, $profileBase);
+            $prefix = PathNormalizer::buildCanonicalChildPrefix($unscopedRoot);
+            $this->invalidateRootCachesByPrefix($prefix, $unscopedRoot, $quota, $quotaDetail, $duplicate);
+            $this->invalidateIntermediateCanonicalDirs($unscopedRoot, $candRoot);
+        }
+    }
+
+    private function resolveUnscopedRawVolumeForProfile(ProfileConfig $profile, string $volumeName): ?VolumeConfig
+    {
+        if ($profile->volumes === []) {
+            if ($volumeName !== $profile->name) {
+                return null;
+            }
+
+            return new VolumeConfig(
+                name: $profile->name,
+                label: $profile->name,
+                group: $profile->driver === 'LocalFileSystem' ? 'local' : 'network',
+                driver: $profile->driver,
+                path: $profile->path,
+                urlPrefix: $profile->urlPrefix,
+                private: $profile->private,
+                driverOptions: $profile->driverOptions,
+            );
+        }
+
+        if ($this->configProvider === null || !in_array($volumeName, $profile->volumes, true) || !$this->configProvider->hasVolume($volumeName)) {
+            return null;
+        }
+
+        return $this->configProvider->getVolume($volumeName);
+    }
+
+    private function invalidateIntermediateCanonicalDirs(string $ancestorRoot, string $descendantRoot): void
+    {
+        $prefix = PathNormalizer::buildCanonicalChildPrefix($ancestorRoot);
+        if (!str_starts_with($descendantRoot, $prefix)) {
+            return;
+        }
+
+        $rel = trim(substr($descendantRoot, strlen($prefix)), '/');
+        if ($rel === '') {
+            return;
+        }
+
+        $segments = explode('/', $rel);
+        array_pop($segments);
+        $cursor = $ancestorRoot;
+        foreach ($segments as $segment) {
+            if ($segment === '') {
+                continue;
+            }
+            $cursor = PathNormalizer::buildCanonicalChildPrefix($cursor) . $segment;
+            $this->invalidateDirectoryKey($cursor);
+        }
+    }
+
+    /**
+     * @param array<string, true> $matchedExactVolumeNames
+     */
     private function matchesFlysystemServiceDynamicTemplate(
         ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
+        array $matchedExactVolumeNames = [],
     ): bool {
         if ($this->configProvider === null) {
             return false;
@@ -1205,8 +1310,10 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     || $staticPrefix === ''
                     || $staticPrefix === $mutatedPrefix
                     || str_starts_with($staticPrefix, $mutatedPrefix . '/')
-                    || str_starts_with($mutatedPrefix, $staticPrefix . '/')
                 ) {
+                    return true;
+                }
+                if (!isset($matchedExactVolumeNames[$volName]) && str_starts_with($mutatedPrefix, $staticPrefix . '/')) {
                     return true;
                 }
                 continue;
@@ -1219,7 +1326,12 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 || $staticPrefix === ''
                 || $staticPrefix === $mutatedPrefix
                 || str_starts_with($staticPrefix, $mutatedPrefix . '/')
-                || ($endsWithSlash ? str_starts_with($mutatedPrefix, $staticPrefix . '/') : str_starts_with($mutatedPrefix, $staticPrefix))
+            ) {
+                return true;
+            }
+            if (
+                !isset($matchedExactVolumeNames[$volName])
+                && ($endsWithSlash ? str_starts_with($mutatedPrefix, $staticPrefix . '/') : str_starts_with($mutatedPrefix, $staticPrefix))
             ) {
                 return true;
             }
@@ -1228,18 +1340,26 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         return false;
     }
 
+    /**
+     * @param array<string, true> $matchedExactVolumeNames
+     */
     private function invalidateLocalDynamicTemplatesForProfile(
         ProfileConfig $profile,
         string $mutatedLocalPath,
+        array $matchedExactVolumeNames = [],
     ): void {
-        if ($this->matchesLocalDynamicTemplate($profile, $mutatedLocalPath)) {
+        if ($this->matchesLocalDynamicTemplate($profile, $mutatedLocalPath, $matchedExactVolumeNames)) {
             $this->invalidateProfileKey($profile->name);
         }
     }
 
+    /**
+     * @param array<string, true> $matchedExactVolumeNames
+     */
     private function matchesLocalDynamicTemplate(
         ProfileConfig $profile,
         string $mutatedLocalPath,
+        array $matchedExactVolumeNames = [],
     ): bool {
         if ($this->configProvider === null) {
             return false;
@@ -1266,11 +1386,13 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 $scopePrefix = trim(str_replace('\\', '/', (string) ($profile->userScope['prefix'] ?? '')), '/');
                 $effectiveBase = $scopePrefix !== '' ? rtrim($rawPath, '/\\') . '/' . $scopePrefix : rtrim($rawPath, '/\\');
                 $normBase = $this->normalizePhysicalPath($effectiveBase);
-                if (
-                    $normBase !== ''
-                    && ($normBase === $mutatedNorm || str_starts_with($normBase, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normBase . '/'))
-                ) {
-                    return true;
+                if ($normBase !== '') {
+                    if ($normBase === $mutatedNorm || str_starts_with($normBase, $mutatedNorm . '/')) {
+                        return true;
+                    }
+                    if (!isset($matchedExactVolumeNames[$volName]) && str_starts_with($mutatedNorm, $normBase . '/')) {
+                        return true;
+                    }
                 }
                 continue;
             }
@@ -1278,11 +1400,13 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
             $endsWithSep = str_ends_with($staticPrefix, '/') || str_ends_with($staticPrefix, '\\');
             if ($endsWithSep) {
                 $normPrefix = $this->normalizePhysicalPath($staticPrefix);
-                if (
-                    $normPrefix !== ''
-                    && ($normPrefix === $mutatedNorm || str_starts_with($normPrefix, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normPrefix . '/'))
-                ) {
-                    return true;
+                if ($normPrefix !== '') {
+                    if ($normPrefix === $mutatedNorm || str_starts_with($normPrefix, $mutatedNorm . '/')) {
+                        return true;
+                    }
+                    if (!isset($matchedExactVolumeNames[$volName]) && str_starts_with($mutatedNorm, $normPrefix . '/')) {
+                        return true;
+                    }
                 }
             } else {
                 $slashed = str_replace('\\', '/', $staticPrefix);
@@ -1293,11 +1417,13 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     $leafPrefix = PathNormalizer::foldCaseInsensitivePath($leafPrefix);
                 }
                 $normDir = $dirPart !== '' ? $this->normalizePhysicalPath($dirPart) : '';
-                if (
-                    $normDir !== ''
-                    && ($normDir === $mutatedNorm || str_starts_with($normDir, $mutatedNorm . '/') || str_starts_with($mutatedNorm, $normDir . '/' . $leafPrefix))
-                ) {
-                    return true;
+                if ($normDir !== '') {
+                    if ($normDir === $mutatedNorm || str_starts_with($normDir, $mutatedNorm . '/')) {
+                        return true;
+                    }
+                    if (!isset($matchedExactVolumeNames[$volName]) && str_starts_with($mutatedNorm, $normDir . '/' . $leafPrefix)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1305,18 +1431,26 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
         return false;
     }
 
+    /**
+     * @param array<string, true> $matchedExactVolumeNames
+     */
     private function invalidateS3DynamicTemplatesForProfile(
         ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
+        array $matchedExactVolumeNames = [],
     ): void {
-        if ($this->matchesS3DynamicTemplate($profile, $mutatedVolume)) {
+        if ($this->matchesS3DynamicTemplate($profile, $mutatedVolume, $matchedExactVolumeNames)) {
             $this->invalidateProfileKey($profile->name);
         }
     }
 
+    /**
+     * @param array<string, true> $matchedExactVolumeNames
+     */
     private function matchesS3DynamicTemplate(
         ProfileConfig $profile,
         VolumeConfig $mutatedVolume,
+        array $matchedExactVolumeNames = [],
     ): bool {
         if ($this->configProvider === null) {
             return false;
@@ -1359,8 +1493,10 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                     || $staticPrefix === ''
                     || $staticPrefix === $mutatedPrefix
                     || str_starts_with($staticPrefix, $mutatedPrefix . '/')
-                    || str_starts_with($mutatedPrefix, $staticPrefix . '/')
                 ) {
+                    return true;
+                }
+                if (!isset($matchedExactVolumeNames[$volName]) && str_starts_with($mutatedPrefix, $staticPrefix . '/')) {
                     return true;
                 }
                 continue;
@@ -1373,7 +1509,12 @@ final class CacheInvalidationListener implements EventSubscriberInterface, Reset
                 || $staticPrefix === ''
                 || $staticPrefix === $mutatedPrefix
                 || str_starts_with($staticPrefix, $mutatedPrefix . '/')
-                || ($endsWithSlash ? str_starts_with($mutatedPrefix, $staticPrefix . '/') : str_starts_with($mutatedPrefix, $staticPrefix))
+            ) {
+                return true;
+            }
+            if (
+                !isset($matchedExactVolumeNames[$volName])
+                && ($endsWithSlash ? str_starts_with($mutatedPrefix, $staticPrefix . '/') : str_starts_with($mutatedPrefix, $staticPrefix))
             ) {
                 return true;
             }

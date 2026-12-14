@@ -482,7 +482,9 @@ final class PathNormalizer implements ResetInterface
         $endpoint = is_string($volume->driverOptions['endpoint'] ?? null) ? $volume->driverOptions['endpoint'] : '';
         $prefix = is_string($volume->driverOptions['prefix'] ?? null) ? $volume->driverOptions['prefix'] : '';
         $service = is_string($volume->driverOptions['service'] ?? null) ? trim($volume->driverOptions['service']) : '';
-        $cacheKey = $volume->driver . "\0" . $volume->name . "\0" . ($volume->path ?? '') . "\0" . $bucket . "\0" . $endpoint . "\0" . $prefix . "\0" . $service . "\0" . $basePath;
+        $scopeBase = $volume->scopeBasePath ?? '';
+        $scopeSub = $volume->userScopeSubpath ?? '';
+        $cacheKey = $volume->driver . "\0" . $volume->name . "\0" . ($volume->path ?? '') . "\0" . $scopeBase . "\0" . $scopeSub . "\0" . $bucket . "\0" . $endpoint . "\0" . $prefix . "\0" . $service . "\0" . $basePath;
 
         if (isset($this->volumeRootPrefixCache[$cacheKey])) {
             return $this->volumeRootPrefixCache[$cacheKey];
@@ -495,7 +497,13 @@ final class PathNormalizer implements ResetInterface
             $cleanPrefix = $prefix !== '' ? $this->normalize($prefix) : '';
             $resolved = UnicodeHelper::toNfc($cleanPrefix === '' ? sprintf('s3::%s', $bucketScope) : sprintf('s3::%s/%s', $bucketScope, $cleanPrefix));
         } elseif ($volume->driver === 'LocalFileSystem' && $volume->path !== null) {
-            $relativeToBase = $this->computeRelativeToBase(UnicodeHelper::toNfc($volume->path), UnicodeHelper::toNfc($basePath));
+            if ($scopeBase !== '' && $scopeSub !== '') {
+                $baseRel = $this->computeRelativeToBase(UnicodeHelper::toNfc($scopeBase), UnicodeHelper::toNfc($basePath));
+                $cleanSub = $this->normalize($scopeSub);
+                $relativeToBase = $baseRel === '' ? $cleanSub : ($cleanSub === '' ? $baseRel : $baseRel . '/' . $cleanSub);
+            } else {
+                $relativeToBase = $this->computeRelativeToBase(UnicodeHelper::toNfc($volume->path), UnicodeHelper::toNfc($basePath));
+            }
             $resolved = UnicodeHelper::toNfc($relativeToBase === '' ? 'local::' : 'local::' . $relativeToBase);
         } elseif ($volume->driver === 'FlysystemService' && $service !== '') {
             $serviceScope = substr(hash('sha256', $service), 0, 12);
@@ -636,7 +644,8 @@ final class PathNormalizer implements ResetInterface
         $cmpVolume = $isCaseInsensitive ? self::foldCaseInsensitivePath($cleanVolume) : $cleanVolume;
         $cmpBase = $isCaseInsensitive ? self::foldCaseInsensitivePath($cleanBase) : $cleanBase;
 
-        if ($cmpBase !== '' && ($cmpVolume === $cmpBase || str_starts_with($cmpVolume, $cmpBase . '/'))) {
+        $basePrefix = $cmpBase === '/' ? '/' : $cmpBase . '/';
+        if ($cmpBase !== '' && ($cmpVolume === $cmpBase || str_starts_with($cmpVolume, $basePrefix))) {
             if ($cmpVolume === $cmpBase) {
                 return '';
             }
@@ -667,7 +676,11 @@ final class PathNormalizer implements ResetInterface
             return $this->canonicalPhysicalPathCache[$path];
         }
 
-        $slashed = $this->normalizeDriveLetter(rtrim(str_replace('\\', '/', $path), '/'));
+        $rawSlashed = str_replace('\\', '/', $path);
+        if ($rawSlashed !== '' && preg_match('#^/+$#', $rawSlashed) === 1) {
+            return $this->storeCanonicalPhysicalPath($path, '/');
+        }
+        $slashed = $this->normalizeDriveLetter(rtrim($rawSlashed, '/'));
         if ($slashed === '') {
             return $this->storeCanonicalPhysicalPath($path, '');
         }
@@ -738,7 +751,8 @@ final class PathNormalizer implements ResetInterface
         if ($cmpPath === $cmpRoot) {
             return '';
         }
-        if (!str_starts_with($cmpPath, $cmpRoot . '/')) {
+        $rootPrefix = $cmpRoot === '/' ? '/' : $cmpRoot . '/';
+        if (!str_starts_with($cmpPath, $rootPrefix)) {
             return null;
         }
 

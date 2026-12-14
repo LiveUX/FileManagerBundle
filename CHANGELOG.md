@@ -9,6 +9,32 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-14
+
+### Added
+- **Deferred Atomic Upload on Form Submit (`:autoUpload="false"`):** Added `autoUpload` prop (default `true`, 100% backwards-compatible) to `DropzoneComponent`, `Dropzone.html.twig`, and `dropzone_controller.js`.
+  - When `autoUpload` is `false`, file selection performs client-side validation with **0 bytes** uploaded, generates local `blob:` image previews with automatic `URL.revokeObjectURL()` cleanup on removal/reset/cache/disconnect, and dispatches `liveux-fm:dropzone-queue-change` (`{ pendingCount, uploadedCount, totalCount, canSubmit }`).
+  - Automatic `<form>` `submit` interception uploads pending files sequentially via XHR, chunked, or presigned S3/R2 pipelines (chaining multiple Dropzones in the same form via `form.requestSubmit()`), while respecting `data-fm-manual-submit` and `event.defaultPrevented` for custom AJAX/Stimulus flows.
+  - Programmatic `uploadPending()` (with idempotent partial-failure retry so already-uploaded files in a batch are never re-uploaded), `rollbackSessionUploads()` (automatically chunked into 50-token batches), and `clearSelection()` APIs.
+- **Short-Lived Single-Use HMAC Rollback Tokens & Endpoint (`UploadRollbackService`, `POST /_liveux-file-manager/upload/rollback`):**
+  - `UploadController` and `PresignedUploadController::complete()` now issue 15-minute single-use HMAC-SHA256 `rollbackToken`s bound to `(user, user_scope, profile, volume, canonical path, object size/etag/mtime)` for newly created uploads (never for duplicate-reused or overwritten pre-existing files).
+  - Enables `ROLE_USER` without global `delete` permission to safely clean up uncommitted session uploads on form cancel or DB transaction failure.
+- **Driver-Agnostic Host PHP Physical Delete API (`deleteByProfilePath()`):** Added `UploadRollbackService::deleteByProfilePath(string $profile, string $relativePath, ?string $volumeName = null, bool $forcePermanent = true): bool` (and facade on `FileOperationsService`) honoring `user_scope` across Local, AwsS3, R2, MinIO, and Backblaze B2 volumes.
+- **12-Language Translations:** Added `dropzone_widget.queued`, `dropzone_widget.uploaded_pending_submit`, `dropzone_widget.upload_partial_error`, `dropzone_widget.uploading_before_submit`, and `errors.rollback_token_expired` across all 12 locale catalogs.
+
+### Security
+- **Rollback Token Hardening:** Blocked rollback token issuance on overwritten files (`overwrite_policy: overwrite`) to prevent Trash-Purge bypass, enforced `AssetUsageGuardService::assertDeletable()`, per-file `VIEW`/`UPLOAD` Voter checks, object fingerprinting (`sz`/`et`/`lm`), single-use JTI replay protection (non-releasable after irreversible deletion, shard-protected keys), and UTC midnight `{Y}/{m}/{d}` date context binding.
+- **Multi-Tenant Confinement & Cache Hygiene:** Enforced non-empty path confinement in `PrefixedFilesystemOperator`, `AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER` on `no-store` responses in `ShareController`/`UploadController`/`PresignedUploadController`, fail-closed presigned replay locks, post-sanitization SVG `upload_max_size` enforcement, and ancestor-segment `LOCK_SH` locking during unscoped admin `dirScoped` writes.
+
+### Fixed
+- **LiveComponent `data-model*` Crash & Dynamic Unlock (`Dropzone.html.twig`, `DropzoneComponent`):** Fixed fatal `TypeError` from passing an array to variadic `ComponentAttributes::without()`, split `hasUploadPermission()` from `canUpload()` for dynamic JS unlock, exposed `getServerMaxUploadLabel()` so server rejections display the real server limit instead of `direct_upload.max_size`, and fixed broken chunk-upload abort route (`liveux_file_manager_api_action`).
+- **Host Twig Override Precedence (`FileManagerBundle`, `RegisterTwigFallbackPathPass`):** Ensured `templates/bundles/FileManagerBundle/` and custom `config/packages/twig.yaml` paths always take precedence over built-in `@LiveUXFileManager` templates.
+- **Recursive Library Sorting & Pagination (`DirectoryLister`, `ApiController`, `dropzone_controller.js`):** Sorted `searchRecursive()` raw entries before slicing to `maxResults`, added `filesOnly=1` / `typeFilter='file'` pre-pagination filtering, added `refresh=1` server-cache bypass on `refreshLibrary()`, queued in-flight self-uploads during initial `loadLibrary()`, and added `<form>.reset()` support.
+- **Forms, EasyAdmin, CSS & UX Parity:** Normalized legacy scalar strings in `FileManagerPickerType` (`multiple: true`), prioritized `field.formTypeOptions` in EasyAdmin `field.html.twig`, isolated `dropzone.css` from Tailwind v3 raw-HSL `--background` tokens with `:where(.liveux-fm-dz)`, added CSP-safe broken-image fallbacks across all 3 controllers, and added RTL lightbox arrows.
+
+### Performance
+- **Multi-Tenant Cache & Quota Scalability:** Eliminated cross-tenant profile cache thrashing in `CacheInvalidationListener`, removed redundant `directoryExists()` probes in `PrefixedFilesystemOperator::listContents()`, switched `StorageQuotaChecker` to deadlock-free hierarchical `LOCK_SH`/`LOCK_EX` locking, and coalesced batch rollbacks into 1× S3 `HeadObject` + batched cache/metadata invalidation.
+
 ## [0.3.4] - 2026-12-11
 
 ### Security

@@ -27,7 +27,7 @@ Modern, zero-dependency **File Manager, Modal-less Dropzone & Digital Asset Mana
 ## Core Features
 
 - **Full File Manager & DAM** — Fast SSR + lazy Stimulus browser with inline image editor, previews (PDF/Video/Audio/Code), trash, ZIP, duplicate detection, and storage quotas.
-- **Modal-less Dropzone (`v0.3.0`)** — Embeddable `<twig:LiveUX:FileManager:Dropzone />` with 5 variants (`default`, `compact`, `minimal`, `card`, `avatar`), 1-click **"My Files"** library, and LiveComponent sync.
+- **Modal-less Dropzone (`v0.3.0`, Deferred Upload & Rollback `v0.3.5`)** — Embeddable `<twig:LiveUX:FileManager:Dropzone />` with 5 variants (`default`, `compact`, `minimal`, `card`, `avatar`), 1-click **"My Files"** library, deferred submit queue (`:autoUpload="false"`), signed rollback tokens, and LiveComponent sync.
 - **Multi-Tenant User Isolation (`v0.3.0`)** — Automatic per-user folders (`user_scope`) across Local, S3/R2/MinIO & Flysystem, with `ROLE_ADMIN` root bypass.
 - **Multi-Volume Cloud Storage** — Powered by Flysystem v3: Local, AWS S3, Cloudflare R2, Supabase, Google Cloud Storage, MinIO, Backblaze B2, Azure Blob & SFTP, plus Direct-to-S3 presigned uploads.
 - **Zero-Dependency Themes & i18n** — 9 built-in themes (`shadcn`, `tailwind`, `bootstrap5`, `flowbite`, `daisyui`, `tabler`, `preline`, `material`, `unstyled`), Dark Mode, 6 SVG icon sets, and 12 languages with full RTL.

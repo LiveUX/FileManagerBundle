@@ -514,17 +514,6 @@ final readonly class ImageEditorController
             throw new FileManagerException('Image processing backend (GD or Imagick) failed to decode and sanitize the edited image.', 'errors.edited_image_invalid');
         }
 
-        $optPath = $opt['path'];
-        if ($optPath !== $workPath) {
-            if (!@rename($optPath, $workPath)) {
-                $copied = @copy($optPath, $workPath);
-                @unlink($optPath);
-                if (!$copied) {
-                    throw new FileManagerException('Image processing backend failed to persist the optimized image.', 'errors.edited_image_invalid');
-                }
-            }
-        }
-
         clearstatcache(true, $workPath);
         $finalBytes = is_file($workPath) ? (int) @filesize($workPath) : 0;
         if ($finalBytes <= 0) {

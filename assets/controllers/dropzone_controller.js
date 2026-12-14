@@ -18,10 +18,57 @@ function getExtension(name) {
     return dot > 0 && dot < clean.length - 1 ? clean.slice(dot + 1).toLowerCase() : '';
 }
 
-function basenameOf(path) {
-    const clean = String(path || '').split('?')[0].replace(/\/+$/, '');
+function basenameOf(path, decodePercent = false) {
+    const clean = String(path || '').split('?')[0].split('#')[0].replace(/\/+$/, '');
     const slash = clean.lastIndexOf('/');
-    return slash >= 0 ? clean.slice(slash + 1) : clean;
+    const raw = slash >= 0 ? clean.slice(slash + 1) : clean;
+    if (!decodePercent || !raw.includes('%')) return raw;
+    try {
+        return decodeURIComponent(raw);
+    } catch (_) {
+        return raw;
+    }
+}
+
+function isSameOriginDownloadUrl(rawUrl, configuredDownloadUrl) {
+    const str = String(rawUrl || '').trim();
+    if (!str) return false;
+    const isRootRelative = str.startsWith('/') && !str.startsWith('//');
+    const originBase = (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : 'http://localhost';
+    try {
+        const parsed = new URL(str, originBase);
+        if (!isRootRelative && parsed.origin !== originBase) {
+            return false;
+        }
+        const dlStr = String(configuredDownloadUrl || '').trim();
+        if (dlStr) {
+            const dlParsed = new URL(dlStr, originBase);
+            if (parsed.pathname === dlParsed.pathname) {
+                return true;
+            }
+        }
+        return parsed.pathname.endsWith('/download');
+    } catch (_) {
+        return false;
+    }
+}
+
+function extractQueryPathParam(rawUrl) {
+    const str = String(rawUrl || '');
+    const qIdx = str.indexOf('?');
+    if (qIdx < 0) return '';
+    const hashIdx = str.indexOf('#', qIdx);
+    const query = hashIdx >= 0 ? str.slice(qIdx + 1, hashIdx) : str.slice(qIdx + 1);
+    if (!query) return '';
+    try {
+        const params = new URLSearchParams(query);
+        const val = params.get('path');
+        return typeof val === 'string' ? val.trim() : '';
+    } catch (_) {
+        return '';
+    }
 }
 
 function isValidPresignedPutUrl(rawUrl) {
@@ -37,10 +84,10 @@ function isValidPresignedPutUrl(rawUrl) {
 }
 
 function matchesMimeOrExtRule(file, rule) {
-    const r = String(rule || '').trim().toLowerCase();
+    const r = String(rule || '').split(';')[0].trim().toLowerCase();
     if (!r) return false;
     if (r === '*' || r === '*/*') return true;
-    const mime = String(file.type || '').trim().toLowerCase();
+    const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
     const ext = getExtension(file.name);
     if (r.includes('/')) {
         if (r.endsWith('/*')) {
@@ -82,6 +129,8 @@ export default class extends Controller {
         multiple: { type: Boolean, default: false },
         maxFiles: { type: Number, default: 0 },
         showLibrary: { type: Boolean, default: false },
+        autoUpload: { type: Boolean, default: true },
+        recursiveLibrary: { type: Boolean, default: false },
         returnType: { type: String, default: 'path' },
         locale: { type: String, default: 'en' },
         csrfToken: { type: String, default: '' },
@@ -101,26 +150,47 @@ export default class extends Controller {
 
     connect() {
         this._disconnected = false;
+        this._connected = false;
         this._selectedItems = [];
+        this._queuedFiles = [];
+        this._sessionUploadedItems = [];
+        this._queueIdSeq = 0;
+        this._submittingForm = false;
+        this._bypassSubmitIntercept = false;
+        this._rollingBack = false;
         this._libraryItems = [];
+        this._libraryTotal = 0;
+        this._libraryPage = 1;
+        this._libraryTotalPages = 1;
+        this._libraryItemsVersion = 0;
+        this._libraryRenderedVersion = -1;
+        this._libraryRenderedLocked = null;
         this._libraryLoaded = false;
         this._libraryLoading = false;
+        this._libraryError = false;
         this._librarySeq = 0;
         this._pendingSiblingItems = [];
         this._activeTab = 'upload';
         this._dragDepth = 0;
         this._uploading = false;
         this._uploadAborted = false;
+        this._uploadRunId = 0;
         this._activeXhr = null;
         this._activeAbortController = null;
         this._activePresignToken = null;
+        this._activeChunkUpload = null;
         this._syncingInput = false;
         this._libraryAbort = null;
+        this._boundForm = null;
+        this._boundFormReset = this._handleFormReset.bind(this);
+        this._boundFormSubmit = this._handleFormSubmit.bind(this);
+        this._initialInputValue = this.hasInputTarget ? String(this.inputTarget.value || '') : '';
 
         this._hydrateFromInput();
         this._renderSelected();
         this._syncLockState();
         this._observeInput();
+        this._bindFormReset(this.hasInputTarget ? this.inputTarget : null);
         this._setProgressVisible(false);
         this._clearAlert();
         if (this.hasDropAreaTarget) {
@@ -133,10 +203,15 @@ export default class extends Controller {
             document.addEventListener('turbo:before-cache', this._boundBeforeCache);
             document.addEventListener('liveux-fm:dropzone-uploaded', this._boundSiblingUploaded);
         }
+        if (this.element && typeof this.element.addEventListener === 'function') {
+            this._boundImgError = this._handleImageError.bind(this);
+            this.element.addEventListener('error', this._boundImgError, true);
+        }
 
         if (this.showLibraryValue && !this.canUploadValue && !this._isLocked()) {
             this._activateTab('library', false);
         }
+        this._connected = true;
     }
 
     pathValueChanged() {
@@ -147,10 +222,220 @@ export default class extends Controller {
         this._resetLibraryOnScopeChange();
     }
 
+    canUploadValueChanged() {
+        if (!this._connected || this._disconnected) return;
+        this._syncLockState();
+        this._renderSelected();
+        this._renderLibrary();
+        this._emitQueueChange();
+    }
+
+    disabledValueChanged() {
+        if (!this._connected || this._disconnected) return;
+        this._syncLockState();
+        this._renderSelected();
+        this._renderLibrary();
+        this._emitQueueChange();
+    }
+
+    readonlyValueChanged() {
+        if (!this._connected || this._disconnected) return;
+        this._syncLockState();
+        this._renderSelected();
+        this._renderLibrary();
+        this._emitQueueChange();
+    }
+
+    autoUploadValueChanged() {
+        if (!this._connected || this._disconnected) return;
+        this._renderSelected();
+    }
+
+    inputTargetConnected(el) {
+        if (!this._connected || this._disconnected) return;
+        if (this._inputObserver) {
+            this._inputObserver.disconnect();
+            this._inputObserver = null;
+        }
+        this._initialInputValue = String((el ?? this.inputTarget)?.value || '');
+        this._observeInput();
+        this._bindFormReset(el ?? this.inputTarget);
+        this._syncLockState();
+        this._hydrateFromInput();
+        this._renderSelected();
+        this._renderLibrary();
+        this._emitQueueChange();
+    }
+
+    inputTargetDisconnected() {
+        this._bindFormReset(null);
+        if (this._inputObserver) {
+            this._inputObserver.disconnect();
+            this._inputObserver = null;
+        }
+    }
+
+    _bindFormReset(inputEl) {
+        const nextForm = inputEl?.form || null;
+        if (nextForm === this._boundForm) return;
+        if (this._boundForm && typeof this._boundForm.removeEventListener === 'function') {
+            if (this._boundFormReset) {
+                this._boundForm.removeEventListener('reset', this._boundFormReset);
+            }
+            if (this._boundFormSubmit) {
+                this._boundForm.removeEventListener('submit', this._boundFormSubmit);
+            }
+        }
+        this._boundForm = nextForm;
+        if (nextForm && typeof nextForm.addEventListener === 'function') {
+            if (this._boundFormReset) {
+                nextForm.addEventListener('reset', this._boundFormReset);
+            }
+            if (this._boundFormSubmit) {
+                nextForm.addEventListener('submit', this._boundFormSubmit);
+            }
+        }
+    }
+
+    _handleFormReset() {
+        if (this._uploading) {
+            this.cancelUpload();
+        }
+        queueMicrotask(() => {
+            if (this._disconnected || !this.hasInputTarget) return;
+            const restored = String(this._initialInputValue ?? '');
+            this._clearQueuedFiles();
+            this._sessionUploadedItems = [];
+            this._syncingInput = true;
+            this.inputTarget.value = restored;
+            this.inputTarget.setAttribute('value', restored);
+            if (this._inputObserver) {
+                this._inputObserver.takeRecords();
+            }
+            this._syncingInput = false;
+            this._clearAlert();
+            this._hydrateFromInput();
+            this._renderSelected();
+            this._renderLibrary();
+            this._emitQueueChange();
+        });
+    }
+
+    async _handleFormSubmit(event) {
+        if (this._bypassSubmitIntercept || this._disconnected) return;
+        if (!Array.isArray(this._queuedFiles) || this._queuedFiles.length === 0) return;
+        if (this._isLocked() || !this.canUploadValue) return;
+        if (event?.defaultPrevented) return;
+        const form = this._boundForm || event?.currentTarget || event?.target;
+        if (
+            this.element?.hasAttribute?.('data-fm-manual-submit')
+            || form?.hasAttribute?.('data-fm-manual-submit')
+        ) {
+            return;
+        }
+        event?.preventDefault?.();
+        event?.stopImmediatePropagation?.();
+        if (this._submittingForm || this._uploading) return;
+
+        const submitter = event?.submitter || null;
+        this._submittingForm = true;
+        try {
+            const result = await this.uploadPending();
+            if (!result.ok || this._disconnected || !form) {
+                return;
+            }
+            this._bypassSubmitIntercept = true;
+            try {
+                if (typeof form.requestSubmit === 'function') {
+                    if (submitter && submitter.form === form) {
+                        try {
+                            form.requestSubmit(submitter);
+                        } catch (_) {
+                            form.requestSubmit();
+                        }
+                    } else {
+                        form.requestSubmit();
+                    }
+                } else if (typeof form.submit === 'function') {
+                    form.submit();
+                }
+            } finally {
+                this._bypassSubmitIntercept = false;
+            }
+        } finally {
+            this._submittingForm = false;
+        }
+    }
+
+    _revokeQueuedPreview(entry) {
+        if (entry && typeof entry.previewUrl === 'string' && /^blob:/i.test(entry.previewUrl)) {
+            try {
+                if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+                    URL.revokeObjectURL(entry.previewUrl);
+                }
+            } catch (_) {}
+            entry.previewUrl = '';
+        }
+    }
+
+    _clearQueuedFiles() {
+        if (!Array.isArray(this._queuedFiles)) {
+            this._queuedFiles = [];
+            return;
+        }
+        for (const entry of this._queuedFiles) {
+            this._revokeQueuedPreview(entry);
+        }
+        this._queuedFiles = [];
+    }
+
+    _emitQueueChange() {
+        if (!this.element || typeof this.element.dispatchEvent !== 'function' || this._disconnected) return;
+        const pendingCount = Array.isArray(this._queuedFiles) ? this._queuedFiles.length : 0;
+        const uploadedCount = Array.isArray(this._selectedItems) ? this._selectedItems.length : 0;
+        const totalCount = pendingCount + uploadedCount;
+        this.element.dispatchEvent(new CustomEvent('liveux-fm:dropzone-queue-change', {
+            bubbles: true,
+            composed: true,
+            detail: {
+                pendingCount,
+                uploadedCount,
+                totalCount,
+                canSubmit: !this._uploading && totalCount > 0,
+                profile: this.profileValue,
+                volume: this.volumeValue || '',
+                name: this.nameValue || '',
+            },
+        }));
+    }
+
+    getSessionRollbackTokens() {
+        if (!Array.isArray(this._sessionUploadedItems)) return [];
+        return this._sessionUploadedItems
+            .map((entry) => entry?.rollbackToken)
+            .filter((tok) => typeof tok === 'string' && tok !== '');
+    }
+
+    _isSessionUploaded(item) {
+        if (!item || !Array.isArray(this._sessionUploadedItems)) return false;
+        return this._sessionUploadedItems.some((entry) => entry?.item && this._itemsMatch(entry.item, item));
+    }
+
+    clearSelection() {
+        if (this._uploading) {
+            this.cancelUpload();
+        }
+        this._clearQueuedFiles();
+        this._selectedItems = [];
+        this._clearAlert();
+        this._commitValue('clear');
+    }
+
     _resetLibraryOnScopeChange() {
-        if (!this._libraryLoaded && !this._libraryLoading) return;
+        if (!this._libraryLoaded && !this._libraryLoading && !this._libraryError) return;
         this._librarySeq += 1;
         this._libraryLoading = false;
+        this._libraryError = false;
         this._pendingSiblingItems = [];
         if (this._libraryAbort) {
             try { this._libraryAbort.abort(); } catch (_) {}
@@ -158,6 +443,10 @@ export default class extends Controller {
         }
         this._libraryLoaded = false;
         this._libraryItems = [];
+        this._libraryTotal = 0;
+        this._libraryPage = 1;
+        this._libraryTotalPages = 1;
+        this._libraryItemsVersion += 1;
         this._updateLibraryBadge();
         if (this._activeTab === 'library' && this.showLibraryValue && !this._disconnected) {
             this.loadLibrary(true);
@@ -166,7 +455,10 @@ export default class extends Controller {
 
     disconnect() {
         this._disconnected = true;
+        this._connected = false;
         this._uploadAborted = true;
+        this._uploading = false;
+        this._uploadRunId += 1;
         this._librarySeq += 1;
         this._libraryLoading = false;
         this._pendingSiblingItems = [];
@@ -178,6 +470,12 @@ export default class extends Controller {
             document.removeEventListener('liveux-fm:dropzone-uploaded', this._boundSiblingUploaded);
             this._boundSiblingUploaded = null;
         }
+        if (this._boundImgError && this.element && typeof this.element.removeEventListener === 'function') {
+            this.element.removeEventListener('error', this._boundImgError, true);
+            this._boundImgError = null;
+        }
+        this._bindFormReset(null);
+        this._clearQueuedFiles();
         this._abortActiveRequests(true);
         if (this._libraryAbort) {
             try { this._libraryAbort.abort(); } catch (_) {}
@@ -192,8 +490,15 @@ export default class extends Controller {
     _handleBeforeCache() {
         this._uploadAborted = true;
         this._uploading = false;
+        this._uploadRunId += 1;
         this._dragDepth = 0;
         this._librarySeq += 1;
+        this._bindFormReset(null);
+        this._clearQueuedFiles();
+        this._sessionUploadedItems = [];
+        this._submittingForm = false;
+        this._bypassSubmitIntercept = false;
+        this._rollingBack = false;
         this._abortActiveRequests(true);
         if (this._libraryAbort) {
             try { this._libraryAbort.abort(); } catch (_) {}
@@ -201,12 +506,19 @@ export default class extends Controller {
         }
         this._setProgressVisible(false);
         this._clearAlert();
+        this._renderSelected();
         if (this.hasDropAreaTarget) {
             this.dropAreaTarget.classList.remove('is-dragover');
         }
         this._libraryLoaded = false;
         this._libraryLoading = false;
+        this._libraryError = false;
         this._libraryItems = [];
+        this._libraryTotal = 0;
+        this._libraryPage = 1;
+        this._libraryTotalPages = 1;
+        this._libraryItemsVersion += 1;
+        this._libraryRenderedVersion = -1;
         this._pendingSiblingItems = [];
         this._updateLibraryBadge();
         if (this.hasLibraryGridTarget) {
@@ -217,12 +529,31 @@ export default class extends Controller {
         }
     }
 
+    _handleImageError(event) {
+        const img = event?.target;
+        if (!img || img.tagName !== 'IMG' || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+        const isLib = img.classList?.contains('liveux-fm-dz-lib-img');
+        const isSel = img.classList?.contains('liveux-fm-dz-sel-img');
+        if (!isLib && !isSel) return;
+        const name = String(img.getAttribute?.('alt') || '');
+        const ext = (getExtension(name) || 'FILE').toUpperCase().slice(0, 5);
+        const span = document.createElement('span');
+        span.className = isLib ? 'liveux-fm-dz-lib-ext' : 'liveux-fm-dz-sel-ext';
+        span.textContent = ext;
+        img.replaceWith(span);
+    }
+
     t(key, params = {}) {
-        let text = (this.i18nValue && typeof this.i18nValue[key] === 'string') ? this.i18nValue[key] : key;
-        for (const [k, v] of Object.entries(params)) {
-            text = text.replaceAll(k, String(v));
+        const text = (this.i18nValue && typeof this.i18nValue[key] === 'string') ? this.i18nValue[key] : key;
+        const entries = Object.entries(params);
+        if (entries.length === 0) return text;
+        const map = Object.create(null);
+        const escapedKeys = [];
+        for (const [k, v] of entries) {
+            map[k] = String(v);
+            escapedKeys.push(k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
         }
-        return text;
+        return text.replace(new RegExp(escapedKeys.join('|'), 'g'), (match) => map[match] ?? match);
     }
 
     _formatBytes(bytes) {
@@ -268,14 +599,16 @@ export default class extends Controller {
         if (!this.hasInputTarget || typeof MutationObserver === 'undefined') return;
         this._inputObserver = new MutationObserver(() => {
             if (this._syncingInput || this._disconnected) return;
+            this._bindFormReset(this.inputTarget);
             this._syncLockState();
             this._hydrateFromInput();
             this._renderSelected();
             this._renderLibrary();
+            this._emitQueueChange();
         });
         this._inputObserver.observe(this.inputTarget, {
             attributes: true,
-            attributeFilter: ['value', 'disabled', 'readonly', 'data-fm-readonly'],
+            attributeFilter: ['value', 'disabled', 'readonly', 'data-fm-readonly', 'form'],
         });
     }
 
@@ -292,16 +625,18 @@ export default class extends Controller {
             try {
                 const parsed = JSON.parse(raw);
                 const list = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : []);
-                this._selectedItems = list
+                const effectiveList = this.multipleValue ? list : list.slice(0, 1);
+                const publicPrefix = this.publicUrlPrefixValue || '';
+                this._selectedItems = effectiveList
                     .map((entry) => {
                         if (typeof entry === 'string') {
                             try {
-                                return this._normalizeApiItem(JSON.parse(entry));
+                                return this._normalizeApiItem(JSON.parse(entry), publicPrefix);
                             } catch (_) {
                                 return this._hydrateScalarValue(entry);
                             }
                         }
-                        return this._normalizeApiItem(entry);
+                        return this._normalizeApiItem(entry, publicPrefix);
                     })
                     .filter(Boolean);
                 return;
@@ -340,8 +675,14 @@ export default class extends Controller {
     _hydrateScalarValue(val) {
         const clean = String(val || '').trim();
         if (!clean) return null;
-        const path = isSafeRelativePath(clean) ? clean : '';
-        const name = basenameOf(clean);
+        let path = isSafeRelativePath(clean) ? clean : '';
+        if (!path && isSafeUrl(clean) && isSameOriginDownloadUrl(clean, this.endpointsValue?.downloadUrl)) {
+            const qPath = extractQueryPathParam(clean);
+            if (qPath && isSafeRelativePath(qPath)) {
+                path = qPath;
+            }
+        }
+        const name = path ? basenameOf(path, false) : basenameOf(clean, true);
         const ext = getExtension(name);
         const isImage = IMAGE_EXTENSIONS.has(ext);
         return {
@@ -471,7 +812,7 @@ export default class extends Controller {
     }
 
     refreshLibrary() {
-        this.loadLibrary(true);
+        this.loadLibrary(true, 1, true);
     }
 
     _handleSiblingUploaded(event) {
@@ -492,40 +833,54 @@ export default class extends Controller {
         }
     }
 
-    async loadLibrary(force = false) {
+    loadMoreLibrary() {
+        if (this._libraryLoading || this._libraryPage >= this._libraryTotalPages) return;
+        this.loadLibrary(true, this._libraryPage + 1);
+    }
+
+    async loadLibrary(force = false, page = 1, bypassServerCache = false) {
         if (!this.showLibraryValue || !this.hasLibraryGridTarget || this._disconnected) return;
         const listUrl = this.endpointsValue?.listUrl;
-        if (!listUrl) return;
+        if (!listUrl || !isSafeUrl(listUrl)) return;
         if (this._libraryLoading && !force) return;
 
+        const targetPage = Math.max(1, Number(page) || 1);
+        const isAppend = targetPage > 1 && this._libraryLoaded;
         if (this._libraryAbort) {
             try { this._libraryAbort.abort(); } catch (_) {}
             this._libraryAbort = null;
         }
         const seq = ++this._librarySeq;
         this._libraryLoading = true;
-        this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty">${escapeHtmlText(this.t('dropzone_widget.library_loading'))}</div>`;
+        this._libraryError = false;
+        if (!isAppend) {
+            this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty">${escapeHtmlText(this.t('dropzone_widget.library_loading'))}</div>`;
+        }
 
         try {
             const params = new URLSearchParams({
                 profile: this.profileValue,
                 path: this.pathValue || '',
                 compact: '1',
+                filesOnly: '1',
+                type: 'file',
                 perPage: '48',
-                page: '1',
+                page: String(targetPage),
                 sortBy: 'date',
                 sortDir: 'desc',
                 locale: this.localeValue || 'en',
             });
+            if (this.recursiveLibraryValue) params.set('recursive', '1');
             if (this.volumeValue) params.set('volume', this.volumeValue);
+            if (bypassServerCache && !isAppend) params.set('refresh', '1');
 
             const listSep = listUrl.includes('?') ? '&' : '?';
             const requestUrl = `${listUrl}${listSep}${params.toString()}`;
             let data;
-            if (!force && inFlightLibraryFetches.has(requestUrl)) {
+            if (!force && !isAppend && inFlightLibraryFetches.has(requestUrl)) {
                 data = await inFlightLibraryFetches.get(requestUrl);
             } else {
-                const ctrl = (!force || typeof AbortController === 'undefined') ? null : new AbortController();
+                const ctrl = ((!force && !isAppend) || typeof AbortController === 'undefined') ? null : new AbortController();
                 if (ctrl) this._libraryAbort = ctrl;
                 const fetchPromise = fetch(requestUrl, {
                     method: 'GET',
@@ -538,7 +893,7 @@ export default class extends Controller {
                     }
                     return res.json();
                 });
-                if (!force) {
+                if (!force && !isAppend) {
                     inFlightLibraryFetches.set(requestUrl, fetchPromise);
                     fetchPromise.finally(() => {
                         if (inFlightLibraryFetches.get(requestUrl) === fetchPromise) {
@@ -553,27 +908,56 @@ export default class extends Controller {
             const rawItems = Array.isArray(data.items)
                 ? data.items
                 : (Array.isArray(data.files) ? data.files : []);
-            const publicPrefix = typeof data.urlBases?.publicPrefix === 'string' ? data.urlBases.publicPrefix : '';
-            this._libraryItems = rawItems
+            const publicPrefix = this.publicUrlPrefixValue || '';
+            const normalizedPage = rawItems
                 .filter((entry) => entry && typeof entry === 'object' && entry.kind !== 'folder')
                 .map((entry) => this._normalizeApiItem(entry, publicPrefix))
                 .filter((item) => item && item.path !== '');
+            if (isAppend) {
+                const seen = new Set(this._libraryItems.map((it) => it.path));
+                for (const item of normalizedPage) {
+                    if (!seen.has(item.path)) {
+                        seen.add(item.path);
+                        this._libraryItems.push(item);
+                    }
+                }
+            } else {
+                this._libraryItems = normalizedPage;
+            }
+            const reportedTotal = Number(data.total);
+            this._libraryTotal = Number.isFinite(reportedTotal) && reportedTotal >= this._libraryItems.length
+                ? reportedTotal
+                : this._libraryItems.length;
+            this._libraryPage = Number.isFinite(Number(data.page)) && Number(data.page) >= 1 ? Number(data.page) : targetPage;
+            this._libraryTotalPages = Number.isFinite(Number(data.totalPages)) && Number(data.totalPages) >= 1 ? Number(data.totalPages) : 1;
             this._libraryLoaded = true;
             if (this._pendingSiblingItems.length > 0) {
                 const queued = this._pendingSiblingItems.splice(0);
                 for (const pendingItem of queued) {
                     const norm = this._normalizeApiItem(pendingItem, publicPrefix);
                     if (norm && norm.path !== '') {
+                        const existed = this._libraryItems.some((it) => it.path === norm.path);
                         this._libraryItems = [norm, ...this._libraryItems.filter((it) => it.path !== norm.path)];
+                        if (!existed) {
+                            this._libraryTotal += 1;
+                        }
                     }
                 }
             }
+            this._libraryItemsVersion += 1;
+            this._libraryLoading = false;
+            this._libraryError = false;
             this._updateLibraryBadge();
             this._renderLibrary();
         } catch (err) {
             if (err && err.name === 'AbortError') return;
             if (seq !== this._librarySeq || this._disconnected) return;
-            this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty is-error">${escapeHtmlText(this.t('dropzone_widget.library_error'))}</div>`;
+            if (!isAppend) {
+                this._libraryError = true;
+                this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty is-error">${escapeHtmlText(this.t('dropzone_widget.library_error'))}</div>`;
+            } else {
+                this._showAlert(this.t('dropzone_widget.library_error'));
+            }
         } finally {
             if (seq === this._librarySeq && !this._disconnected) {
                 this._libraryLoading = false;
@@ -618,19 +1002,52 @@ export default class extends Controller {
 
     _updateLibraryBadge() {
         if (!this.hasLibraryCountTarget) return;
-        const count = this._libraryItems.length;
+        const count = Math.max(Number(this._libraryTotal || 0), this._libraryItems.length);
         this.libraryCountTarget.textContent = String(count);
         this.libraryCountTarget.hidden = count === 0;
     }
 
     _renderLibrary() {
-        if (!this.hasLibraryGridTarget || !this._libraryLoaded || this._disconnected) return;
+        if (!this.hasLibraryGridTarget || !this._libraryLoaded || this._libraryLoading || this._libraryError || this._disconnected) return;
         if (this._libraryItems.length === 0) {
+            this._libraryRenderedVersion = this._libraryItemsVersion;
+            this._libraryRenderedLocked = this._isLocked();
             this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty">${escapeHtmlText(this.t('dropzone_widget.library_empty'))}</div>`;
             return;
         }
 
-        const locked = this._isLocked();
+        const locked = this._isLocked() || this._uploading;
+        if (
+            this._libraryRenderedVersion === this._libraryItemsVersion
+            && this._libraryRenderedLocked === locked
+            && typeof this.libraryGridTarget.querySelectorAll === 'function'
+        ) {
+            const cards = this.libraryGridTarget.querySelectorAll('.liveux-fm-dz-lib-card');
+            if (cards.length === this._libraryItems.length) {
+                for (let idx = 0; idx < this._libraryItems.length; idx += 1) {
+                    const card = cards[idx];
+                    const item = this._libraryItems[idx];
+                    const isSelected = this._selectedItems.some((sel) => this._itemsMatch(sel, item));
+                    card.classList.toggle('is-selected', isSelected);
+                    card.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+                    const thumbEl = typeof card.querySelector === 'function' ? card.querySelector('.liveux-fm-dz-lib-thumb') : null;
+                    if (thumbEl && typeof thumbEl.querySelector === 'function') {
+                        const existingCheck = thumbEl.querySelector('.liveux-fm-dz-lib-check');
+                        if (isSelected && !existingCheck && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+                            const span = document.createElement('span');
+                            span.className = 'liveux-fm-dz-lib-check';
+                            span.setAttribute('aria-hidden', 'true');
+                            span.innerHTML = '&#10003;';
+                            thumbEl.appendChild(span);
+                        } else if (!isSelected && existingCheck) {
+                            existingCheck.remove();
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         const html = this._libraryItems.map((item, idx) => {
             const isSelected = this._selectedItems.some((sel) => this._itemsMatch(sel, item));
             const thumb = item.isImage && item.thumbUrl && isSafeUrl(item.thumbUrl)
@@ -643,11 +1060,17 @@ export default class extends Controller {
             </button>`;
         }).join('');
 
-        this.libraryGridTarget.innerHTML = html;
+        const moreBtn = this._libraryPage < this._libraryTotalPages
+            ? `<button type="button" class="liveux-fm-dz-lib-more" data-action="click->liveux--file-manager-bundle--dropzone#loadMoreLibrary">+ ${escapeHtmlText(String(Math.max(0, this._libraryTotal - this._libraryItems.length)))}</button>`
+            : '';
+
+        this.libraryGridTarget.innerHTML = html + moreBtn;
+        this._libraryRenderedVersion = this._libraryItemsVersion;
+        this._libraryRenderedLocked = locked;
     }
 
     selectFromLibrary(event) {
-        if (this._isLocked()) return;
+        if (this._isLocked() || this._uploading) return;
         const idx = Number(event.currentTarget?.dataset?.index);
         if (!Number.isInteger(idx) || idx < 0 || idx >= this._libraryItems.length) return;
         const item = this._libraryItems[idx];
@@ -674,7 +1097,7 @@ export default class extends Controller {
 
     onDragEnter(event) {
         event.preventDefault();
-        if (!this.canUploadValue || this._isLocked()) return;
+        if (!this.canUploadValue || this._isLocked() || this._uploading) return;
         this._dragDepth += 1;
         if (this.hasDropAreaTarget) {
             this.dropAreaTarget.classList.add('is-dragover');
@@ -684,7 +1107,7 @@ export default class extends Controller {
     onDragOver(event) {
         event.preventDefault();
         if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = (this.canUploadValue && !this._isLocked()) ? 'copy' : 'none';
+            event.dataTransfer.dropEffect = (this.canUploadValue && !this._isLocked() && !this._uploading) ? 'copy' : 'none';
         }
     }
 
@@ -742,8 +1165,9 @@ export default class extends Controller {
     async _handleFiles(files) {
         this._clearAlert();
         const queue = this.multipleValue ? files : files.slice(0, 1);
+        const currentTotal = this._selectedItems.length + (Array.isArray(this._queuedFiles) ? this._queuedFiles.length : 0);
         const remaining = (this.multipleValue && this.maxFilesValue > 0)
-            ? (this.maxFilesValue - this._selectedItems.length)
+            ? (this.maxFilesValue - currentTotal)
             : Infinity;
 
         if (remaining <= 0) {
@@ -752,59 +1176,403 @@ export default class extends Controller {
         }
 
         const validFiles = [];
+        const errors = [];
         for (const file of queue) {
             const error = this._validateFile(file);
             if (error) {
-                this._showAlert(error);
-                if (!this.multipleValue) return;
+                errors.push(this.multipleValue && file?.name ? `${file.name}: ${error}` : error);
+                if (!this.multipleValue) {
+                    this._showAlert(errors.join(' '));
+                    return;
+                }
                 continue;
             }
             if (validFiles.length >= remaining) {
-                this._showAlert(this.t('dropzone_widget.max_files_reached', { '%max%': this.maxFilesValue }));
+                errors.push(this.t('dropzone_widget.max_files_reached', { '%max%': this.maxFilesValue }));
                 break;
             }
             validFiles.push(file);
         }
-        if (validFiles.length === 0) return;
+        if (validFiles.length === 0) {
+            if (errors.length > 0) this._showAlert(errors.join(' '));
+            return;
+        }
 
+        if (this.autoUploadValue === false) {
+            this._enqueueFiles(validFiles, errors);
+            return;
+        }
+
+        const runId = ++this._uploadRunId;
         this._uploading = true;
         this._uploadAborted = false;
         this._setProgressVisible(true);
+        this._renderSelected();
+        this._emitQueueChange();
 
         try {
             for (const file of validFiles) {
-                if (this._uploadAborted || this._disconnected) break;
+                if (this._isRunCancelled(runId)) break;
                 this._updateProgress(file.name, 0);
-                const uploaded = await this._uploadSingleFile(file);
-                if (uploaded && !this._uploadAborted && !this._disconnected) {
+                try {
+                    const uploaded = await this._uploadSingleFile(file, runId);
+                    if (this._isRunCancelled(runId)) break;
+                    if (!uploaded) {
+                        throw new Error(this.t('errors.upload_failed'));
+                    }
+                    this._recordSessionUpload(uploaded);
                     this._prependToLibrary(uploaded);
                     this._applySelection(uploaded, 'upload');
-                    if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
-                        document.dispatchEvent(new CustomEvent('liveux-fm:dropzone-uploaded', {
-                            detail: {
-                                profile: this.profileValue,
-                                volume: this.volumeValue || '',
-                                path: this.pathValue || '',
-                                item: uploaded,
-                                sourceElement: this.element,
-                            },
-                        }));
+                    this._dispatchUploadedEvent(uploaded);
+                } catch (err) {
+                    if (this._isRunCancelled(runId)) break;
+                    const msg = (err && err.message) ? err.message : this.t('errors.upload_failed');
+                    errors.push(this.multipleValue && file?.name ? `${file.name}: ${msg}` : msg);
+                    if (!this.multipleValue) break;
+                }
+            }
+            if (errors.length > 0 && !this._uploadAborted && !this._disconnected && this._uploadRunId === runId) {
+                this._showAlert(errors.join(' '));
+            }
+        } finally {
+            if (this._uploadRunId === runId) {
+                this._uploading = false;
+                this._activeXhr = null;
+                this._activeAbortController = null;
+                this._activePresignToken = null;
+                this._activeChunkUpload = null;
+                if (!this._disconnected) {
+                    this._setProgressVisible(false);
+                    this._renderSelected();
+                }
+                this._emitQueueChange();
+            }
+        }
+    }
+
+    _enqueueFiles(validFiles, validationErrors = []) {
+        if (!Array.isArray(this._queuedFiles)) {
+            this._queuedFiles = [];
+        }
+        this._bindFormReset(this.hasInputTarget ? this.inputTarget : null);
+
+        let clearedSelected = false;
+        if (!this.multipleValue) {
+            this._clearQueuedFiles();
+            if (this._selectedItems.length > 0) {
+                this._selectedItems = [];
+                clearedSelected = true;
+            }
+        }
+
+        for (const file of validFiles) {
+            const name = String(file?.name || 'file');
+            const ext = getExtension(name);
+            const mime = String(file?.type || '').toLowerCase();
+            const isImage = IMAGE_EXTENSIONS.has(ext) || mime.startsWith('image/');
+            let previewUrl = '';
+            if (isImage && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+                try {
+                    previewUrl = URL.createObjectURL(file);
+                } catch (_) {
+                    previewUrl = '';
+                }
+            }
+            this._queuedFiles.push({
+                id: `q-${++this._queueIdSeq}`,
+                file,
+                name,
+                extension: ext,
+                isImage,
+                size: Number(file?.size) || 0,
+                sizeFormatted: this._formatBytes(Number(file?.size) || 0),
+                previewUrl,
+                error: '',
+            });
+        }
+
+        if (validationErrors.length > 0) {
+            this._showAlert(validationErrors.join(' '));
+        }
+        if (clearedSelected) {
+            this._commitValue('queue');
+        } else {
+            this._renderSelected();
+            this._emitQueueChange();
+        }
+    }
+
+    _recordSessionUpload(uploaded) {
+        if (!uploaded) return;
+        if (!Array.isArray(this._sessionUploadedItems)) {
+            this._sessionUploadedItems = [];
+        }
+        const token = typeof uploaded._rollbackToken === 'string' ? uploaded._rollbackToken : '';
+        const existingIdx = this._sessionUploadedItems.findIndex((entry) => entry?.item && this._itemsMatch(entry.item, uploaded));
+        const record = { item: uploaded, rollbackToken: token };
+        if (existingIdx >= 0) {
+            this._sessionUploadedItems[existingIdx] = record;
+        } else {
+            this._sessionUploadedItems.push(record);
+        }
+    }
+
+    _dispatchUploadedEvent(uploaded) {
+        if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
+            document.dispatchEvent(new CustomEvent('liveux-fm:dropzone-uploaded', {
+                detail: {
+                    profile: this.profileValue,
+                    volume: this.volumeValue || '',
+                    path: this.pathValue || '',
+                    item: uploaded,
+                    sourceElement: this.element,
+                },
+            }));
+        }
+    }
+
+    async uploadPending() {
+        if (!Array.isArray(this._queuedFiles) || this._queuedFiles.length === 0) {
+            return {
+                ok: true,
+                uploaded: [],
+                items: [...this._selectedItems],
+                rollbackTokens: this.getSessionRollbackTokens(),
+            };
+        }
+        if (!this.canUploadValue || this._isLocked()) {
+            return {
+                ok: false,
+                error: this.t('dropzone_widget.access_denied'),
+                uploaded: [],
+                items: [...this._selectedItems],
+                remaining: [...this._queuedFiles],
+                rollbackTokens: this.getSessionRollbackTokens(),
+            };
+        }
+        if (this._uploading) {
+            return {
+                ok: false,
+                error: this.t('dropzone_widget.uploading'),
+                uploaded: [],
+                items: [...this._selectedItems],
+                remaining: [...this._queuedFiles],
+                rollbackTokens: this.getSessionRollbackTokens(),
+            };
+        }
+
+        this._clearAlert();
+        const snapshot = [...this._queuedFiles];
+        const newlyUploaded = [];
+        const errors = [];
+        const runId = ++this._uploadRunId;
+        this._uploading = true;
+        this._uploadAborted = false;
+        this._setProgressVisible(true);
+        this._renderSelected();
+        this._emitQueueChange();
+
+        try {
+            for (const entry of snapshot) {
+                if (this._isRunCancelled(runId)) break;
+                const currentIdx = this._queuedFiles.findIndex((q) => q.id === entry.id);
+                if (currentIdx < 0) continue;
+
+                entry.error = '';
+                this._updateProgress(entry.name, 0);
+                try {
+                    const uploaded = await this._uploadSingleFile(entry.file, runId);
+                    if (this._isRunCancelled(runId)) break;
+                    if (!uploaded) {
+                        throw new Error(this.t('errors.upload_failed'));
+                    }
+                    const removeIdx = this._queuedFiles.findIndex((q) => q.id === entry.id);
+                    if (removeIdx >= 0) {
+                        const [doneEntry] = this._queuedFiles.splice(removeIdx, 1);
+                        this._revokeQueuedPreview(doneEntry);
+                    }
+                    this._recordSessionUpload(uploaded);
+                    newlyUploaded.push(uploaded);
+                    this._prependToLibrary(uploaded);
+                    this._applySelection(uploaded, 'upload');
+                    this._dispatchUploadedEvent(uploaded);
+                } catch (err) {
+                    if (this._isRunCancelled(runId)) break;
+                    const msg = (err && err.message) ? err.message : this.t('errors.upload_failed');
+                    entry.error = msg;
+                    errors.push(this.multipleValue && entry.name ? `${entry.name}: ${msg}` : msg);
+                    this._renderSelected();
+                    if (!this.multipleValue) break;
+                }
+            }
+        } finally {
+            if (this._uploadRunId === runId) {
+                this._uploading = false;
+                this._activeXhr = null;
+                this._activeAbortController = null;
+                this._activePresignToken = null;
+                this._activeChunkUpload = null;
+                if (!this._disconnected) {
+                    this._setProgressVisible(false);
+                    this._renderSelected();
+                }
+                this._emitQueueChange();
+            }
+        }
+
+        const cancelled = this._isRunCancelled(runId);
+        if (!cancelled && errors.length === 0 && this._queuedFiles.length === 0) {
+            return {
+                ok: true,
+                uploaded: newlyUploaded,
+                items: [...this._selectedItems],
+                rollbackTokens: this.getSessionRollbackTokens(),
+            };
+        }
+
+        const combinedError = errors.length > 0
+            ? (newlyUploaded.length > 0 && this._queuedFiles.length > 0
+                ? `${this.t('dropzone_widget.upload_partial_error')} ${errors.join(' ')}`
+                : errors.join(' '))
+            : this.t('errors.upload_failed');
+
+        if (!cancelled && combinedError && !this._disconnected) {
+            this._showAlert(combinedError);
+        }
+
+        return {
+            ok: false,
+            aborted: cancelled,
+            error: combinedError,
+            uploaded: newlyUploaded,
+            items: [...this._selectedItems],
+            remaining: [...this._queuedFiles],
+            rollbackTokens: this.getSessionRollbackTokens(),
+        };
+    }
+
+    async rollbackSessionUploads() {
+        if (this._rollingBack) {
+            return { ok: false, deleted: 0, results: [], error: this.t('errors.upload_failed') };
+        }
+        if (this._uploading) {
+            this.cancelUpload();
+        }
+        const entries = Array.isArray(this._sessionUploadedItems) ? [...this._sessionUploadedItems] : [];
+        const withTokens = entries.filter((e) => typeof e?.rollbackToken === 'string' && e.rollbackToken !== '');
+        if (withTokens.length === 0) {
+            return { ok: true, deleted: 0, results: [] };
+        }
+
+        const rollbackUrl = this.endpointsValue?.rollbackUrl;
+        if (!rollbackUrl || !isSafeUrl(rollbackUrl)) {
+            return { ok: false, deleted: 0, results: [], error: this.t('errors.upload_failed') };
+        }
+
+        const headers = {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        };
+        if (this.csrfTokenValue) {
+            headers['X-LiveUX-FM-CSRF'] = this.csrfTokenValue;
+        }
+
+        this._rollingBack = true;
+        const BATCH_SIZE = 50;
+        const allResults = [];
+        const rolledBackTokens = new Set();
+        const rolledBackPaths = new Set();
+        let totalDeleted = 0;
+        let allOk = true;
+        let lastError = '';
+
+        try {
+            for (let offset = 0; offset < withTokens.length; offset += BATCH_SIZE) {
+                const chunk = withTokens.slice(offset, offset + BATCH_SIZE);
+                const res = await fetch(rollbackUrl, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers,
+                    body: JSON.stringify({
+                        profile: this.profileValue,
+                        rollbackTokens: chunk.map((e) => e.rollbackToken),
+                    }),
+                });
+                const data = await res.json().catch(() => ({}));
+                const chunkResults = Array.isArray(data.results) ? data.results : [];
+                allResults.push(...chunkResults);
+                totalDeleted += Number(data.deleted || 0);
+                if (!res.ok || data.ok === false) {
+                    allOk = false;
+                    if (typeof data.error === 'string' && data.error !== '') {
+                        lastError = data.error;
+                    }
+                }
+
+                let matchedInChunk = 0;
+                for (let i = 0; i < chunk.length; i += 1) {
+                    const r = chunkResults[i];
+                    if (r && r.ok !== false) {
+                        matchedInChunk += 1;
+                        rolledBackTokens.add(chunk[i].rollbackToken);
+                        const p = r.path || chunk[i].item?.path || '';
+                        if (p) rolledBackPaths.add(p);
+                    }
+                }
+                if (matchedInChunk === 0 && res.ok && data.ok !== false) {
+                    for (const entry of chunk) {
+                        rolledBackTokens.add(entry.rollbackToken);
+                        if (entry.item?.path) rolledBackPaths.add(entry.item.path);
                     }
                 }
             }
+
+            if (rolledBackTokens.size > 0 || rolledBackPaths.size > 0) {
+                this._sessionUploadedItems = this._sessionUploadedItems.filter(
+                    (e) => !e?.rollbackToken || !rolledBackTokens.has(e.rollbackToken),
+                );
+                const prevSelectedLen = this._selectedItems.length;
+                this._selectedItems = this._selectedItems.filter((it) => !rolledBackPaths.has(it.path));
+                if (this._libraryLoaded && this._libraryItems.length > 0) {
+                    const prevLibLen = this._libraryItems.length;
+                    this._libraryItems = this._libraryItems.filter((it) => !rolledBackPaths.has(it.path));
+                    const removedLib = prevLibLen - this._libraryItems.length;
+                    if (removedLib > 0) {
+                        this._libraryTotal = Math.max(0, Number(this._libraryTotal || 0) - removedLib);
+                        this._libraryItemsVersion += 1;
+                        this._updateLibraryBadge();
+                    }
+                }
+                if (!this._disconnected) {
+                    if (prevSelectedLen !== this._selectedItems.length) {
+                        this._commitValue('rollback');
+                    } else {
+                        this._renderSelected();
+                        this._renderLibrary();
+                        this._emitQueueChange();
+                    }
+                }
+            }
+
+            const out = {
+                ok: allOk,
+                deleted: totalDeleted,
+                results: allResults,
+            };
+            if (!allOk && lastError) {
+                out.error = lastError;
+            }
+            return out;
         } catch (err) {
-            if (!this._uploadAborted && !this._disconnected) {
-                const msg = (err && err.message) ? err.message : this.t('errors.upload_failed');
-                this._showAlert(msg);
-            }
+            return {
+                ok: false,
+                deleted: totalDeleted,
+                results: allResults,
+                error: (err && err.message) ? err.message : this.t('errors.upload_network'),
+            };
         } finally {
-            this._uploading = false;
-            this._activeXhr = null;
-            this._activeAbortController = null;
-            this._activePresignToken = null;
-            if (!this._disconnected) {
-                this._setProgressVisible(false);
-            }
+            this._rollingBack = false;
         }
     }
 
@@ -857,21 +1625,31 @@ export default class extends Controller {
 
         const allow = Array.isArray(this.uploadAllowValue) ? this.uploadAllowValue : [];
         if (allow.length > 0) {
-            const allowed = allow.some((rule) => matchesMimeOrExtRule(file, rule));
-            if (!allowed) {
-                return this.t('errors.file_type_denied', { '%name%': fileName, '%type%': typeLabel });
+            const clientMime = String(file?.type || '').split(';')[0].trim().toLowerCase();
+            const hasMimeRule = allow.some((rule) => String(rule || '').includes('/'));
+            // When the browser omits File.type (common for AVIF/HEIC/WebP/Office files on some OSes),
+            // let the server's finfo magic-byte validator decide if MIME rules are configured.
+            if (clientMime !== '' || !hasMimeRule) {
+                const allowed = allow.some((rule) => matchesMimeOrExtRule(file, rule));
+                if (!allowed) {
+                    return this.t('errors.file_type_denied', { '%name%': fileName, '%type%': typeLabel });
+                }
             }
         }
 
         return null;
     }
 
-    async _uploadSingleFile(file) {
+    _isRunCancelled(runId) {
+        return this._disconnected || this._uploadAborted || (runId !== undefined && this._uploadRunId !== runId);
+    }
+
+    async _uploadSingleFile(file, runId) {
         if (this._isDirectUploadEligible(file, true)) {
             try {
-                return await this._uploadDirectS3(file);
+                return await this._uploadDirectS3(file, runId);
             } catch (err) {
-                if (this._uploadAborted || this._disconnected) throw err;
+                if (this._isRunCancelled(runId)) throw err;
                 const fallback = this.directUploadValue?.fallbackToServer !== false;
                 if (!fallback || err?.noFallback) {
                     throw err;
@@ -887,16 +1665,18 @@ export default class extends Controller {
             }
         }
 
+        if (this._isRunCancelled(runId)) throw new Error('aborted');
         const chunkCfg = this.chunkConfigValue || {};
         const chunkSize = Math.max(262144, Number(chunkCfg.size) || 2097152);
         if (chunkCfg.enabled && file.size > chunkSize) {
-            return this._uploadChunked(file, chunkSize);
+            return this._uploadChunked(file, chunkSize, runId);
         }
 
-        return this._uploadServerSingle(file);
+        return this._uploadServerSingle(file, runId);
     }
 
-    async _uploadDirectS3(file) {
+    async _uploadDirectS3(file, runId) {
+        if (this._isRunCancelled(runId)) throw new Error('aborted');
         const headers = {
             'Content-Type': 'application/json',
             Accept: 'application/json',
@@ -906,29 +1686,35 @@ export default class extends Controller {
 
         const initCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         this._activeAbortController = initCtrl;
-        const initRes = await fetch(this.endpointsValue.presignUrl, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers,
-            signal: initCtrl?.signal,
-            body: JSON.stringify({
-                profile: this.profileValue,
-                volume: this.volumeValue || '',
-                path: this.pathValue || '',
-                filename: file.name,
-                size: file.size,
-                mime: file.type || 'application/octet-stream',
-            }),
-        });
+        let initRes;
+        try {
+            initRes = await fetch(this.endpointsValue.presignUrl, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers,
+                signal: initCtrl?.signal,
+                body: JSON.stringify({
+                    profile: this.profileValue,
+                    volume: this.volumeValue || '',
+                    path: this.pathValue || '',
+                    filename: file.name,
+                    size: file.size,
+                    mime: file.type || '',
+                }),
+            });
+        } finally {
+            if (this._activeAbortController === initCtrl) this._activeAbortController = null;
+        }
         const initData = await initRes.json().catch(() => ({}));
         if (!initRes.ok || !initData.ok) {
             const err = new Error(initData.error || this.t('errors.upload_failed'));
-            if (initRes.status === 403 || initRes.status === 413) err.noFallback = true;
+            const canFallback = initData?.code === 'errors.direct_upload_unsupported' || initRes.status >= 500 || initRes.status === 404;
+            if (!canFallback) err.noFallback = true;
             throw err;
         }
 
         const token = String(initData.completionToken || '');
-        if (this._uploadAborted || this._disconnected) {
+        if (this._isRunCancelled(runId)) {
             if (token) this._sendPresignAbort(token, this._disconnected);
             throw new Error('aborted');
         }
@@ -940,7 +1726,7 @@ export default class extends Controller {
                 const partSize = Math.max(5242880, Number(initData.partSize) || 10485760);
                 let uploadedBase = 0;
                 for (const part of initData.parts) {
-                    if (this._uploadAborted || this._disconnected) throw new Error('aborted');
+                    if (this._isRunCancelled(runId)) throw new Error('aborted');
                     const partNum = Number(part.partNumber);
                     const start = (partNum - 1) * partSize;
                     const end = Math.min(file.size, start + partSize);
@@ -951,9 +1737,11 @@ export default class extends Controller {
                         blob,
                         part.headers || {},
                         (loaded) => {
+                            if (this._isRunCancelled(runId)) return;
                             const pct = Math.min(99, Math.round(((uploadedBase + loaded) / Math.max(1, file.size)) * 100));
                             this._updateProgress(file.name, pct);
                         },
+                        runId,
                     );
                     if (!etag) {
                         throw new Error(this.t('errors.cloud_cors_failed'));
@@ -962,42 +1750,61 @@ export default class extends Controller {
                     completedParts.push({ partNumber: partNum, etag });
                 }
             } else {
-                if (this._uploadAborted || this._disconnected) throw new Error('aborted');
+                if (this._isRunCancelled(runId)) throw new Error('aborted');
                 const singleUrl = initData.uploadUrl || initData.url || '';
                 await this._putBlobToSignedUrl(
                     singleUrl,
                     file,
                     initData.headers || {},
                     (loaded, total) => {
+                        if (this._isRunCancelled(runId)) return;
                         const pct = Math.min(99, Math.round((loaded / Math.max(1, total || file.size)) * 100));
                         this._updateProgress(file.name, pct);
                     },
+                    runId,
                 );
             }
 
-            if (this._uploadAborted || this._disconnected) throw new Error('aborted');
+            if (this._isRunCancelled(runId)) throw new Error('aborted');
             const compCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
             this._activeAbortController = compCtrl;
-            const compRes = await fetch(this.endpointsValue.presignCompleteUrl, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers,
-                signal: compCtrl?.signal,
-                body: JSON.stringify({
-                    profile: this.profileValue,
-                    volume: this.volumeValue || '',
-                    completionToken: token,
-                    parts: completedParts.length > 0 ? completedParts : undefined,
-                }),
-            });
+            let compRes;
+            try {
+                compRes = await fetch(this.endpointsValue.presignCompleteUrl, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers,
+                    signal: compCtrl?.signal,
+                    body: JSON.stringify({
+                        profile: this.profileValue,
+                        volume: this.volumeValue || '',
+                        completionToken: token,
+                        parts: completedParts.length > 0 ? completedParts : undefined,
+                    }),
+                });
+            } catch (fetchErr) {
+                if (this._isRunCancelled(runId)) throw fetchErr;
+                // Completion may have succeeded on the server before the network drop: never duplicate via server fallback or prematurely abort.
+                if (this._activePresignToken === token) this._activePresignToken = null;
+                const netErr = new Error(this.t('errors.upload_network'));
+                netErr.noFallback = true;
+                throw netErr;
+            } finally {
+                if (this._activeAbortController === compCtrl) this._activeAbortController = null;
+            }
             const compData = await compRes.json().catch(() => ({}));
             if (!compRes.ok || !compData.ok) {
+                if (compRes.status >= 500 && this._activePresignToken === token) {
+                    this._activePresignToken = null;
+                }
                 const err = new Error(compData.error || this.t('errors.upload_failed'));
                 err.noFallback = true;
                 throw err;
             }
-            this._activePresignToken = null;
-            this._updateProgress(file.name, 100);
+            if (this._activePresignToken === token) this._activePresignToken = null;
+            if (!this._isRunCancelled(runId)) {
+                this._updateProgress(file.name, 100);
+            }
             return this._extractUploadedItem(compData, file);
         } catch (err) {
             if (token && this._activePresignToken === token) {
@@ -1008,8 +1815,12 @@ export default class extends Controller {
         }
     }
 
-    _putBlobToSignedUrl(url, blob, extraHeaders, onProgress) {
+    _putBlobToSignedUrl(url, blob, extraHeaders, onProgress, runId) {
         return new Promise((resolve, reject) => {
+            if (this._isRunCancelled(runId)) {
+                reject(new Error('aborted'));
+                return;
+            }
             if (!isValidPresignedPutUrl(url)) {
                 reject(new Error(this.t('errors.cloud_cors_failed')));
                 return;
@@ -1028,7 +1839,7 @@ export default class extends Controller {
                 }
             };
             xhr.onload = () => {
-                this._activeXhr = null;
+                if (this._activeXhr === xhr) this._activeXhr = null;
                 if (xhr.status >= 200 && xhr.status < 300) {
                     resolve(xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag') || '');
                 } else {
@@ -1036,18 +1847,18 @@ export default class extends Controller {
                 }
             };
             xhr.onerror = () => {
-                this._activeXhr = null;
+                if (this._activeXhr === xhr) this._activeXhr = null;
                 reject(new Error(this.t('errors.cloud_cors_failed')));
             };
             xhr.onabort = () => {
-                this._activeXhr = null;
+                if (this._activeXhr === xhr) this._activeXhr = null;
                 reject(new Error('aborted'));
             };
             xhr.send(blob);
         });
     }
 
-    _uploadServerSingle(file) {
+    _uploadServerSingle(file, runId) {
         const formData = new FormData();
         formData.append('profile', this.profileValue);
         if (this.volumeValue) formData.append('volume', this.volumeValue);
@@ -1055,46 +1866,76 @@ export default class extends Controller {
         formData.append('file', file, file.name);
 
         return this._sendServerFormData(formData, (loaded, total) => {
+            if (this._isRunCancelled(runId)) return;
             const pct = Math.min(99, Math.round((loaded / Math.max(1, total || file.size)) * 100));
             this._updateProgress(file.name, pct);
-        }).then((data) => {
-            this._updateProgress(file.name, 100);
+        }, runId).then((data) => {
+            if (!this._isRunCancelled(runId)) {
+                this._updateProgress(file.name, 100);
+            }
             return this._extractUploadedItem(data, file);
         });
     }
 
-    async _uploadChunked(file, chunkSize) {
+    async _uploadChunked(file, chunkSize, runId) {
+        if (this._isRunCancelled(runId)) throw new Error('aborted');
         const totalChunks = Math.ceil(file.size / chunkSize);
         const uploadId = generateUploadId();
         let lastData = null;
+        this._activeChunkUpload = {
+            uploadId,
+            volume: this.volumeValue || '',
+            path: this.pathValue || '',
+        };
 
-        for (let idx = 0; idx < totalChunks; idx += 1) {
-            if (this._uploadAborted || this._disconnected) throw new Error('aborted');
-            const start = idx * chunkSize;
-            const end = Math.min(file.size, start + chunkSize);
-            const slice = file.slice(start, end);
-            const formData = new FormData();
-            formData.append('profile', this.profileValue);
-            if (this.volumeValue) formData.append('volume', this.volumeValue);
-            formData.append('path', this.pathValue || '');
-            formData.append('uploadId', uploadId);
-            formData.append('chunkIndex', String(idx));
-            formData.append('totalChunks', String(totalChunks));
-            formData.append('filename', file.name);
-            formData.append('file', slice, file.name);
+        try {
+            for (let idx = 0; idx < totalChunks; idx += 1) {
+                if (this._isRunCancelled(runId)) throw new Error('aborted');
+                const start = idx * chunkSize;
+                const end = Math.min(file.size, start + chunkSize);
+                const slice = file.slice(start, end);
+                const formData = new FormData();
+                formData.append('profile', this.profileValue);
+                if (this.volumeValue) formData.append('volume', this.volumeValue);
+                formData.append('path', this.pathValue || '');
+                formData.append('uploadId', uploadId);
+                formData.append('chunkIndex', String(idx));
+                formData.append('totalChunks', String(totalChunks));
+                formData.append('filename', file.name);
+                formData.append('file', slice, file.name);
 
-            lastData = await this._sendServerFormData(formData, (loaded) => {
-                const pct = Math.min(99, Math.round(((start + loaded) / Math.max(1, file.size)) * 100));
-                this._updateProgress(file.name, pct);
-            });
+                lastData = await this._sendServerFormData(formData, (loaded) => {
+                    if (this._isRunCancelled(runId)) return;
+                    const pct = Math.min(99, Math.round(((start + loaded) / Math.max(1, file.size)) * 100));
+                    this._updateProgress(file.name, pct);
+                }, runId);
+            }
+
+            if (lastData?.completed === false) {
+                throw new Error(lastData.error || this.t('errors.upload_failed'));
+            }
+            if (this._activeChunkUpload?.uploadId === uploadId) {
+                this._activeChunkUpload = null;
+            }
+            if (!this._isRunCancelled(runId)) {
+                this._updateProgress(file.name, 100);
+            }
+            return this._extractUploadedItem(lastData || {}, file);
+        } catch (err) {
+            if (this._activeChunkUpload && this._activeChunkUpload.uploadId === uploadId) {
+                this._sendChunkAbort(this._activeChunkUpload, this._disconnected);
+                this._activeChunkUpload = null;
+            }
+            throw err;
         }
-
-        this._updateProgress(file.name, 100);
-        return this._extractUploadedItem(lastData || {}, file);
     }
 
-    _sendServerFormData(formData, onProgress) {
+    _sendServerFormData(formData, onProgress, runId) {
         return new Promise((resolve, reject) => {
+            if (this._isRunCancelled(runId)) {
+                reject(new Error('aborted'));
+                return;
+            }
             const url = this.endpointsValue?.uploadUrl;
             if (!url) {
                 reject(new Error(this.t('errors.upload_failed')));
@@ -1115,7 +1956,7 @@ export default class extends Controller {
                 }
             };
             xhr.onload = () => {
-                this._activeXhr = null;
+                if (this._activeXhr === xhr) this._activeXhr = null;
                 let data = {};
                 try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
                 if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) {
@@ -1125,11 +1966,11 @@ export default class extends Controller {
                 }
             };
             xhr.onerror = () => {
-                this._activeXhr = null;
+                if (this._activeXhr === xhr) this._activeXhr = null;
                 reject(new Error(this.t('errors.upload_network')));
             };
             xhr.onabort = () => {
-                this._activeXhr = null;
+                if (this._activeXhr === xhr) this._activeXhr = null;
                 reject(new Error('aborted'));
             };
             xhr.send(formData);
@@ -1138,7 +1979,7 @@ export default class extends Controller {
 
     _extractUploadedItem(data, file) {
         const candidate = (data && typeof data.item === 'object' && data.item !== null) ? data.item : data;
-        return this._normalizeApiItem({
+        const normalized = this._normalizeApiItem({
             path: candidate?.path || data?.path || '',
             name: candidate?.name || file?.name || '',
             extension: candidate?.extension || getExtension(candidate?.name || file?.name || ''),
@@ -1149,12 +1990,22 @@ export default class extends Controller {
             sizeFormatted: candidate?.sizeFormatted || '',
             lastModified: candidate?.lastModified || Math.floor(Date.now() / 1000),
         }, this.publicUrlPrefixValue || '');
+        if (normalized && typeof data?.rollbackToken === 'string' && data.rollbackToken !== '') {
+            normalized._rollbackToken = data.rollbackToken;
+        }
+        return normalized;
     }
 
     cancelUpload() {
         this._uploadAborted = true;
+        this._uploading = false;
+        this._uploadRunId += 1;
         this._abortActiveRequests(false);
         this._setProgressVisible(false);
+        if (!this._disconnected) {
+            this._renderSelected();
+        }
+        this._emitQueueChange();
     }
 
     _abortActiveRequests(useKeepalive) {
@@ -1170,6 +2021,36 @@ export default class extends Controller {
             this._sendPresignAbort(this._activePresignToken, useKeepalive);
             this._activePresignToken = null;
         }
+        if (this._activeChunkUpload) {
+            this._sendChunkAbort(this._activeChunkUpload, useKeepalive);
+            this._activeChunkUpload = null;
+        }
+    }
+
+    _sendChunkAbort(chunkMeta, keepalive) {
+        const actionUrl = this.endpointsValue?.actionUrl;
+        if (!actionUrl || !chunkMeta?.uploadId) return;
+        const headers = {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        };
+        if (this.csrfTokenValue) headers['X-LiveUX-FM-CSRF'] = this.csrfTokenValue;
+        try {
+            fetch(actionUrl, {
+                method: 'POST',
+                credentials: 'same-origin',
+                keepalive: Boolean(keepalive),
+                headers,
+                body: JSON.stringify({
+                    action: 'abortUpload',
+                    profile: this.profileValue,
+                    volume: chunkMeta.volume || '',
+                    path: chunkMeta.path || '',
+                    uploadId: chunkMeta.uploadId,
+                }),
+            }).catch(() => {});
+        } catch (_) {}
     }
 
     _sendPresignAbort(token, keepalive) {
@@ -1197,8 +2078,19 @@ export default class extends Controller {
     }
 
     _prependToLibrary(item) {
-        if (!item || !item.path || !this._libraryLoaded) return;
+        if (!item || !item.path) return;
+        if (!this._libraryLoaded) {
+            if (this._libraryLoading) {
+                this._pendingSiblingItems.push(item);
+            }
+            return;
+        }
+        const existed = this._libraryItems.some((x) => this._itemsMatch(x, item));
         this._libraryItems = [item, ...this._libraryItems.filter((x) => !this._itemsMatch(x, item))];
+        if (!existed) {
+            this._libraryTotal = Math.max(Number(this._libraryTotal || 0) + 1, this._libraryItems.length);
+        }
+        this._libraryItemsVersion += 1;
         this._updateLibraryBadge();
         this._renderLibrary();
     }
@@ -1209,14 +2101,18 @@ export default class extends Controller {
             const existingIdx = this._selectedItems.findIndex((x) => this._itemsMatch(x, item));
             if (existingIdx >= 0 && source === 'library') {
                 this._selectedItems.splice(existingIdx, 1);
-            } else if (existingIdx < 0) {
-                if (this.maxFilesValue > 0 && this._selectedItems.length >= this.maxFilesValue) {
+            } else if (existingIdx >= 0) {
+                this._selectedItems[existingIdx] = item;
+            } else {
+                const queuedCount = Array.isArray(this._queuedFiles) ? this._queuedFiles.length : 0;
+                if (this.maxFilesValue > 0 && (this._selectedItems.length + queuedCount) >= this.maxFilesValue) {
                     this._showAlert(this.t('dropzone_widget.max_files_reached', { '%max%': this.maxFilesValue }));
                     return;
                 }
                 this._selectedItems.push(item);
             }
         } else {
+            this._clearQueuedFiles();
             this._selectedItems = [item];
         }
 
@@ -1224,12 +2120,59 @@ export default class extends Controller {
     }
 
     removeSelected(event) {
-        if (this._isLocked()) return;
-        const idx = Number(event.currentTarget?.dataset?.index);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= this._selectedItems.length) return;
-        this._selectedItems.splice(idx, 1);
-        this._clearAlert();
-        this._commitValue('remove');
+        if (this._isLocked() || this._uploading) return;
+        const kind = event.currentTarget?.dataset?.kind || 'selected';
+        const hadFocus = typeof document !== 'undefined'
+            && this.hasSelectedListTarget
+            && typeof this.selectedListTarget.contains === 'function'
+            && this.selectedListTarget.contains(document.activeElement);
+
+        let focusIdx = 0;
+        if (kind === 'queued') {
+            const queueId = event.currentTarget?.dataset?.queueId || '';
+            const qIdx = this._queuedFiles.findIndex((q) => q.id === queueId);
+            if (qIdx < 0) return;
+            const [removed] = this._queuedFiles.splice(qIdx, 1);
+            this._revokeQueuedPreview(removed);
+            focusIdx = this._selectedItems.length + qIdx;
+            this._clearAlert();
+            this._renderSelected();
+            this._emitQueueChange();
+        } else {
+            const idx = Number(event.currentTarget?.dataset?.index);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= this._selectedItems.length) return;
+            this._selectedItems.splice(idx, 1);
+            focusIdx = idx;
+            this._clearAlert();
+            this._commitValue('remove');
+        }
+
+        if (hadFocus && !this._disconnected) {
+            const buttons = typeof this.selectedListTarget.querySelectorAll === 'function'
+                ? this.selectedListTarget.querySelectorAll('.liveux-fm-dz-sel-remove')
+                : [];
+            if (buttons.length > 0) {
+                buttons[Math.min(focusIdx, buttons.length - 1)].focus();
+            } else if (
+                this._activeTab === 'upload'
+                && (!this.hasUploadPanelTarget || !this.uploadPanelTarget.hidden)
+                && this.hasDropAreaTarget
+                && this.canUploadValue
+                && !this._isLocked()
+                && typeof this.dropAreaTarget.focus === 'function'
+            ) {
+                this.dropAreaTarget.focus();
+            } else if (this._activeTab === 'library' && this.hasLibraryGridTarget && typeof this.libraryGridTarget.querySelector === 'function') {
+                const firstCard = this.libraryGridTarget.querySelector('.liveux-fm-dz-lib-card:not([disabled])');
+                if (firstCard && typeof firstCard.focus === 'function') {
+                    firstCard.focus();
+                } else if (this.hasTabLibraryTarget && typeof this.tabLibraryTarget.focus === 'function') {
+                    this.tabLibraryTarget.focus();
+                }
+            } else if (this.hasTabLibraryTarget && typeof this.tabLibraryTarget.focus === 'function') {
+                this.tabLibraryTarget.focus();
+            }
+        }
     }
 
     _commitValue(source) {
@@ -1265,6 +2208,7 @@ export default class extends Controller {
 
         this._renderSelected();
         this._renderLibrary();
+        this._emitQueueChange();
 
         this.element.dispatchEvent(new CustomEvent('liveux-fm:dropzone-select', {
             bubbles: true,
@@ -1284,38 +2228,76 @@ export default class extends Controller {
 
     _renderSelected() {
         if (!this.hasSelectedListTarget || this._disconnected) return;
-        if (this._selectedItems.length === 0) {
+        const queuedList = Array.isArray(this._queuedFiles) ? this._queuedFiles : [];
+        if (this._selectedItems.length === 0 && queuedList.length === 0) {
             this.selectedListTarget.hidden = true;
             this.selectedListTarget.innerHTML = '';
             return;
         }
 
-        const locked = this._isLocked();
+        const locked = this._isLocked() || this._uploading;
         const removeLabel = escapeHtmlText(this.t('dropzone_widget.remove'));
+        const queuedLabel = escapeHtmlText(this.t('dropzone_widget.queued'));
+        const uploadedLabel = escapeHtmlText(this.t('dropzone_widget.uploaded_pending_submit'));
         this.selectedListTarget.hidden = false;
-        this.selectedListTarget.innerHTML = this._selectedItems.map((item, idx) => {
+
+        const selectedHtml = this._selectedItems.map((item, idx) => {
             const thumb = item.isImage && item.thumbUrl && isSafeUrl(item.thumbUrl)
                 ? `<img src="${escapeHtmlText(item.thumbUrl)}" alt="${escapeHtmlText(item.name)}" class="liveux-fm-dz-sel-img">`
                 : `<span class="liveux-fm-dz-sel-ext">${escapeHtmlText((item.extension || 'FILE').toUpperCase().slice(0, 5))}</span>`;
 
+            const statusBadge = (this.autoUploadValue === false && this._isSessionUploaded(item))
+                ? `<span class="liveux-fm-dz-sel-status is-uploaded">&#10003; ${uploadedLabel}</span>`
+                : '';
+
             const removeBtn = locked
                 ? ''
-                : `<button type="button" class="liveux-fm-dz-sel-remove" data-index="${idx}" data-action="click->liveux--file-manager-bundle--dropzone#removeSelected" aria-label="${removeLabel}" title="${removeLabel}">&times;</button>`;
+                : `<button type="button" class="liveux-fm-dz-sel-remove" data-kind="selected" data-index="${idx}" data-action="click->liveux--file-manager-bundle--dropzone#removeSelected" aria-label="${removeLabel}" title="${removeLabel}">&times;</button>`;
 
-            return `<div class="liveux-fm-dz-sel-item">
+            return `<div class="liveux-fm-dz-sel-item${statusBadge ? ' is-uploaded' : ''}">
                 <span class="liveux-fm-dz-sel-thumb">${thumb}</span>
                 <span class="liveux-fm-dz-sel-meta">
                     <span class="liveux-fm-dz-sel-name" title="${escapeHtmlText(item.path)}">${escapeHtmlText(item.name)}</span>
-                    ${item.sizeFormatted ? `<span class="liveux-fm-dz-sel-size">${escapeHtmlText(item.sizeFormatted)}</span>` : ''}
+                    <span class="liveux-fm-dz-sel-sub">${item.sizeFormatted ? `<span class="liveux-fm-dz-sel-size">${escapeHtmlText(item.sizeFormatted)}</span>` : ''}${statusBadge}</span>
                 </span>
                 ${removeBtn}
             </div>`;
         }).join('');
+
+        const queuedHtml = queuedList.map((entry) => {
+            const safeBlob = typeof entry.previewUrl === 'string' && /^blob:/i.test(entry.previewUrl) ? entry.previewUrl : '';
+            const thumb = entry.isImage && safeBlob
+                ? `<img src="${escapeHtmlText(safeBlob)}" alt="${escapeHtmlText(entry.name)}" class="liveux-fm-dz-sel-img">`
+                : `<span class="liveux-fm-dz-sel-ext">${escapeHtmlText((entry.extension || 'FILE').toUpperCase().slice(0, 5))}</span>`;
+
+            const statusBadge = entry.error
+                ? `<span class="liveux-fm-dz-sel-status is-error" title="${escapeHtmlText(entry.error)}">${escapeHtmlText(entry.error)}</span>`
+                : `<span class="liveux-fm-dz-sel-status is-queued">${queuedLabel}</span>`;
+
+            const removeBtn = locked
+                ? ''
+                : `<button type="button" class="liveux-fm-dz-sel-remove" data-kind="queued" data-queue-id="${escapeHtmlText(entry.id)}" data-action="click->liveux--file-manager-bundle--dropzone#removeSelected" aria-label="${removeLabel}" title="${removeLabel}">&times;</button>`;
+
+            return `<div class="liveux-fm-dz-sel-item is-queued${entry.error ? ' is-error' : ''}" data-queue-id="${escapeHtmlText(entry.id)}">
+                <span class="liveux-fm-dz-sel-thumb">${thumb}</span>
+                <span class="liveux-fm-dz-sel-meta">
+                    <span class="liveux-fm-dz-sel-name" title="${escapeHtmlText(entry.name)}">${escapeHtmlText(entry.name)}</span>
+                    <span class="liveux-fm-dz-sel-sub">${entry.sizeFormatted ? `<span class="liveux-fm-dz-sel-size">${escapeHtmlText(entry.sizeFormatted)}</span>` : ''}${statusBadge}</span>
+                </span>
+                ${removeBtn}
+            </div>`;
+        }).join('');
+
+        this.selectedListTarget.innerHTML = selectedHtml + queuedHtml;
     }
 
     _setProgressVisible(visible) {
         if (this.hasProgressBoxTarget) {
             this.progressBoxTarget.hidden = !visible;
+        }
+        if (this.hasDropAreaTarget) {
+            this.dropAreaTarget.classList.toggle('is-uploading', Boolean(visible));
+            this.dropAreaTarget.setAttribute('aria-busy', visible ? 'true' : 'false');
         }
     }
 

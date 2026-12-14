@@ -258,7 +258,7 @@ Check your project root:
 
 > [!TIP]
 > **Zero-Configuration `autoimport` & 0 KB Idle Footprint:**  
-> LiveUX FileManagerBundle declares **`autoimport`** in its `assets/package.json` with all 3 Stimulus controllers (`dialog`, `browser`, `picker`) set to **`"fetch": "lazy"`** and split CSS entrypoints (`dialog.css`, `browser.css`, `picker.css`). Paired with passive `DialogHost` promotion, **pages that do not render a file manager or picker download 0 KB of bundle JS/CSS**, and once `assets/controllers.json` is enabled, **you don't need a single manual `import` statement in `assets/app.js`!**
+> LiveUX FileManagerBundle declares **`autoimport`** in its `assets/package.json` with all 4 Stimulus controllers (`dialog`, `browser`, `picker`, `dropzone`) set to **`"fetch": "lazy"`** and split CSS entrypoints (`dialog.css`, `browser.css`, `picker.css`, `dropzone.css`). Paired with passive `DialogHost` promotion, **pages that do not render a file manager or picker download 0 KB of bundle JS/CSS**, and once `assets/controllers.json` is enabled, **you don't need a single manual `import` statement in `assets/app.js`!**
 
 #### Option A: Symfony AssetMapper (Recommended — No Node.js / npm Required)
 
@@ -286,6 +286,13 @@ Check your project root:
                 "fetch": "lazy",
                 "autoimport": {
                     "@liveux/file-manager-bundle/styles/picker.css": true
+                }
+            },
+            "dropzone": {
+                "enabled": true,
+                "fetch": "lazy",
+                "autoimport": {
+                    "@liveux/file-manager-bundle/styles/dropzone.css": true
                 }
             }
         }
@@ -326,7 +333,7 @@ php bin/console asset-map:compile
 npm install --save-dev @symfony/stimulus-bridge
 ```
 
-2. Verify the 3 lazy Stimulus controllers and split CSS `autoimport` blocks in `assets/controllers.json`:
+2. Verify the 4 lazy Stimulus controllers and split CSS `autoimport` blocks in `assets/controllers.json`:
 ```json
 {
     "controllers": {
@@ -350,6 +357,13 @@ npm install --save-dev @symfony/stimulus-bridge
                 "fetch": "lazy",
                 "autoimport": {
                     "@liveux/file-manager-bundle/styles/picker.css": true
+                }
+            },
+            "dropzone": {
+                "enabled": true,
+                "fetch": "lazy",
+                "autoimport": {
+                    "@liveux/file-manager-bundle/styles/dropzone.css": true
                 }
             }
         }

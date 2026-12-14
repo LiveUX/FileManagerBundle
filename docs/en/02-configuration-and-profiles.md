@@ -31,6 +31,8 @@ liveux_file_manager:
         z_index: 1050
         auto_inject_dialog_host: true
         dialog_host_profile: 'default'
+        auto_inject_paths: []
+        auto_inject_exclude_paths: []
         cache:
             enabled: true
             pool: 'cache.app'
@@ -60,6 +62,8 @@ liveux_file_manager:
 | `z_index` | `1050` | Base stacking context (`--liveux-fm-z-base`) for modals, OffCanvas drawers, Lightbox, and context menus (`>= 1`). | Raise to e.g. `10050` if your admin layout navbar uses `z-index: 9999`. |
 | `auto_inject_dialog_host` | `true` | Automatically appends the `<dialog>` host required by `window.LiveUXFileManager.open()` before `</body>` on full HTML pages (no edits to `base.html.twig` needed). | Set to `false` if you prefer manually including `@LiveUXFileManager/components/DialogHost.html.twig` only on specific layouts. |
 | `dialog_host_profile` | `'default'` | Default profile used by the auto-injected `DialogHost` when no profile is passed. | When your primary profile isn't named `default` (e.g., `admin_media`). |
+| `auto_inject_paths` | `[]` | Optional list of path prefixes/regexes where `DialogHost` auto-injection is allowed (empty = all full HTML pages). | Restrict injection to admin routes such as `['/admin']`. |
+| `auto_inject_exclude_paths` | `[]` | Optional list of path prefixes/regexes excluded from `DialogHost` auto-injection. | Skip injection on public storefront or API HTML pages. |
 | `cache.enabled` | `true` | Server-side PSR-6 cache for directory listings and folder trees. | Set to `false` during local debugging (or disable per profile/volume). |
 | `cache.pool` | `'cache.app'` | Symfony PSR-6 cache pool (Redis, Filesystem, APCu, etc.). Automatically uses `<pool>.taggable` when available for surgical tag invalidation. | To isolate file manager cache entries in a dedicated Redis pool. |
 | `cache.ttl` | `3600` | Cache lifetime in seconds (default: 1 hour). Mutations (upload, delete, move, rename) automatically invalidate affected directories. | Lower to `60`–`300` when files are frequently modified externally via FTP or cloud dashboards. |
@@ -118,6 +122,7 @@ liveux_file_manager:
 | `url_prefix` | `null` | Public URL prefix used by browsers to access public files (`/uploads` or `https://cdn.example.com`). Ignored when `private: true`. | Configure when serving assets through a CDN or public S3/R2/Supabase bucket. |
 | `private` | `false` | When `true`, files are never exposed via direct public URLs—all downloads, previews, and thumbnails stream through Symfony Voter checks (`DownloadController`). | **Always set `true`** for invoices, IDs, contracts, or private customer files. |
 | `cache_ttl` | `null` *(inherited)* | Cache TTL (in seconds) scoped to this volume. `0` disables caching for this volume; `null` inherits from profile/defaults. | Keep local disk cached for `3600`s while capping a cloud bucket at `60`s or `0`. |
+| `upload_max_size` | `null` *(inherited)* | Optional per-volume upload size cap (e.g., `'50M'`, `'2G'`) that overrides the profile's `upload_max_size` and `direct_upload.max_size` for this volume. | Allow larger uploads on S3 while keeping local disk capped. |
 | `driver_options` | `[]` | **AwsS3:** `bucket`, `region`, `endpoint`, `key`, `secret`, `token` *(temporary STS session token)*, `version` *(default `'latest'`)*, `prefix`, `use_path_style_endpoint`, `acl`, `disable_acl` *(auto `true` for custom endpoints; default `false` on standard AWS S3—set `true` explicitly for Bucket owner enforced)*, `retain_visibility`, `request_checksum_calculation`, `response_checksum_validation`, `ca_bundle`. **FlysystemService:** `service`. | See [Chapter 07](07-cloud-storage-and-dynamic-config.md) for provider-specific guides. |
 
 ---
@@ -136,6 +141,7 @@ liveux_file_manager:
 | `folders_first` | `true` | Always lists folders above files. | Set `false` for flat alphabetical or chronological sorting. |
 | `storage_quota` | `null` | Maximum total disk usage allowed for the profile (e.g., `'500M'`, `'2G'`). Once reached, uploads are rejected server-side and a usage bar appears in the sidebar. | Essential for multi-tenant SaaS or per-user (`{user_id}`) quotas. |
 | `upload_subfolder` | `null` | Dynamic subfolder template where uploaded files are automatically placed under the current directory (e.g., `'{Y}/{m}'`). | Automatically organize uploads into date folders like `2026/11`. |
+| `user_scope` | `{ enabled: false }` | Multi-tenant per-user folder isolation (`enabled`, `prefix`, `strategy: id\|identifier\|hash`, `bypass_roles`, `allow_anonymous`). | Isolate customer/tenant uploads automatically—see [Chapter 15](15-dropzone-and-user-scope.md). |
 
 ### 3.2. Uploads, Chunked Uploads (`chunk_upload`) & Duplicate Detection (`duplicate_detection`)
 | Parameter | Default | What It Does | When to Change It |

@@ -533,12 +533,20 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         if ($event->trashCanonicalPath !== null && $event->trashCanonicalPath !== '') {
+            $siblingKeys = array_values(array_filter(
+                $this->resolveEquivalentCanonicalKeys($event->profile, $event->volume, $event->path, $event->canonicalPath),
+                static fn (string $k): bool => $k !== $event->canonicalPath,
+            ));
             if ($this->batchDepth > 0) {
                 $this->queueRelocation($event->canonicalPath, $event->trashCanonicalPath, true);
+                foreach ($siblingKeys as $siblingKey) {
+                    $this->queueExactDelete($siblingKey);
+                }
 
                 return;
             }
             $this->relocateExactOrPrefix($event->canonicalPath, $event->trashCanonicalPath, true);
+            $this->deleteExactKeys($siblingKeys);
         }
     }
 
@@ -567,12 +575,20 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         if ($event->trashCanonicalPath !== null && $event->trashCanonicalPath !== '') {
+            $siblingKeys = array_values(array_filter(
+                $this->resolveEquivalentCanonicalKeys($event->profile, $event->volume, $event->path, $event->canonicalPath),
+                static fn (string $k): bool => $k !== $event->canonicalPath,
+            ));
             if ($this->batchDepth > 0) {
                 $this->queueRelocation($event->canonicalPath, $event->trashCanonicalPath, false);
+                foreach ($siblingKeys as $siblingKey) {
+                    $this->queuePrefixDelete($siblingKey);
+                }
 
                 return;
             }
             $this->getMetadataStorage()->relocatePrefix($event->canonicalPath, $event->trashCanonicalPath);
+            $this->deletePrefixKeys($siblingKeys);
         }
     }
 
@@ -605,14 +621,38 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
                 $event->targetPath,
                 $event->targetCanonicalPath,
             );
+            $relocatedOldKeys = [];
+            foreach ($pairs as $pair) {
+                $relocatedOldKeys[$pair['old']] = true;
+            }
+            $orphanedSourceKeys = [];
+            foreach ($this->resolveEquivalentCanonicalKeys($event->profile, $event->sourceVolume, $event->sourcePath, $event->canonicalPath) as $srcKey) {
+                if (!isset($relocatedOldKeys[$srcKey])) {
+                    $orphanedSourceKeys[] = $srcKey;
+                }
+            }
             if ($this->batchDepth > 0) {
                 foreach ($pairs as $pair) {
                     $this->queueRelocation($pair['old'], $pair['new'], !$event->isFolder);
+                }
+                foreach ($orphanedSourceKeys as $orphanKey) {
+                    if ($event->isFolder) {
+                        $this->queuePrefixDelete($orphanKey);
+                    } else {
+                        $this->queueExactDelete($orphanKey);
+                    }
                 }
 
                 return;
             }
             $this->relocatePairs($pairs, !$event->isFolder);
+            if ($orphanedSourceKeys !== []) {
+                if ($event->isFolder) {
+                    $this->deletePrefixKeys($orphanedSourceKeys);
+                } else {
+                    $this->deleteExactKeys($orphanedSourceKeys);
+                }
+            }
 
             return;
         }
@@ -883,11 +923,26 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
     {
         $keysToDelete = [];
         if ($event->trashCanonicalPath !== null && $event->trashCanonicalPath !== '') {
-            $keysToDelete[] = $event->trashCanonicalPath;
+            $trashRelPath = $this->extractRelativePathFromCanonical($event->volume, $event->profile->basePath, $event->trashCanonicalPath);
+            if ($trashRelPath !== null && $trashRelPath !== '') {
+                foreach ($this->resolveEquivalentCanonicalKeys($event->profile, $event->volume, $trashRelPath, $event->trashCanonicalPath) as $eqKey) {
+                    $keysToDelete[] = $eqKey;
+                }
+            } else {
+                $keysToDelete[] = $event->trashCanonicalPath;
+            }
         }
         if ($event->originalCanonicalPath !== null && $event->originalCanonicalPath !== '') {
-            $keysToDelete[] = $event->originalCanonicalPath;
+            $origRelPath = $this->extractRelativePathFromCanonical($event->volume, $event->profile->basePath, $event->originalCanonicalPath);
+            if ($origRelPath !== null && $origRelPath !== '') {
+                foreach ($this->resolveEquivalentCanonicalKeys($event->profile, $event->volume, $origRelPath, $event->originalCanonicalPath) as $eqKey) {
+                    $keysToDelete[] = $eqKey;
+                }
+            } else {
+                $keysToDelete[] = $event->originalCanonicalPath;
+            }
         }
+        $keysToDelete = array_values(array_unique($keysToDelete));
 
         if ($keysToDelete === []) {
             return;
@@ -909,6 +964,44 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         foreach ($keysToDelete as $key) {
+            $storage->delete($key);
+        }
+    }
+
+    /**
+     * @param list<string> $keys
+     */
+    private function deleteExactKeys(array $keys): void
+    {
+        if ($keys === []) {
+            return;
+        }
+        $storage = $this->getMetadataStorage();
+        if (method_exists($storage, 'deleteMany')) {
+            $storage->deleteMany([], $keys);
+
+            return;
+        }
+        foreach ($keys as $key) {
+            $storage->delete($key);
+        }
+    }
+
+    /**
+     * @param list<string> $keys
+     */
+    private function deletePrefixKeys(array $keys): void
+    {
+        if ($keys === []) {
+            return;
+        }
+        $storage = $this->getMetadataStorage();
+        if (count($keys) > 1 && method_exists($storage, 'deleteMany')) {
+            $storage->deleteMany($keys);
+
+            return;
+        }
+        foreach ($keys as $key) {
             $storage->delete($key);
         }
     }
@@ -1054,6 +1147,18 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         return $pairs;
     }
 
+    private function extractRelativePathFromCanonical(VolumeConfig $volume, string $basePath, string $canonicalPath): ?string
+    {
+        $normalizer = $this->pathNormalizer ??= new PathNormalizer();
+        $rootCanonical = $normalizer->buildCanonicalKey($volume, '', $basePath);
+        $prefix = PathNormalizer::buildCanonicalChildPrefix($rootCanonical);
+        if (!str_starts_with($canonicalPath, $prefix)) {
+            return null;
+        }
+
+        return ltrim(substr($canonicalPath, strlen($prefix)), '/');
+    }
+
     /**
      * @return list<VolumeConfig>
      */
@@ -1069,12 +1174,32 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
             return $this->profileVolumesCache[$profile]['volumes'];
         }
         $volumes = [];
+        $seen = [];
         try {
             foreach ($registry->getVolumesForProfile($profile) as $vol) {
+                $sig = $vol->driver . "\0" . $vol->name . "\0" . ($vol->path ?? '') . "\0" . (string) ($vol->driverOptions['prefix'] ?? '');
+                $seen[$sig] = true;
                 $volumes[] = $vol;
             }
         } catch (Throwable) {
-            return [];
+        }
+        if ($profile->isUserScopeEnabled()) {
+            try {
+                foreach ($registry->getRawVolumesForProfile($profile) as $rawVol) {
+                    if (
+                        ($rawVol->path !== null && str_contains($rawVol->path, '{'))
+                        || (is_string($rawVol->driverOptions['prefix'] ?? null) && str_contains($rawVol->driverOptions['prefix'], '{'))
+                    ) {
+                        continue;
+                    }
+                    $sig = $rawVol->driver . "\0" . $rawVol->name . "\0" . ($rawVol->path ?? '') . "\0" . (string) ($rawVol->driverOptions['prefix'] ?? '');
+                    if (!isset($seen[$sig])) {
+                        $seen[$sig] = true;
+                        $volumes[] = $rawVol;
+                    }
+                }
+            } catch (Throwable) {
+            }
         }
         $this->profileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $volumes];
 

@@ -1,6 +1,6 @@
 # 15 — Modal-less Dropzone Component & Multi-Tenant User Isolation (`user_scope`)
 
-> **Introduced in:** `v0.3.0` (`<twig:LiveUX:FileManager:Dropzone />` and `user_scope`)
+> **Introduced in:** `v0.3.0` (`<twig:LiveUX:FileManager:Dropzone />` & `user_scope`) · `v0.3.5` (Deferred Submit Upload `:autoUpload="false"` & Signed Rollback)
 
 This beginner-friendly guide walks you step by step through two core capabilities introduced in **`v0.3.0`**:
 1. Locking every logged-in Symfony user to their own private subfolder (**`user_scope`**), while letting administrators (`ROLE_ADMIN`) browse all users' folders from the root.
@@ -76,7 +76,7 @@ Drop the component into any Twig template, standard HTML `<form>`, or Symfony UX
 
 ```twig
 <form method="post" action="{{ path('order_save_artwork') }}">
-    <label for="box_logo">Box Print Logo</label>
+    <label for="box_logo-file">Box Print Logo</label>
     <twig:LiveUX:FileManager:Dropzone
         profile="customer_prints"
         name="box_logo"
@@ -89,6 +89,8 @@ Drop the component into any Twig template, standard HTML `<form>`, or Symfony UX
     <button type="submit">Save Order</button>
 </form>
 ```
+
+> **Symfony UX LiveComponent Binding:** Pass `data-model="artwork"` directly on `<twig:LiveUX:FileManager:Dropzone data-model="artwork" name="artwork" />` (or pass extra attributes via `:inputAttr="{ 'data-model': 'artwork' }"`) — all `data-model*` attributes are automatically forwarded onto the hidden `<input>`.
 
 ---
 
@@ -105,6 +107,7 @@ Drop the component into any Twig template, standard HTML `<form>`, or Symfony UX
 | `multiple` | `bool` | `false` | Allows selecting/uploading multiple files (stored as a JSON array in the hidden input). |
 | `maxFiles` | `int` | `0` | Max file count when `multiple: true` (`0` = unlimited). |
 | `showLibrary` | `bool` | `false` | Adds a compact **"My Files"** tab listing the user's previous uploads for 1-click reuse. |
+| `autoUpload` | `bool` | `true` | *(v0.3.5)* When `false`, files stay in a local browser queue (**0 bytes** uploaded) with local image previews until form submit or `uploadPending()`. |
 | `returnType` | `string` | `'path'` | Hidden input format: `'path'` \| `'url'` \| `'json'`. |
 | `variant` | `string` | `'default'` | Visual layout preset: `'default'` \| `'compact'` \| `'minimal'` \| `'card'` \| `'avatar'`. |
 | `label` | `?string` | `null` | Custom drop-area title. |
@@ -115,6 +118,7 @@ Drop the component into any Twig template, standard HTML `<form>`, or Symfony UX
 | `disabled` | `bool` | `false` | Disables uploads and selection. |
 | `readonly` | `bool` | `false` | Locks edits while keeping the hidden input value submitted on POST. |
 | `class` | `string` | `''` | Extra CSS classes on the root container. |
+| `inputAttr` | `array` | `[]` | Safe HTML attributes (`data-*`, `aria-*`, `required`, `form`) forwarded to the hidden `<input>`. `data-model*` attributes placed on the component are also forwarded automatically. |
 
 ---
 
@@ -139,7 +143,7 @@ Pick any of the **5 built-in variants** with a single prop to match your layout 
 ## How to Build Your Own Custom Dropzone Design (3 Levels)
 
 ### Level 1: CSS Custom Properties (Fastest)
-Pass a custom `class` and override `--dz-*` tokens to match your brand palette and border radius:
+Pass a custom `class` and override `--liveux-fm-dz-*` tokens to match your brand palette and border radius:
 
 ```twig
 <twig:LiveUX:FileManager:Dropzone profile="customer_prints" class="my-brand-dz" name="logo" />
@@ -147,11 +151,11 @@ Pass a custom `class` and override `--dz-*` tokens to match your brand palette a
 
 ```css
 .my-brand-dz {
-    --dz-bg: #f8fafc;
-    --dz-border: #cbd5e1;
-    --dz-primary: #2563eb;
-    --dz-primary-fg: #ffffff;
-    --dz-radius: 1rem;
+    --liveux-fm-dz-bg: #f8fafc;
+    --liveux-fm-dz-border: #cbd5e1;
+    --liveux-fm-dz-primary: #2563eb;
+    --liveux-fm-dz-primary-fg: #ffffff;
+    --liveux-fm-dz-radius: 1rem;
 }
 ```
 
@@ -172,7 +176,77 @@ Attach `data-controller="liveux--file-manager-bundle--dropzone"` to your own HTM
 
 ---
 
-## Step 4: JavaScript & LiveComponent Events
+## Step 4: Deferred Atomic Upload on Form Submit & Rollback (`v0.3.5`)
+
+By default (`autoUpload: true`), Dropzone uploads files immediately upon selection. For transactional forms (such as payment receipts, applications, or invoices) where you want **zero orphan files** if the user cancels or your database transaction fails, set `:autoUpload="false"`:
+
+```twig
+<form method="post" action="{{ path('payment_receipt_submit') }}">
+    <twig:LiveUX:FileManager:Dropzone
+        profile="customer_receipts"
+        name="receipt_files"
+        :multiple="true"
+        :maxFiles="3"
+        :autoUpload="false"
+    />
+
+    <button type="submit">Submit Payment Notification</button>
+</form>
+```
+
+### How It Works Automatically
+1. **Zero bytes on selection:** Dropping or picking files validates MIME/extension/size/count locally, shows local `URL.createObjectURL()` image thumbnails with a **"Pending upload"** badge, and sends **0 bytes** to storage. Removing a file, resetting the form, or navigating away revokes all object URLs with zero network calls.
+2. **Automatic `<form>` submit interception:** Clicking Submit intercepts the form, uploads queued files sequentially through XHR, chunked, or Direct-to-S3/R2 pipelines, populates the hidden `<input>`, and re-submits via `form.requestSubmit()` (seamlessly chaining multiple Dropzones in the same form).
+3. **Idempotent partial-failure retry:** If file #3 of 3 fails, files #1 and #2 stay marked **"✓ Uploaded"** and are **never re-uploaded** when the user fixes or removes file #3 and submits again.
+
+### Custom AJAX / Stimulus Forms & Rollback (`uploadPending` + `rollbackSessionUploads`)
+Add `data-fm-manual-submit` on the Dropzone (or `<form>`) when your own Stimulus/AJAX handler manages submission:
+
+```javascript
+// Listen to queue changes to enable/disable your Submit button
+dropzoneEl.addEventListener('liveux-fm:dropzone-queue-change', (e) => {
+    submitBtn.disabled = !e.detail.canSubmit;
+});
+
+// Programmatic upload + atomic DB save with rollback on DB failure
+const dz = application.getControllerForElementAndIdentifier(
+    dropzoneEl,
+    'liveux--file-manager-bundle--dropzone',
+);
+
+const upload = await dz.uploadPending();
+if (!upload.ok) {
+    return; // Failed items remain queued with inline error badges
+}
+
+const response = await fetch('/api/receipts', {
+    method: 'POST',
+    body: JSON.stringify({ files: upload.items.map((i) => i.path) }),
+});
+
+if (!response.ok) {
+    // DB failed — permanently delete newly uploaded files via signed single-use HMAC tokens
+    // (works even when ROLE_USER does not have global delete permission!)
+    await dz.rollbackSessionUploads();
+}
+```
+
+### Backend PHP Physical Delete Service (`deleteByProfilePath`)
+To delete a file from a Symfony controller or service (e.g., removing an unapproved receipt or rolling back inside a `try/catch`) across Local, AWS S3, Cloudflare R2, MinIO, or Backblaze B2 while honoring `user_scope`:
+
+```php
+use LiveUX\FileManagerBundle\Service\UploadRollbackService;
+
+// Also available as FileOperationsService::deleteByProfilePath()
+$deleted = $uploadRollbackService->deleteByProfilePath(
+    profileName: 'customer_receipts',
+    relativePath: $receipt->getFilePath(),
+);
+```
+
+---
+
+## Step 5: JavaScript & LiveComponent Events
 
 Every upload, library selection, or removal updates the hidden `<input>` (firing native `input` + `change` events) **and** dispatches a bubbling `liveux-fm:dropzone-select` event:
 
@@ -185,7 +259,7 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 
 ---
 
-## Step 5: Admin View of All Users' Folders
+## Step 6: Admin View of All Users' Folders
 
 Administrators with `ROLE_ADMIN` can open the exact same `customer_prints` profile in `<twig:LiveUX:FileManager:Browser />` to inspect, manage, or share files across all customers:
 

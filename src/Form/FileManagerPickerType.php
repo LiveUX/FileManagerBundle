@@ -198,7 +198,14 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                     }
 
                     if (is_string($value) && $value !== '') {
-                        return $value;
+                        $decoded = json_decode($value, true, 8);
+                        if (is_array($decoded)) {
+                            $filtered = array_values(array_filter($decoded, static fn (mixed $v): bool => is_string($v) && $v !== ''));
+
+                            return json_encode($filtered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]';
+                        }
+
+                        return json_encode([$value], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]';
                     }
 
                     return '[]';
@@ -796,6 +803,9 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         }
 
         foreach ($pathValues as $rawQPath) {
+            if (!self::areUrlPathSegmentsSafe($rawQPath)) {
+                return false;
+            }
             $qPath = rawurldecode(str_replace('+', ' ', $rawQPath));
             if (trim($qPath) === '') {
                 continue;
@@ -804,7 +814,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             $qDec2 = str_contains($qPath, '%') ? rawurldecode($qPath) : $qPath;
             $qDec3 = str_contains($qDec2, '%') ? rawurldecode($qDec2) : $qDec2;
             $seenQ = [];
-            foreach ([$rawQPath, $qPath, $qDec2, $qDec3] as $candidateQPath) {
+            foreach ([$qPath, $qDec2, $qDec3] as $candidateQPath) {
                 if (isset($seenQ[$candidateQPath])) {
                     continue;
                 }

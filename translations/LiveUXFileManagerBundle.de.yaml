@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Ungültiges Zielverzeichnis: Im übergeordneten Pfad existiert bereits eine Datei."
     file_exists: "Die Zieldatei existiert bereits und kann nicht überschrieben werden."
     operation_failed: "Der angeforderte Dateivorgang konnte nicht abgeschlossen werden."
+    rollback_token_expired: "Die Rückgängig-Sitzung für den Upload ist abgelaufen."
 
 dropzone_widget:
     tab_upload: "Hochladen"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Maximal %max% Dateien erlaubt."
     readonly_notice: "Schreibgeschütztes Feld."
     access_denied: "Bitte anmelden, um Dateien hochzuladen oder auszuwählen."
+    queued: "Wartet auf Übermittlung"
+    uploaded_pending_submit: "Hochgeladen"
+    upload_partial_error: "Einige Dateien konnten nicht hochgeladen werden. Bitte entfernen oder korrigieren Sie fehlgeschlagene Dateien und versuchen Sie es erneut."
+    uploading_before_submit: "Dateien werden vor dem Absenden hochgeladen..."

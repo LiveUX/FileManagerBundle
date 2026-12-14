@@ -1002,6 +1002,9 @@ final readonly class UploadManager
                 }
                 clearstatcache(true, $localTempPath);
                 $size = strlen($sanitizedSvg);
+                if ($maxBytes > 0 && $size > $maxBytes) {
+                    throw new UploadValidationException(sprintf('File "%s" exceeds maximum allowed size (%s).', $normalizedName, $maxLabel), 'errors.upload_too_large', ['%name%' => $normalizedName, '%max%' => $maxLabel]);
+                }
             } elseif (SvgSanitizer::hasUnsafeRawXmlPrologOrDoctype($rawSvg)) {
                 throw new UploadValidationException('Invalid or unsafe SVG file rejected.', 'errors.svg_invalid');
             }
@@ -1029,6 +1032,7 @@ final readonly class UploadManager
         $reusedDuplicate = null;
         $duplicateRecorded = false;
         $createdParentDirectory = false;
+        $overwroteExisting = false;
         if ($dupEnabled && !$strictDuplicatePolicy) {
             $candidateDup = $this->duplicateDetector->findDuplicate(
                 $profile,
@@ -1054,6 +1058,7 @@ final readonly class UploadManager
             &$reusedDuplicate,
             &$duplicateRecorded,
             &$createdParentDirectory,
+            &$overwroteExisting,
         ): string {
             if ($strictDuplicatePolicy && $this->duplicateDetector !== null) {
                 $candidateDup = $this->duplicateDetector->findDuplicate(
@@ -1076,27 +1081,31 @@ final readonly class UploadManager
 
             $canonicalDirKey = null;
             $reservedTargetPath = null;
-            if (!$volume->isLocalFilesystem()) {
-                $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $effectiveDir, $profile->basePath);
-                $resolved = CloudPathReservationStore::withLockedReservations(
-                    $canonicalDirKey,
-                    function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume, &$reservedTargetPath): array {
-                        $res = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, $profile->overwritePolicy, $volume, $reserved, $dirLeases);
-                        $candidateNormKey = CloudPathReservationStore::normalizeEntryKey($res['path']);
-                        $shouldReserve = ($res['reservedByOther'] ?? false) !== true && !isset($reserved[$candidateNormKey]);
-                        if ($shouldReserve) {
-                            $reservedTargetPath = $res['path'];
-                            $reserved[$candidateNormKey] = $now + 120;
-                        }
-
-                        return $res;
-                    },
-                );
-            } else {
-                $resolved = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, $profile->overwritePolicy, $volume);
-            }
-            $targetPath = $resolved['path'];
+            $ancestorDirLeases = [];
             try {
+                if (!$volume->isLocalFilesystem()) {
+                    if ($effectiveDir !== '') {
+                        $ancestorDirLeases = $this->acquireCloudAncestorDirectoryLeases($filesystem, $profile, $volume, $effectiveDir);
+                    }
+                    $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $effectiveDir, $profile->basePath);
+                    $resolved = CloudPathReservationStore::withLockedReservations(
+                        $canonicalDirKey,
+                        function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume, &$reservedTargetPath): array {
+                            $res = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, $profile->overwritePolicy, $volume, $reserved, $dirLeases);
+                            $candidateNormKey = CloudPathReservationStore::normalizeEntryKey($res['path']);
+                            $shouldReserve = ($res['reservedByOther'] ?? false) !== true && !isset($reserved[$candidateNormKey]);
+                            if ($shouldReserve) {
+                                $reservedTargetPath = $res['path'];
+                                $reserved[$candidateNormKey] = $now + 120;
+                            }
+
+                            return $res;
+                        },
+                    );
+                } else {
+                    $resolved = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, $profile->overwritePolicy, $volume);
+                }
+                $targetPath = $resolved['path'];
                 // The final target must also be accessible and upload-authorized: never overwrite hidden / excluded / voter-denied files.
                 $this->fileSecurityGuard->assertAccessiblePath($targetPath, $profile);
                 $this->assertUploadGranted($profile, $targetPath, $volume->name);
@@ -1116,6 +1125,7 @@ final readonly class UploadManager
                     $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $targetPath, $volume->name);
                     $this->usageGuard?->assertAllowed($profile, $volume, $targetPath, false, 'overwrite');
                 }
+                $overwroteExisting = $isOverwritingExisting || ($resolved['reservedByOther'] ?? false);
                 $existingSize = ($isOverwritingExisting && !($resolved['reservedByOther'] ?? false))
                     ? ($overwriteHead !== null ? $overwriteHead['size'] : $filesystem->fileSize($targetPath))
                     : 0;
@@ -1151,6 +1161,9 @@ final readonly class UploadManager
             } finally {
                 if ($canonicalDirKey !== null && $reservedTargetPath !== null) {
                     CloudPathReservationStore::release($canonicalDirKey, $reservedTargetPath);
+                }
+                if ($ancestorDirLeases !== []) {
+                    $this->releaseCloudAncestorDirectoryLeases($ancestorDirLeases);
                 }
             }
         };
@@ -1192,6 +1205,9 @@ final readonly class UploadManager
             'name' => PathNormalizer::basenameUtf8($targetPath),
             'size' => $size,
         ];
+        if ($overwroteExisting) {
+            $response['overwritten'] = true;
+        }
         if ($duplicateOf !== null) {
             $response['duplicateOf'] = $duplicateOf;
         }
@@ -1213,23 +1229,28 @@ final readonly class UploadManager
         int $size,
     ): string {
         $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $effectiveDir, $profile->basePath);
-        $reserveTarget = function () use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume, $canonicalDirKey): string {
-            return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now) use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume): string {
-                $resolved = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, 'rename', $volume, $reserved);
-                $candidate = $resolved['path'];
-                $this->fileSecurityGuard->assertAccessiblePath($candidate, $profile);
-                $this->assertUploadGranted($profile, $candidate, $volume->name);
-                $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
-
-                return $candidate;
-            });
-        };
-
-        $targetPath = $this->quotaChecker !== null
-            ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $reserveTarget, true, $effectiveDir)
-            : $reserveTarget();
-
+        $ancestorDirLeases = [];
+        $targetPath = null;
         try {
+            if ($effectiveDir !== '') {
+                $ancestorDirLeases = $this->acquireCloudAncestorDirectoryLeases($filesystem, $profile, $volume, $effectiveDir);
+            }
+            $reserveTarget = function () use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume, $canonicalDirKey): string {
+                return CloudPathReservationStore::withLockedReservations($canonicalDirKey, function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $effectiveDir, $normalizedName, $profile, $volume): string {
+                    $resolved = $this->resolveOverwritePolicy($filesystem, $effectiveDir, $normalizedName, 'rename', $volume, $reserved, $dirLeases);
+                    $candidate = $resolved['path'];
+                    $this->fileSecurityGuard->assertAccessiblePath($candidate, $profile);
+                    $this->assertUploadGranted($profile, $candidate, $volume->name);
+                    $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
+
+                    return $candidate;
+                });
+            };
+
+            $targetPath = $this->quotaChecker !== null
+                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $reserveTarget, true, $effectiveDir)
+                : $reserveTarget();
+
             $stream = fopen($localTempPath, 'rb');
             if ($stream === false) {
                 throw new UploadValidationException('Unable to read uploaded file stream.', 'errors.upload_stream_unreadable');
@@ -1246,7 +1267,84 @@ final readonly class UploadManager
 
             return $targetPath;
         } finally {
-            CloudPathReservationStore::release($canonicalDirKey, $targetPath);
+            if ($targetPath !== null) {
+                CloudPathReservationStore::release($canonicalDirKey, $targetPath);
+            }
+            if ($ancestorDirLeases !== []) {
+                $this->releaseCloudAncestorDirectoryLeases($ancestorDirLeases);
+            }
+        }
+    }
+
+    /**
+     * Acquires top-down cloud directory leases for every ancestor segment of `$effectiveDir`,
+     * atomically preventing a concurrent file upload from shadowing any parent folder.
+     *
+     * @return list<array{dirKey: string, path: string, leaseId: string}>
+     */
+    private function acquireCloudAncestorDirectoryLeases(
+        FilesystemOperator $filesystem,
+        ProfileConfig $profile,
+        VolumeConfig $volume,
+        string $effectiveDir,
+    ): array {
+        $segments = [];
+        $cursor = $effectiveDir;
+        while ($cursor !== '') {
+            $segments[] = $cursor;
+            $next = PathNormalizer::dirnameUtf8($cursor);
+            if ($next === $cursor) {
+                break;
+            }
+            $cursor = $next;
+        }
+
+        $acquired = [];
+        try {
+            foreach (array_reverse($segments) as $segment) {
+                $parentDir = PathNormalizer::dirnameUtf8($segment);
+                $canonicalParentKey = $this->pathNormalizer->buildCanonicalKey($volume, $parentDir, $profile->basePath);
+                $normKey = CloudPathReservationStore::normalizeEntryKey($segment);
+                $leaseId = CloudPathReservationStore::acquireDirectoryLease(
+                    $canonicalParentKey,
+                    $segment,
+                    120,
+                    function (array $fileReserved) use ($filesystem, $volume, $segment, $normKey): bool {
+                        $s3Head = $this->storageFactory?->headS3Object($volume, $segment, $filesystem);
+                        $liveFileExists = $s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($segment);
+                        if (isset($fileReserved[$normKey]) || $liveFileExists) {
+                            $basename = PathNormalizer::basenameUtf8($segment);
+
+                            throw new UploadValidationException(sprintf('Target "%s" already exists.', $basename), 'errors.target_exists', ['%name%' => $basename]);
+                        }
+
+                        return true;
+                    },
+                );
+                if ($leaseId !== null) {
+                    $acquired[] = [
+                        'dirKey' => $canonicalParentKey,
+                        'path' => $segment,
+                        'leaseId' => $leaseId,
+                    ];
+                }
+            }
+        } catch (Throwable $e) {
+            $this->releaseCloudAncestorDirectoryLeases($acquired);
+
+            throw $e;
+        }
+
+        return $acquired;
+    }
+
+    /**
+     * @param list<array{dirKey: string, path: string, leaseId: string}> $leases
+     */
+    private function releaseCloudAncestorDirectoryLeases(array $leases): void
+    {
+        foreach (array_reverse($leases) as $lease) {
+            CloudPathReservationStore::releaseDirectoryLease($lease['dirKey'], $lease['path'], $lease['leaseId']);
         }
     }
 
@@ -1428,16 +1526,6 @@ final readonly class UploadManager
         }
     }
 
-    /**
-     * @param array<string, int> $reservedLowerPaths Lowercased in-flight reserved paths in the same directory
-     *
-     * @return array{
-     *     path: string,
-     *     existingHead: ?array{exists: bool, size: int, lastModified: int, mimeType: string},
-     *     existedAsFile: ?bool,
-     *     reservedByOther?: bool
-     * }
-     */
     /**
      * @param array<string, int> $reservedLowerPaths
      * @param array<string, int> $reservedDirLowerPaths

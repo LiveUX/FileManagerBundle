@@ -197,6 +197,31 @@ final class VolumeRegistry implements ResetInterface
         return $volumes;
     }
 
+    public function hasDynamicOrUserScopedProfiles(): bool
+    {
+        foreach ($this->configProvider->getProfileNames() as $profileName) {
+            $profile = $this->configProvider->getProfile($profileName);
+            if ($profile->isUserScopeEnabled()) {
+                return true;
+            }
+            if (str_contains($profile->path, '{')) {
+                return true;
+            }
+        }
+
+        foreach ($this->configProvider->getVolumes() as $volume) {
+            if ($volume->path !== null && str_contains($volume->path, '{')) {
+                return true;
+            }
+            $prefix = $volume->driverOptions['prefix'] ?? null;
+            if (is_string($prefix) && str_contains($prefix, '{')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
      * Returns volume definitions with dynamic tokens ({user_id}, {Y}, {m}, {d}) resolved
      * so canonical cache keys, metadata keys, thumbnails, and public URLs are strictly tenant-isolated.
@@ -339,6 +364,16 @@ final class VolumeRegistry implements ResetInterface
             $options['prefix'] = $existingPrefix !== '' ? $existingPrefix . '/' . $cleanScope : $cleanScope;
         }
 
+        $scopeBasePath = $volume->isLocalFilesystem()
+            ? ($volume->scopeBasePath ?? $volume->path)
+            : null;
+        $userScopeSubpath = null;
+        if ($volume->isLocalFilesystem()) {
+            $userScopeSubpath = ($volume->userScopeSubpath !== null && $volume->userScopeSubpath !== '')
+                ? $volume->userScopeSubpath . '/' . $cleanScope
+                : $cleanScope;
+        }
+
         return new VolumeConfig(
             name: $volume->name,
             label: $volume->label,
@@ -351,6 +386,8 @@ final class VolumeRegistry implements ResetInterface
             icon: $volume->icon,
             cacheTtl: $volume->cacheTtl,
             uploadMaxSize: $volume->uploadMaxSize,
+            scopeBasePath: $scopeBasePath,
+            userScopeSubpath: $userScopeSubpath,
         );
     }
 

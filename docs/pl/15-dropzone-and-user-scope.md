@@ -96,4 +96,5 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 </p>
 
 - **5 gotowych wariantów:** `variant="default" | "compact" | "minimal" | "card" | "avatar"` (np. `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`).
-- **Własny design:** Nadpisz zmienne CSS (`--dz-bg`, `--dz-primary`, `--dz-border`, `--dz-radius`) przez `class` lub utwórz `templates/bundles/FileManagerBundle/components/Dropzone.html.twig`, zachowując `data-controller` oraz cele Stimulus (`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`).
+- **Własny design:** Nadpisz zmienne CSS (`--liveux-fm-dz-bg`, `--liveux-fm-dz-primary`, `--liveux-fm-dz-border`, `--liveux-fm-dz-radius`) przez `class` lub utwórz `templates/bundles/FileManagerBundle/components/Dropzone.html.twig`, zachowując `data-controller` oraz cele Stimulus (`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`).
+- **Odroczone przesyłanie przy wysłaniu i bezpieczny rollback (`v0.3.5`):** Użyj `:autoUpload="false"`, aby trzymać pliki w lokalnej kolejce (`0` bajtów przy wyborze) z lokalnym podglądem, automatycznym przechwytywaniem `<form>` lub wywołaniami `uploadPending()` / `rollbackSessionUploads()` (jednorazowe tokeny HMAC) oraz fizycznym usuwaniem w PHP przez `UploadRollbackService::deleteByProfilePath()`.

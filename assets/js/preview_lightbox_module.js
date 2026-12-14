@@ -19,14 +19,17 @@ function ensureLightboxChrome(ctrl) {
     const tZoomReset = ctrl.escapeAttr(ctrl.t('preview.zoom_reset'));
     const tZoomIn = ctrl.escapeAttr(ctrl.t('preview.zoom_in'));
     const tClose = ctrl.escapeAttr(ctrl.t('actions.close'));
+    const isRtl = typeof ctrl.isRtl === 'function' ? ctrl.isRtl() : false;
+    const prevGlyph = isRtl ? '›' : '‹';
+    const nextGlyph = isRtl ? '‹' : '›';
     ctrl.lightboxTarget.setAttribute?.('aria-label', ctrl.t('actions.preview'));
     ctrl.lightboxTarget.innerHTML = `<div class="liveux-fm-lightbox-inner" data-action="click->${CTRL}#stopPropagation">
 <div class="liveux-fm-lightbox-stage" data-${CTRL}-target="lightboxStage" data-action="click->${CTRL}#onLightboxStageClick"></div>
 <div class="liveux-fm-lightbox-bar">
 <div class="liveux-fm-row-sm liveux-fm-minw-0"><span class="liveux-fm-truncate" data-${CTRL}-target="lightboxCaption"></span><span class="liveux-fm-mono liveux-fm-muted liveux-fm-text-xs liveux-fm-shrink-0" data-${CTRL}-target="lightboxCounter"></span></div>
 <div class="liveux-fm-row-sm liveux-fm-shrink-0" data-${CTRL}-target="lightboxControls">
-<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="prev" data-action="${CTRL}#lightboxPrev" title="${tPrev}" aria-label="${tPrev}">‹</button>
-<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="next" data-action="${CTRL}#lightboxNext" title="${tNext}" aria-label="${tNext}">›</button>
+<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="prev" data-action="${CTRL}#lightboxPrev" title="${tPrev}" aria-label="${tPrev}">${prevGlyph}</button>
+<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="next" data-action="${CTRL}#lightboxNext" title="${tNext}" aria-label="${tNext}">${nextGlyph}</button>
 <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-zoom="out" data-action="${CTRL}#lightboxZoomOut" title="${tZoomOut}" aria-label="${tZoomOut}">−</button>
 <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-zoom="reset" data-action="${CTRL}#lightboxZoomReset" title="${tZoomReset}" aria-label="${tZoomReset}">100%</button>
 <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-zoom="in" data-action="${CTRL}#lightboxZoomIn" title="${tZoomIn}" aria-label="${tZoomIn}">+</button>

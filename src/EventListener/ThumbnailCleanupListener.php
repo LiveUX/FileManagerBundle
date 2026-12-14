@@ -207,7 +207,17 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
     public function onTrashPurged(TrashPurgedEvent $event): void
     {
         if ($event->originalCanonicalPath !== null && $event->originalCanonicalPath !== '') {
-            $this->deleteAcrossProfiles($event->profile, $event->originalCanonicalPath);
+            $rootCanonical = $this->pathNormalizer->buildCanonicalKey($event->volume, '', $event->profile->basePath);
+            $prefix = PathNormalizer::buildCanonicalChildPrefix($rootCanonical);
+            $origRelPath = str_starts_with($event->originalCanonicalPath, $prefix)
+                ? ltrim(substr($event->originalCanonicalPath, strlen($prefix)), '/')
+                : null;
+            $this->deleteAcrossProfiles(
+                $event->profile,
+                $event->originalCanonicalPath,
+                $origRelPath !== null && $origRelPath !== '' ? $event->volume : null,
+                $origRelPath !== null && $origRelPath !== '' ? $origRelPath : null,
+            );
         }
     }
 
@@ -378,12 +388,38 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
         }
 
         if ($this->volumeRegistry !== null) {
+            $resolved = [];
+            $seen = [];
             try {
-                $resolved = $this->volumeRegistry->getVolumesForProfile($profile);
+                foreach ($this->volumeRegistry->getVolumesForProfile($profile) as $vol) {
+                    $sig = $vol->driver . "\0" . $vol->name . "\0" . ($vol->path ?? '') . "\0" . (string) ($vol->driverOptions['prefix'] ?? '');
+                    $seen[$sig] = true;
+                    $resolved[] = $vol;
+                }
+            } catch (Throwable) {
+            }
+            if ($profile->isUserScopeEnabled()) {
+                try {
+                    foreach ($this->volumeRegistry->getRawVolumesForProfile($profile) as $rawVol) {
+                        if (
+                            ($rawVol->path !== null && str_contains($rawVol->path, '{'))
+                            || (is_string($rawVol->driverOptions['prefix'] ?? null) && str_contains($rawVol->driverOptions['prefix'], '{'))
+                        ) {
+                            continue;
+                        }
+                        $sig = $rawVol->driver . "\0" . $rawVol->name . "\0" . ($rawVol->path ?? '') . "\0" . (string) ($rawVol->driverOptions['prefix'] ?? '');
+                        if (!isset($seen[$sig])) {
+                            $seen[$sig] = true;
+                            $resolved[] = $rawVol;
+                        }
+                    }
+                } catch (Throwable) {
+                }
+            }
+            if ($resolved !== []) {
                 $this->targetProfileVolumesCache[$profile] = ['scope' => $scope, 'volumes' => $resolved];
 
                 return $resolved;
-            } catch (Throwable) {
             }
         }
 

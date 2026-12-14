@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Geçersiz hedef dizin: üst yolda zaten bir dosya mevcut."
     file_exists: "Hedef dosya zaten mevcut ve üzerine yazılamaz."
     operation_failed: "İstenen dosya işlemi tamamlanamadı."
+    rollback_token_expired: "Yükleme geri alma süresi doldu."
 dropzone_widget:
     tab_upload: "Yükle"
     tab_library: "Kayıtlı Dosyalarım"
@@ -539,3 +540,7 @@ dropzone_widget:
     max_files_reached: "En fazla %max% dosya seçilebilir."
     readonly_notice: "Salt okunur alan."
     access_denied: "Dosya yüklemek veya seçmek için giriş yapın."
+    queued: "Gönderilmeyi bekliyor"
+    uploaded_pending_submit: "Yüklendi"
+    upload_partial_error: "Bazı dosyalar yüklenemedi. Hatalı dosyaları kaldırıp veya düzeltip tekrar deneyin."
+    uploading_before_submit: "Gönderilmeden önce dosyalar yükleniyor..."

@@ -21,6 +21,8 @@ final readonly class VolumeConfig
         public ?string $icon = null,
         public ?int $cacheTtl = null,
         public ?string $uploadMaxSize = null,
+        public ?string $scopeBasePath = null,
+        public ?string $userScopeSubpath = null,
     ) {
     }
 

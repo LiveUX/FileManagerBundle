@@ -33,10 +33,6 @@ use Throwable;
 #[AsTwigComponent('LiveUX:FileManager:Dropzone', template: '@LiveUXFileManager/components/Dropzone.html.twig')]
 final class DropzoneComponent implements ResetInterface
 {
-    private const array RTL_LOCALES = [
-        'ar', 'arc', 'ckb', 'dv', 'fa', 'he', 'iw', 'khw', 'ks', 'ps', 'sd', 'syr', 'ug', 'ur', 'yi',
-    ];
-
     private const array ALLOWED_RETURN_TYPES = ['path', 'url', 'json'];
 
     private const array ALLOWED_VARIANTS = ['default', 'compact', 'minimal', 'card', 'avatar'];
@@ -56,6 +52,11 @@ final class DropzoneComponent implements ResetInterface
         'dropzone_widget.library_error' => 'Could not load files.',
         'dropzone_widget.max_files_reached' => 'Maximum %max% files allowed.',
         'dropzone_widget.access_denied' => 'Sign in to upload or select files.',
+        'dropzone_widget.readonly_notice' => 'Read-only field.',
+        'dropzone_widget.queued' => 'Pending upload',
+        'dropzone_widget.uploaded_pending_submit' => 'Uploaded',
+        'dropzone_widget.upload_partial_error' => 'Some files failed to upload. Please fix or remove failed files and try again.',
+        'dropzone_widget.uploading_before_submit' => 'Uploading files before submitting...',
         'errors.upload_failed' => 'Upload failed.',
         'errors.upload_network' => 'Network error during upload.',
         'errors.cloud_cors_failed' => 'Direct cloud upload failed.',
@@ -86,6 +87,8 @@ final class DropzoneComponent implements ResetInterface
 
     public bool $showLibrary = false;
 
+    public bool $autoUpload = true;
+
     public string $returnType = 'path';
 
     public string $variant = 'default';
@@ -105,6 +108,9 @@ final class DropzoneComponent implements ResetInterface
     public bool $readonly = false;
 
     public string $class = '';
+
+    /** @var array<string, string|bool|int|float|null> */
+    public array $inputAttr = [];
 
     private ?string $generatedId = null;
 
@@ -281,9 +287,9 @@ final class DropzoneComponent implements ResetInterface
         );
     }
 
-    public function canUpload(): bool
+    public function hasUploadPermission(): bool
     {
-        if (!$this->canView() || $this->disabled || $this->readonly) {
+        if (!$this->canView()) {
             return false;
         }
 
@@ -303,6 +309,15 @@ final class DropzoneComponent implements ResetInterface
             $this->getCleanPath(),
             $volume->name,
         );
+    }
+
+    public function canUpload(): bool
+    {
+        if ($this->disabled || $this->readonly) {
+            return false;
+        }
+
+        return $this->hasUploadPermission();
     }
 
     public function getResolvedReturnType(): string
@@ -330,14 +345,12 @@ final class DropzoneComponent implements ResetInterface
 
     public function getBcp47Locale(): string
     {
-        return str_replace('_', '-', $this->getResolvedLocale());
+        return MessageTranslator::toBcp47($this->getResolvedLocale());
     }
 
     public function isRtl(): bool
     {
-        $lang = strtolower(explode('_', str_replace('-', '_', $this->getResolvedLocale()), 2)[0]);
-
-        return in_array($lang, self::RTL_LOCALES, true);
+        return MessageTranslator::isRtlLocale($this->getResolvedLocale());
     }
 
     public function getResolvedTheme(): string
@@ -392,6 +405,41 @@ final class DropzoneComponent implements ResetInterface
         return implode(',', array_values(array_unique($tokens)));
     }
 
+    public function isLibraryRecursive(): bool
+    {
+        $subfolder = $this->getProfileConfig()->uploadSubfolder;
+
+        return is_string($subfolder) && trim($subfolder) !== '';
+    }
+
+    /**
+     * Returns safe HTML attributes forwarded to the hidden `<input>` (e.g. `data-model` for LiveComponent).
+     *
+     * @return array<string, string>
+     */
+    public function getSafeInputAttributes(): array
+    {
+        $safe = [];
+        foreach ($this->inputAttr as $attrName => $attrVal) {
+            $key = strtolower(trim((string) $attrName));
+            if ($key === '' || $attrVal === null || $attrVal === false) {
+                continue;
+            }
+            if (!str_starts_with($key, 'data-') && !str_starts_with($key, 'aria-') && !in_array($key, ['required', 'form'], true)) {
+                continue;
+            }
+            if (preg_match('/^[a-z][a-z0-9:_-]{0,63}\z/', $key) !== 1) {
+                continue;
+            }
+            if ($key === 'data-liveux--file-manager-bundle--dropzone-target' || $key === 'data-fm-readonly') {
+                continue;
+            }
+            $safe[$key] = $attrVal === true ? $key : (string) $attrVal;
+        }
+
+        return $safe;
+    }
+
     public function getMaxUploadBytes(): int
     {
         $volume = $this->getResolvedVolume();
@@ -405,14 +453,41 @@ final class DropzoneComponent implements ResetInterface
         return max(0, ByteSizeParser::parse($this->getProfileConfig()->uploadMaxSize));
     }
 
-    public function getMaxUploadLabel(): string
+    public function getServerMaxUploadLabel(): string
     {
         $volume = $this->getResolvedVolume();
         if ($volume !== null && $volume->uploadMaxSize !== null && trim($volume->uploadMaxSize) !== '') {
-            return trim($volume->uploadMaxSize);
+            $volBytes = ByteSizeParser::parse($volume->uploadMaxSize);
+            if ($volBytes > 0) {
+                return trim($volume->uploadMaxSize);
+            }
+        }
+
+        if ($this->getMaxUploadBytes() <= 0) {
+            return '';
         }
 
         return trim($this->getProfileConfig()->uploadMaxSize);
+    }
+
+    public function getMaxUploadLabel(): string
+    {
+        $direct = $this->getDirectUploadConfig();
+        $volume = $this->getResolvedVolume();
+        if ($volume !== null && $volume->uploadMaxSize !== null && trim($volume->uploadMaxSize) !== '') {
+            $volBytes = ByteSizeParser::parse($volume->uploadMaxSize);
+            if ($volBytes > 0) {
+                return trim($volume->uploadMaxSize);
+            }
+        }
+
+        if ($direct['enabled'] && $direct['maxSize'] > 0) {
+            $rawDirect = trim((string) ($this->getProfileConfig()->directUpload['max_size'] ?? '5G'));
+
+            return $rawDirect !== '' && ByteSizeParser::parse($rawDirect) > 0 ? $rawDirect : '5G';
+        }
+
+        return $this->getServerMaxUploadLabel();
     }
 
     /**
@@ -494,6 +569,8 @@ final class DropzoneComponent implements ResetInterface
         $direct = $this->getDirectUploadConfig();
         $endpoints = [
             'uploadUrl' => $this->generateRouteSafe('liveux_file_manager_upload'),
+            'rollbackUrl' => $this->generateRouteSafe('liveux_file_manager_upload_rollback'),
+            'actionUrl' => $this->generateRouteSafe('liveux_file_manager_api_action'),
             'listUrl' => $this->generateRouteSafe('liveux_file_manager_api_list'),
             'thumbUrl' => $this->generateRouteSafe('liveux_file_manager_thumb'),
             'downloadUrl' => $this->generateRouteSafe('liveux_file_manager_download'),

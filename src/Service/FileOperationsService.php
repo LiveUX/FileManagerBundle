@@ -59,6 +59,7 @@ final readonly class FileOperationsService
         ?ThumbnailManager $thumbnailManager = null,
         private ?FlysystemStorageFactory $storageFactory = null,
         ?FileManagerAuthorizer $authorizer = null,
+        private ?UploadRollbackService $rollbackService = null,
     ) {
         $this->authorizer = $authorizer ?? new FileManagerAuthorizer($authChecker);
         unset($thumbnailManager);
@@ -1028,6 +1029,23 @@ final readonly class FileOperationsService
         $this->eventDispatcher->dispatch($event);
 
         return $useTrash;
+    }
+
+    /**
+     * Convenience facade for host applications to physically delete a file by profile name and
+     * volume-relative path (Local or AwsS3/R2 driver-agnostic, honoring `user_scope`).
+     */
+    public function deleteByProfilePath(
+        string $profile,
+        string $relativePath,
+        ?string $volumeName = null,
+        bool $forcePermanent = true,
+    ): bool {
+        if ($this->rollbackService === null) {
+            throw new FileManagerException('UploadRollbackService is required for deleteByProfilePath().', 'errors.action_failed');
+        }
+
+        return $this->rollbackService->deleteByProfilePath($profile, $relativePath, $volumeName, $forcePermanent);
     }
 
     /**
@@ -2689,7 +2707,11 @@ final readonly class FileOperationsService
                 $srcService = trim((string) ($sourceVolume->driverOptions['service'] ?? ''));
                 $dstService = trim((string) ($targetVolume->driverOptions['service'] ?? ''));
                 if ($srcService !== '' && $srcService === $dstService) {
-                    if ($targetPath === $cleanSource || str_starts_with($targetPath, $cleanSource . '/')) {
+                    $srcPrefix = trim(str_replace('\\', '/', (string) ($sourceVolume->driverOptions['prefix'] ?? '')), '/');
+                    $dstPrefix = trim(str_replace('\\', '/', (string) ($targetVolume->driverOptions['prefix'] ?? '')), '/');
+                    $physSrc = $srcPrefix !== '' ? $srcPrefix . '/' . $cleanSource : $cleanSource;
+                    $physDst = $dstPrefix !== '' ? $dstPrefix . '/' . $targetPath : $targetPath;
+                    if ($physDst === $physSrc || str_starts_with($physDst, $physSrc . '/')) {
                         throw new FileManagerException('Cannot move or copy a folder into itself.', 'errors.cannot_move_into_self');
                     }
 

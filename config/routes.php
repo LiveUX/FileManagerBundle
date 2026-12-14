@@ -52,6 +52,11 @@ return static function (RoutingConfigurator $routes): void {
         ->defaults(['_format' => 'json'])
         ->methods(['POST']);
 
+    $routes->add('liveux_file_manager_upload_rollback', '/_liveux-file-manager/upload/rollback')
+        ->controller([UploadController::class, 'rollback'])
+        ->defaults(['_format' => 'json'])
+        ->methods(['POST']);
+
     $routes->add('liveux_file_manager_upload_presign', '/_liveux-file-manager/upload/presign')
         ->controller([PresignedUploadController::class, 'initiate'])
         ->defaults(['_format' => 'json'])

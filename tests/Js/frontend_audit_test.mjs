@@ -2787,8 +2787,8 @@ test('18. Pass-14 hardening: lazy folder tree, Pause->Resume runToken abort guar
     assert.match(coreCss14, /\[data-job-status\]/);
 
     const lightboxModSrc = fs.readFileSync(path.join(pkgRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
-    assert.match(lightboxModSrc, /data-lb-nav="prev"[^>]*>‹<\/button>/);
-    assert.match(lightboxModSrc, /data-lb-nav="next"[^>]*>›<\/button>/);
+    assert.match(lightboxModSrc, /data-lb-nav="prev"[^>]*>(?:‹|\$\{prevGlyph\})<\/button>/);
+    assert.match(lightboxModSrc, /data-lb-nav="next"[^>]*>(?:›|\$\{nextGlyph\})<\/button>/);
     assert.match(coreCss14, /\[data-lb-nav\]/);
     const layoutTwig = fs.readFileSync(path.join(pkgRoot, 'templates/base/layout.html.twig'), 'utf8');
     assert.equal(layoutTwig.includes('this.groupedVolumes'), false, 'layout.html.twig must not perform unused this.groupedVolumes call');
@@ -10784,7 +10784,7 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         globalThis.fetch = async (url, opts) => {
             if (String(url).includes('/_fm/presign')) {
                 presignCsrfHeader = opts?.headers?.['X-LiveUX-FM-CSRF'] || null;
-                return { ok: false, status: 422, json: async () => ({ ok: false, error: 'Use server' }) };
+                return { ok: false, status: 422, json: async () => ({ ok: false, code: 'errors.direct_upload_unsupported', error: 'Use server' }) };
             }
             return { ok: true, json: async () => ({ ok: true }) };
         };
@@ -10808,7 +10808,10 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         assert.equal(presignCsrfHeader, 'tok123', 'Presign request must send X-LiveUX-FM-CSRF header');
         assert.equal(serverCsrfHeader, 'tok123', 'Server upload must send X-LiveUX-FM-CSRF header');
         assert.equal(dz.inputTarget.value, 'uploaded-logo.png');
-        assert.equal(dispatchedEvents.at(-1).detail.source, 'upload');
+        const selectEvents = dispatchedEvents.filter((e) => e?.type === 'liveux-fm:dropzone-select');
+        assert.equal(selectEvents.at(-1).detail.source, 'upload');
+        const queueEvents = dispatchedEvents.filter((e) => e?.type === 'liveux-fm:dropzone-queue-change');
+        assert.equal(queueEvents.at(-1).detail.canSubmit, true);
         assert.equal(progressUpdates.includes(50), true);
         assert.equal(progressUpdates.includes(100), true);
 
@@ -10827,6 +10830,23 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         assert.equal(dz._libraryItems[0]?.path, 'sibling-logo.png', 'Sibling upload event must prepend to matching loaded library');
         dz.pathValueChanged();
         assert.equal(dz._libraryLoaded, false, 'pathValueChanged must invalidate _libraryLoaded');
+
+        // 3a3. Sweep-104: empty File.type allowed through MIME uploadAllow for server finfo check, & private download URL hydration restores filename/thumb
+        assert.equal(dz._validateFile({ name: 'photo.avif', type: '', size: 100 }), null, 'Empty browser File.type must not be hard-blocked by MIME allowlist');
+        assert.equal(dz._validateFile({ name: 'photo.png', type: 'image/png; charset=binary', size: 100 }), null, 'Parameterized MIME must match uploadAllow');
+        const hydratedPrivate = dz._hydrateScalarValue('/_fm/download?profile=uye_baski&path=folder%2Fhero+photo.jpg&inline=1');
+        assert.equal(hydratedPrivate.path, 'folder/hero photo.jpg');
+        assert.equal(hydratedPrivate.name, 'hero photo.jpg');
+        assert.equal(hydratedPrivate.isImage, true);
+        assert.equal(hydratedPrivate.thumbUrl.includes('/_fm/thumb'), true);
+        const hydratedEncodedPublic = dz._hydrateScalarValue('/uploads/my%20logo%202.png');
+        assert.equal(hydratedEncodedPublic.name, 'my logo 2.png');
+
+        // 3a4. Sweep-105: cross-origin /download?path= must NOT hydrate into local private thumbUrl, and decoded paths must NOT double-decode %25
+        const hydratedCrossOrigin = dz._hydrateScalarValue('https://evil.example/download?path=private/secret.png');
+        assert.equal(hydratedCrossOrigin.thumbUrl.includes('/_fm/thumb'), false, 'Cross-origin /download must never map to local private /thumb');
+        const hydratedPercentPath = dz._hydrateScalarValue('promo/100%25.png');
+        assert.equal(hydratedPercentPath.name, '100%25.png', 'Literal %25 in relative path must not be double-decoded');
 
         // 3b. _putBlobToSignedUrl rejects relative paths & data: URLs
         await assert.rejects(() => dz._putBlobToSignedUrl('/same-origin/upload', {}, {}, null));
@@ -10853,6 +10873,529 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         globalThis.fetch = prevFetch;
         globalThis.XMLHttpRequest = prevXhr;
         globalThis.FormData = prevFormData;
+    }
+});
+
+test('Production Stability: Dropzone filesOnly/recursive library, single-pass t(), overwrite refresh, drag-while-uploading guard, CSP image error fallback, dark mode CSS & RTL lightbox', async () => {
+    const DropzoneController = await loadStimulusController('controllers/dropzone_controller.js');
+    const dz = new DropzoneController();
+    dz.profileValue = 'uye_baski';
+    dz.volumeValue = 'baski';
+    dz.pathValue = '';
+    dz.multipleValue = true;
+    dz.maxFilesValue = 5;
+    dz.showLibraryValue = true;
+    dz.recursiveLibraryValue = true;
+    dz.canUploadValue = true;
+    dz.disabledValue = false;
+    dz.readonlyValue = false;
+    dz.publicUrlPrefixValue = '/uploads/baski';
+    dz.endpointsValue = { listUrl: '/_fm/api/list', thumbUrl: '/_fm/thumb', downloadUrl: '/_fm/download' };
+    dz.i18nValue = {
+        'dropzone_widget.library_loading': 'Loading...',
+        'dropzone_widget.library_empty': 'Empty',
+        'dropzone_widget.library_error': 'Error',
+        'dropzone_widget.remove': 'Remove',
+        'errors.file_too_large': '%name% exceeds %max%',
+    };
+    dz.element = {
+        dispatchEvent: () => true,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    };
+    dz.hasLibraryGridTarget = true;
+    dz.libraryGridTarget = createFakeEl('div');
+    dz.hasLibraryCountTarget = true;
+    dz.libraryCountTarget = createFakeEl('span');
+    dz.hasSelectedListTarget = true;
+    dz.selectedListTarget = createFakeEl('div');
+    dz.hasDropAreaTarget = true;
+    dz.dropAreaTarget = createFakeEl('div');
+    dz.hasProgressBoxTarget = true;
+    dz.progressBoxTarget = createFakeEl('div');
+    dz.hasInputTarget = false;
+    dz.hasAlertTarget = false;
+    dz._disconnected = false;
+    dz._selectedItems = [];
+    dz._libraryItems = [];
+    dz._libraryTotal = 0;
+    dz._libraryPage = 1;
+    dz._libraryTotalPages = 1;
+    dz._libraryItemsVersion = 0;
+    dz._libraryRenderedVersion = -1;
+    dz._librarySeq = 0;
+    dz._pendingSiblingItems = [];
+    dz._dragDepth = 0;
+    dz._uploading = false;
+
+    // 1. Single-pass t() does not corrupt placeholder-like substrings inside replacement values
+    assert.equal(
+        dz.t('errors.file_too_large', { '%name%': 'promo_%max%.png', '%max%': '10M' }),
+        'promo_%max%.png exceeds 10M',
+    );
+
+    // 2. loadLibrary sends filesOnly=1, type=file, recursive=1, updates total badge & renders Load more button
+    const prevFetch = globalThis.fetch;
+    let capturedUrl = '';
+    try {
+        globalThis.fetch = async (url) => {
+            capturedUrl = String(url);
+            return {
+                ok: true,
+                json: async () => ({
+                    items: [{ kind: 'file', path: '2026/12/a.png', name: 'a.png', extension: 'png', isImage: true, size: 120 }],
+                    total: 60,
+                    page: 1,
+                    totalPages: 2,
+                }),
+            };
+        };
+        await dz.loadLibrary(true, 1);
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+    assert.match(capturedUrl, /filesOnly=1/);
+    assert.match(capturedUrl, /type=file/);
+    assert.match(capturedUrl, /recursive=1/);
+    assert.equal(dz.libraryCountTarget.textContent, '60');
+    assert.match(dz.libraryGridTarget.innerHTML, /liveux-fm-dz-lib-more/);
+
+    // 3. Overwriting an already-selected file in multiple mode refreshes its metadata/thumb
+    dz._selectedItems = [{ path: 'a.png', name: 'a.png', size: 100, sizeFormatted: '100 B', thumbUrl: '/_fm/thumb?v=1' }];
+    dz._applySelection({ path: 'a.png', name: 'a.png', size: 500, sizeFormatted: '500 B', thumbUrl: '/_fm/thumb?v=2' }, 'upload');
+    assert.equal(dz._selectedItems.length, 1);
+    assert.equal(dz._selectedItems[0].thumbUrl, '/_fm/thumb?v=2');
+
+    // 4. Drag enter/over blocked while uploading & _setProgressVisible toggles is-uploading / aria-busy
+    dz._uploading = true;
+    dz._setProgressVisible(true);
+    assert.equal(dz.dropAreaTarget.classList.contains('is-uploading'), true);
+    assert.equal(dz.dropAreaTarget.getAttribute('aria-busy'), 'true');
+    const dt = { dropEffect: 'copy' };
+    dz.onDragEnter({ preventDefault: () => {} });
+    dz.onDragOver({ preventDefault: () => {}, dataTransfer: dt });
+    assert.equal(dz.dropAreaTarget.classList.contains('is-dragover'), false);
+    assert.equal(dt.dropEffect, 'none');
+
+    // 5. CSS dark mode, Tailwind v3 token isolation, color-scheme & RTL lightbox arrows
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const dzCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/dropzone.css'), 'utf8');
+    assert.doesNotMatch(dzCss, /var\(--background\b/, 'dropzone.css must not read unprefixed --background (breaks Tailwind v3 HSL tokens)');
+    assert.match(dzCss, /\[data-bs-theme="dark"\]/);
+    assert.match(dzCss, /\[data-theme="dark"\]/);
+    assert.match(dzCss, /color-scheme:\s*dark;/);
+    assert.doesNotMatch(dzCss, /@media \(prefers-color-scheme: dark\)/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /color-scheme:\s*dark;/);
+    assert.match(coreCss, /color-scheme:\s*light;/);
+
+    const lightboxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lightboxSrc, /isRtl \? '›' : '‹'/);
+    assert.match(lightboxSrc, /isRtl \? '‹' : '›'/);
+
+    const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
+    assert.match(dzTwig, /data-fm-theme/);
+    assert.match(dzTwig, /starts with 'data-model'/);
+    assert.match(dzTwig, /dropzone_widget\.readonly_notice/);
+});
+
+test('Sweep 107 Production Stability: Dropzone refresh=1 cache bypass, in-flight self-upload queue, form.reset() & CSS token isolation', async () => {
+    const DropzoneController = await loadStimulusController('controllers/dropzone_controller.js');
+    const dz = new DropzoneController();
+    const formListeners = new Map();
+    const fakeForm = {
+        addEventListener: (ev, fn) => formListeners.set(ev, fn),
+        removeEventListener: (ev) => formListeners.delete(ev),
+    };
+    const fakeInput = createFakeEl('input');
+    fakeInput.value = 'initial/logo.png';
+    fakeInput.form = fakeForm;
+    fakeInput.dispatchEvent = () => true;
+
+    dz.profileValue = 'uye_baski';
+    dz.volumeValue = 'baski';
+    dz.pathValue = '';
+    dz.multipleValue = false;
+    dz.maxFilesValue = 0;
+    dz.showLibraryValue = true;
+    dz.recursiveLibraryValue = false;
+    dz.canUploadValue = true;
+    dz.disabledValue = false;
+    dz.readonlyValue = false;
+    dz.returnTypeValue = 'path';
+    dz.publicUrlPrefixValue = '/uploads/baski';
+    dz.endpointsValue = { listUrl: '/_fm/api/list', thumbUrl: '/_fm/thumb', downloadUrl: '/_fm/download' };
+    dz.i18nValue = {
+        'dropzone_widget.library_loading': 'Loading...',
+        'dropzone_widget.library_empty': 'Empty',
+        'dropzone_widget.library_error': 'Error',
+        'dropzone_widget.remove': 'Remove',
+    };
+    dz.element = createFakeEl('div');
+    dz.hasInputTarget = true;
+    dz.inputTarget = fakeInput;
+    dz.hasLibraryGridTarget = true;
+    dz.libraryGridTarget = createFakeEl('div');
+    dz.hasLibraryCountTarget = true;
+    dz.libraryCountTarget = createFakeEl('span');
+    dz.hasSelectedListTarget = true;
+    dz.selectedListTarget = createFakeEl('div');
+    dz.hasDropAreaTarget = true;
+    dz.dropAreaTarget = createFakeEl('div');
+    dz.hasProgressBoxTarget = true;
+    dz.progressBoxTarget = createFakeEl('div');
+    dz.hasAlertTarget = false;
+    dz.connect();
+
+    // 1. form.reset() restores initial input value and selected item state
+    dz._applySelection({ path: 'changed/new.png', name: 'new.png', isImage: true }, 'upload');
+    assert.equal(fakeInput.value, 'changed/new.png');
+    assert.equal(typeof formListeners.get('reset'), 'function');
+    formListeners.get('reset')();
+    await new Promise((r) => queueMicrotask(r));
+    assert.equal(fakeInput.value, 'initial/logo.png');
+    assert.equal(dz._selectedItems.length, 1);
+    assert.equal(dz._selectedItems[0].path, 'initial/logo.png');
+
+    // 2. refreshLibrary() sends refresh=1 while loadMoreLibrary() omits refresh=1, and in-flight self-upload is preserved
+    const prevFetch = globalThis.fetch;
+    const urls = [];
+    let resolveInitialFetch;
+    try {
+        globalThis.fetch = (url) => {
+            urls.push(String(url));
+            if (urls.length === 1) {
+                return new Promise((resolve) => {
+                    resolveInitialFetch = () => resolve({
+                        ok: true,
+                        json: async () => ({
+                            items: [{ kind: 'file', path: 'old.png', name: 'old.png', extension: 'png', isImage: true, size: 50 }],
+                            total: 2,
+                            page: 1,
+                            totalPages: 2,
+                        }),
+                    });
+                });
+            }
+            return Promise.resolve({
+                ok: true,
+                json: async () => ({
+                    items: [{ kind: 'file', path: 'page2.png', name: 'page2.png', extension: 'png', isImage: true, size: 60 }],
+                    total: 2,
+                    page: 2,
+                    totalPages: 2,
+                }),
+            });
+        };
+
+        const initialPromise = dz.loadLibrary(true, 1, true);
+        // Upload finishes while initial loadLibrary() is still in flight
+        dz._prependToLibrary({ path: 'fresh_upload.png', name: 'fresh_upload.png', isImage: true, size: 99 });
+        resolveInitialFetch();
+        await initialPromise;
+
+        assert.match(urls[0], /refresh=1/, 'refreshLibrary / bypassServerCache must pass refresh=1');
+        assert.equal(dz._libraryItems[0].path, 'fresh_upload.png', 'In-flight self-upload must be queued and prepended after initial loadLibrary resolves');
+
+        await dz.loadMoreLibrary();
+        assert.doesNotMatch(urls[1], /refresh=1/, 'Pagination append must NOT pass refresh=1');
+    } finally {
+        globalThis.fetch = prevFetch;
+        dz.disconnect();
+    }
+    assert.equal(formListeners.has('reset'), false, 'disconnect() must detach form reset listener');
+
+    // 3. dropzone.css Sweep 107 specificity, flex-wrap, min-width and non-compounded opacity
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const dzCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/dropzone.css'), 'utf8');
+    assert.match(dzCss, /:where\(\.liveux-fm-dz\)/);
+    assert.match(dzCss, /\.liveux-fm-dz:not\(\.is-disabled\)\s+\.liveux-fm-dz-area\.is-locked/);
+    assert.match(dzCss, /\.liveux-fm-dz--minimal\s+\.liveux-fm-dz-copy[\s\S]*?flex-wrap:\s*wrap;/);
+    assert.match(dzCss, /\.liveux-fm-dz--avatar\s+\.liveux-fm-dz-panel:not\(\.liveux-fm-dz-library\)[\s\S]*?min-width:\s*0;/);
+});
+
+test('Deferred Upload (autoUpload: false): local queue, objectURL cleanup, queue-change event, idempotent partial retry, rollbackSessionUploads & form submit interception', async () => {
+    const DropzoneController = await loadStimulusController('controllers/dropzone_controller.js');
+    const createdBlobs = [];
+    const revokedBlobs = [];
+    const prevCreateObj = URL.createObjectURL;
+    const prevRevokeObj = URL.revokeObjectURL;
+    const prevFetch = globalThis.fetch;
+
+    URL.createObjectURL = (f) => {
+        const u = `blob:test/${createdBlobs.length + 1}-${f.name}`;
+        createdBlobs.push(u);
+        return u;
+    };
+    URL.revokeObjectURL = (u) => {
+        revokedBlobs.push(u);
+    };
+
+    try {
+        const dz = new DropzoneController();
+        const formListeners = new Map();
+        let requestSubmitCount = 0;
+        const fakeForm = {
+            hasAttribute: () => false,
+            addEventListener: (ev, fn) => formListeners.set(ev, fn),
+            removeEventListener: (ev) => formListeners.delete(ev),
+            requestSubmit: () => { requestSubmitCount += 1; },
+        };
+        const fakeInput = createFakeEl('input');
+        fakeInput.value = '';
+        fakeInput.form = fakeForm;
+        fakeInput.dispatchEvent = () => true;
+
+        const queueEvents = [];
+        dz.element = createFakeEl('div');
+        dz.element.hasAttribute = () => false;
+        dz.element.dispatchEvent = (ev) => {
+            if (ev?.type === 'liveux-fm:dropzone-queue-change') {
+                queueEvents.push(ev.detail);
+            }
+            return true;
+        };
+        dz.profileValue = 'uye_dekont';
+        dz.volumeValue = 'dekontlar';
+        dz.pathValue = '';
+        dz.nameValue = 'dekont_dosya';
+        dz.multipleValue = true;
+        dz.maxFilesValue = 5;
+        dz.showLibraryValue = true;
+        dz.autoUploadValue = false;
+        dz.recursiveLibraryValue = false;
+        dz.returnTypeValue = 'path';
+        dz.canUploadValue = true;
+        dz.disabledValue = false;
+        dz.readonlyValue = false;
+        dz.maxSizeValue = 5 * 1024 * 1024;
+        dz.uploadAllowValue = ['image/png', 'application/pdf'];
+        dz.uploadDenyValue = [];
+        dz.csrfTokenValue = 'csrf-123';
+        dz.endpointsValue = {
+            uploadUrl: '/_fm/upload',
+            rollbackUrl: '/_fm/upload/rollback',
+            listUrl: '/_fm/api/list',
+            thumbUrl: '/_fm/thumb',
+            downloadUrl: '/_fm/download',
+        };
+        dz.i18nValue = {
+            'dropzone_widget.remove': 'Remove',
+            'dropzone_widget.queued': 'Pending upload',
+            'dropzone_widget.uploaded_pending_submit': 'Uploaded',
+            'dropzone_widget.upload_partial_error': 'Partial failure.',
+            'dropzone_widget.uploading_before_submit': 'Uploading before submit...',
+            'dropzone_widget.uploading': 'Uploading...',
+            'errors.upload_failed': 'Upload failed.',
+            'errors.file_too_large': 'Too large %max%',
+            'errors.file_type_denied': 'Denied',
+        };
+        dz.hasInputTarget = true;
+        dz.inputTarget = fakeInput;
+        dz.hasSelectedListTarget = true;
+        dz.selectedListTarget = createFakeEl('div');
+        dz.hasDropAreaTarget = true;
+        dz.dropAreaTarget = createFakeEl('div');
+        dz.hasProgressBoxTarget = true;
+        dz.progressBoxTarget = createFakeEl('div');
+        dz.hasAlertTarget = true;
+        dz.alertTarget = createFakeEl('div');
+        dz.hasLibraryGridTarget = false;
+        dz.hasLibraryCountTarget = false;
+        dz.connect();
+
+        let uploadAttempts = [];
+        let fail3Attempts = 0;
+        dz._uploadSingleFile = async (file) => {
+            uploadAttempts.push(file.name);
+            if (file.name === 'fail3.pdf' && ++fail3Attempts === 1) {
+                throw new Error('Server rejected #3');
+            }
+            return {
+                path: `uploads/${file.name}`,
+                name: file.name,
+                extension: file.name.split('.').pop(),
+                isImage: file.name.endsWith('.png'),
+                url: `/uploads/${file.name}`,
+                thumbUrl: '',
+                size: file.size,
+                sizeFormatted: '1 KB',
+                lastModified: 1700000000,
+                _rollbackToken: `rb-tok-${file.name}`,
+            };
+        };
+
+        // 1. Selecting 3 files with autoUpload=false sends 0 bytes, creates blob previews, renders Pending upload & fires queue-change
+        const f1 = { name: 'a1.png', size: 1024, type: 'image/png' };
+        const f2 = { name: 'b2.png', size: 2048, type: 'image/png' };
+        const f3 = { name: 'fail3.pdf', size: 3072, type: 'application/pdf' };
+        await dz._handleFiles([f1, f2, f3]);
+
+        assert.equal(uploadAttempts.length, 0, 'autoUpload=false must send 0 bytes on file select');
+        assert.equal(dz._queuedFiles.length, 3);
+        assert.equal(createdBlobs.length, 2, 'Images must create local blob preview URLs');
+        assert.match(dz.selectedListTarget.innerHTML, /Pending upload/);
+        assert.match(dz.selectedListTarget.innerHTML, /blob:test\/1-a1\.png/);
+        assert.equal(queueEvents[queueEvents.length - 1].pendingCount, 3);
+        assert.equal(queueEvents[queueEvents.length - 1].canSubmit, true);
+
+        // 2. Partial failure on uploadPending(): #1 and #2 succeed and stay uploaded; #3 fails and remains queued
+        const firstRun = await dz.uploadPending();
+        assert.equal(firstRun.ok, false);
+        assert.equal(firstRun.uploaded.length, 2);
+        assert.equal(firstRun.remaining.length, 1);
+        assert.equal(firstRun.remaining[0].name, 'fail3.pdf');
+        assert.equal(dz._selectedItems.length, 2);
+        assert.equal(revokedBlobs.length, 2, 'Uploaded image blob URLs must be revoked');
+        assert.deepEqual(firstRun.rollbackTokens, ['rb-tok-a1.png', 'rb-tok-b2.png']);
+        assert.match(dz.selectedListTarget.innerHTML, /Uploaded/);
+        assert.match(dz.selectedListTarget.innerHTML, /Server rejected #3/);
+
+        // 3. Idempotent retry via automatic <form> submit interception: ONLY #3 is uploaded (1 & 2 NOT re-uploaded!)
+        uploadAttempts = [];
+        let prevented = false;
+        const submitHandler = formListeners.get('submit');
+        assert.equal(typeof submitHandler, 'function');
+        await submitHandler({
+            defaultPrevented: false,
+            preventDefault: () => { prevented = true; },
+            stopImmediatePropagation: () => {},
+            currentTarget: fakeForm,
+        });
+        assert.equal(prevented, true);
+        assert.deepEqual(uploadAttempts, ['fail3.pdf'], 'Retry must ONLY upload remaining failed file, never re-upload #1/#2');
+        assert.equal(dz._queuedFiles.length, 0);
+        assert.equal(dz._selectedItems.length, 3);
+        assert.equal(requestSubmitCount, 1, 'Successful submit interception must trigger real form.requestSubmit()');
+        assert.deepEqual(JSON.parse(fakeInput.value), ['uploads/a1.png', 'uploads/b2.png', 'uploads/fail3.pdf']);
+
+        // 4. rollbackSessionUploads() calls rollbackUrl with CSRF + all 3 tokens and cleans selection + hidden input
+        let capturedRbReq = null;
+        globalThis.fetch = async (url, opts) => {
+            capturedRbReq = { url, opts, body: JSON.parse(opts.body) };
+            return {
+                ok: true,
+                json: async () => ({
+                    ok: true,
+                    deleted: 3,
+                    results: [
+                        { ok: true, deleted: true, path: 'uploads/a1.png' },
+                        { ok: true, deleted: true, path: 'uploads/b2.png' },
+                        { ok: true, deleted: true, path: 'uploads/fail3.pdf' },
+                    ],
+                }),
+            };
+        };
+        const rbRes = await dz.rollbackSessionUploads();
+        assert.equal(rbRes.ok, true);
+        assert.equal(rbRes.deleted, 3);
+        assert.equal(capturedRbReq.url, '/_fm/upload/rollback');
+        assert.equal(capturedRbReq.opts.headers['X-LiveUX-FM-CSRF'], 'csrf-123');
+        assert.deepEqual(capturedRbReq.body.rollbackTokens, ['rb-tok-a1.png', 'rb-tok-b2.png', 'rb-tok-fail3.pdf']);
+        assert.equal(dz._selectedItems.length, 0);
+        assert.equal(dz.getSessionRollbackTokens().length, 0);
+        assert.equal(fakeInput.value, '');
+
+        // 5. Removing queued file & disconnect revokes blob URLs without network calls
+        await dz._handleFiles([{ name: 'c4.png', size: 512, type: 'image/png' }]);
+        assert.equal(dz._queuedFiles.length, 1);
+        const qId = dz._queuedFiles[0].id;
+        dz.removeSelected({ currentTarget: { dataset: { kind: 'queued', queueId: qId } } });
+        assert.equal(dz._queuedFiles.length, 0);
+        assert.ok(revokedBlobs.some((u) => u.includes('c4.png')));
+
+        await dz._handleFiles([{ name: 'd5.png', size: 512, type: 'image/png' }]);
+        dz.disconnect();
+        assert.ok(revokedBlobs.some((u) => u.includes('d5.png')), 'disconnect() must revoke all remaining blob URLs');
+        assert.equal(formListeners.has('submit'), false, 'disconnect() must detach form submit listener');
+
+        // 6. Sweep 108 Red-Team: null-safe _extractUploadedItem, 55-token rollback chunking, _handleBeforeCache DOM cleanup & disabled form-submit bypass
+        const dz2 = new DropzoneController();
+        const form2Listeners = new Map();
+        const form2 = {
+            hasAttribute: () => false,
+            addEventListener: (ev, fn) => form2Listeners.set(ev, fn),
+            removeEventListener: (ev) => form2Listeners.delete(ev),
+            requestSubmit: () => {},
+        };
+        const input2 = createFakeEl('input');
+        input2.form = form2;
+        input2.dispatchEvent = () => true;
+        dz2.element = createFakeEl('div');
+        dz2.element.hasAttribute = () => false;
+        dz2.profileValue = 'uye_dekont';
+        dz2.autoUploadValue = false;
+        dz2.canUploadValue = true;
+        dz2.disabledValue = false;
+        dz2.readonlyValue = false;
+        dz2.multipleValue = true;
+        dz2.endpointsValue = { rollbackUrl: '/_fm/upload/rollback' };
+        dz2.i18nValue = { 'dropzone_widget.queued': 'Pending', 'dropzone_widget.remove': 'Remove', 'errors.upload_failed': 'Failed' };
+        dz2.hasInputTarget = true;
+        dz2.inputTarget = input2;
+        dz2.hasSelectedListTarget = true;
+        dz2.selectedListTarget = createFakeEl('div');
+        dz2.hasDropAreaTarget = true;
+        dz2.dropAreaTarget = createFakeEl('div');
+        dz2.hasProgressBoxTarget = true;
+        dz2.progressBoxTarget = createFakeEl('div');
+        dz2.hasAlertTarget = false;
+        dz2.hasLibraryGridTarget = false;
+        dz2.hasLibraryCountTarget = false;
+        dz2.connect();
+
+        // Null-safe _extractUploadedItem when path is empty/unsafe + rollbackToken present
+        assert.equal(dz2._extractUploadedItem({ ok: true, path: '', rollbackToken: 'tok-x' }, { name: '' }), null);
+
+        // Disabled Dropzone must NOT intercept form submit
+        await dz2._handleFiles([{ name: 'locked.png', size: 256, type: 'image/png' }]);
+        dz2.disabledValue = true;
+        let lockedPrevented = false;
+        await form2Listeners.get('submit')({
+            defaultPrevented: false,
+            preventDefault: () => { lockedPrevented = true; },
+            stopImmediatePropagation: () => {},
+            currentTarget: form2,
+        });
+        assert.equal(lockedPrevented, false, 'Disabled Dropzone must not intercept or deadlock form submit');
+        dz2.disabledValue = false;
+
+        // _handleBeforeCache clears blob DOM and _sessionUploadedItems
+        dz2._sessionUploadedItems = [{ item: { path: 'x.png' }, rollbackToken: 't1' }];
+        dz2._handleBeforeCache();
+        assert.equal(dz2._sessionUploadedItems.length, 0);
+        assert.doesNotMatch(dz2.selectedListTarget.innerHTML, /blob:/);
+
+        // rollbackSessionUploads chunks 55 tokens into 50 + 5 batches
+        dz2._disconnected = false;
+        dz2._sessionUploadedItems = Array.from({ length: 55 }, (_, i) => ({
+            item: { path: `f${i}.pdf` },
+            rollbackToken: `tok-${i}`,
+        }));
+        const batchSizes = [];
+        globalThis.fetch = async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            batchSizes.push(body.rollbackTokens.length);
+            return {
+                ok: true,
+                json: async () => ({
+                    ok: true,
+                    deleted: body.rollbackTokens.length,
+                    results: body.rollbackTokens.map((_, idx) => ({ ok: true, deleted: true, path: `f${idx}.pdf` })),
+                }),
+            };
+        };
+        const chunkedRb = await dz2.rollbackSessionUploads();
+        assert.equal(chunkedRb.ok, true);
+        assert.equal(chunkedRb.deleted, 55);
+        assert.deepEqual(batchSizes, [50, 5], 'rollbackSessionUploads must chunk >50 tokens into batches of 50');
+        assert.equal(dz2._sessionUploadedItems.length, 0);
+        dz2.disconnect();
+    } finally {
+        URL.createObjectURL = prevCreateObj;
+        URL.revokeObjectURL = prevRevokeObj;
+        globalThis.fetch = prevFetch;
     }
 });
 

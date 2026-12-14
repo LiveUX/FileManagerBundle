@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Diretório de destino inválido: já existe um arquivo no caminho pai."
     file_exists: "O arquivo de destino já existe e não pode ser sobrescrito."
     operation_failed: "Não foi possível concluir a operação de arquivo solicitada."
+    rollback_token_expired: "A sessão de reversão do envio expirou."
 
 dropzone_widget:
     tab_upload: "Enviar"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Máximo de %max% arquivos permitidos."
     readonly_notice: "Campo somente leitura."
     access_denied: "Faça login para enviar ou selecionar arquivos."
+    queued: "Aguardando envio"
+    uploaded_pending_submit: "Enviado"
+    upload_partial_error: "Alguns arquivos falharam ao enviar. Remova ou corrija os arquivos com erro e tente novamente."
+    uploading_before_submit: "Enviando arquivos antes de submeter..."

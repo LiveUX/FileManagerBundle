@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "無効な保存先ディレクトリです：親パスにファイルが既に存在します。"
     file_exists: "保存先ファイルは既に存在するため上書きできません。"
     operation_failed: "要求されたファイル操作を完了できませんでした。"
+    rollback_token_expired: "アップロード取り消しセッションの有効期限が切れました。"
 
 dropzone_widget:
     tab_upload: "アップロード"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "最大 %max% 件のファイルまで許可されています。"
     readonly_notice: "読み取り専用フィールドです。"
     access_denied: "ファイルをアップロードまたは選択するにはログインしてください。"
+    queued: "送信待ち"
+    uploaded_pending_submit: "アップロード済み"
+    upload_partial_error: "一部のファイルをアップロードできませんでした。失敗したファイルを削除または修正して再試行してください。"
+    uploading_before_submit: "送信前にファイルをアップロードしています..."

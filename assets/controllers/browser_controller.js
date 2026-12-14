@@ -742,7 +742,7 @@ export default class extends Controller {
             return;
         }
         for (const [ev, fn] of Object.entries(handlers)) {
-            el.addEventListener(ev, fn);
+            el.addEventListener(ev, fn, ev === 'error');
         }
         this[elProp] = el;
         this[handlersProp] = handlers;
@@ -753,7 +753,7 @@ export default class extends Controller {
         const handlers = this[handlersProp];
         if (el && handlers && typeof el.removeEventListener === 'function') {
             for (const [ev, fn] of Object.entries(handlers)) {
-                el.removeEventListener(ev, fn);
+                el.removeEventListener(ev, fn, ev === 'error');
             }
         }
         this[elProp] = null;
@@ -834,6 +834,25 @@ export default class extends Controller {
                         const fileCard = matchCard(e, '[data-fm-file-card]');
                         if (fileCard) {
                             this.doubleClickFile(this.createDelegatedEvent(e, fileCard));
+                        }
+                    },
+                    error: (e) => {
+                        const img = e.target;
+                        if (!img || img.tagName !== 'IMG' || !el.contains(img) || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+                            return;
+                        }
+                        const card = img.closest?.('[data-fm-file-card]');
+                        const rawName = String(card?.dataset?.name || img.getAttribute?.('alt') || '');
+                        const dotIdx = rawName.lastIndexOf('.');
+                        const ext = dotIdx > 0 ? rawName.slice(dotIdx + 1) : '';
+                        if (img.classList?.contains('liveux-fm-list-thumb')) {
+                            const span = document.createElement('span');
+                            span.className = 'liveux-fm-list-thumb-icon';
+                            span.innerHTML = this.renderFileTypeSvg(ext, 22);
+                            img.replaceWith(span);
+                        } else if (img.parentElement?.classList?.contains('liveux-fm-stage')) {
+                            img.parentElement.classList.remove('is-checker');
+                            img.parentElement.innerHTML = this.renderFileTypeSvg(ext);
                         }
                     },
                 };

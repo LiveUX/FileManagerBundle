@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Nieprawidłowy katalog docelowy: w ścieżce nadrzędnej istnieje już plik."
     file_exists: "Plik docelowy już istnieje i nie może zostać nadpisany."
     operation_failed: "Nie udało się wykonać żądanej operacji na pliku."
+    rollback_token_expired: "Sesja wycofania przesyłania wygasła."
 
 dropzone_widget:
     tab_upload: "Prześlij"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Dozwolono maksymalnie %max% plików."
     readonly_notice: "Pole tylko do odczytu."
     access_denied: "Zaloguj się, aby przesyłać lub wybierać pliki."
+    queued: "Oczekuje na wysłanie"
+    uploaded_pending_submit: "Przesłano"
+    upload_partial_error: "Nie udało się przesłać niektórych plików. Usuń lub popraw błędne pliki i spróbuj ponownie."
+    uploading_before_submit: "Przesyłanie plików przed wysłaniem..."

@@ -96,4 +96,5 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 </p>
 
 - **5 种内置变体：** `variant="default" | "compact" | "minimal" | "card" | "avatar"`（例如 `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`）。
-- **自定义外观：** 通过 `class` 覆盖 CSS 变量（`--dz-bg`、`--dz-primary`、`--dz-border`、`--dz-radius`），或在 `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` 中重写模板并保留 `data-controller` 与 Stimulus targets（`input`、`dropArea`、`fileInput`、`progressBox`、`selectedList`、`libraryGrid`）。
+- **自定义外观：** 通过 `class` 覆盖 CSS 变量（`--liveux-fm-dz-bg`、`--liveux-fm-dz-primary`、`--liveux-fm-dz-border`、`--liveux-fm-dz-radius`），或在 `templates/bundles/FileManagerBundle/components/Dropzone.html.twig` 中重写模板并保留 `data-controller` 与 Stimulus targets（`input`、`dropArea`、`fileInput`、`progressBox`、`selectedList`、`libraryGrid`）。
+- **提交时延迟上传与安全回滚 (`v0.3.5`)：** 设置 `:autoUpload="false"` 可在本地队列中暂存文件（选择时 `0` 字节上传）并提供本地预览，支持自动拦截 `<form>` 提交或手动调用 `uploadPending()` / `rollbackSessionUploads()`（一次性 HMAC 令牌），以及通过 `UploadRollbackService::deleteByProfilePath()` 执行跨存储驱动的 PHP 物理删除。

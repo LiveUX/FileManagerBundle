@@ -1,6 +1,6 @@
 # 15 — Modal Açmayan Dropzone Bileşeni & Kullanıcı Bazlı Klasör İzolasyonu (`user_scope`)
 
-> **Eklenen Sürüm:** `v0.3.0` (`<twig:LiveUX:FileManager:Dropzone />` ve `user_scope`)
+> **Eklenen Sürüm:** `v0.3.0` (`<twig:LiveUX:FileManager:Dropzone />` ve `user_scope`) · `v0.3.5` (Submit'te Atomik Yükleme `:autoUpload="false"` & İmzalı Rollback)
 
 Bu rehber, **daha önce hiç FileManagerBundle kullanmamış** bir geliştiricinin bile 5 dakika içinde:
 1. Her müşteriyi/üyeyi **kendi özel klasörüne** kilitlemesini (`user_scope`),
@@ -118,6 +118,7 @@ Form gönderildiğinde (`POST`), `baski_kutu` ve `baski_termos` alanlarında se�
 | `multiple` | `bool` | `false` | `true` ise birden fazla dosya yüklenip/seçilebilir (hidden input JSON dizi tutar). |
 | `maxFiles` | `int` | `0` | `multiple: true` iken en fazla kaç dosya seçilebileceği (`0` = sınırsız). |
 | `showLibrary` | `bool` | `false` | `true` ise kullanıcının kendi klasöründeki önceki dosyalar sekme olarak listelenir. |
+| `autoUpload` | `bool` | `true` | *(v0.3.5)* `false` yapıldığında dosyalar form gönderilene veya `uploadPending()` çağrılana kadar yerel kuyrukta bekler (**0 byte** yüklenir). |
 | `returnType` | `string` | `'path'` | Hidden input'a yazılacak değer formatı: `'path'` \| `'url'` \| `'json'`. |
 | `variant` | `string` | `'default'` | Hazır görünüm çeşidi: `'default'` \| `'compact'` \| `'minimal'` \| `'card'` \| `'avatar'`. |
 | `label` | `?string` | `null` | Sürükle-bırak alanındaki özel başlık metni. |
@@ -154,7 +155,7 @@ Sayfanızın tasarımına ve alan genişliğine göre **5 hazır varyanttan** bi
 Hazır varyantlar yerine tamamen kendi marka kimliğinize uygun bir tasarım yapmak için **3 farklı seviye** sunulur:
 
 ### Seviye 1: CSS Değişkenleri ile Hızlı Özelleştirme (En Kolay)
-Bileşene kendi `class` değerinizi verip `--dz-*` değişkenlerini ezerek renkleri, köşeleri ve çerçeveyi 5 satır CSS ile değiştirebilirsiniz:
+Bileşene kendi `class` değerinizi verip `--liveux-fm-dz-*` değişkenlerini ezerek renkleri, köşeleri ve çerçeveyi 5 satır CSS ile değiştirebilirsiniz:
 
 ```twig
 <twig:LiveUX:FileManager:Dropzone profile="uye_baski" class="benim-dropzone" name="logo" />
@@ -162,11 +163,11 @@ Bileşene kendi `class` değerinizi verip `--dz-*` değişkenlerini ezerek renkl
 
 ```css
 .benim-dropzone {
-    --dz-bg: #f8fafc;
-    --dz-border: #cbd5e1;
-    --dz-primary: #2563eb;
-    --dz-primary-fg: #ffffff;
-    --dz-radius: 1rem;
+    --liveux-fm-dz-bg: #f8fafc;
+    --liveux-fm-dz-border: #cbd5e1;
+    --liveux-fm-dz-primary: #2563eb;
+    --liveux-fm-dz-primary-fg: #ffffff;
+    --liveux-fm-dz-radius: 1rem;
 }
 ```
 
@@ -191,7 +192,76 @@ Kendi şablonunuzda doğrudan Stimulus controller'ı (`liveux--file-manager-bund
 
 ---
 
-## Adım 4: JavaScript & Symfony UX LiveComponent Entegrasyonu
+## Adım 4: Submit'te Atomik Yükleme (`autoUpload: false`) & Hata Kurtarma / Rollback (`v0.3.5`)
+
+Varsayılan olarak (`autoUpload: true`) Dropzone seçilen dosyayı hemen yükler. Kullanıcı formu göndermeden vazgeçtiğinde veya veritabanı kaydı hata verdiğinde depolamada **sahipsiz (orphan) dosya kalmaması** için `:autoUpload="false"` kullanabilirsiniz (ör. sipariş dekont bildirimi):
+
+```twig
+<form method="post" action="{{ path('odeme_dekont_kaydet') }}">
+    <twig:LiveUX:FileManager:Dropzone
+        profile="uye_dekont"
+        name="dekont_dosyalari"
+        :multiple="true"
+        :maxFiles="3"
+        :autoUpload="false"
+    />
+
+    <button type="submit">Ödeme Bildirimini Gönder</button>
+</form>
+```
+
+### Otomatik Çalışma Akışı
+1. **Seçim anında 0 byte yükleme:** Dosya bırakıldığında MIME/uzantı/boyut/adet kontrolleri anında çalışır, görseller için `URL.createObjectURL()` yerel önizlemesi ve **"Gönderilmeyi bekliyor"** etiketi gösterilir. Dosya `×` ile çıkarıldığında, form sıfırlandığında veya sayfadan çıkıldığında tüm `blob:` bellekleri otomatik temizlenir.
+2. **Otomatik `<form>` submit yakalama:** Kullanıcı Gönder'e bastığında bekleyen dosyalar XHR / Chunk / Direct S3-R2 motoruyla sırayla yüklenir, hidden `<input>` doldurulur ve form `form.requestSubmit()` ile gönderilir (aynı formda birden fazla Dropzone varsa hepsini otomatik zincirler).
+3. **Yarıda hata durumunda tekrar deneme (Idempotent Retry):** 3 dosyadan 1 ve 2 yüklendikten sonra 3.'de hata çıkarsa, ilk ikisi **"✓ Yüklendi"** olarak kalır; kullanıcı 3.'yü düzeltip veya çıkarıp tekrar gönderdiğinde ilk iki dosya baştan yüklenmez.
+
+### Özel AJAX / Stimulus Formları & Rollback (`uploadPending` + `rollbackSessionUploads`)
+Kendi AJAX/Stimulus akışınız varsa Dropzone (veya `<form>`) üzerine `data-fm-manual-submit` ekleyin:
+
+```javascript
+// Gönder butonunu kuyruk durumuna göre aktif/pasif yönetin
+dropzoneEl.addEventListener('liveux-fm:dropzone-queue-change', (e) => {
+    submitBtn.disabled = !e.detail.canSubmit;
+});
+
+const dz = application.getControllerForElementAndIdentifier(
+    dropzoneEl,
+    'liveux--file-manager-bundle--dropzone',
+);
+
+const upload = await dz.uploadPending();
+if (!upload.ok) {
+    return;
+}
+
+const res = await fetch('/api/dekont', {
+    method: 'POST',
+    body: JSON.stringify({ files: upload.items.map((i) => i.path) }),
+});
+
+if (!res.ok) {
+    // DB kaydı başarısız — tek kullanımlık imzalı HMAC rollbackToken ile
+    // ROLE_USER'a genel silme yetkisi vermeden yalnızca yeni yüklenenleri sil!
+    await dz.rollbackSessionUploads();
+}
+```
+
+### Host Uygulama İçin PHP Fiziksel Silme Servisi (`deleteByProfilePath`)
+Müşteri onay öncesi bekleyen dekontunu silerken veya backend `try/catch` bloğunda rollback yaparken Local / AWS S3 / R2 / MinIO / Backblaze B2 bağımsız fiziksel silme için:
+
+```php
+use LiveUX\FileManagerBundle\Service\UploadRollbackService;
+
+// FileOperationsService::deleteByProfilePath() üzerinden de çağrılabilir
+$deleted = $uploadRollbackService->deleteByProfilePath(
+    profileName: 'uye_dekont',
+    relativePath: $dekont->getDosyaYolu(),
+);
+```
+
+---
+
+## Adım 5: JavaScript & Symfony UX LiveComponent Entegrasyonu
 
 ### A) Custom Event Dinleme (`liveux-fm:dropzone-select`)
 Dosya yüklendiğinde, kütüphaneden seçildiğinde veya kaldırıldığında bileşen `liveux-fm:dropzone-select` olayını yukarı doğru (bubbling) yayınlar:

@@ -7,6 +7,7 @@ namespace LiveUX\FileManagerBundle\Thumbnail\Driver;
 use GdImage;
 use LiveUX\FileManagerBundle\Thumbnail\ThumbnailDriverInterface;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
+use Throwable;
 
 final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
 {
@@ -212,26 +213,32 @@ final readonly class GdThumbnailDriver implements ThumbnailDriverInterface
         $effectiveFormat = ($format === 'webp' && !$this->supportsWebp()) ? 'jpeg' : $format;
         $tmpFile = $targetFilePath . '.' . bin2hex(random_bytes(4)) . '.tmp';
 
-        $written = match ($effectiveFormat) {
-            'webp' => imagewebp($canvas, $tmpFile, $quality),
-            'png' => imagepng($canvas, $tmpFile, 6),
-            default => imagejpeg($canvas, $tmpFile, $quality),
-        };
+        try {
+            $written = match ($effectiveFormat) {
+                'webp' => function_exists('imagewebp') && @imagewebp($canvas, $tmpFile, $quality),
+                'png' => function_exists('imagepng') && @imagepng($canvas, $tmpFile, 6),
+                default => function_exists('imagejpeg') && @imagejpeg($canvas, $tmpFile, $quality),
+            };
 
-        if (!$written) {
+            if (!$written) {
+                @unlink($tmpFile);
+
+                return false;
+            }
+
+            if (!@rename($tmpFile, $targetFilePath)) {
+                $copied = @copy($tmpFile, $targetFilePath);
+                @unlink($tmpFile);
+
+                return $copied && is_file($targetFilePath);
+            }
+
+            return true;
+        } catch (Throwable) {
             @unlink($tmpFile);
 
             return false;
         }
-
-        if (!@rename($tmpFile, $targetFilePath)) {
-            $copied = @copy($tmpFile, $targetFilePath);
-            @unlink($tmpFile);
-
-            return $copied && is_file($targetFilePath);
-        }
-
-        return true;
     }
 
     private function isSafeRasterImage(string $sourceBinary): bool

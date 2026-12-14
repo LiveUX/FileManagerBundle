@@ -12,6 +12,7 @@ use LiveUX\FileManagerBundle\Controller\ApiController;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\DetectExternalVotersPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\FlysystemServiceLocatorPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Compiler\LiveUXProfilerHubPass;
+use LiveUX\FileManagerBundle\DependencyInjection\Compiler\RegisterTwigFallbackPathPass;
 use LiveUX\FileManagerBundle\DependencyInjection\Configuration;
 use LiveUX\FileManagerBundle\EventListener\AutoInjectDialogHostSubscriber;
 use LiveUX\FileManagerBundle\Icon\IconSetRegistry;
@@ -20,9 +21,11 @@ use LiveUX\FileManagerBundle\Metadata\NullMetadataStorage;
 use LiveUX\FileManagerBundle\Service\DirectoryCacheManager;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\PresignedUploadService;
+use LiveUX\FileManagerBundle\Service\UploadRollbackService;
 use LiveUX\FileManagerBundle\Usage\AssetUsageCheckerInterface;
 use Symfony\Component\AssetMapper\AssetMapperInterface;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
+use Symfony\Component\Config\Resource\FileExistenceResource;
 use Symfony\Component\DependencyInjection\Compiler\PassConfig;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
@@ -35,7 +38,7 @@ use Throwable;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.3.4';
+    public const string VERSION = '0.3.5';
 
     protected string $extensionAlias = Configuration::ALIAS;
 
@@ -50,6 +53,7 @@ final class FileManagerBundle extends AbstractBundle
         $container->addCompilerPass(new FlysystemServiceLocatorPass());
         $container->addCompilerPass(new DetectExternalVotersPass(), PassConfig::TYPE_BEFORE_REMOVING, 10);
         $container->addCompilerPass(new LiveUXProfilerHubPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 10);
+        $container->addCompilerPass(new RegisterTwigFallbackPathPass($this->getPath() . '/templates'));
     }
 
     public function configure(DefinitionConfigurator $definition): void
@@ -123,6 +127,9 @@ final class FileManagerBundle extends AbstractBundle
                 ->arg('$cachePool', service($cachePool)->nullOnInvalid());
             $container->services()
                 ->get(PresignedUploadService::class)
+                ->arg('$replayCache', service($cachePool)->nullOnInvalid());
+            $container->services()
+                ->get(UploadRollbackService::class)
                 ->arg('$replayCache', service($cachePool)->nullOnInvalid());
         }
 
@@ -295,14 +302,25 @@ final class FileManagerBundle extends AbstractBundle
             return;
         }
 
-        $builder->prependExtensionConfig('twig', [
-            'paths' => [
-                $templatesPath => 'LiveUXFileManager',
-            ],
+        $twigConfig = [
             'form_themes' => [
                 '@LiveUXFileManager/form/picker.html.twig',
             ],
-        ]);
+        ];
+        if ($builder->hasParameter('kernel.project_dir')) {
+            $projectDir = $builder->getParameter('kernel.project_dir');
+            if (is_string($projectDir) && $projectDir !== '') {
+                $overrideDir = rtrim($projectDir, '/\\') . '/templates/bundles/FileManagerBundle';
+                $builder->addResource(new FileExistenceResource($overrideDir));
+                if (is_dir($overrideDir)) {
+                    $twigConfig['paths'] = [
+                        $overrideDir => 'LiveUXFileManager',
+                    ];
+                }
+            }
+        }
+
+        $builder->prependExtensionConfig('twig', $twigConfig);
     }
 
     /**

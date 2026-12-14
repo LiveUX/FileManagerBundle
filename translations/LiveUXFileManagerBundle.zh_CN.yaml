@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "无效的目标目录：父路径中已存在同名文件。"
     file_exists: "目标文件已存在且无法覆盖。"
     operation_failed: "无法完成所请求的文件操作。"
+    rollback_token_expired: "上传回滚会话已过期。"
 
 dropzone_widget:
     tab_upload: "上传"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "最多允许 %max% 个文件。"
     readonly_notice: "只读字段。"
     access_denied: "请登录以上传或选择文件。"
+    queued: "等待提交"
+    uploaded_pending_submit: "已上传"
+    upload_partial_error: "部分文件上传失败。请移除或修正失败的文件后重试。"
+    uploading_before_submit: "正在提交前上传文件..."

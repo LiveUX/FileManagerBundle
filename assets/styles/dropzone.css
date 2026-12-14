@@ -1,16 +1,18 @@
-/* LiveUX FileManagerBundle — Modal-less Dropzone Component (shadcn-tokenized light/dark + mobile) */
-.liveux-fm-dz {
-    --dz-bg: var(--background, #ffffff);
-    --dz-fg: var(--foreground, #09090b);
-    --dz-muted: var(--muted, #f4f4f5);
-    --dz-muted-fg: var(--muted-foreground, #71717a);
-    --dz-border: var(--border, #e4e4e7);
-    --dz-ring: var(--ring, #18181b);
-    --dz-primary: var(--primary, #18181b);
-    --dz-primary-fg: var(--primary-foreground, #fafafa);
-    --dz-destructive: var(--destructive, #dc2626);
-    --dz-radius: var(--radius, 0.5rem);
+/* LiveUX FileManagerBundle — Modal-less Dropzone Component (light/dark + mobile) */
+:where(.liveux-fm-dz) {
+    --dz-bg: var(--liveux-fm-dz-bg, #ffffff);
+    --dz-fg: var(--liveux-fm-dz-fg, #09090b);
+    --dz-muted: var(--liveux-fm-dz-muted, #f4f4f5);
+    --dz-muted-fg: var(--liveux-fm-dz-muted-fg, #71717a);
+    --dz-border: var(--liveux-fm-dz-border, #e4e4e7);
+    --dz-ring: var(--liveux-fm-dz-ring, #18181b);
+    --dz-primary: var(--liveux-fm-dz-primary, #18181b);
+    --dz-primary-fg: var(--liveux-fm-dz-primary-fg, #fafafa);
+    --dz-destructive: var(--liveux-fm-dz-destructive, #dc2626);
+    --dz-radius: var(--liveux-fm-dz-radius, 0.5rem);
+}
 
+.liveux-fm-dz {
     display: flex;
     flex-direction: column;
     gap: 0.625rem;
@@ -37,46 +39,35 @@
     display: contents;
 }
 
+.liveux-fm-dz[data-fm-color-scheme="light"] {
+    color-scheme: light;
+}
+
+:is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-dz:not([data-fm-color-scheme="light"]),
 .liveux-fm-dz[data-fm-color-scheme="dark"] {
-    --dz-bg: #09090b;
-    --dz-fg: #fafafa;
-    --dz-muted: #18181b;
-    --dz-muted-fg: #a1a1aa;
-    --dz-border: #27272a;
-    --dz-ring: #d4d4d8;
-    --dz-primary: #fafafa;
-    --dz-primary-fg: #18181b;
-    --dz-destructive: #ef4444;
-}
-
-.dark .liveux-fm-dz:not([data-fm-color-scheme="light"]) {
-    --dz-bg: var(--background, #09090b);
-    --dz-fg: var(--foreground, #fafafa);
-    --dz-muted: var(--muted, #18181b);
-    --dz-muted-fg: var(--muted-foreground, #a1a1aa);
-    --dz-border: var(--border, #27272a);
-    --dz-ring: var(--ring, #d4d4d8);
-    --dz-primary: var(--primary, #fafafa);
-    --dz-primary-fg: var(--primary-foreground, #18181b);
-    --dz-destructive: var(--destructive, #ef4444);
-}
-
-@media (prefers-color-scheme: dark) {
-    .liveux-fm-dz[data-fm-color-scheme="auto"] {
-        --dz-bg: #09090b;
-        --dz-fg: #fafafa;
-        --dz-muted: #18181b;
-        --dz-muted-fg: #a1a1aa;
-        --dz-border: #27272a;
-        --dz-ring: #d4d4d8;
-        --dz-primary: #fafafa;
-        --dz-primary-fg: #18181b;
-        --dz-destructive: #ef4444;
-    }
+    color-scheme: dark;
+    --dz-bg: var(--liveux-fm-dz-bg, #09090b);
+    --dz-fg: var(--liveux-fm-dz-fg, #fafafa);
+    --dz-muted: var(--liveux-fm-dz-muted, #18181b);
+    --dz-muted-fg: var(--liveux-fm-dz-muted-fg, #a1a1aa);
+    --dz-border: var(--liveux-fm-dz-border, #27272a);
+    --dz-ring: var(--liveux-fm-dz-ring, #d4d4d8);
+    --dz-primary: var(--liveux-fm-dz-primary, #fafafa);
+    --dz-primary-fg: var(--liveux-fm-dz-primary-fg, #18181b);
+    --dz-destructive: var(--liveux-fm-dz-destructive, #ef4444);
 }
 
 .liveux-fm-dz.is-disabled {
     opacity: 0.6;
+}
+
+.liveux-fm-dz.is-readonly .liveux-fm-dz-area {
+    cursor: default;
+}
+
+.liveux-fm-dz-area.is-uploading {
+    opacity: 0.65;
+    cursor: progress;
 }
 
 .liveux-fm-dz-tabs {
@@ -137,10 +128,32 @@
     height: 1.125rem;
     padding: 0 0.3rem;
     border-radius: 999px;
-    background: var(--dz-muted);
+    background: var(--dz-bg);
     color: var(--dz-fg);
     font-size: 0.6875rem;
     font-weight: 600;
+}
+
+.liveux-fm-dz-tab.is-active .liveux-fm-dz-badge {
+    background: var(--dz-muted);
+}
+
+.liveux-fm-dz-lib-more {
+    grid-column: 1 / -1;
+    margin-top: 0.25rem;
+    padding: 0.375rem 0.75rem;
+    border: 1px solid var(--dz-border);
+    border-radius: calc(var(--dz-radius) - 0.125rem);
+    background: var(--dz-muted);
+    color: var(--dz-fg);
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: center;
+}
+
+.liveux-fm-dz-lib-more:hover {
+    background: var(--dz-bg);
 }
 
 .liveux-fm-dz-refresh {
@@ -191,6 +204,9 @@
 
 .liveux-fm-dz-area.is-locked {
     cursor: not-allowed;
+}
+
+.liveux-fm-dz:not(.is-disabled) .liveux-fm-dz-area.is-locked {
     opacity: 0.65;
 }
 
@@ -446,9 +462,57 @@
     white-space: nowrap;
 }
 
+.liveux-fm-dz-sel-sub {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+}
+
 .liveux-fm-dz-sel-size {
     font-size: 0.6875rem;
     color: var(--dz-muted-fg);
+}
+
+.liveux-fm-dz-sel-status {
+    display: inline-flex;
+    align-items: center;
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 0.0625rem 0.375rem;
+    border-radius: 999px;
+}
+
+.liveux-fm-dz-sel-status.is-queued {
+    background: color-mix(in srgb, var(--dz-primary) 10%, transparent);
+    color: var(--dz-fg);
+}
+
+.liveux-fm-dz-sel-status.is-uploaded {
+    background: color-mix(in srgb, #16a34a 15%, transparent);
+    color: #15803d;
+}
+
+:is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-dz:not([data-fm-color-scheme="light"]) .liveux-fm-dz-sel-status.is-uploaded,
+.liveux-fm-dz[data-fm-color-scheme="dark"] .liveux-fm-dz-sel-status.is-uploaded {
+    color: #4ade80;
+}
+
+.liveux-fm-dz-sel-status.is-error {
+    background: color-mix(in srgb, var(--dz-destructive) 14%, transparent);
+    color: var(--dz-destructive);
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    border-radius: 0.375rem;
+}
+
+.liveux-fm-dz-sel-item.is-queued {
+    border-style: dashed;
+}
+
+.liveux-fm-dz-sel-item.is-error {
+    border-color: color-mix(in srgb, var(--dz-destructive) 55%, var(--dz-border));
 }
 
 .liveux-fm-dz-sel-remove {
@@ -556,8 +620,10 @@
 
 .liveux-fm-dz--minimal .liveux-fm-dz-copy {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.375rem;
+    min-width: 0;
 }
 
 .liveux-fm-dz--minimal .liveux-fm-dz-title {
@@ -621,10 +687,14 @@
 .liveux-fm-dz--avatar .liveux-fm-dz-library,
 .liveux-fm-dz--avatar .liveux-fm-dz-alert {
     flex: 1 0 100%;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .liveux-fm-dz--avatar .liveux-fm-dz-panel:not(.liveux-fm-dz-library) {
     flex: 1 1 10rem;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .liveux-fm-dz--avatar .liveux-fm-dz-area {

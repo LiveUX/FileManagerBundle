@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Ongeldige doelmap: er bestaat al een bestand op het bovenliggende pad."
     file_exists: "Het doelbestand bestaat al en kan niet worden overschreven."
     operation_failed: "De gevraagde bestandsbewerking kon niet worden voltooid."
+    rollback_token_expired: "De sessie voor het terugdraaien van de upload is verlopen."
 
 dropzone_widget:
     tab_upload: "Uploaden"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Maximaal %max% bestanden toegestaan."
     readonly_notice: "Alleen-lezen veld."
     access_denied: "Log in om bestanden te uploaden of te selecteren."
+    queued: "Wacht op verzending"
+    uploaded_pending_submit: "Geüpload"
+    upload_partial_error: "Sommige bestanden konden niet worden geüpload. Verwijder of corrigeer de mislukte bestanden en probeer het opnieuw."
+    uploading_before_submit: "Bestanden worden geüpload vóór verzending..."

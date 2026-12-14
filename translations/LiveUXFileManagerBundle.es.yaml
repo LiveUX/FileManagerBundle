@@ -520,6 +520,7 @@ errors:
     invalid_target_directory: "Directorio de destino no válido: ya existe un archivo en la ruta principal."
     file_exists: "El archivo de destino ya existe y no se puede sobrescribir."
     operation_failed: "No se pudo completar la operación de archivo solicitada."
+    rollback_token_expired: "La sesión de reversión de la subida ha expirado."
 
 dropzone_widget:
     tab_upload: "Subir"
@@ -540,3 +541,7 @@ dropzone_widget:
     max_files_reached: "Máximo %max% archivos permitidos."
     readonly_notice: "Campo de solo lectura."
     access_denied: "Inicia sesión para subir o seleccionar archivos."
+    queued: "Pendiente de envío"
+    uploaded_pending_submit: "Subido"
+    upload_partial_error: "Algunos archivos no se pudieron subir. Corrige o elimina los archivos con error e inténtalo de nuevo."
+    uploading_before_submit: "Subiendo archivos antes de enviar..."

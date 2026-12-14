@@ -689,12 +689,13 @@ final class DirectoryCacheManager implements ResetInterface
 
     public function resolveVolumeScopeForRoot(string $volumeCanonicalRoot): string
     {
-        if (
-            str_starts_with($volumeCanonicalRoot, 'local::')
-            && $volumeCanonicalRoot !== 'local::'
-            && !str_starts_with($volumeCanonicalRoot, 'local::@ext_')
-        ) {
-            return 'local_sub::' . substr($volumeCanonicalRoot, 7);
+        if (str_starts_with($volumeCanonicalRoot, 'local::') && $volumeCanonicalRoot !== 'local::') {
+            if (!str_starts_with($volumeCanonicalRoot, 'local::@ext_')) {
+                return 'local_sub::' . substr($volumeCanonicalRoot, 7);
+            }
+            if (preg_match('/^local::(@ext_[0-9a-f]{8}\/.+)$/', $volumeCanonicalRoot, $m) === 1) {
+                return 'local_sub::' . $m[1];
+            }
         }
 
         if (str_starts_with($volumeCanonicalRoot, 's3::')) {
@@ -978,6 +979,11 @@ final class DirectoryCacheManager implements ResetInterface
     private function extractBaseVolumeScope(string $volumeScope): ?string
     {
         if (str_starts_with($volumeScope, 'local_sub::')) {
+            $rest = substr($volumeScope, 11);
+            if (preg_match('/^(@ext_[0-9a-f]{8})(?:\/|$)/', $rest, $m) === 1) {
+                return 'local::' . $m[1];
+            }
+
             return 'local';
         }
         if (str_starts_with($volumeScope, 's3_sub::')) {

@@ -4,12 +4,23 @@
 {% set _canView = this.canView %}
 {% set _i18n = this.i18nMap %}
 {% set _uid = this.inputId %}
+{% set _inputAttrs = this.safeInputAttributes %}
+{% set _rootAttrs = attributes %}
+{% for _attrKey, _attrVal in attributes.all()|default({}) %}
+    {% if _attrKey starts with 'data-model' %}
+        {% set _rootAttrs = _rootAttrs.without(_attrKey) %}
+        {% if _attrVal is not same as(false) and _attrVal is not null %}
+            {% set _inputAttrs = _inputAttrs|merge({ (_attrKey): (_attrVal is same as(true) ? _attrKey : _attrVal) }) %}
+        {% endif %}
+    {% endif %}
+{% endfor %}
 
 {% if not _canView %}
 <div
-    {{ attributes.defaults({
+    {{ _rootAttrs.defaults({
         class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
         'data-variant': _variant,
+        'data-fm-theme': this.resolvedTheme,
         'data-fm-color-scheme': this.resolvedColorScheme,
         lang: this.bcp47Locale,
         dir: this.isRtl ? 'rtl' : 'ltr',
@@ -22,18 +33,25 @@
         value="{{ this.initialValueString }}"
         {% if this.disabled %}disabled{% endif %}
         {% if this.readonly %}data-fm-readonly="1"{% endif %}
+        {% for _k, _v in _inputAttrs %}{{ _k }}="{{ _v }}" {% endfor %}
     >
     <div class="liveux-fm-dz-notice" role="alert">
         {{ _i18n['dropzone_widget.access_denied'] }}
     </div>
 </div>
 {% else %}
+{% set _hasUploadPerm = this.hasUploadPermission %}
 {% set _canUpload = this.canUpload %}
 {% set _endpoints = this.endpoints %}
 {% set _direct = this.directUploadConfig %}
 {% set _chunk = this.chunkConfig %}
 {% set _maxLabel = this.maxUploadLabel %}
-{% set _dropTitle = this.label is not empty ? this.label : (this.multiple ? _i18n['dropzone_widget.drop_title_multi'] : _i18n['dropzone_widget.drop_title']) %}
+{% set _isReadonlyDisplay = this.readonly or (not _hasUploadPerm and not this.showLibrary) %}
+{% set _dropTitle = this.label is not empty
+    ? this.label
+    : (_isReadonlyDisplay
+        ? _i18n['dropzone_widget.readonly_notice']
+        : (this.multiple ? _i18n['dropzone_widget.drop_title_multi'] : _i18n['dropzone_widget.drop_title'])) %}
 {% set _libraryTabLabel = this.libraryLabel is not empty ? this.libraryLabel : _i18n['dropzone_widget.tab_library'] %}
 {% set _tabUploadId = _uid ~ '-tab-upload' %}
 {% set _tabLibraryId = _uid ~ '-tab-library' %}
@@ -41,10 +59,11 @@
 {% set _panelLibraryId = _uid ~ '-panel-library' %}
 
 <div
-    {{ attributes.defaults({
+    {{ _rootAttrs.defaults({
         class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
         'data-controller': 'liveux--file-manager-bundle--dropzone',
         'data-variant': _variant,
+        'data-fm-theme': this.resolvedTheme,
         'data-fm-color-scheme': this.resolvedColorScheme,
         lang: this.bcp47Locale,
         dir: this.isRtl ? 'rtl' : 'ltr',
@@ -55,6 +74,8 @@
         'data-liveux--file-manager-bundle--dropzone-multiple-value': this.multiple ? 'true' : 'false',
         'data-liveux--file-manager-bundle--dropzone-max-files-value': this.maxFiles,
         'data-liveux--file-manager-bundle--dropzone-show-library-value': this.showLibrary ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-auto-upload-value': this.autoUpload ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-recursive-library-value': this.libraryRecursive ? 'true' : 'false',
         'data-liveux--file-manager-bundle--dropzone-return-type-value': this.resolvedReturnType,
         'data-liveux--file-manager-bundle--dropzone-locale-value': _locale,
         'data-liveux--file-manager-bundle--dropzone-csrf-token-value': this.csrfToken,
@@ -65,8 +86,8 @@
         'data-liveux--file-manager-bundle--dropzone-upload-allow-value': _profile.uploadAllow|json_encode,
         'data-liveux--file-manager-bundle--dropzone-upload-deny-value': _profile.uploadDeny|json_encode,
         'data-liveux--file-manager-bundle--dropzone-max-size-value': this.maxUploadBytes,
-        'data-liveux--file-manager-bundle--dropzone-max-size-label-value': _maxLabel,
-        'data-liveux--file-manager-bundle--dropzone-can-upload-value': _canUpload ? 'true' : 'false',
+        'data-liveux--file-manager-bundle--dropzone-max-size-label-value': this.serverMaxUploadLabel,
+        'data-liveux--file-manager-bundle--dropzone-can-upload-value': _hasUploadPerm ? 'true' : 'false',
         'data-liveux--file-manager-bundle--dropzone-disabled-value': this.disabled ? 'true' : 'false',
         'data-liveux--file-manager-bundle--dropzone-readonly-value': this.readonly ? 'true' : 'false',
         'data-liveux--file-manager-bundle--dropzone-i18n-value': _i18n|json_encode,
@@ -79,6 +100,7 @@
         value="{{ this.initialValueString }}"
         {% if this.disabled %}disabled{% endif %}
         {% if this.readonly %}data-fm-readonly="1"{% endif %}
+        {% for _k, _v in _inputAttrs %}{{ _k }}="{{ _v }}" {% endfor %}
         data-liveux--file-manager-bundle--dropzone-target="input"
     >
 
@@ -138,6 +160,7 @@
     >
         <input
             type="file"
+            id="{{ _uid }}-file"
             class="liveux-fm-dz-file-input"
             {% if this.multiple %}multiple{% endif %}
             {% if this.acceptAttribute is not empty %}accept="{{ this.acceptAttribute }}"{% endif %}

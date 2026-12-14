@@ -8898,9 +8898,15 @@ final class DeepAuditHardening7Test extends TestCase
             $sharedFreeImplicitProf = $provider->getProfile('shared_free');
             $implicitParentProf = $provider->getProfile('implicit_parent');
             // Implicit profile "shared" (name collides with global volume "shared" & points to non-existent child)
-            // must acquire BOTH its own quota key AND parent physical root's quota key.
-            $sharedExclKeys = $overlapQuotaChecker->withQuotaLock($sharedImplicitProf, 'shared', static fn (): array => array_keys($heldLocksProp->getValue()));
-            self::assertCount(2, $sharedExclKeys, 'Implicit child profile colliding on name with global parent volume must lock both physical roots');
+            // must lock BOTH physical roots hierarchically: LOCK_EX on its own child root and LOCK_SH on the
+            // strict ancestor root (allowing sibling tenants to run in parallel while excluding parent LOCK_EX).
+            $sharedHeld = $overlapQuotaChecker->withQuotaLock($sharedImplicitProf, 'shared', static fn (): array => [
+                'ex' => array_keys($heldLocksProp->getValue()),
+                'sh' => array_keys($heldSharedProp->getValue()),
+            ]);
+            self::assertCount(1, $sharedHeld['ex'], 'Implicit child profile must hold LOCK_EX on its own physical root');
+            self::assertCount(1, $sharedHeld['sh'], 'Implicit child profile must hold LOCK_SH on its strict ancestor physical root');
+            self::assertCount(2, array_unique(array_merge($sharedHeld['ex'], $sharedHeld['sh'])), 'Implicit child profile colliding on name with global parent volume must lock both physical roots');
 
             $sharedDirHeld = $overlapQuotaChecker->withQuotaLock($sharedFreeImplicitProf, 'shared_free', static function () use ($heldLocksProp, $heldSharedProp): array {
                 return [

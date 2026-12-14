@@ -311,6 +311,7 @@ final readonly class PresignedUploadService
             'size' => $actualSize,
             'mime' => $claims['mime'],
             'volume' => $volume->name,
+            'overwritten' => $claims['existed'] || $claims['ow'],
         ];
     }
 
@@ -2010,22 +2011,20 @@ final readonly class PresignedUploadService
     {
         $lockDir = PrivateTempDirectory::resolve('liveux_fm_presign', true);
         if ($lockDir === null) {
-            $callback();
-
-            return;
+            throw new FileManagerException('Unable to resolve direct upload replay lock directory.', 'errors.upload_failed');
         }
 
         $stripe = sprintf('%02x', ord(hash('sha256', $jti, true)[0]) & 0x3F);
         $lockFile = $lockDir . DIRECTORY_SEPARATOR . 'jti_' . $stripe . '.lock';
         $fp = !is_link($lockFile) ? @fopen($lockFile, 'c') : false;
         if (!is_resource($fp)) {
-            $callback();
-
-            return;
+            throw new FileManagerException('Unable to open direct upload replay lock.', 'errors.upload_failed');
         }
 
         try {
-            @flock($fp, LOCK_EX);
+            if (!@flock($fp, LOCK_EX)) {
+                throw new FileManagerException('Unable to acquire direct upload replay lock.', 'errors.upload_failed');
+            }
             $callback();
         } finally {
             @flock($fp, LOCK_UN);

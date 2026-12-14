@@ -407,6 +407,7 @@ final class DirectoryLister implements ResetInterface
         int $maxResults = 300,
         ?string $sortBy = null,
         ?string $sortDirection = null,
+        bool $forceRefresh = false,
     ): DirectoryListing {
         $startTime = microtime(true);
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
@@ -417,6 +418,9 @@ final class DirectoryLister implements ResetInterface
         }
         $query = UnicodeHelper::foldForSearch(UnicodeHelper::trimSpaces($search));
         $maxResults = min(max(1, $maxResults), 1000);
+        // Collect up to MAX_RECURSIVE_SCAN before sorting so newest/sorted entries beyond the first
+        // $maxResults lexicographical/BFS items are never truncated prior to sortRawEntries().
+        $collectCap = self::MAX_RECURSIVE_SCAN;
         $rawMatches = [];
         $pendingMetaCandidates = [];
         $scanned = 0;
@@ -426,7 +430,7 @@ final class DirectoryLister implements ResetInterface
         $usedDeepCache = false;
         $isManagedLocal = false;
         $cachedCloudIndex = (!$volume->isLocalFilesystem() && ($profile->cache['enabled'] ?? true) === true)
-            ? $this->loadCachedCloudDeepIndex($profile, $volume)
+            ? $this->loadCachedCloudDeepIndex($profile, $volume, $forceRefresh)
             : null;
 
         if ($cachedCloudIndex !== null) {
@@ -434,7 +438,7 @@ final class DirectoryLister implements ResetInterface
             $basePrefix = $cleanBase !== '' ? $cleanBase . '/' : '';
             foreach ($cachedCloudIndex['entries'] as $entry) {
                 ++$iterations;
-                if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $maxResults) {
+                if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $collectCap) {
                     break;
                 }
                 $itemPath = (string) ($entry['path'] ?? '');
@@ -461,7 +465,7 @@ final class DirectoryLister implements ResetInterface
                 }
                 $pendingMetaCandidates[] = $entry;
                 if (count($pendingMetaCandidates) >= 250) {
-                    $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
+                    $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $collectCap, $canPreloadMeta);
                     $pendingMetaCandidates = [];
                 }
             }
@@ -477,7 +481,7 @@ final class DirectoryLister implements ResetInterface
                     $cleanBase,
                     $query,
                     $typeFilter,
-                    $maxResults,
+                    $collectCap,
                     $canPreloadMeta,
                     $rawMatches,
                     $pendingMetaCandidates,
@@ -487,7 +491,7 @@ final class DirectoryLister implements ResetInterface
                 /** @var StorageAttributes $attributes */
                 foreach ($filesystem->listContents($cleanBase, true) as $attributes) {
                     ++$iterations;
-                    if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $maxResults) {
+                    if ($iterations > self::MAX_RECURSIVE_ITERATIONS || count($rawMatches) >= $collectCap) {
                         break;
                     }
 
@@ -523,15 +527,22 @@ final class DirectoryLister implements ResetInterface
 
                     $pendingMetaCandidates[] = $entry;
                     if (count($pendingMetaCandidates) >= 250) {
-                        $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
+                        $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $collectCap, $canPreloadMeta);
                         $pendingMetaCandidates = [];
                     }
                 }
             }
         }
 
-        if ($pendingMetaCandidates !== [] && count($rawMatches) < $maxResults) {
-            $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $maxResults, $canPreloadMeta);
+        if ($pendingMetaCandidates !== [] && count($rawMatches) < $collectCap) {
+            $this->flushRecursiveMetaCandidates($pendingMetaCandidates, $rawMatches, $query, $collectCap, $canPreloadMeta);
+        }
+
+        $effectiveSortBy = $sortBy ?? $profile->sortBy;
+        $effectiveSortDirection = $sortDirection ?? $profile->sortDirection;
+        $rawMatches = $this->sortRawEntries($rawMatches, $effectiveSortBy, $effectiveSortDirection, $profile->foldersFirst, $profile->locale);
+        if (count($rawMatches) > $maxResults) {
+            $rawMatches = array_slice($rawMatches, 0, $maxResults);
         }
 
         $needsFolderCounts = $this->shouldResolveFolderCounts($profile)
@@ -541,7 +552,7 @@ final class DirectoryLister implements ResetInterface
             ? $this->getFolderCountMap($profile, $volume)
             : [];
         $items = $this->hydrateRawEntries($profile, $volume, $rawMatches, $folderCounts, $isManagedLocal);
-        $items = $this->sortItems($items, $sortBy ?? $profile->sortBy, $sortDirection ?? $profile->sortDirection, $profile->foldersFirst, $profile->locale);
+        $items = $this->sortItems($items, $effectiveSortBy, $effectiveSortDirection, $profile->foldersFirst, $profile->locale);
 
         return new DirectoryListing(
             items: $items,
@@ -567,6 +578,10 @@ final class DirectoryLister implements ResetInterface
             return $typeFilter === 'folder';
         }
 
+        if ($typeFilter === 'file') {
+            return true;
+        }
+
         return (string) ($entry['category'] ?? '') === $typeFilter;
     }
 
@@ -576,10 +591,13 @@ final class DirectoryLister implements ResetInterface
      *
      * @return array{entries: list<array<string, mixed>>, hit: bool}|null
      */
-    private function loadCachedCloudDeepIndex(ProfileConfig $profile, VolumeConfig $volume): ?array
+    private function loadCachedCloudDeepIndex(ProfileConfig $profile, VolumeConfig $volume, bool $forceRefresh = false): ?array
     {
         $deepKey = $this->pathNormalizer->buildCanonicalKey($volume, self::DEEP_INDEX_CACHE_KEY, $profile->basePath);
         $volumeScope = $this->resolveVolumeCacheScope($profile, $volume);
+        if ($forceRefresh) {
+            $this->cacheManager->invalidateDirectory($deepKey);
+        }
         try {
             $cached = $this->cacheManager->remember(
                 $profile,
@@ -708,6 +726,10 @@ final class DirectoryLister implements ResetInterface
 
         if ($attributes instanceof DirectoryAttributes) {
             return $typeFilter === 'folder';
+        }
+
+        if ($typeFilter === 'file') {
+            return true;
         }
 
         return $this->detectCategory(PathNormalizer::extensionUtf8($name)) === $typeFilter;

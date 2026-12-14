@@ -63,12 +63,8 @@ export default class extends Controller {
 
     connect() {
         ensureFileManagerGlobal();
-        this.isDisconnected = false;
-        this.isRendering = false;
-        this.syncScheduled = false;
-        this.lastSyncedSignature = null;
-        this.liveRoot = null;
-        this.liveComponent = null;
+        this.isDisconnected = this.isRendering = this.syncScheduled = this._gallerySyncQueued = false;
+        this.lastSyncedSignature = this.liveRoot = this.liveComponent = this._boundForm = this._lastDisabled = this._galleryRaw = this._galleryParsed = null;
         this.boundSyncView = () => {
             this._lastDisabled = null;
             this.scheduleSync();
@@ -89,13 +85,11 @@ export default class extends Controller {
                 }
             });
         };
-        this._boundForm = null;
-        this._gallerySyncQueued = false;
-        this._lastDisabled = null;
-        this._galleryRaw = null;
-        this._galleryParsed = null;
         this.bindFormReset(this.hasInputTarget ? this.inputTarget : null);
         this.ensureThemeCssLoaded(this.themeValue);
+
+        this._boundImgError = this._handleImageError.bind(this);
+        this.element?.addEventListener?.('error', this._boundImgError, true);
 
         this.syncView(true);
         this.attachLiveAndMorphObservers();
@@ -148,7 +142,22 @@ export default class extends Controller {
         }
         this.liveRoot = null;
         this.liveComponent = null;
+        if (this._boundImgError) {
+            this.element?.removeEventListener?.('error', this._boundImgError, true);
+            this._boundImgError = null;
+        }
         this.detachGalleryReorder();
+    }
+
+    _handleImageError(e) {
+        const img = e?.target;
+        if (img?.tagName !== 'IMG' || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+            return;
+        }
+        const b = document.createElement('span');
+        b.className = 'liveux-fm-badge is-neutral liveux-fm-mono';
+        b.textContent = this.extractExtensionFromName(String(img.getAttribute?.('alt') || ''));
+        img.replaceWith(b);
     }
 
     inputTargetConnected(el) {
@@ -674,38 +683,30 @@ export default class extends Controller {
                 });
             }
         }
-        if (this.hasDropzoneTarget) {
-            const dz = this.dropzoneTarget;
-            if (dz.getAttribute?.('role') === 'button') {
-                dz.setAttribute('aria-disabled', disabled ? 'true' : 'false');
-                dz.setAttribute('tabindex', disabled ? '-1' : '0');
+        const setBtnA11y = (el) => {
+            if (el?.getAttribute?.('role') === 'button') {
+                el.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+                el.setAttribute('tabindex', disabled ? '-1' : '0');
             }
+        };
+        const setDir = (el) => (val ? el.setAttribute('dir', 'ltr') : el.removeAttribute('dir'));
+        if (this.hasDropzoneTarget) {
+            setBtnA11y(this.dropzoneTarget);
         }
         if (hasInput && inputEl && inputEl.type !== 'hidden') {
-            if (val) {
-                inputEl.setAttribute('dir', 'ltr');
-            } else {
-                inputEl.removeAttribute('dir');
-            }
+            setDir(inputEl);
         }
         if (this.hasFileLabelTarget) {
             const labelEl = this.fileLabelTarget;
             labelEl.textContent = filename || this.placeholderValue;
             labelEl.title = val || '';
-            if (val) {
-                labelEl.setAttribute('dir', 'ltr');
-            } else {
-                labelEl.removeAttribute('dir');
-            }
+            setDir(labelEl);
         }
         const previewEl = this.hasSinglePreviewTarget ? this.singlePreviewTarget : null;
         if (!previewEl) {
             return;
         }
-        if (previewEl.getAttribute?.('role') === 'button') {
-            previewEl.setAttribute('aria-disabled', disabled ? 'true' : 'false');
-            previewEl.setAttribute('tabindex', disabled ? '-1' : '0');
-        }
+        setBtnA11y(previewEl);
         // Clear SSR dropzone min-height reservation once JS owns rendering so CSS :has(img) controls height.
         if (previewEl.style && previewEl.style.minHeight) {
             previewEl.style.minHeight = '';
@@ -744,7 +745,8 @@ export default class extends Controller {
         if (win?.__liveuxFmPickerGalleryCssLoaded) {
             return win.__liveuxFmPickerGalleryCssPromise || Promise.resolve();
         }
-        const trackPromise = (p) => {
+        const pfx = 'file-manager-bundle/styles/';
+        const track = (p) => {
             if (win) {
                 win.__liveuxFmPickerGalleryCssPromise = p;
             }
@@ -755,14 +757,14 @@ export default class extends Controller {
             });
         };
         if (typeof document.querySelector === 'function') {
-            const existingLink = document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/core"], link[rel="stylesheet"][href*="file-manager-bundle/styles/picker-gallery"]');
-            if (existingLink) {
+            const link = document.querySelector(`link[rel="stylesheet"][href*="${pfx}core"], link[rel="stylesheet"][href*="${pfx}picker-gallery"]`);
+            if (link) {
                 if (win) { win.__liveuxFmPickerGalleryCssLoaded = true; }
-                return existingLink.sheet === null
-                    ? trackPromise(waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/core') || href.includes('file-manager-bundle/styles/picker-gallery'), 180))
+                return link.sheet === null
+                    ? track(waitForStylesheetLink((h) => h.includes(`${pfx}core`) || h.includes(`${pfx}picker-gallery`), 180))
                     : Promise.resolve();
             }
-            if (!document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"]:not([href*="picker-gallery"])')) {
+            if (!document.querySelector(`link[rel="stylesheet"][href*="${pfx}picker"]:not([href*="picker-gallery"])`)) {
                 try {
                     const cs = win?.getComputedStyle?.(document.documentElement);
                     if (cs && (cs.getPropertyValue('--liveux-fm-core-css').trim() === '1' || cs.getPropertyValue('--liveux-fm-picker-gallery-css').trim() === '1')) {
@@ -776,9 +778,9 @@ export default class extends Controller {
             return Promise.resolve();
         }
         if (win) { win.__liveuxFmPickerGalleryCssLoaded = true; }
-        return trackPromise(
+        return track(
             import('../styles/picker-gallery.css')
-                .then(() => waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/picker-gallery'), 180))
+                .then(() => waitForStylesheetLink((h) => h.includes(`${pfx}picker-gallery`), 180))
                 .catch(() => { if (win) { win.__liveuxFmPickerGalleryCssLoaded = false; } }),
         );
     }
@@ -815,6 +817,20 @@ export default class extends Controller {
 
     renderGallery() { return this._callGallery('renderGallery'); }
 
+    _callGalleryGuarded(fnName, args, btn = null) {
+        const snap = this.hasInputTarget ? String(this.inputTarget.value ?? '') : null;
+        return this.loadGalleryModule().then((mod) => {
+            if (
+                !this.isDisconnected
+                && this.multipleValue
+                && (!btn || btn.isConnected !== false)
+                && (snap === null || !this.hasInputTarget || String(this.inputTarget.value ?? '') === snap)
+            ) {
+                mod[fnName](this, ...args);
+            }
+        }).catch(() => {});
+    }
+
     moveGalleryItem(event) {
         if (this._galleryModule) {
             return this._galleryModule.moveGalleryItem(this, event);
@@ -822,33 +838,14 @@ export default class extends Controller {
         const btn = event?.currentTarget || null;
         event?.preventDefault?.();
         event?.stopPropagation?.();
-        const inputSnapshot = this.hasInputTarget ? String(this.inputTarget.value ?? '') : null;
-        return this.loadGalleryModule().then((mod) => {
-            if (
-                !this.isDisconnected
-                && this.multipleValue
-                && (!btn || btn.isConnected !== false)
-                && (inputSnapshot === null || !this.hasInputTarget || String(this.inputTarget.value ?? '') === inputSnapshot)
-            ) {
-                mod.moveGalleryItem(this, { currentTarget: btn });
-            }
-        }).catch(() => {});
+        return this._callGalleryGuarded('moveGalleryItem', [{ currentTarget: btn }], btn);
     }
 
     reorderGalleryItem(fromIndex, toIndex, restoreFocus = false) {
         if (this._galleryModule) {
             return this._galleryModule.reorderGalleryItem(this, fromIndex, toIndex, restoreFocus);
         }
-        const inputSnapshot = this.hasInputTarget ? String(this.inputTarget.value ?? '') : null;
-        return this.loadGalleryModule().then((mod) => {
-            if (
-                !this.isDisconnected
-                && this.multipleValue
-                && (inputSnapshot === null || !this.hasInputTarget || String(this.inputTarget.value ?? '') === inputSnapshot)
-            ) {
-                mod.reorderGalleryItem(this, fromIndex, toIndex, restoreFocus);
-            }
-        }).catch(() => {});
+        return this._callGalleryGuarded('reorderGalleryItem', [fromIndex, toIndex, restoreFocus]);
     }
 
     tryMoveGalleryDomInPlace(fromIndex, toIndex, totalCount) {

@@ -96,4 +96,5 @@ document.addEventListener('liveux-fm:dropzone-select', (event) => {
 </p>
 
 - **5 つの組み込みバリアント:** `variant="default" | "compact" | "minimal" | "card" | "avatar"`（例: `<twig:LiveUX:FileManager:Dropzone profile="customer_prints" variant="minimal" name="logo" />`）。
-- **独自デザイン:** `class` で CSS 変数（`--dz-bg`, `--dz-primary`, `--dz-border`, `--dz-radius`）を上書きするか、`templates/bundles/FileManagerBundle/components/Dropzone.html.twig` でテンプレートを上書きし、`data-controller` と Stimulus ターゲット（`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`）を保持してください。
+- **独自デザイン:** `class` で CSS 変数（`--liveux-fm-dz-bg`, `--liveux-fm-dz-primary`, `--liveux-fm-dz-border`, `--liveux-fm-dz-radius`）を上書きするか、`templates/bundles/FileManagerBundle/components/Dropzone.html.twig` でテンプレートを上書きし、`data-controller` と Stimulus ターゲット（`input`, `dropArea`, `fileInput`, `progressBox`, `selectedList`, `libraryGrid`）を保持してください。
+- **送信時の遅延アップロードと安全なロールバック (`v0.3.5`):** `:autoUpload="false"` を指定すると、選択時は `0` バイト送信でローカルキューとプレビューを保持し、`<form>` 送信時の自動アップロードや `uploadPending()` / `rollbackSessionUploads()`（使い捨て HMAC トークン）、および `UploadRollbackService::deleteByProfilePath()` による PHP 物理削除が利用できます。

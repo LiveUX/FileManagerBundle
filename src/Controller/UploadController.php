@@ -7,12 +7,16 @@ namespace LiveUX\FileManagerBundle\Controller;
 use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
+use LiveUX\FileManagerBundle\EventListener\CacheInvalidationListener;
+use LiveUX\FileManagerBundle\EventListener\MetadataSyncListener;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\UploadManager;
+use LiveUX\FileManagerBundle\Service\UploadRollbackService;
+use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\ByteSizeParser;
 use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
 use RuntimeException;
@@ -21,11 +25,15 @@ use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Throwable;
 
 final readonly class UploadController
 {
+    private const int MAX_ROLLBACK_JSON_BYTES = 262_144;
+    private const int MAX_ROLLBACK_BATCH_TOKENS = 50;
+
     public function __construct(
         private ConfigProviderInterface $configProvider,
         private UploadManager $uploadManager,
@@ -33,6 +41,10 @@ final readonly class UploadController
         private MessageTranslator $messageTranslator = new MessageTranslator(),
         private CloudErrorClassifier $cloudErrorClassifier = new CloudErrorClassifier(),
         private ?TokenStorageInterface $tokenStorage = null,
+        private ?UploadRollbackService $rollbackService = null,
+        private ?VolumeRegistry $volumeRegistry = null,
+        private ?CacheInvalidationListener $cacheInvalidationListener = null,
+        private ?MetadataSyncListener $metadataSyncListener = null,
     ) {
     }
 
@@ -93,18 +105,19 @@ final readonly class UploadController
             // Release PHP session lock after CSRF validation (warming lazy security token first) so parallel_uploads run concurrently.
             SessionLockReleaser::release($request, $this->tokenStorage);
 
+            $resolvedVolumeName = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
             $result = $this->uploadManager->handleUpload(
                 profile: $profile,
                 uploadedFile: $file,
                 targetDirectory: $directory,
-                volumeName: is_string($volumeName) && $volumeName !== '' ? $volumeName : null,
+                volumeName: $resolvedVolumeName,
                 uploadId: is_string($uploadId) ? $uploadId : null,
                 chunkIndex: $chunkIndex,
                 totalChunks: $totalChunks,
                 originalFilename: is_string($originalName) && $originalName !== '' ? $originalName : null,
             );
 
-            return $this->privateJsonResponse($this->buildSuccessPayload($result, $locale));
+            return $this->privateJsonResponse($this->buildSuccessPayload($result, $locale, $profile, $resolvedVolumeName));
         } catch (AccessDeniedException $e) {
             return $this->buildExceptionResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
@@ -116,13 +129,129 @@ final readonly class UploadController
         }
     }
 
+    public function rollback(Request $request): JsonResponse
+    {
+        $profile = null;
+        try {
+            $payload = $this->decodeRollbackJsonBody($request);
+            $profileName = $this->scalarPostString($payload, 'profile', 'default');
+
+            try {
+                $profile = $this->configProvider->getProfile($profileName);
+            } catch (FileManagerException $e) {
+                $this->csrfValidator->assertValid($request, null);
+
+                throw $e;
+            }
+            $this->csrfValidator->assertValid($request, $profile);
+
+            if ($this->rollbackService === null) {
+                throw new FileManagerException('Upload rollback service is not configured.', 'errors.action_failed');
+            }
+
+            $tokens = $this->extractRollbackTokens($payload);
+            SessionLockReleaser::release($request, $this->tokenStorage);
+
+            if (count($tokens) === 1 && !isset($payload['rollbackTokens'])) {
+                $outcome = $this->rollbackService->rollbackByToken($tokens[0], $profile->name);
+
+                return $this->privateJsonResponse([
+                    'ok' => true,
+                    'deleted' => $outcome['deleted'] ? 1 : 0,
+                    'results' => [['ok' => true, ...$outcome]],
+                ]);
+            }
+
+            $results = [];
+            $deletedCount = 0;
+            $allOk = true;
+            $allAccessDenied = true;
+            $locale = $this->messageTranslator->resolveLocale($request, $profile);
+            $executeBatch = function () use ($tokens, $profile, $locale, &$results, &$deletedCount, &$allOk, &$allAccessDenied): void {
+                foreach ($tokens as $tok) {
+                    try {
+                        $outcome = $this->rollbackService->rollbackByToken($tok, $profile->name);
+                        if ($outcome['deleted']) {
+                            ++$deletedCount;
+                        }
+                        $allAccessDenied = false;
+                        $results[] = ['ok' => true, ...$outcome];
+                    } catch (AccessDeniedException $e) {
+                        $allOk = false;
+                        $results[] = [
+                            'ok' => false,
+                            'deleted' => false,
+                            'error' => $this->messageTranslator->translateException($e, $locale),
+                            'code' => $e->getTranslationKey(),
+                        ];
+                    } catch (FileManagerException $e) {
+                        $allOk = false;
+                        $allAccessDenied = false;
+                        $results[] = [
+                            'ok' => false,
+                            'deleted' => false,
+                            'error' => $this->messageTranslator->translateException($e, $locale),
+                            'code' => $e->getTranslationKey(),
+                        ];
+                    } catch (FilesystemException|RuntimeException $e) {
+                        $allOk = false;
+                        $allAccessDenied = false;
+                        $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'upload_rollback', null);
+                        $results[] = [
+                            'ok' => false,
+                            'deleted' => false,
+                            'error' => $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']),
+                            'code' => $classified['translationKey'],
+                        ];
+                    }
+                }
+            };
+
+            $this->runRollbackInBatch($executeBatch);
+
+            $statusCode = (!$allOk && $deletedCount === 0 && $allAccessDenied)
+                ? Response::HTTP_FORBIDDEN
+                : Response::HTTP_OK;
+
+            return $this->privateJsonResponse([
+                'ok' => $allOk,
+                'deleted' => $deletedCount,
+                'results' => $results,
+            ], $statusCode);
+        } catch (AccessDeniedException $e) {
+            return $this->buildExceptionResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
+        } catch (FileManagerException $e) {
+            return $this->buildExceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+        } catch (FilesystemException|RuntimeException $e) {
+            return $this->buildUploadFailureResponse($e, $request, $profile, 'upload_rollback');
+        }
+    }
+
+    private function runRollbackInBatch(callable $callback): void
+    {
+        $runner = $callback;
+        if ($this->metadataSyncListener !== null) {
+            $next = $runner;
+            $runner = fn (): mixed => $this->metadataSyncListener->runInBatch($next);
+        }
+        if ($this->cacheInvalidationListener !== null) {
+            $next = $runner;
+            $runner = fn (): mixed => $this->cacheInvalidationListener->runInBatch($next);
+        }
+        $runner();
+    }
+
     /**
      * @param array<string, mixed> $result
      *
      * @return array<string, mixed>
      */
-    private function buildSuccessPayload(array $result, string $locale): array
-    {
+    private function buildSuccessPayload(
+        array $result,
+        string $locale,
+        ?ProfileConfig $profile = null,
+        ?string $volumeName = null,
+    ): array {
         $payload = ['ok' => true, ...$result];
         if (is_string($result['duplicateOf'] ?? null) && $result['duplicateOf'] !== '') {
             $existing = '/' . ltrim($result['duplicateOf'], '/');
@@ -131,7 +260,83 @@ final readonly class UploadController
                 : $this->messageTranslator->trans('messages.duplicate_warning', ['%existing%' => $existing], $locale, 'Duplicate file notice: identical content already exists at %existing%');
         }
 
+        if (
+            $this->rollbackService !== null
+            && $this->volumeRegistry !== null
+            && $profile !== null
+            && ($result['completed'] ?? true) === true
+            && ($result['reused'] ?? false) !== true
+            && ($result['overwritten'] ?? false) !== true
+            && is_string($result['path'] ?? null)
+            && $result['path'] !== ''
+        ) {
+            try {
+                $vol = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+                $payload['rollbackToken'] = $this->rollbackService->issueToken($profile, $vol, $result['path']);
+            } catch (Throwable) {
+                // Never fail a completed upload if signing secret is unconfigured in minimal tests.
+            }
+        }
+
         return $payload;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decodeRollbackJsonBody(Request $request): array
+    {
+        $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
+        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_ROLLBACK_JSON_BYTES)) {
+            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        }
+
+        $rawBody = $request->getContent();
+        if (strlen($rawBody) > self::MAX_ROLLBACK_JSON_BYTES) {
+            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        }
+
+        $decoded = json_decode($rawBody, true, 16);
+        if (!is_array($decoded)) {
+            throw new FileManagerException('Invalid JSON request payload.', 'errors.invalid_json');
+        }
+
+        return $decoded;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return list<string>
+     */
+    private function extractRollbackTokens(array $payload): array
+    {
+        $tokens = [];
+        if (isset($payload['rollbackTokens'])) {
+            if (!is_array($payload['rollbackTokens'])) {
+                throw new FileManagerException('Parameter "rollbackTokens" must be an array of strings.', 'errors.invalid_json');
+            }
+            if (count($payload['rollbackTokens']) > self::MAX_ROLLBACK_BATCH_TOKENS) {
+                throw new FileManagerException('Too many rollback tokens in a single request.', 'errors.invalid_json');
+            }
+            foreach ($payload['rollbackTokens'] as $raw) {
+                if (!is_string($raw) || trim($raw) === '') {
+                    throw new FileManagerException('Each rollback token must be a non-empty string.', 'errors.invalid_json');
+                }
+                $tokens[] = trim($raw);
+            }
+        } elseif (isset($payload['rollbackToken'])) {
+            if (!is_string($payload['rollbackToken']) || trim($payload['rollbackToken']) === '') {
+                throw new FileManagerException('Parameter "rollbackToken" must be a non-empty string.', 'errors.invalid_json');
+            }
+            $tokens[] = trim($payload['rollbackToken']);
+        }
+
+        if ($tokens === []) {
+            throw new FileManagerException('Missing rollback token.', 'errors.invalid_json');
+        }
+
+        return $tokens;
     }
 
     private function buildPostMaxSizeResponse(Request $request): JsonResponse
@@ -161,6 +366,7 @@ final readonly class UploadController
         return $this->privateJsonResponse([
             'ok' => false,
             'error' => $this->messageTranslator->translateException($exception, $locale),
+            'code' => $exception->getTranslationKey(),
         ], $statusCode);
     }
 
@@ -168,13 +374,14 @@ final readonly class UploadController
         Throwable $exception,
         Request $request,
         ?ProfileConfig $profile,
+        string $operation = 'upload',
     ): JsonResponse {
         $locale = $this->messageTranslator->resolveLocale($request, $profile);
         $rawVolume = $request->request->all()['volume'] ?? null;
         $volumeName = is_string($rawVolume) && $rawVolume !== '' ? $rawVolume : null;
         $classified = $this->cloudErrorClassifier->classifyAndLog(
             $exception,
-            'upload',
+            $operation,
             $volumeName,
         );
 
@@ -201,6 +408,7 @@ final readonly class UploadController
     {
         $response = new JsonResponse($data, $statusCode);
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
 
         return $response;

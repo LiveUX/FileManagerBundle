@@ -13,11 +13,14 @@ use LiveUX\FileManagerBundle\Security\CsrfRequestValidator;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
 use LiveUX\FileManagerBundle\Service\MessageTranslator;
 use LiveUX\FileManagerBundle\Service\PresignedUploadService;
+use LiveUX\FileManagerBundle\Service\UploadRollbackService;
+use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\SessionLockReleaser;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Throwable;
 
@@ -32,6 +35,8 @@ final readonly class PresignedUploadController
         private MessageTranslator $messageTranslator = new MessageTranslator(),
         private CloudErrorClassifier $cloudErrorClassifier = new CloudErrorClassifier(),
         private ?TokenStorageInterface $tokenStorage = null,
+        private ?UploadRollbackService $rollbackService = null,
+        private ?VolumeRegistry $volumeRegistry = null,
     ) {
     }
 
@@ -111,7 +116,24 @@ final readonly class PresignedUploadController
                 parts: $parts,
             );
 
-            return $this->privateJsonResponse(['ok' => true, ...$result]);
+            $responsePayload = ['ok' => true, ...$result];
+            if (
+                $this->rollbackService !== null
+                && $this->volumeRegistry !== null
+                && ($result['overwritten'] ?? false) !== true
+                && is_string($result['path'] ?? null)
+                && $result['path'] !== ''
+            ) {
+                try {
+                    $resolvedVolName = is_string($result['volume'] ?? null) && $result['volume'] !== '' ? $result['volume'] : $volume;
+                    $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $resolvedVolName);
+                    $responsePayload['rollbackToken'] = $this->rollbackService->issueToken($profile, $resolvedVol, $result['path']);
+                } catch (Throwable) {
+                    // Never fail a completed direct upload if signing secret is unconfigured in minimal tests.
+                }
+            }
+
+            return $this->privateJsonResponse($responsePayload);
         } catch (AccessDeniedException $e) {
             return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
@@ -252,6 +274,7 @@ final readonly class PresignedUploadController
     {
         $response = new JsonResponse($data, $statusCode);
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
 
         return $response;
