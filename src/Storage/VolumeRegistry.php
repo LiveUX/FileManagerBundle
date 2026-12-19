@@ -30,6 +30,13 @@ final class VolumeRegistry implements ResetInterface
      */
     private WeakMap $dynamicVolumeMemo;
 
+    /**
+     * Memoized list of all resolved volumes keyed by dynamic scope signature.
+     *
+     * @var array<string, list<VolumeConfig>>
+     */
+    private array $allResolvedVolumesMemo = [];
+
     public function __construct(
         private readonly ConfigProviderInterface $configProvider,
         private readonly StorageFactoryInterface $storageFactory,
@@ -43,6 +50,7 @@ final class VolumeRegistry implements ResetInterface
     {
         $this->implicitVolumeMemo = new WeakMap();
         $this->dynamicVolumeMemo = new WeakMap();
+        $this->allResolvedVolumesMemo = [];
     }
 
     public function getDynamicScopeKey(?ProfileConfig $profile = null): string
@@ -185,6 +193,20 @@ final class VolumeRegistry implements ResetInterface
     public function getAllResolvedVolumes(): array
     {
         $configuredVolumes = $this->configProvider->getVolumes();
+        $profileNames = $this->configProvider->getProfileNames();
+        $memoKey = $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+        $profiles = [];
+        foreach ($profileNames as $profileName) {
+            $profile = $this->configProvider->getProfile($profileName);
+            $profiles[] = $profile;
+            if ($profile->isUserScopeEnabled()) {
+                $memoKey .= '|' . $profile->name . ':' . ($this->pathResolver->canBypassUserScope($profile) ? '1' : '0');
+            }
+        }
+        if (isset($this->allResolvedVolumesMemo[$memoKey])) {
+            return $this->allResolvedVolumesMemo[$memoKey];
+        }
+
         $volumes = [];
         $seen = [];
         $addVolume = static function (VolumeConfig $resolved) use (&$volumes, &$seen): void {
@@ -202,8 +224,7 @@ final class VolumeRegistry implements ResetInterface
             $addVolume($this->resolveDynamicVolume($raw));
         }
 
-        foreach ($this->configProvider->getProfileNames() as $profileName) {
-            $profile = $this->configProvider->getProfile($profileName);
+        foreach ($profiles as $profile) {
             if ($profile->volumes === []) {
                 $implicit = $this->createImplicitVolume($profile);
                 if ($profile->isUserScopeEnabled()) {
@@ -229,6 +250,11 @@ final class VolumeRegistry implements ResetInterface
                 }
             }
         }
+
+        if (count($this->allResolvedVolumesMemo) >= self::MAX_DYNAMIC_MEMO_PER_VOLUME) {
+            array_shift($this->allResolvedVolumesMemo);
+        }
+        $this->allResolvedVolumesMemo[$memoKey] = $volumes;
 
         return $volumes;
     }

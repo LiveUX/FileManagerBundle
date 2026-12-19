@@ -11515,6 +11515,20 @@ test('Sweep 110: PDF inline before hash, rollback abort, dialog stale guard, ima
     assert.ok(pickerDistStat.size <= 22000, `picker_controller.js dist exceeded 22000 bytes (${pickerDistStat.size})`);
 });
 
+test('Sweep 111: Turbo before-cache aborts zipAbortController, cleans up drags & unrefs zip blob timer', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const browserSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    const cacheStart = browserSrc.indexOf('onTurboBeforeCache()');
+    assert.ok(cacheStart > 0, 'onTurboBeforeCache() must exist');
+    const cacheSlice = browserSrc.slice(cacheStart, cacheStart + 1800);
+    assert.match(cacheSlice, /'zipAbortController'/);
+    assert.match(cacheSlice, /this\.runActiveDragCleanup\(\);\s*this\.dragging = null;/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /const revokeTimer = setTimeout\(/);
+    assert.match(clipSrc, /revokeTimer\?\.unref === 'function'/);
+});
+
 
 
 

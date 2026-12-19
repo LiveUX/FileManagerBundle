@@ -9,6 +9,20 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-19
+
+### Performance
+- **Eliminated Double Batch Authorization (`FileOperationsService`):** Added `$alreadyAuthorized` flag to `validateTransferCandidate()` and `validateDeleteCandidate()` so `moveOrCopyBatch()` and `deleteBatch()` skip redundant path-normalization, security, and voter assertions already performed by `assertTransferBatchAuthorized()` / `assertDeleteBatchAuthorized()`.
+- **Avoided Redundant Trash Voter Checks (`TrashManager`):** Skipped duplicate per-entry `VIEW`/`TRASH_PURGE` voter checks in `batchDeleteS3SingleFileTrashEntries()` when called from `purgeExpired()` on candidates already authorized by `listTrash()` + `isPathAndAncestorsGranted()`.
+- **Bounded Memoization in `VolumeRegistry::getAllResolvedVolumes()` (`VolumeRegistry`):** Cached resolved volumes per `(userId, date, user_scope bypass flags)` signature (capped at 64 entries and cleared on `reset()`) so `StorageQuotaChecker::withQuotaLock()` avoids re-hydrating every profile and volume on every write.
+- **Early `</body>` Exit in `AutoInjectDialogHostSubscriber`:** Moved `findLastTopLevelBodyCloseOffset()` ahead of `resolveProfileName()` / `resolveAuthorizedProfileName()` so responses without a top-level `</body>` tag never trigger multi-profile voter lookups or picker markup scans.
+- **Deduplicated Overwrite Format Validation (`ImageEditorController`):** Extracted `assertOverwriteFormatMatches()` shared by `assertOverwriteAllowedBeforeDecode()` and `resolveTargetPath()`.
+
+### Fixed
+- **1xx Informational Response `Content-Length` Guard (`RemoteUrlImporter`):** Reset `$sizeExceeded` on `1xx` status lines and skipped `Content-Length` size rejections on informational responses (e.g. `100 Continue`, `103 Early Hints`).
+- **Turbo `before-cache` Leak & Abort Hygiene (`browser_controller.js`):** Added `'zipAbortController'` to the `onTurboBeforeCache()` abort loop and invoked `runActiveDragCleanup()` before clearing `this.dragging` so active drag/marquee/crop listeners and in-flight ZIP downloads never leak into cached snapshots.
+- **ZIP ObjectURL Revocation Timer Hygiene (`clipboard_bulk_module.js`):** Stored the 30-second revocation timer handle and called `unref()` when available.
+
 ## [0.3.6] - 2026-12-19
 
 ### Security

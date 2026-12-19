@@ -1073,7 +1073,7 @@ final class TrashManager implements ResetInterface
                 }
 
                 $knownHasLegacyMeta = $this->preloadLegacyMetaPresence($profile, $volume, $candidates);
-                $batchDeletedIds = $this->batchDeleteS3SingleFileTrashEntries($profile, $volume, $filesystem, $candidates, $enforceVoter);
+                $batchDeletedIds = $this->batchDeleteS3SingleFileTrashEntries($profile, $volume, $filesystem, $candidates, false);
                 $count = 0;
                 $deniedCount = 0;
                 $purgedIds = [];

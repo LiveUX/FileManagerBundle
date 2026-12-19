@@ -487,8 +487,11 @@ final readonly class RemoteUrlImporter
                 if ($trimmed !== '') {
                     // Reset parsed header block when a new HTTP status line arrives so 1xx informational
                     // responses (e.g. 100 Continue, 103 Early Hints) cannot shadow final response headers.
-                    if (preg_match('/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i', $trimmed) === 1) {
+                    if (preg_match('/^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i', $trimmed, $m) === 1) {
                         $headers = [$trimmed];
+                        if ((int) $m[1] < 200) {
+                            $sizeExceeded = false;
+                        }
 
                         return $len;
                     }
@@ -496,7 +499,9 @@ final readonly class RemoteUrlImporter
                         return 0;
                     }
                     $headers[] = $trimmed;
-                    if (stripos($trimmed, 'content-length:') === 0) {
+                    $statusLine = $headers[0];
+                    $isInformational = preg_match('/^HTTP\/\d(?:\.\d)?\s+1\d{2}\b/i', $statusLine) === 1;
+                    if (!$isInformational && stripos($trimmed, 'content-length:') === 0) {
                         $clValue = trim(substr($trimmed, 15));
                         if (ctype_digit($clValue) && (strlen($clValue) > 18 || (int) $clValue > $maxBytes)) {
                             $sizeExceeded = true;

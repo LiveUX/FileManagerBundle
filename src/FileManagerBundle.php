@@ -38,7 +38,7 @@ use Throwable;
 
 final class FileManagerBundle extends AbstractBundle
 {
-    public const string VERSION = '0.3.6';
+    public const string VERSION = '0.3.7';
 
     protected string $extensionAlias = Configuration::ALIAS;
 

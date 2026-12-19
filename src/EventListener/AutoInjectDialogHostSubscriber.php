@@ -101,6 +101,11 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         }
 
         try {
+            $bodyPos = $this->findLastTopLevelBodyCloseOffset($content);
+            if ($bodyPos === null) {
+                return;
+            }
+
             $resolvedProfile = $this->resolveProfileName();
             $authorizedProfile = $resolvedProfile !== null
                 ? $this->resolveAuthorizedProfileName($resolvedProfile)
@@ -109,11 +114,6 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
                 return;
             }
             $hasPicker = $this->hasActivePickerMarkup($content);
-
-            $bodyPos = $this->findLastTopLevelBodyCloseOffset($content);
-            if ($bodyPos === null) {
-                return;
-            }
 
             // On pages with active FileManagerPickerType widgets, picker_controller.js already registers
             // window.LiveUXFileManager; render a passive placeholder so dialog_controller.js + dialog.css

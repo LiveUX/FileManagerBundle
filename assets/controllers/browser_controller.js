@@ -4875,7 +4875,6 @@ export default class extends Controller {
                             try { this._modalActionAbortController.abort(); } catch (_) { }
                             this._modalActionAbortController = null;
                         }
-                        this.runActiveDragCleanup();
                         this._runModalCloseCleanups();
                         if (typeof this._editorCleanup === 'function') {
                             try { this._editorCleanup(); } catch (_) { }
@@ -5765,7 +5764,7 @@ export default class extends Controller {
                         this.navToken = (this.navToken || 0) + 1;
                         this.dirRequestToken = (this.dirRequestToken || 0) + 1;
                         this._refreshToken = (this._refreshToken || 0) + 1;
-                        for (const k of ['abortController', 'treeAbortController', 'trashAbortController']) {
+                        for (const k of ['abortController', 'treeAbortController', 'trashAbortController', 'zipAbortController']) {
                             if (this[k]) {
                                 try { this[k].abort(); } catch (_) { }
                                 this[k] = null;
@@ -5783,6 +5782,7 @@ export default class extends Controller {
                         if (this.hasSpinnerTarget) {
                             this.spinnerTarget.classList.add('liveux-fm-hidden');
                         }
+                        this.runActiveDragCleanup();
                         this.dragging = null;
                         this.hideDropOverlay();
                         this.hideContextMenu();

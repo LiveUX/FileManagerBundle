@@ -612,7 +612,7 @@ final readonly class FileOperationsService
         $validatedItems = [];
 
         foreach ($sourcePaths as $sourcePath) {
-            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard, $existingTargetSnapshot, $prefetchedSourceHeads);
+            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard, $existingTargetSnapshot, $prefetchedSourceHeads, true);
             if ($candidate['noOp']) {
                 continue;
             }
@@ -1089,7 +1089,7 @@ final readonly class FileOperationsService
         $totalTrashBytes = 0;
         $maxSingleItemBytes = 0;
         foreach ($paths as $path) {
-            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads);
+            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads, true);
             if ($useTrash) {
                 $itemBytes = $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false);
                 $validated['totalBytes'] = $itemBytes;
@@ -2086,7 +2086,7 @@ final readonly class FileOperationsService
         $prefetchedSourceHeads = $this->prefetchBatchS3Heads($context['sourceVolume'], $context['sourceFs'], $sourcePaths);
 
         foreach ($sourcePaths as $sourcePath) {
-            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard, $existingTargetSnapshot, $prefetchedSourceHeads);
+            $candidate = $this->validateTransferCandidate($profile, $context, $sourcePath, $isCopy, $usageGuard, $existingTargetSnapshot, $prefetchedSourceHeads, true);
             if ($candidate['noOp']) {
                 continue;
             }
@@ -2156,7 +2156,7 @@ final readonly class FileOperationsService
             ? $this->prefetchBatchS3Heads($volume, $filesystem, $paths)
             : [];
         foreach ($paths as $path) {
-            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads);
+            $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads, true);
             $isFolderMap[$validated['cleanPath']] = $validated['isFolder'];
             if ($useTrash) {
                 $itemBytes = $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false);
@@ -2413,11 +2413,14 @@ final readonly class FileOperationsService
         ?AssetUsageGuardService $usageGuard = null,
         ?array $existingTargetSnapshot = null,
         array $prefetchedSourceHeads = [],
+        bool $alreadyAuthorized = false,
     ): array {
         $cleanSource = $this->pathNormalizer->normalize($sourcePath);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanSource, $profile);
-        if (!$isCopy) {
-            $this->fileSecurityGuard->assertNotTrashAncestor($cleanSource, $profile);
+        if (!$alreadyAuthorized) {
+            $this->fileSecurityGuard->assertAccessiblePath($cleanSource, $profile);
+            if (!$isCopy) {
+                $this->fileSecurityGuard->assertNotTrashAncestor($cleanSource, $profile);
+            }
         }
         if ($cleanSource === '') {
             throw new FileManagerException('Cannot move or copy root directory.', 'errors.cannot_move_root');
@@ -2431,8 +2434,10 @@ final readonly class FileOperationsService
         $permission = $context['permission'];
         $sameVolume = $context['sameVolume'];
 
-        $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanSource, $sourceVolume->name);
-        $this->assertGranted($profile, $permission, $cleanSource, $sourceVolume->name, $cleanTargetDir);
+        if (!$alreadyAuthorized) {
+            $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanSource, $sourceVolume->name);
+            $this->assertGranted($profile, $permission, $cleanSource, $sourceVolume->name, $cleanTargetDir);
+        }
 
         $prefetched = $prefetchedSourceHeads[$cleanSource] ?? null;
         $probe = $this->probeFileOrDirectory($sourceVolume, $sourceFs, $cleanSource, $prefetched);
@@ -2509,15 +2514,18 @@ final readonly class FileOperationsService
         bool $checkPurgeOnChildren,
         ?AssetUsageGuardService $usageGuard = null,
         array $prefetchedHeads = [],
+        bool $alreadyAuthorized = false,
     ): array {
         $cleanPath = $this->pathNormalizer->normalize($path);
-        $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $this->fileSecurityGuard->assertNotTrashAncestor($cleanPath, $profile);
-        $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
-        $this->assertGranted($profile, FileManagerPermissions::DELETE, $cleanPath, $volume->name);
+        if (!$alreadyAuthorized) {
+            $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
+            $this->fileSecurityGuard->assertNotTrashAncestor($cleanPath, $profile);
+            $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
+            $this->assertGranted($profile, FileManagerPermissions::DELETE, $cleanPath, $volume->name);
 
-        if ($checkPurgeOnChildren) {
-            $this->assertGranted($profile, FileManagerPermissions::TRASH_PURGE, $cleanPath, $volume->name);
+            if ($checkPurgeOnChildren) {
+                $this->assertGranted($profile, FileManagerPermissions::TRASH_PURGE, $cleanPath, $volume->name);
+            }
         }
 
         if ($cleanPath === '') {

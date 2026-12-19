@@ -625,6 +625,13 @@ final readonly class ImageEditorController
             throw new FileManagerException('Overwriting existing files is disabled for this profile.', 'errors.upload_file_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
         }
 
+        $this->assertOverwriteFormatMatches($cleanPath, $mime);
+
+        $this->usageGuard?->assertAllowed($profile, $volume, $cleanPath, false, 'overwrite');
+    }
+
+    private function assertOverwriteFormatMatches(string $cleanPath, string $mime): void
+    {
         $ext = PathNormalizer::extensionUtf8($cleanPath);
         $expectedMime = match ($ext) {
             'jpg', 'jpeg' => 'image/jpeg',
@@ -635,8 +642,6 @@ final readonly class ImageEditorController
         if ($expectedMime === null || $expectedMime !== $mime) {
             throw new FileManagerException('Overwrite is only allowed when the output format matches the original JPEG, PNG, or WebP file.', 'errors.overwrite_format_mismatch');
         }
-
-        $this->usageGuard?->assertAllowed($profile, $volume, $cleanPath, false, 'overwrite');
     }
 
     /**
@@ -663,15 +668,7 @@ final readonly class ImageEditorController
             if (!in_array($ext, FileSecurityGuard::SAFE_RASTER_EXTENSIONS, true)) {
                 throw new FileManagerException('Overwrite is only allowed on existing raster image files.', 'errors.overwrite_raster_only');
             }
-            $expectedMime = match ($ext) {
-                'jpg', 'jpeg' => 'image/jpeg',
-                'png' => 'image/png',
-                'webp' => 'image/webp',
-                default => null,
-            };
-            if ($expectedMime === null || $expectedMime !== $mime) {
-                throw new FileManagerException('Overwrite is only allowed when the output format matches the original JPEG, PNG, or WebP file.', 'errors.overwrite_format_mismatch');
-            }
+            $this->assertOverwriteFormatMatches($cleanPath, $mime);
             if (!$sourceVerified && !$filesystem->fileExists($cleanPath)) {
                 throw new FileManagerException('Original image does not exist to overwrite.', 'errors.overwrite_missing');
             }

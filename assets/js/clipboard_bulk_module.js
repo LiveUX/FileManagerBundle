@@ -138,9 +138,12 @@ export async function downloadZip(ctrl) {
             a.download = `files-${Date.now()}.zip`;
             a.click();
         } finally {
-            setTimeout(() => {
+            const revokeTimer = setTimeout(() => {
                 try { URL.revokeObjectURL(blobUrl); } catch (_) {}
             }, 30000);
+            if (typeof revokeTimer?.unref === 'function') {
+                revokeTimer.unref();
+            }
         }
     } catch (err) {
         if (err?.name !== 'AbortError' && !ctrl.isDisconnected) {
