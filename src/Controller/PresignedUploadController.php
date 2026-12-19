@@ -56,14 +56,22 @@ final readonly class PresignedUploadController
             $mime = is_string($payload['mime'] ?? null) && $payload['mime'] !== '' ? $payload['mime'] : null;
             $rawSize = $payload['size'] ?? null;
             $fileSize = 0;
-            if (is_int($rawSize)) {
+            if ($rawSize === null) {
+                $fileSize = 0;
+            } elseif (is_int($rawSize)) {
+                if ($rawSize < 0) {
+                    throw new FileManagerException('Parameter "size" must be a non-negative integer.', 'errors.invalid_json');
+                }
                 $fileSize = $rawSize;
             } elseif (is_string($rawSize)) {
                 $trimmedSize = trim($rawSize);
-                if ($trimmedSize !== '' && ctype_digit($trimmedSize)) {
-                    $digits = ltrim($trimmedSize, '0');
-                    $fileSize = $digits === '' ? 0 : (strlen($digits) > 18 ? PHP_INT_MAX : (int) $digits);
+                if ($trimmedSize === '' || !ctype_digit($trimmedSize)) {
+                    throw new FileManagerException('Parameter "size" must be a non-negative integer.', 'errors.invalid_json');
                 }
+                $digits = ltrim($trimmedSize, '0');
+                $fileSize = $digits === '' ? 0 : (strlen($digits) > 18 ? PHP_INT_MAX : (int) $digits);
+            } else {
+                throw new FileManagerException('Parameter "size" must be a non-negative integer.', 'errors.invalid_json');
             }
 
             $result = $this->presignedUploadService->initiate(

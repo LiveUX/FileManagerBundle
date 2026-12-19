@@ -96,7 +96,27 @@ final readonly class ZipDownloadController
 
         $profileName = is_string($payload['profile'] ?? null) ? $payload['profile'] : 'default';
         $volumeName = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
-        $paths = is_array($payload['paths'] ?? null) ? array_values(array_filter($payload['paths'], 'is_string')) : [];
+        $rawPaths = $payload['paths'] ?? [];
+        if (!is_array($rawPaths)) {
+            $locale = $this->messageTranslator->resolveLocale($request);
+
+            return $this->privateJsonResponse([
+                'ok' => false,
+                'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+            ], Response::HTTP_BAD_REQUEST);
+        }
+        $paths = [];
+        foreach ($rawPaths as $rawPath) {
+            if (!is_string($rawPath)) {
+                $locale = $this->messageTranslator->resolveLocale($request);
+
+                return $this->privateJsonResponse([
+                    'ok' => false,
+                    'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+                ], Response::HTTP_BAD_REQUEST);
+            }
+            $paths[] = $rawPath;
+        }
 
         try {
             $profile = $this->configProvider->getProfile($profileName);

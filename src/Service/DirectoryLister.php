@@ -429,7 +429,7 @@ final class DirectoryLister implements ResetInterface
 
         $usedDeepCache = false;
         $isManagedLocal = false;
-        $cachedCloudIndex = (!$volume->isLocalFilesystem() && ($profile->cache['enabled'] ?? true) === true)
+        $cachedCloudIndex = (!$volume->isLocalFilesystem() && $this->isTreeCacheActive($profile, $volume))
             ? $this->loadCachedCloudDeepIndex($profile, $volume, $forceRefresh)
             : null;
 
@@ -552,7 +552,6 @@ final class DirectoryLister implements ResetInterface
             ? $this->getFolderCountMap($profile, $volume)
             : [];
         $items = $this->hydrateRawEntries($profile, $volume, $rawMatches, $folderCounts, $isManagedLocal);
-        $items = $this->sortItems($items, $effectiveSortBy, $effectiveSortDirection, $profile->foldersFirst, $profile->locale);
 
         return new DirectoryListing(
             items: $items,
@@ -3138,78 +3137,5 @@ final class DirectoryLister implements ResetInterface
         foreach ($decorated as $entry) {
             $rows[] = $entry['row'];
         }
-    }
-
-    /**
-     * @param list<FolderItem|FileItem> $items
-     *
-     * @return list<FolderItem|FileItem>
-     */
-    private function sortItems(
-        array $items,
-        string $sortBy,
-        string $sortDirection,
-        bool $foldersFirst,
-        ?string $locale = null,
-    ): array {
-        if (count($items) <= 1) {
-            return $items;
-        }
-
-        $multiplier = strtolower($sortDirection) === 'desc' ? -1 : 1;
-        $needsNameKey = $sortBy !== 'size' && $sortBy !== 'date';
-        $decorated = [];
-        $useBinaryKey = true;
-
-        foreach ($items as $item) {
-            $nameKey = '';
-            if ($needsNameKey) {
-                if ($useBinaryKey) {
-                    $resolvedKey = UnicodeHelper::getSortKey($item->name, $locale);
-                    if ($resolvedKey === null) {
-                        $useBinaryKey = false;
-                        foreach ($decorated as &$prev) {
-                            $prev['nameKey'] = UnicodeHelper::foldForSearch($prev['item']->name);
-                        }
-                        unset($prev);
-                        $nameKey = UnicodeHelper::foldForSearch($item->name);
-                    } else {
-                        $nameKey = $resolvedKey;
-                    }
-                } else {
-                    $nameKey = UnicodeHelper::foldForSearch($item->name);
-                }
-            }
-            $decorated[] = [
-                'item' => $item,
-                'isFolder' => $item instanceof FolderItem,
-                'size' => $item instanceof FileItem ? $item->size : 0,
-                'date' => $item->lastModified,
-                'ext' => $item instanceof FileItem ? $item->extension : '',
-                'nameKey' => $nameKey,
-            ];
-        }
-
-        usort($decorated, static function (array $a, array $b) use ($sortBy, $multiplier, $foldersFirst, $useBinaryKey): int {
-            if ($foldersFirst && $a['isFolder'] !== $b['isFolder']) {
-                return $a['isFolder'] ? -1 : 1;
-            }
-
-            $cmp = match ($sortBy) {
-                'size' => $a['size'] <=> $b['size'],
-                'date' => $a['date'] <=> $b['date'],
-                'type' => ($a['ext'] <=> $b['ext']) ?: ($useBinaryKey ? ($a['nameKey'] <=> $b['nameKey']) : strnatcmp($a['nameKey'], $b['nameKey'])),
-                default => $useBinaryKey ? ($a['nameKey'] <=> $b['nameKey']) : strnatcmp($a['nameKey'], $b['nameKey']),
-            };
-
-            return $cmp * $multiplier;
-        });
-
-        $sorted = [];
-        foreach ($decorated as $entry) {
-            $sorted[] = $entry['item'];
-        }
-
-        return $sorted;
     }
 }

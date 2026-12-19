@@ -1073,9 +1073,19 @@ final class ApiController implements ResetInterface
     /** @param array<string, mixed> $p */
     private function handleBulkMove(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $rawPaths = is_array($p['paths'] ?? null) ? array_values(array_filter($p['paths'], 'is_string')) : [];
-        if (count($rawPaths) > self::MAX_BULK_DELETE_ITEMS) {
+        $rawInputPaths = $p['paths'] ?? [];
+        if (!is_array($rawInputPaths)) {
+            throw new FileManagerException('Parameter "paths" must be an array of strings.', 'errors.invalid_json');
+        }
+        if (count($rawInputPaths) > self::MAX_BULK_DELETE_ITEMS) {
             throw new FileManagerException(sprintf('Maximum %d items can be moved in a single request.', self::MAX_BULK_DELETE_ITEMS), 'errors.bulk_move_limit', ['%max%' => self::MAX_BULK_DELETE_ITEMS]);
+        }
+        $rawPaths = [];
+        foreach ($rawInputPaths as $item) {
+            if (!is_string($item)) {
+                throw new FileManagerException('Parameter "paths" must contain only strings.', 'errors.invalid_json');
+            }
+            $rawPaths[] = $item;
         }
 
         $isCopy = filter_var($p['isCopy'] ?? false, FILTER_VALIDATE_BOOL);
@@ -1107,9 +1117,19 @@ final class ApiController implements ResetInterface
      */
     private function handleCheckUsage(ProfileConfig $profile, ?string $vol, array $p): array
     {
-        $paths = is_array($p['paths'] ?? null) ? array_values(array_filter($p['paths'], 'is_string')) : [];
-        if (count($paths) > self::MAX_BULK_DELETE_ITEMS) {
+        $rawInputPaths = $p['paths'] ?? [];
+        if (!is_array($rawInputPaths)) {
+            throw new FileManagerException('Parameter "paths" must be an array of strings.', 'errors.invalid_json');
+        }
+        if (count($rawInputPaths) > self::MAX_BULK_DELETE_ITEMS) {
             throw new FileManagerException(sprintf('Maximum %d items can be deleted in a single request.', self::MAX_BULK_DELETE_ITEMS), 'errors.bulk_delete_limit', ['%max%' => self::MAX_BULK_DELETE_ITEMS]);
+        }
+        $paths = [];
+        foreach ($rawInputPaths as $item) {
+            if (!is_string($item)) {
+                throw new FileManagerException('Parameter "paths" must contain only strings.', 'errors.invalid_json');
+            }
+            $paths[] = $item;
         }
 
         $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
@@ -1149,9 +1169,19 @@ final class ApiController implements ResetInterface
     /** @param array<string, mixed> $p */
     private function handleDelete(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $rawPaths = is_array($p['paths'] ?? null) ? array_values(array_filter($p['paths'], 'is_string')) : [];
-        if (count($rawPaths) > self::MAX_BULK_DELETE_ITEMS) {
+        $rawInputPaths = $p['paths'] ?? [];
+        if (!is_array($rawInputPaths)) {
+            throw new FileManagerException('Parameter "paths" must be an array of strings.', 'errors.invalid_json');
+        }
+        if (count($rawInputPaths) > self::MAX_BULK_DELETE_ITEMS) {
             throw new FileManagerException(sprintf('Maximum %d items can be deleted in a single request.', self::MAX_BULK_DELETE_ITEMS), 'errors.bulk_delete_limit', ['%max%' => self::MAX_BULK_DELETE_ITEMS]);
+        }
+        $rawPaths = [];
+        foreach ($rawInputPaths as $item) {
+            if (!is_string($item)) {
+                throw new FileManagerException('Parameter "paths" must contain only strings.', 'errors.invalid_json');
+            }
+            $rawPaths[] = $item;
         }
 
         $user = $this->getSecurity()?->getUser()?->getUserIdentifier();

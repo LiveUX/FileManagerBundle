@@ -117,7 +117,7 @@ final readonly class RemoteUrlImporter
         $this->assertSafeUrlParts($parts);
 
         $scheme = strtolower((string) ($parts['scheme'] ?? 'https'));
-        $host = rtrim(strtolower((string) ($parts['host'] ?? '')), '.');
+        $host = strtolower((string) ($parts['host'] ?? ''));
         $port = isset($parts['port']) ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80);
         $ips = $this->resolveHostIps($host);
         if ($ips === []) {
@@ -125,7 +125,7 @@ final readonly class RemoteUrlImporter
         }
 
         foreach ($ips as $ip) {
-            if (!$this->isPublicIp($ip)) {
+            if (!self::isPublicIpAddress($ip)) {
                 throw new UploadValidationException('Access to private or reserved IP ranges is blocked (SSRF protection).', 'errors.remote_ssrf_blocked');
             }
         }
@@ -295,11 +295,6 @@ final readonly class RemoteUrlImporter
         }
 
         return count($parts) !== 4 || $hasObfuscatedPart;
-    }
-
-    private function isPublicIp(string $ip): bool
-    {
-        return self::isPublicIpAddress($ip);
     }
 
     private static function isPublicIpv4(string $ip, string $packed): bool

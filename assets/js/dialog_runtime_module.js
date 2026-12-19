@@ -179,6 +179,9 @@ export async function completeDialogResponse(ctrl, res, ctx) {
 
     let themeCssPromise = ctx.themeCssPromise || ((theme && theme !== 'bootstrap5') ? prewarmThemeCss(theme) : null);
 
+    if (ctrl.isDisconnected || controller.signal.aborted || ctrl.fetchController !== controller) {
+        return;
+    }
     if (usedRememberedLocation && !res.ok && (res.status === 400 || res.status === 403 || res.status === 404)) {
         try {
             window.localStorage?.removeItem(`liveux_fm_last_vol:${profile}`);

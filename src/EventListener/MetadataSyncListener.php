@@ -896,7 +896,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
             }
             $existingPaths[$normalized] = true;
             $ancestor = PathNormalizer::dirnameUtf8($normalized);
-            while ($ancestor !== '' && $ancestor !== $targetFolderPath) {
+            while ($ancestor !== '' && $ancestor !== $targetFolderPath && !isset($existingPaths[$ancestor])) {
                 $existingPaths[$ancestor] = true;
                 $next = PathNormalizer::dirnameUtf8($ancestor);
                 if ($next === $ancestor) {

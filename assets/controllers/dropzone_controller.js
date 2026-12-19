@@ -180,7 +180,9 @@ export default class extends Controller {
         this._activePresignToken = null;
         this._activeChunkUpload = null;
         this._syncingInput = false;
+        this._lastProgressKey = '';
         this._libraryAbort = null;
+        this._rollbackAbort = null;
         this._boundForm = null;
         this._boundFormReset = this._handleFormReset.bind(this);
         this._boundFormSubmit = this._handleFormSubmit.bind(this);
@@ -305,7 +307,6 @@ export default class extends Controller {
             if (this._disconnected || !this.hasInputTarget) return;
             const restored = String(this._initialInputValue ?? '');
             this._clearQueuedFiles();
-            this._sessionUploadedItems = [];
             this._syncingInput = true;
             this.inputTarget.value = restored;
             this.inputTarget.setAttribute('value', restored);
@@ -481,6 +482,10 @@ export default class extends Controller {
             try { this._libraryAbort.abort(); } catch (_) {}
             this._libraryAbort = null;
         }
+        if (this._rollbackAbort) {
+            try { this._rollbackAbort.abort(); } catch (_) {}
+            this._rollbackAbort = null;
+        }
         if (this._inputObserver) {
             this._inputObserver.disconnect();
             this._inputObserver = null;
@@ -503,6 +508,10 @@ export default class extends Controller {
         if (this._libraryAbort) {
             try { this._libraryAbort.abort(); } catch (_) {}
             this._libraryAbort = null;
+        }
+        if (this._rollbackAbort) {
+            try { this._rollbackAbort.abort(); } catch (_) {}
+            this._rollbackAbort = null;
         }
         this._setProgressVisible(false);
         this._clearAlert();
@@ -1401,7 +1410,7 @@ export default class extends Controller {
                     const msg = (err && err.message) ? err.message : this.t('errors.upload_failed');
                     entry.error = msg;
                     errors.push(this.multipleValue && entry.name ? `${entry.name}: ${msg}` : msg);
-                    this._renderSelected();
+                    this._patchQueuedError(entry.id, msg);
                     if (!this.multipleValue) break;
                 }
             }
@@ -1479,6 +1488,8 @@ export default class extends Controller {
         }
 
         this._rollingBack = true;
+        const rollbackAbort = typeof AbortController === 'function' ? new AbortController() : null;
+        this._rollbackAbort = rollbackAbort;
         const BATCH_SIZE = 50;
         const allResults = [];
         const rolledBackTokens = new Set();
@@ -1489,10 +1500,15 @@ export default class extends Controller {
 
         try {
             for (let offset = 0; offset < withTokens.length; offset += BATCH_SIZE) {
+                if (this._disconnected || rollbackAbort?.signal?.aborted) {
+                    allOk = false;
+                    break;
+                }
                 const chunk = withTokens.slice(offset, offset + BATCH_SIZE);
                 const res = await fetch(rollbackUrl, {
                     method: 'POST',
                     credentials: 'same-origin',
+                    signal: rollbackAbort?.signal,
                     headers,
                     body: JSON.stringify({
                         profile: this.profileValue,
@@ -1572,6 +1588,9 @@ export default class extends Controller {
                 error: (err && err.message) ? err.message : this.t('errors.upload_network'),
             };
         } finally {
+            if (this._rollbackAbort === rollbackAbort) {
+                this._rollbackAbort = null;
+            }
             this._rollingBack = false;
         }
     }
@@ -2291,7 +2310,32 @@ export default class extends Controller {
         this.selectedListTarget.innerHTML = selectedHtml + queuedHtml;
     }
 
+    _patchQueuedError(queueId, message) {
+        if (!this.hasSelectedListTarget || typeof this.selectedListTarget.querySelector !== 'function') {
+            this._renderSelected();
+            return;
+        }
+        const safeId = String(queueId || '').replace(/"/g, '');
+        const row = this.selectedListTarget.querySelector(`[data-queue-id="${safeId}"]`);
+        if (!row) {
+            this._renderSelected();
+            return;
+        }
+        row.classList?.add('is-error');
+        const statusEl = row.querySelector?.('.liveux-fm-dz-sel-status');
+        if (statusEl) {
+            statusEl.className = 'liveux-fm-dz-sel-status is-error';
+            statusEl.setAttribute?.('title', String(message || ''));
+            statusEl.textContent = String(message || '');
+            return;
+        }
+        this._renderSelected();
+    }
+
     _setProgressVisible(visible) {
+        if (!visible) {
+            this._lastProgressKey = '';
+        }
         if (this.hasProgressBoxTarget) {
             this.progressBoxTarget.hidden = !visible;
         }
@@ -2303,6 +2347,11 @@ export default class extends Controller {
 
     _updateProgress(filename, pct) {
         const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+        const key = `${filename || ''}|${clamped}`;
+        if (this._lastProgressKey === key) {
+            return;
+        }
+        this._lastProgressKey = key;
         if (this.hasProgressNameTarget) {
             this.progressNameTarget.textContent = filename || this.t('dropzone_widget.uploading');
         }

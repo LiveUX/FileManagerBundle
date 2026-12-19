@@ -132,9 +132,12 @@ final readonly class UploadController
     public function rollback(Request $request): JsonResponse
     {
         $profile = null;
+        $requestedVolume = null;
         try {
             $payload = $this->decodeRollbackJsonBody($request);
             $profileName = $this->scalarPostString($payload, 'profile', 'default');
+            $rawVol = $payload['volume'] ?? null;
+            $requestedVolume = is_string($rawVol) && $rawVol !== '' ? $rawVol : null;
 
             try {
                 $profile = $this->configProvider->getProfile($profileName);
@@ -223,7 +226,7 @@ final readonly class UploadController
         } catch (FileManagerException $e) {
             return $this->buildExceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
         } catch (FilesystemException|RuntimeException $e) {
-            return $this->buildUploadFailureResponse($e, $request, $profile, 'upload_rollback');
+            return $this->buildUploadFailureResponse($e, $request, $profile, 'upload_rollback', $requestedVolume);
         }
     }
 
@@ -375,9 +378,10 @@ final readonly class UploadController
         Request $request,
         ?ProfileConfig $profile,
         string $operation = 'upload',
+        ?string $overrideVolumeName = null,
     ): JsonResponse {
         $locale = $this->messageTranslator->resolveLocale($request, $profile);
-        $rawVolume = $request->request->all()['volume'] ?? null;
+        $rawVolume = $overrideVolumeName ?? ($request->request->all()['volume'] ?? null);
         $volumeName = is_string($rawVolume) && $rawVolume !== '' ? $rawVolume : null;
         $classified = $this->cloudErrorClassifier->classifyAndLog(
             $exception,

@@ -7,7 +7,7 @@
 {% set _inputAttrs = this.safeInputAttributes %}
 {% set _rootAttrs = attributes %}
 {% for _attrKey, _attrVal in attributes.all()|default({}) %}
-    {% if _attrKey starts with 'data-model' %}
+    {% if _attrKey starts with 'data-model' and _attrKey matches '/^data-model[a-zA-Z0-9_.:-]*$/' %}
         {% set _rootAttrs = _rootAttrs.without(_attrKey) %}
         {% if _attrVal is not same as(false) and _attrVal is not null %}
             {% set _inputAttrs = _inputAttrs|merge({ (_attrKey): (_attrVal is same as(true) ? _attrKey : _attrVal) }) %}
@@ -33,7 +33,7 @@
         value="{{ this.initialValueString }}"
         {% if this.disabled %}disabled{% endif %}
         {% if this.readonly %}data-fm-readonly="1"{% endif %}
-        {% for _k, _v in _inputAttrs %}{{ _k }}="{{ _v }}" {% endfor %}
+        {% for _k, _v in _inputAttrs %}{{ _k|e('html_attr') }}="{{ _v }}" {% endfor %}
     >
     <div class="liveux-fm-dz-notice" role="alert">
         {{ _i18n['dropzone_widget.access_denied'] }}
@@ -100,7 +100,7 @@
         value="{{ this.initialValueString }}"
         {% if this.disabled %}disabled{% endif %}
         {% if this.readonly %}data-fm-readonly="1"{% endif %}
-        {% for _k, _v in _inputAttrs %}{{ _k }}="{{ _v }}" {% endfor %}
+        {% for _k, _v in _inputAttrs %}{{ _k|e('html_attr') }}="{{ _v }}" {% endfor %}
         data-liveux--file-manager-bundle--dropzone-target="input"
     >
 

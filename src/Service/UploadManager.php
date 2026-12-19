@@ -708,7 +708,7 @@ final readonly class UploadManager
         if ($state['clientName'] !== null && $state['clientName'] !== $clientName) {
             $state['overwriteTargetSize'] = null;
         }
-        if ($incomingBytes > 0 && $this->quotaChecker !== null && $profile->storageQuota !== null && trim($profile->storageQuota) !== '') {
+        if ($incomingBytes > 0 && $this->quotaChecker !== null && ByteSizeParser::parse($profile->storageQuota) > 0) {
             if ($state['overwriteTargetSize'] === null) {
                 $state['overwriteTargetSize'] = $this->resolveOverwriteTargetSize($profile, $volumeName, $targetDir, $clientName);
             }
@@ -1168,7 +1168,7 @@ final readonly class UploadManager
             }
         };
 
-        $hasQuota = $profile->storageQuota !== null && trim($profile->storageQuota) !== '';
+        $hasQuota = ByteSizeParser::parse($profile->storageQuota) > 0;
         $needsCollisionLock = $volume->isLocalFilesystem() || $profile->overwritePolicy !== 'overwrite' || $strictDuplicatePolicy;
         if (!$hasQuota && !$strictDuplicatePolicy && $profile->overwritePolicy === 'rename' && !$volume->isLocalFilesystem()) {
             // Release the per-directory collision lock immediately after reserving a unique target path

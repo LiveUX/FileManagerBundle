@@ -2997,7 +2997,7 @@ test('19. Pass-15 hardening: leading-space HPP & backslash URL guards, CSS newli
     assert.match(topbarTwig, /ui\.select_volume/);
     assert.match(topbarTwig, /this\.isRtl \? 'Alt\+→' : 'Alt\+←'/);
     assert.match(sidebarTwig, /class="liveux-fm-tree"\s+role="tree"/);
-    assert.match(pickerTwig, /<div class="liveux-fm-picker-dropzone" data-\{\{ ctrl \}\}-target="dropzone"/);
+    assert.match(pickerTwig, /<div class="liveux-fm-picker-dropzone"[^>]*data-\{\{ ctrl \}\}-target="dropzone"/);
     assert.match(coreCss15, /\.liveux-fm-sort-group:focus-within/);
     assert.match(coreCss15, /\.liveux-fm-tree-row:focus-visible/);
     for (const lang of ['en', 'tr', 'fr']) {
@@ -11397,6 +11397,122 @@ test('Deferred Upload (autoUpload: false): local queue, objectURL cleanup, queue
         URL.revokeObjectURL = prevRevokeObj;
         globalThis.fetch = prevFetch;
     }
+});
+
+test('Sweep 109 Stability & Speed: throttled progress DOM writes, preserved rollback tokens on reset, in-place queued error patch, lightbox zoom single reflow & picker dropzone a11y', async () => {
+    const DropzoneController = await loadStimulusController('controllers/dropzone_controller.js');
+    const dz = new DropzoneController();
+    let pctWrites = 0;
+    const fakePct = createFakeEl('span');
+    Object.defineProperty(fakePct, 'textContent', {
+        get() { return this._tc || ''; },
+        set(v) { pctWrites += 1; this._tc = v; },
+    });
+    const formListeners = new Map();
+    const fakeForm = {
+        hasAttribute: () => false,
+        addEventListener: (ev, fn) => formListeners.set(ev, fn),
+        removeEventListener: (ev) => formListeners.delete(ev),
+    };
+    const fakeInput = createFakeEl('input');
+    fakeInput.form = fakeForm;
+    fakeInput.dispatchEvent = () => true;
+
+    dz.element = createFakeEl('div');
+    dz.hasInputTarget = true;
+    dz.inputTarget = fakeInput;
+    dz.hasProgressBoxTarget = true;
+    dz.progressBoxTarget = createFakeEl('div');
+    dz.hasProgressNameTarget = true;
+    dz.progressNameTarget = createFakeEl('span');
+    dz.hasProgressPctTarget = true;
+    dz.progressPctTarget = fakePct;
+    dz.hasProgressBarTarget = true;
+    dz.progressBarTarget = createFakeEl('div');
+    dz.hasProgressTrackTarget = true;
+    dz.progressTrackTarget = createFakeEl('div');
+    dz.hasSelectedListTarget = true;
+    dz.selectedListTarget = createFakeEl('div');
+    dz.hasDropAreaTarget = true;
+    dz.dropAreaTarget = createFakeEl('div');
+    dz.hasAlertTarget = false;
+    dz.hasLibraryGridTarget = false;
+    dz.hasLibraryCountTarget = false;
+    dz.autoUploadValue = false;
+    dz.connect();
+
+    // 1. Progress DOM writes are deduplicated for identical filename + integer percentage
+    dz._updateProgress('video.mp4', 42);
+    dz._updateProgress('video.mp4', 42);
+    dz._updateProgress('video.mp4', 42);
+    assert.equal(pctWrites, 1, 'Repeated identical progress updates must skip redundant DOM writes');
+    dz._setProgressVisible(false);
+    dz._updateProgress('video.mp4', 42);
+    assert.equal(pctWrites, 2, 'Hiding progress must reset progress memoization key');
+
+    // 2. Form reset preserves _sessionUploadedItems rollback tokens so host can still roll back
+    dz._sessionUploadedItems = [{ item: { path: 'a.pdf' }, rollbackToken: 'tok-keep' }];
+    formListeners.get('reset')();
+    await new Promise((r) => queueMicrotask(r));
+    assert.deepEqual(dz.getSessionRollbackTokens(), ['tok-keep']);
+
+    // 3. In-place queued error patch updates matching row without rebuilding innerHTML
+    let innerHtmlSets = 0;
+    const statusEl = createFakeEl('span');
+    const rowEl = createFakeEl('div');
+    rowEl.querySelector = (sel) => (sel === '.liveux-fm-dz-sel-status' ? statusEl : null);
+    dz.selectedListTarget = {
+        querySelector: (sel) => (sel === '[data-queue-id="q-1"]' ? rowEl : null),
+        set innerHTML(_v) { innerHtmlSets += 1; },
+        get innerHTML() { return ''; },
+    };
+    dz._patchQueuedError('q-1', 'Too large');
+    assert.equal(innerHtmlSets, 0, '_patchQueuedError must patch in place without innerHTML rebuild');
+    assert.equal(rowEl.classList.contains('is-error'), true);
+    assert.equal(statusEl.textContent, 'Too large');
+    dz.disconnect();
+
+    // 4. Single-file picker dropzone variant has role="button" and keyboard action
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.match(pickerTwig, /class="liveux-fm-picker-dropzone"\s+role="button"\s+tabindex="\{\{ isLocked \? '-1' : '0' \}\}"/);
+    assert.match(pickerTwig, /data-action="click->\{\{ ctrl \}\}#open keydown->\{\{ ctrl \}\}#onDropzoneKeydown"/);
+});
+
+test('Sweep 110: PDF inline before hash, rollback abort, dialog stale guard, image timeout & dist budget', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    // 1. preview_lightbox_module.js inserts inline=1 before #fragment
+    const lightboxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lightboxSrc, /item\.downloadUrl\.indexOf\('#'\)/);
+    assert.match(lightboxSrc, /inline=1\$\{hash\}/);
+
+    // 2. dropzone_controller.js aborts rollback batches on disconnect and turbo:before-cache
+    const dropzoneSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dropzoneSrc, /this\._rollbackAbort = rollbackAbort;/);
+    assert.match(dropzoneSrc, /signal: rollbackAbort\?\.signal/);
+    assert.match(dropzoneSrc, /if \(this\._disconnected \|\| rollbackAbort\?\.signal\?\.aborted\)/);
+
+    // 3. dialog_runtime_module.js checks stale-request guard before remembered-location retry
+    const dialogSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/dialog_runtime_module.js'), 'utf8');
+    const guardIdx = dialogSrc.indexOf('if (ctrl.isDisconnected || controller.signal.aborted || ctrl.fetchController !== controller)');
+    const retryIdx = dialogSrc.indexOf('if (usedRememberedLocation && !res.ok');
+    assert.ok(guardIdx > 0 && retryIdx > guardIdx, 'Stale-request guard must precede remembered-location retry');
+
+    // 4. upload_modal_module.js enforces settled guard and 5s timeout in readClientImageDimensions
+    const uploadModalSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(uploadModalSrc, /timerId = setTimeout\(\(\) => done\(null\), 5000\);/);
+    assert.match(uploadModalSrc, /if \(settled\) \{\s*return;\s*\}/);
+
+    // 5. Dropzone.html.twig escapes dynamic attribute keys and restricts data-model* key characters
+    const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
+    assert.match(dzTwig, /data-model\[a-zA-Z0-9_\.:-\]\*\$/);
+    assert.doesNotMatch(dzTwig, /\{\{\s*_k\s*\}\}="/);
+    assert.match(dzTwig, /\{\{\s*_k\|e\('html_attr'\)\s*\}\}="/);
+
+    // 6. picker_controller.js minified dist stays within 22 KB budget
+    const pickerDistStat = fs.statSync(path.join(bundleRoot, 'assets/dist/controllers/picker_controller.js'));
+    assert.ok(pickerDistStat.size <= 22000, `picker_controller.js dist exceeded 22000 bytes (${pickerDistStat.size})`);
 });
 
 

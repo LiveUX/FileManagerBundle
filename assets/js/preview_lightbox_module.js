@@ -224,9 +224,13 @@ export async function renderLightboxCurrent(ctrl) {
         // Require hardened DownloadController with inline=1 so finfo MIME verification,
         // nosniff, and strict PDF CSP protect against polyglot HTML/PDF files on public disks.
         // Never fall back to raw item.url in an unsandboxed <iframe>.
-        const pdfRawUrl = (item.downloadUrl && ctrl.isSafeHttpOrPathUrl(item.downloadUrl))
-            ? `${item.downloadUrl}${item.downloadUrl.includes('?') ? '&' : '?'}inline=1`
-            : '';
+        let pdfRawUrl = '';
+        if (item.downloadUrl && ctrl.isSafeHttpOrPathUrl(item.downloadUrl)) {
+            const hashIdx = item.downloadUrl.indexOf('#');
+            const base = hashIdx === -1 ? item.downloadUrl : item.downloadUrl.slice(0, hashIdx);
+            const hash = hashIdx === -1 ? '' : item.downloadUrl.slice(hashIdx);
+            pdfRawUrl = `${base}${base.includes('?') ? '&' : '?'}inline=1${hash}`;
+        }
         if (!pdfRawUrl) {
             ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.preview_unsupported'))}</div>`;
             return;
@@ -413,17 +417,18 @@ export function applyLightboxZoom(ctrl) {
     }
 
     if (baseW > 0 && baseH > 0) {
-        const isRtl = typeof getComputedStyle === 'function'
-            ? getComputedStyle(stage).direction === 'rtl'
-            : Boolean(ctrl.isRtl?.());
-        const prevW = stage.scrollWidth || stage.clientWidth || 0;
-        const prevH = stage.scrollHeight || stage.clientHeight || 0;
+        const isRtl = typeof ctrl.isRtl === 'function'
+            ? Boolean(ctrl.isRtl())
+            : (typeof getComputedStyle === 'function' && getComputedStyle(stage).direction === 'rtl');
         const clientW = stage.clientWidth || 0;
+        const clientH = stage.clientHeight || 0;
+        const prevW = stage.scrollWidth || clientW;
+        const prevH = stage.scrollHeight || clientH;
         const prevMaxScrollX = Math.max(0, prevW - clientW);
         const rawScrollLeft = stage.scrollLeft || 0;
         const logicalLeft = isRtl ? Math.max(0, prevMaxScrollX + rawScrollLeft) : Math.max(0, rawScrollLeft);
         const cx = prevW > 0 ? (logicalLeft + clientW / 2) / prevW : 0.5;
-        const cy = prevH > 0 ? ((stage.scrollTop || 0) + (stage.clientHeight || 0) / 2) / prevH : 0.5;
+        const cy = prevH > 0 ? ((stage.scrollTop || 0) + clientH / 2) / prevH : 0.5;
 
         img.style.transform = '';
         img.style.maxWidth = 'none';
@@ -432,11 +437,13 @@ export function applyLightboxZoom(ctrl) {
         img.style.height = `${Math.round(baseH * zoom)}px`;
         stage?.classList?.toggle('is-zoomed', zoom > 1);
 
-        if (stage.scrollWidth > 0 && stage.scrollHeight > 0) {
-            const nextMaxScrollX = Math.max(0, stage.scrollWidth - clientW);
-            const nextLogicalLeft = Math.max(0, Math.min(nextMaxScrollX, Math.round(cx * stage.scrollWidth - clientW / 2)));
+        const nextW = stage.scrollWidth;
+        const nextH = stage.scrollHeight;
+        if (nextW > 0 && nextH > 0) {
+            const nextMaxScrollX = Math.max(0, nextW - clientW);
+            const nextLogicalLeft = Math.max(0, Math.min(nextMaxScrollX, Math.round(cx * nextW - clientW / 2)));
             stage.scrollLeft = isRtl ? (nextLogicalLeft - nextMaxScrollX) : nextLogicalLeft;
-            stage.scrollTop = Math.max(0, Math.round(cy * stage.scrollHeight - (stage.clientHeight || 0) / 2));
+            stage.scrollTop = Math.max(0, Math.round(cy * nextH - clientH / 2));
         }
         return;
     }

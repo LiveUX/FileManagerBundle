@@ -10,6 +10,7 @@ use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
+use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
 use Symfony\Contracts\Service\ResetInterface;
@@ -183,14 +184,49 @@ final class VolumeRegistry implements ResetInterface
      */
     public function getAllResolvedVolumes(): array
     {
-        $volumes = array_values(array_map(
-            $this->resolveDynamicVolume(...),
-            $this->configProvider->getVolumes(),
-        ));
+        $configuredVolumes = $this->configProvider->getVolumes();
+        $volumes = [];
+        $seen = [];
+        $addVolume = static function (VolumeConfig $resolved) use (&$volumes, &$seen): void {
+            $prefix = is_string($resolved->driverOptions['prefix'] ?? null) ? $resolved->driverOptions['prefix'] : '';
+            $bucket = is_string($resolved->driverOptions['bucket'] ?? null) ? $resolved->driverOptions['bucket'] : '';
+            $service = is_string($resolved->driverOptions['service'] ?? null) ? $resolved->driverOptions['service'] : '';
+            $key = $resolved->name . "\0" . $resolved->driver . "\0" . ($resolved->path ?? '') . "\0" . $prefix . "\0" . $bucket . "\0" . $service;
+            if (!isset($seen[$key])) {
+                $seen[$key] = true;
+                $volumes[] = $resolved;
+            }
+        };
+
+        foreach ($configuredVolumes as $raw) {
+            $addVolume($this->resolveDynamicVolume($raw));
+        }
+
         foreach ($this->configProvider->getProfileNames() as $profileName) {
             $profile = $this->configProvider->getProfile($profileName);
             if ($profile->volumes === []) {
-                $volumes[] = $this->resolveDynamicVolume($this->createImplicitVolume($profile));
+                $implicit = $this->createImplicitVolume($profile);
+                if ($profile->isUserScopeEnabled()) {
+                    try {
+                        $addVolume($this->resolveDynamicVolume($implicit, null, null, $profile));
+                    } catch (AccessDeniedException) {
+                        $addVolume($this->resolveDynamicVolume($implicit));
+                    }
+                } else {
+                    $addVolume($this->resolveDynamicVolume($implicit));
+                }
+                continue;
+            }
+            if ($profile->isUserScopeEnabled()) {
+                foreach ($profile->volumes as $volName) {
+                    if (isset($configuredVolumes[$volName])) {
+                        try {
+                            $addVolume($this->resolveDynamicVolume($configuredVolumes[$volName], null, null, $profile));
+                        } catch (AccessDeniedException) {
+                            // Unscoped base volume is already included above when unauthenticated.
+                        }
+                    }
+                }
             }
         }
 

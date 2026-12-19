@@ -102,6 +102,38 @@ final class StorageQuotaChecker implements ResetInterface
     }
 
     /**
+     * Checks quota (failing closed on capped scans or already-exceeded volumes) and returns the summary
+     * from a single volume scan, avoiding duplicate scans inside exclusive archive-extraction locks.
+     *
+     * @return array{
+     *     enabled: bool,
+     *     usedBytes: int,
+     *     maxBytes: int,
+     *     remainingBytes: int,
+     *     percent: float,
+     *     usedFormatted: string,
+     *     maxFormatted: string,
+     *     remainingFormatted: string
+     * }
+     */
+    public function assertAndGetQuotaSummary(ProfileConfig $profile, ?string $volumeName = null, int $incomingBytes = 0): array
+    {
+        $maxBytes = ByteSizeParser::parse($profile->storageQuota);
+        if ($maxBytes <= 0) {
+            return $this->buildSummaryFromUsedBytes($profile, 0);
+        }
+
+        $usage = $this->getUsedBytesState($profile, $volumeName);
+        if ($usage['capped'] || ($usage['bytes'] + max(0, $incomingBytes)) > $maxBytes) {
+            $limitLabel = $profile->storageQuota ?? $this->formatBytes($maxBytes);
+
+            throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
+        }
+
+        return $this->buildSummaryFromUsedBytes($profile, $usage['bytes']);
+    }
+
+    /**
      * Serializes quota-checked write operations per physical volume root when `storage_quota` is active
      * so parallel uploads, archive extractions, copies, or image edits cannot bypass the quota via TOCTOU.
      * When `storage_quota` is disabled and `$forceLock` is used only to prevent filename collisions,

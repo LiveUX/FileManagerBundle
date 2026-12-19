@@ -658,17 +658,11 @@ final readonly class ZipArchiveService
                     $maxSingleFileBytes = ByteSizeParser::parse($effectiveMaxLabel);
                     $maxRatio = max(1, (int) ($profile->zip['max_compression_ratio'] ?? 100));
 
-                    // Fail closed on capped quota scans (MAX_SCANNED_ITEMS) and already-exceeded volumes.
-                    $this->quotaChecker?->assertHasQuota($profile, $volume->name, 0);
-                    $quotaSummary = $this->quotaChecker?->getQuotaSummary($profile, $volume->name);
+                    // Fail closed on capped quota scans (MAX_SCANNED_ITEMS) and already-exceeded volumes in a single scan.
+                    $quotaSummary = $this->quotaChecker?->assertAndGetQuotaSummary($profile, $volume->name, 0);
                     $quotaEnabled = ($quotaSummary['enabled'] ?? false) === true;
                     $initialUsedBytes = (int) ($quotaSummary['usedBytes'] ?? 0);
                     $maxQuotaBytes = (int) ($quotaSummary['maxBytes'] ?? 0);
-                    if ($quotaEnabled && $maxQuotaBytes > 0 && $initialUsedBytes > $maxQuotaBytes) {
-                        $limitLabel = $profile->storageQuota ?? (string) ($quotaSummary['maxFormatted'] ?? $maxQuotaBytes);
-
-                        throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
-                    }
 
                     $skipped = 0;
                     $cumulativeBytes = 0;
@@ -2209,9 +2203,6 @@ final readonly class ZipArchiveService
             );
             if ($dup !== null) {
                 throw new UploadValidationException(sprintf('Identical file already exists at "/%s".', $dup), 'errors.duplicate_file_detected', ['%existing%' => '/' . $dup]);
-            }
-            if ($entryHash !== null) {
-                $seenArchiveHashes[$entryHash] = $destPath;
             }
         }
 

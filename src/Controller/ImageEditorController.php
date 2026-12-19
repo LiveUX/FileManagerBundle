@@ -260,7 +260,7 @@ final readonly class ImageEditorController
                         $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $targetPath, $profile->basePath);
 
                         // Re-read the existing size under the quota lock only when quota accounting is active (avoids a redundant S3 HeadObject RTT).
-                        $hasQuota = $this->quotaChecker !== null && $profile->storageQuota !== null && trim($profile->storageQuota) !== '';
+                        $hasQuota = $this->quotaChecker !== null && ByteSizeParser::parse($profile->storageQuota) > 0;
                         $existingSize = ($saveMode === 'overwrite' && $hasQuota)
                             ? ($overwriteS3Head !== null ? $overwriteS3Head['size'] : $this->readExistingObjectSize($filesystem, $volume, $targetPath))
                             : 0;

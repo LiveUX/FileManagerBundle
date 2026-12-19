@@ -1117,7 +1117,7 @@ final readonly class PresignedUploadService
         int $actualSize = 0,
         string $mimeType = 'application/octet-stream',
     ): void {
-        if ($this->quotaChecker === null || $profile->storageQuota === null || trim($profile->storageQuota) === '') {
+        if ($this->quotaChecker === null || ByteSizeParser::parse($profile->storageQuota) <= 0) {
             return;
         }
 

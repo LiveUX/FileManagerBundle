@@ -398,7 +398,7 @@ final class FifteenthPassGlobalSecurityAuditTest extends TestCase
 
     public function testRemoteUrlImporterStrictIpv6GlobalUnicastAllowlistAndExtensionlessSvg(): void
     {
-        $isPublicIp = new ReflectionMethod(RemoteUrlImporter::class, 'isPublicIp');
+        $isPublicIp = new ReflectionMethod(RemoteUrlImporter::class, 'isPublicIpAddress');
         $extractFilename = new ReflectionMethod(RemoteUrlImporter::class, 'extractFilename');
 
         $vol = new VolumeConfig('local', 'Local', 'local', 'LocalFileSystem', $this->tempDir);

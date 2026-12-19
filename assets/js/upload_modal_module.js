@@ -179,13 +179,24 @@ async function readClientImageDimensions(file) {
         }
         const url = URL.createObjectURL(file);
         const img = new Image();
+        let settled = false;
+        let timerId = null;
         const done = (dims) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
             img.onload = null;
             img.onerror = null;
             try { img.removeAttribute?.('src'); } catch (_) { }
             try { URL.revokeObjectURL(url); } catch (_) { }
             resolve(dims);
         };
+        timerId = setTimeout(() => done(null), 5000);
         img.onload = () => done({ width: img.naturalWidth || 0, height: img.naturalHeight || 0 });
         img.onerror = () => done(null);
         img.src = url;

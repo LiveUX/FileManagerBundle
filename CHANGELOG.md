@@ -9,6 +9,25 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-19
+
+### Security
+- **Strict Input Validation on Bulk & Presign Endpoints (`PresignedUploadController`, `ZipDownloadController`, `ApiController`):** Rejected negative or non-digit `size` payloads in presigned upload initiation and rejected non-array / non-string `paths` elements (and checked raw array counts before filtering against `MAX_BULK_DELETE_ITEMS`) across `handleBulkMove()`, `handleCheckUsage()`, `handleDelete()`, and `ZipDownloadController`.
+- **User-Scoped Volume Overlap Discovery (`VolumeRegistry`):** Included resolved `user_scope`-bound profile volumes (deduplicated by physical key) in `getAllResolvedVolumes()` so overlap checks cover multi-tenant scoped roots.
+- **Dropzone Twig Attribute Escaping (`Dropzone.html.twig`):** Escaped dynamic attribute keys via `|e('html_attr')` and constrained forwarded `data-model*` attribute names to `/^data-model[a-zA-Z0-9_.:-]*$/`.
+
+### Fixed
+- **PDF Inline Preview with Fragments (`preview_lightbox_module.js`):** Inserted `inline=1` before any `#fragment` (e.g. `#page=2`) so fragmented PDF download URLs still render inline.
+- **Dropzone Rollback Abort & Memory Safety (`dropzone_controller.js`):** Wired an `AbortController` (`_rollbackAbort`) through `rollbackSessionUploads()` batch loops and aborted it on `disconnect()` and `turbo:before-cache`.
+- **Dialog Stale-Request & Image Dimension Guards (`dialog_runtime_module.js`, `upload_modal_module.js`):** Moved the stale-request guard ahead of the remembered-location retry/localStorage-clear block, and added a 5-second timeout + `settled` guard to `readClientImageDimensions()` so stalled/corrupt images never hang validation or leak `blob:` ObjectURLs.
+- **Consistent `storage_quota: '0'` / `'0B'` Handling (`UploadManager`, `ImageEditorController`, `PresignedUploadService`):** Replaced string-emptiness checks with `ByteSizeParser::parse($profile->storageQuota) > 0` across upload, image editor, and presign flows.
+- **Archive Dedup Hash & Rollback Logging (`ZipArchiveService`, `UploadController`):** Deferred `$seenArchiveHashes` recording until after final extracted file rename/extension resolution, and forwarded decoded JSON `volume` into `buildUploadFailureResponse()` on rollback failures.
+- **Dropzone Reset, Error Patching & Picker A11y (`dropzone_controller.js`, `picker.html.twig`):** Preserved `_sessionUploadedItems` rollback tokens across `<form>.reset()`, patched failed queued rows in place via `_patchQueuedError()`, and added `role="button"` + keyboard handling to the single-file picker dropzone variant.
+
+### Performance
+- **Single-Scan Quota & Eliminated Double Sort (`DirectoryLister`, `StorageQuotaChecker`, `ZipArchiveService`):** Removed redundant `sortItems()` after `sortRawEntries()` (and deleted the dead 73-line `sortItems()` method), respected `cacheTtl: 0` before scanning cloud deep indexes, and added `assertAndGetQuotaSummary()` so uncached archive extractions scan once.
+- **Metadata Sync, Progress Throttling, Lightbox & Quill (`MetadataSyncListener`, `RemoteUrlImporter`, `preview_lightbox_module.js`, `dropzone_controller.js`, `quill_adapter.js`):** Short-circuited ancestor walks in `collectExistingTargetPaths()`, removed redundant `rtrim()` and single-use `isPublicIp()` in `RemoteUrlImporter`, eliminated double reflow in lightbox zoom, memoized `filename|pct` progress DOM writes, and made Quill multi-image insertion `O(F + I)`.
+
 ## [0.3.5] - 2026-12-14
 
 ### Added

@@ -45,6 +45,8 @@ export async function openFileManagerForQuill(quill, options = {}) {
     let deletedSelection = false;
 
     const inserted = [];
+    const hasDomQuery = Boolean(quill.root && typeof quill.root.querySelectorAll === 'function');
+    const prevImgs = hasDomQuery ? new Set(quill.root.querySelectorAll('img')) : null;
     for (const file of effectiveFiles) {
         const rawUrl = file.url || file.path || '';
         if (!isSafeUrl(rawUrl)) {
@@ -58,12 +60,10 @@ export async function openFileManagerForQuill(quill, options = {}) {
         const name = String(file.meta?.title || file.name || url);
 
         if (isImageUrl(url) || file.isImage) {
-            const hasDomQuery = Boolean(quill.root && typeof quill.root.querySelectorAll === 'function');
-            const prevImgs = hasDomQuery ? new Set(quill.root.querySelectorAll('img')) : null;
             quill.insertEmbed(index, 'image', url, 'user');
             // Apply SEO alt attribute onto the newly inserted <img> when root DOM is available
             const alt = String(file.meta?.alt || file.name || '');
-            if (alt && hasDomQuery) {
+            if (hasDomQuery) {
                 const imgs = quill.root.querySelectorAll('img');
                 let targetImg = null;
                 for (let i = imgs.length - 1; i >= 0; i -= 1) {
@@ -72,7 +72,7 @@ export async function openFileManagerForQuill(quill, options = {}) {
                         break;
                     }
                 }
-                if (!targetImg) {
+                if (!targetImg && alt) {
                     for (let i = imgs.length - 1; i >= 0; i -= 1) {
                         if (imgs[i].getAttribute('src') === url && !imgs[i].getAttribute('alt')) {
                             targetImg = imgs[i];
@@ -81,7 +81,10 @@ export async function openFileManagerForQuill(quill, options = {}) {
                     }
                 }
                 if (targetImg) {
-                    targetImg.setAttribute('alt', alt);
+                    prevImgs.add(targetImg);
+                    if (alt) {
+                        targetImg.setAttribute('alt', alt);
+                    }
                 }
             }
             index += 1;
