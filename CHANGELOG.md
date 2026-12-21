@@ -9,6 +9,11 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-21
+
+### Fixed
+- Updated `Sweep140HardeningTest` source guard to match the simplified `TrashManager::planTrashEvictions()` bounds check introduced in `v0.3.9`.
+
 ## [0.3.9] - 2026-12-21
 
 ### Fixed

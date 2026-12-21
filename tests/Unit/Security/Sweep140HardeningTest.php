@@ -42,7 +42,7 @@ final class Sweep140HardeningTest extends TestCase
         $trashMgr = (string) file_get_contents($root . 'Service/TrashManager.php');
         self::assertStringContainsString('$this->planFifoTrashEvictions($profile, $volume->name, $size, null, [], $volume, $filesystem);', $trashMgr);
         self::assertStringContainsString('// Entry is already committed in trash; never report the committed move as failed on eviction error.', $trashMgr);
-        self::assertStringContainsString('if ($incomingBytes > $maxBytes || $currentBytes > $maxBytes - $incomingBytes) {', $trashMgr);
+        self::assertStringContainsString('if ($currentBytes > $maxBytes - $incomingBytes) {', $trashMgr);
 
         $enrichSvc = (string) file_get_contents($root . 'Service/AssetEnrichmentService.php');
         self::assertStringContainsString('$filesystem = $this->volumeRegistry->getStorageFactory()->create($resolvedVolume ?? $volume);', $enrichSvc);
