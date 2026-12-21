@@ -1428,7 +1428,7 @@ final class TrashManager implements ResetInterface
             $currentBytes = ($itemSize > PHP_INT_MAX - $currentBytes) ? PHP_INT_MAX : ($currentBytes + $itemSize);
         }
 
-        if ($incomingBytes <= $maxBytes && $currentBytes <= $maxBytes - $incomingBytes) {
+        if ($currentBytes <= $maxBytes - $incomingBytes) {
             return [];
         }
 
@@ -1436,7 +1436,7 @@ final class TrashManager implements ResetInterface
         $filesystem = $resolvedFilesystem ?? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $trashDir = $this->getTrashDir($profile);
         foreach ($oldestFirst as $old) {
-            if ($incomingBytes <= $maxBytes && $currentBytes <= $maxBytes - $incomingBytes) {
+            if ($currentBytes <= $maxBytes - $incomingBytes) {
                 break;
             }
             if (!$this->canEvictTrashEntry($filesystem, $trashDir, $profile, $volume->name, $old)) {
@@ -1446,7 +1446,7 @@ final class TrashManager implements ResetInterface
             $currentBytes = max(0, $currentBytes - max(0, $old->size));
         }
 
-        if ($incomingBytes > $maxBytes || $currentBytes > $maxBytes - $incomingBytes) {
+        if ($currentBytes > $maxBytes - $incomingBytes) {
             throw new AccessDeniedException('Trash capacity is full and you do not have permission to purge older trash items.', 'errors.trash_item_too_large', ['%max%' => $rawMaxSize]);
         }
 
