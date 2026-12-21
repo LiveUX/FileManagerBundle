@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LiveUX FileManager — Minimal Pure HTML Example</title>
+    <link rel="stylesheet" href="./assets/styles/liveux-file-manager.css">
+</head>
+<body style="margin: 24px; font-family: system-ui, sans-serif;">
+    <p><a href="./index.html">← Back to Full Interactive Playground</a></p>
+    <h1>Minimal Pure HTML Integration (Zero Build Tools)</h1>
+    <div id="file-manager"></div>
+
+    <script src="./assets/js/liveux-file-manager.global.js"></script>
+    <script>
+        // Replace `transport` with `baseUrl: '/_liveux-file-manager'` to connect to Pure PHP, Symfony, Next.js, Go, or Rust!
+        LiveUXFM.createFileManager(document.getElementById('file-manager'), {
+            transport: LiveUXFM.createMemoryTransport(),
+            theme: 'shadcn',
+            locale: 'en',
+            iconSet: 'vscode',
+            height: '620px',
+        });
+    </script>
+</body>
+</html>

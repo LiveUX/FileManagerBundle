@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en" data-page-scheme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LiveUX FileManager — Interactive Pure HTML Demo (Zero Backend)</title>
+    <meta name="description" content="Try LiveUX FileManager live in your browser with zero backend: 9 built-in themes, 6 SVG icon sets, 12 languages (RTL), inline image editor, 5 picker variants, Modal & OffCanvas modes.">
+    <link rel="stylesheet" href="./assets/styles/liveux-file-manager.css">
+    <style>
+        :root {
+            --demo-bg: #f8fafc;
+            --demo-surface: #ffffff;
+            --demo-border: #e2e8f0;
+            --demo-text: #0f172a;
+            --demo-muted: #64748b;
+            --demo-accent: #2563eb;
+            --demo-accent-soft: #eff6ff;
+        }
+        [data-page-scheme="dark"] {
+            --demo-bg: #0b1120;
+            --demo-surface: #111827;
+            --demo-border: #1f2937;
+            --demo-text: #f1f5f9;
+            --demo-muted: #94a3b8;
+            --demo-accent: #38bdf8;
+            --demo-accent-soft: #0c4a6e;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--demo-bg);
+            color: var(--demo-text);
+            line-height: 1.5;
+        }
+        .demo-shell {
+            max-width: 1380px;
+            margin: 0 auto;
+            padding: 20px 20px 64px;
+        }
+        .demo-hero {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            margin-bottom: 18px;
+        }
+        .demo-brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .demo-brand img {
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+        }
+        .demo-brand h1 {
+            margin: 0;
+            font-size: 1.35rem;
+            letter-spacing: -0.02em;
+        }
+        .demo-brand p {
+            margin: 2px 0 0;
+            font-size: 0.85rem;
+            color: var(--demo-muted);
+        }
+        .demo-badges {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .demo-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 11px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            background: var(--demo-surface);
+            border: 1px solid var(--demo-border);
+            color: var(--demo-text);
+            text-decoration: none;
+        }
+        .demo-pill.is-accent {
+            background: var(--demo-accent-soft);
+            border-color: transparent;
+            color: var(--demo-accent);
+        }
+        .demo-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 16px;
+            background: var(--demo-surface);
+            border: 1px solid var(--demo-border);
+            border-radius: 12px;
+            margin-bottom: 16px;
+        }
+        .demo-field {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: var(--demo-muted);
+        }
+        .demo-field select {
+            padding: 6px 10px;
+            border-radius: 8px;
+            border: 1px solid var(--demo-border);
+            background: var(--demo-bg);
+            color: var(--demo-text);
+            font-size: 0.84rem;
+            font-weight: 500;
+            cursor: pointer;
+        }
+        .demo-spacer { flex: 1; }
+        .demo-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 12px;
+            border-radius: 8px;
+            border: 1px solid var(--demo-border);
+            background: var(--demo-surface);
+            color: var(--demo-text);
+            font-size: 0.82rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.15s, border-color 0.15s;
+        }
+        .demo-btn:hover { border-color: var(--demo-accent); }
+        .demo-btn.is-primary {
+            background: var(--demo-accent);
+            border-color: var(--demo-accent);
+            color: #ffffff;
+        }
+        .demo-browser-frame {
+            border-radius: 14px;
+            overflow: hidden;
+            box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+        }
+        .demo-section {
+            margin-top: 28px;
+            padding: 20px;
+            background: var(--demo-surface);
+            border: 1px solid var(--demo-border);
+            border-radius: 14px;
+        }
+        .demo-section h2 {
+            margin: 0 0 6px;
+            font-size: 1.05rem;
+        }
+        .demo-section p {
+            margin: 0 0 14px;
+            font-size: 0.85rem;
+            color: var(--demo-muted);
+        }
+        .demo-btn-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+        .demo-output {
+            margin: 0;
+            padding: 12px;
+            border-radius: 8px;
+            background: var(--demo-bg);
+            border: 1px solid var(--demo-border);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 0.78rem;
+            overflow-x: auto;
+            max-height: 180px;
+        }
+        .picker-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+            gap: 18px;
+        }
+        .picker-card {
+            padding: 14px;
+            border: 1px solid var(--demo-border);
+            border-radius: 10px;
+            background: var(--demo-bg);
+        }
+        .picker-card h3 {
+            margin: 0 0 10px;
+            font-size: 0.82rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--demo-muted);
+        }
+        .demo-footer {
+            margin-top: 32px;
+            text-align: center;
+            font-size: 0.82rem;
+            color: var(--demo-muted);
+        }
+        .demo-footer a { color: var(--demo-accent); text-decoration: none; }
+    </style>
+</head>
+<body>
+    <div class="demo-shell">
+        <header class="demo-hero">
+            <div class="demo-brand">
+                <img src="./assets/images/liveux-logo.webp" alt="LiveUX Logo">
+                <div>
+                    <h1>LiveUX FileManager — Pure HTML Interactive Playground</h1>
+                    <p>100% browser-side IndexedDB storage · Zero backend required · Works with PHP, Symfony, TypeScript/Next.js, Go &amp; Rust</p>
+                </div>
+            </div>
+            <div class="demo-badges">
+                <span class="demo-pill is-accent">9 Themes · 6 Icon Sets · 12 Languages (RTL)</span>
+                <a class="demo-pill" href="./vanilla-html.html">Minimal Pure HTML Example →</a>
+            </div>
+        </header>
+
+        <section class="demo-toolbar" aria-label="Live playground controls">
+            <label class="demo-field">
+                Theme
+                <select id="ctrl-theme">
+                    <option value="tailwind" selected>Tailwind</option>
+                    <option value="shadcn">Shadcn</option>
+                    <option value="bootstrap5">Bootstrap 5</option>
+                    <option value="flowbite">Flowbite 4</option>
+                    <option value="daisyui">DaisyUI 5</option>
+                    <option value="tabler">Tabler</option>
+                    <option value="preline">Preline</option>
+                    <option value="material">Material</option>
+                    <option value="unstyled">Unstyled</option>
+                </select>
+            </label>
+
+            <label class="demo-field">
+                Mode
+                <select id="ctrl-scheme">
+                    <option value="light" selected>Light</option>
+                    <option value="dark">Dark</option>
+                    <option value="auto">Auto</option>
+                </select>
+            </label>
+
+            <label class="demo-field">
+                Language
+                <select id="ctrl-locale">
+                    <option value="en" selected>English (en)</option>
+                    <option value="tr">Türkçe (tr)</option>
+                    <option value="ar">العربية — RTL (ar)</option>
+                    <option value="de">Deutsch (de)</option>
+                    <option value="fr">Français (fr)</option>
+                    <option value="es">Español (es)</option>
+                    <option value="it">Italiano (it)</option>
+                    <option value="pt">Português (pt)</option>
+                    <option value="nl">Nederlands (nl)</option>
+                    <option value="pl">Polski (pl)</option>
+                    <option value="ja">日本語 (ja)</option>
+                    <option value="zh_CN">简体中文 (zh_CN)</option>
+                </select>
+            </label>
+
+            <label class="demo-field">
+                Icons
+                <select id="ctrl-icons">
+                    <option value="classic" selected>Classic</option>
+                    <option value="windows11">Windows 11</option>
+                    <option value="macos">macOS</option>
+                    <option value="linux">Linux</option>
+                    <option value="minimal">Minimal</option>
+                    <option value="vscode">VS Code</option>
+                </select>
+            </label>
+
+            <span class="demo-spacer"></span>
+            <button type="button" class="demo-btn" id="btn-reset">Reset Demo Data</button>
+        </section>
+
+        <main class="demo-browser-frame">
+            <div id="fm-inline-root"></div>
+        </main>
+
+        <section class="demo-section">
+            <h2>Modal &amp; OffCanvas Promise API (<code>window.LiveUXFileManager.open()</code>)</h2>
+            <p>Launch the exact same FileManager from buttons, forms, or any of the 9 WYSIWYG editor adapters (TinyMCE, CKEditor 5, Tiptap, Quill, Trix, Summernote, Editor.js, GrapesJS, Lexical).</p>
+            <div class="demo-btn-row">
+                <button type="button" class="demo-btn is-primary" data-open-mode="modal" data-multi="0">Open Modal (Single)</button>
+                <button type="button" class="demo-btn" data-open-mode="modal" data-multi="1">Open Modal (Multi-Select)</button>
+                <button type="button" class="demo-btn" data-open-mode="offcanvas" data-pos="end" data-multi="0">OffCanvas End</button>
+                <button type="button" class="demo-btn" data-open-mode="offcanvas" data-pos="start" data-multi="0">OffCanvas Start</button>
+                <button type="button" class="demo-btn" data-open-mode="offcanvas" data-pos="bottom" data-multi="1">OffCanvas Bottom</button>
+            </div>
+            <pre class="demo-output" id="dialog-result">// Select one or more files in Modal / OffCanvas to inspect the returned payload…</pre>
+        </section>
+
+        <section class="demo-section">
+            <h2>5 Built-in Form Picker Variants (Single &amp; Multi-File Gallery)</h2>
+            <p>Framework-free picker widgets inside a real HTML <code>&lt;form&gt;</code> — test picking, live thumbnails, drag-reordering, clearing, form reset, and form submission.</p>
+            <form id="demo-picker-form">
+                <div class="picker-grid">
+                    <div class="picker-card">
+                        <h3>Compact (Single)</h3>
+                        <div id="picker-compact"></div>
+                    </div>
+                    <div class="picker-card">
+                        <h3>Card (Single)</h3>
+                        <div id="picker-card"></div>
+                    </div>
+                    <div class="picker-card">
+                        <h3>Dropzone (Single)</h3>
+                        <div id="picker-dropzone"></div>
+                    </div>
+                    <div class="picker-card">
+                        <h3>Avatar (Single)</h3>
+                        <div id="picker-avatar"></div>
+                    </div>
+                    <div class="picker-card">
+                        <h3>Input Group (Single)</h3>
+                        <div id="picker-input"></div>
+                    </div>
+                    <div class="picker-card">
+                        <h3>Multi-File Gallery (Reorderable)</h3>
+                        <div id="picker-multi"></div>
+                    </div>
+                </div>
+                <div class="demo-btn-row" style="margin-top: 16px;">
+                    <button type="submit" class="demo-btn is-primary">Submit Form (Inspect FormData)</button>
+                    <button type="reset" class="demo-btn">Reset Form</button>
+                </div>
+            </form>
+            <pre class="demo-output" id="form-result">// Pick files in any form field above — live FormData updates here automatically…</pre>
+        </section>
+
+        <footer class="demo-footer">
+            LiveUX FileManager Ecosystem · MIT License ·
+            <a href="./vanilla-html.html">Pure HTML Starter</a> ·
+            <a href="https://github.com/LiveUX">GitHub Organization</a>
+        </footer>
+    </div>
+
+    <script src="./assets/js/liveux-file-manager.global.js"></script>
+    <script>
+        (function () {
+            const {
+                createIndexedDbTransport,
+                createFileManager,
+                createDialogHost,
+                createFilePicker,
+                openFileManager,
+            } = window.LiveUXFM;
+
+            const transport = createIndexedDbTransport({ dbName: 'liveux-fm-pages-demo-v1' });
+
+            const state = {
+                theme: 'tailwind',
+                colorScheme: 'light',
+                locale: 'en',
+                iconSet: 'classic',
+            };
+
+            const dialogHost = createDialogHost({
+                browserOptions: {
+                    transport,
+                    theme: state.theme,
+                    colorScheme: state.colorScheme,
+                    locale: state.locale,
+                    iconSet: state.iconSet,
+                },
+            });
+
+            const browser = createFileManager(document.getElementById('fm-inline-root'), {
+                transport,
+                theme: state.theme,
+                colorScheme: state.colorScheme,
+                locale: state.locale,
+                iconSet: state.iconSet,
+                height: '660px',
+            });
+
+            const formEl = document.getElementById('demo-picker-form');
+            const formOutEl = document.getElementById('form-result');
+
+            function readDemoFormSnapshot() {
+                const fd = new FormData(formEl);
+                const snap = {};
+                for (const [k, v] of fd.entries()) {
+                    if (k === 'gallery') {
+                        try { snap[k] = JSON.parse(String(v || '[]')); } catch (_) { snap[k] = String(v); }
+                    } else {
+                        snap[k] = String(v);
+                    }
+                }
+                formOutEl.textContent = JSON.stringify(snap, null, 2);
+            }
+
+            const pickers = [
+                createFilePicker(document.getElementById('picker-compact'), { name: 'cover', variant: 'compact', theme: state.theme, colorScheme: state.colorScheme, locale: state.locale, onChange: readDemoFormSnapshot }),
+                createFilePicker(document.getElementById('picker-card'), { name: 'banner', variant: 'card', theme: state.theme, colorScheme: state.colorScheme, locale: state.locale, onChange: readDemoFormSnapshot }),
+                createFilePicker(document.getElementById('picker-dropzone'), { name: 'hero', variant: 'dropzone', theme: state.theme, colorScheme: state.colorScheme, locale: state.locale, onChange: readDemoFormSnapshot }),
+                createFilePicker(document.getElementById('picker-avatar'), { name: 'avatar', variant: 'avatar', theme: state.theme, colorScheme: state.colorScheme, locale: state.locale, onChange: readDemoFormSnapshot }),
+                createFilePicker(document.getElementById('picker-input'), { name: 'doc', variant: 'input', theme: state.theme, colorScheme: state.colorScheme, locale: state.locale, onChange: readDemoFormSnapshot }),
+                createFilePicker(document.getElementById('picker-multi'), { name: 'gallery', variant: 'compact', multiple: true, maxFiles: 6, theme: state.theme, colorScheme: state.colorScheme, locale: state.locale, onChange: readDemoFormSnapshot }),
+            ];
+
+            formEl.addEventListener('submit', (e) => {
+                e.preventDefault();
+                readDemoFormSnapshot();
+            });
+            formEl.addEventListener('reset', () => {
+                setTimeout(readDemoFormSnapshot, 0);
+            });
+
+            function syncAll() {
+                document.documentElement.dataset.pageScheme = state.colorScheme === 'dark' ? 'dark' : 'light';
+                dialogHost.updateOptions({
+                    theme: state.theme,
+                    colorScheme: state.colorScheme,
+                    locale: state.locale,
+                    iconSet: state.iconSet,
+                });
+            }
+
+            document.getElementById('ctrl-theme').addEventListener('change', (e) => {
+                state.theme = e.target.value;
+                browser.setTheme(state.theme);
+                pickers.forEach((p) => p.setTheme(state.theme));
+                syncAll();
+            });
+
+            document.getElementById('ctrl-scheme').addEventListener('change', (e) => {
+                state.colorScheme = e.target.value;
+                browser.setColorScheme(state.colorScheme);
+                pickers.forEach((p) => p.setColorScheme(state.colorScheme));
+                syncAll();
+            });
+
+            document.getElementById('ctrl-locale').addEventListener('change', (e) => {
+                state.locale = e.target.value;
+                browser.setLocale(state.locale);
+                pickers.forEach((p) => p.setLocale(state.locale));
+                syncAll();
+            });
+
+            document.getElementById('ctrl-icons').addEventListener('change', (e) => {
+                state.iconSet = e.target.value;
+                browser.setIconSet(state.iconSet);
+                syncAll();
+            });
+
+            document.getElementById('btn-reset').addEventListener('click', async () => {
+                await transport.reset();
+                browser.refresh();
+            });
+
+            const outEl = document.getElementById('dialog-result');
+            document.querySelectorAll('[data-open-mode]').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    const files = await openFileManager({
+                        mode: btn.dataset.openMode,
+                        position: btn.dataset.pos || 'end',
+                        multiple: btn.dataset.multi === '1',
+                        theme: state.theme,
+                        colorScheme: state.colorScheme,
+                        locale: state.locale,
+                        iconSet: state.iconSet,
+                    });
+                    outEl.textContent = JSON.stringify(files.map((f) => ({
+                        name: f.name,
+                        path: f.path,
+                        size: f.size,
+                        mime: f.mime,
+                        urlPreview: typeof f.url === 'string' ? f.url.slice(0, 64) + (f.url.length > 64 ? '…' : '') : null,
+                    })), null, 2);
+                });
+            });
+        })();
+    </script>
+</body>
+</html>
