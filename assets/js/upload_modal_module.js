@@ -155,7 +155,7 @@ async function readImageDimensionsFromHeader(file) {
                     || (marker >= 0xC5 && marker <= 0xC7)
                     || (marker >= 0xC9 && marker <= 0xCB)
                     || (marker >= 0xCD && marker <= 0xCF);
-                if (isSof && offset + 7 <= len) {
+                if (isSof && segLen >= 7 && offset + 7 <= segEnd) {
                     const rawW = view.getUint16(offset + 5, false);
                     const rawH = view.getUint16(offset + 3, false);
                     return exifSwapsAxes ? { width: rawH, height: rawW } : { width: rawW, height: rawH };
@@ -216,7 +216,7 @@ export async function checkClientImageConstraints(ctrl, file) {
     if (!dims || dims.width <= 0 || dims.height <= 0) {
         return null;
     }
-    const c = ctrl.getImageConstraints?.() ?? ctrl.imageConstraintsValue ?? {};
+    const c = ic;
     if ((c.minWidth && dims.width < c.minWidth) || (c.minHeight && dims.height < c.minHeight)) {
         return ctrl.t('errors.image_too_small', {
             name: file.name,
@@ -277,7 +277,9 @@ function resolveVolumeDisplayLabel(ctrl, volumeName) {
 
 export function openUploadModal(ctrl, targetOverride = null, targetVolume = null) {
     const targetDir = typeof targetOverride === 'string' ? targetOverride : ctrl.pathValue;
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const volLabel = resolveVolumeDisplayLabel(ctrl, sourceVolume);
     const isCrossVolume = Boolean(sourceVolume && ctrl.volumeValue && sourceVolume !== ctrl.volumeValue);
     const targetLabel = targetDir
@@ -291,16 +293,29 @@ export function openUploadModal(ctrl, targetOverride = null, targetVolume = null
         : '';
     const imgConstraintHint = formatImageConstraintsHint(ctrl);
     const directCfg = ctrl.getDirectUpload?.() ?? ctrl.directUploadValue;
-    const allowList = Array.isArray(ctrl.uploadAllowValue) ? ctrl.uploadAllowValue : [];
+    const rawAllow = typeof ctrl._memoJsonValue === 'function'
+        ? ctrl._memoJsonValue('uploadAllowValue', 'upload-allow', [])
+        : ctrl.uploadAllowValue;
+    const allowList = Array.isArray(rawAllow) ? rawAllow : [];
+    const IMG_EXT_ALLOW = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg', 'tif', 'tiff']);
     const imageOnlyAllow = allowList.length > 0
-        && allowList.every((p) => String(p || '').trim().toLowerCase().startsWith('image/'));
+        && allowList.every((p) => {
+            const norm = String(p || '').trim().toLowerCase();
+            return norm.startsWith('image/') || IMG_EXT_ALLOW.has(norm.startsWith('.') ? norm.slice(1) : norm);
+        });
+    const svgOnlyAllow = allowList.length > 0
+        && allowList.every((p) => {
+            const norm = String(p || '').trim().toLowerCase();
+            return norm === 'image/svg+xml' || norm === 'svg' || norm === '.svg';
+        });
     const serverSideImages = Boolean(directCfg?.serverSideImages || imgConstraintHint);
     const isDirectActive = Boolean(
         directCfg?.enabled
+        && !svgOnlyAllow
         && !(imageOnlyAllow && serverSideImages)
         && (ctrl._getApiUrl?.('presignUrlValue') ?? ctrl.presignUrlValue)
         && (ctrl._getApiUrl?.('presignCompleteUrlValue') ?? ctrl.presignCompleteUrlValue)
-        && (directCfg.volumeDrivers?.[sourceVolume || ''] || '') === 'AwsS3',
+        && Boolean(directCfg.volumeDrivers && Object.prototype.hasOwnProperty.call(directCfg.volumeDrivers, sourceVolume || '') && directCfg.volumeDrivers[sourceVolume || ''] === 'AwsS3'),
     );
     const modalMax = ctrl.getEffectiveMaxUploadForVolume(sourceVolume, isDirectActive);
     const maxHint = [
@@ -393,12 +408,15 @@ export function openUploadModal(ctrl, targetOverride = null, targetVolume = null
         }
         const signal = ctrl.createModalActionSignal?.();
         try {
-            const ok = await ctrl.callAction('importUrl', { url, targetDir, volume: sourceVolume }, signal ? { signal } : {});
+            const ok = await ctrl.callAction('importUrl', { profile: sourceProfile, locale: sourceLocale, url, targetDir, volume: sourceVolume }, signal ? { signal } : {});
             if (!ok || ctrl.isDisconnected || signal?.aborted) {
                 return;
             }
             if (ctrl.hasModalBodyTarget && ctrl.modalBodyTarget?.contains?.(urlForm)) {
                 ctrl.closeModal();
+            }
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
             }
             const curCaps = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
             const needsTree = curCaps.showFolderItemCount === true;
@@ -483,7 +501,7 @@ function openCancelUploadConfirmModal(ctrl, message, onConfirm) {
 
     const wasInUploadModal = Boolean(ctrl.modalBodyTarget.querySelector('[data-upload-modal-queue]'));
     const prevTargetDir = typeof ctrl.uploadTargetDir === 'string' ? ctrl.uploadTargetDir : ctrl.pathValue;
-    const prevTargetVol = (typeof ctrl.uploadTargetVolume === 'string' && ctrl.uploadTargetVolume !== '')
+    const prevTargetVol = typeof ctrl.uploadTargetVolume === 'string'
         ? ctrl.uploadTargetVolume
         : ctrl.volumeValue;
     const finishModal = () => {
@@ -518,9 +536,10 @@ function openCancelUploadConfirmModal(ctrl, message, onConfirm) {
 }
 
 function formatUploadJobProgress(ctrl, job) {
-    const pct = typeof job.directProgress === 'number'
-        ? Math.max(0, Math.min(100, job.directProgress))
+    const rawPct = typeof job.directProgress === 'number'
+        ? job.directProgress
         : Math.round((job.chunkIndex / Math.max(1, job.totalChunks)) * 100);
+    const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
     if (job.paused) {
         return { pct, text: `${ctrl.t('messages.upload_paused')} • ${pct}%` };
     }
@@ -610,18 +629,20 @@ function selectVisibleUploadJobs(allJobs) {
     if (allJobs.length <= MAX_VISIBLE_QUEUE_ROWS) {
         return { visibleJobs: allJobs, hiddenCount: 0 };
     }
-    const priority = [];
+    const active = [];
+    const errored = [];
     const queued = [];
     for (const j of allJobs) {
-        if (j.error || j.status === 'uploading' || j.paused || j.retrying) {
-            priority.push(j);
+        if (j.error) {
+            errored.push(j);
+        } else if (j.status === 'uploading' || j.paused || j.retrying) {
+            active.push(j);
         } else {
             queued.push(j);
         }
     }
-    const visibleJobs = priority.length >= MAX_VISIBLE_QUEUE_ROWS
-        ? priority.slice(0, MAX_VISIBLE_QUEUE_ROWS)
-        : priority.concat(queued.slice(0, MAX_VISIBLE_QUEUE_ROWS - priority.length));
+    const priority = active.concat(errored, queued);
+    const visibleJobs = priority.slice(0, MAX_VISIBLE_QUEUE_ROWS);
     return {
         visibleJobs,
         hiddenCount: Math.max(0, allJobs.length - visibleJobs.length),
@@ -664,7 +685,7 @@ function syncUploadQueueContainer(ctrl, container, visibleJobs, getHtml, structK
         if (state.rowCache.size === 0) {
             populateQueueRowCache(container, state);
         }
-        if (state.rowCache.size > 0) {
+        if (state.rowCache.size > 0 || (visibleJobs.length > 0 && visibleJobs.every((j) => Boolean(j.error)))) {
             let allMatched = true;
             for (const job of visibleJobs) {
                 if (job.error) {
@@ -680,6 +701,7 @@ function syncUploadQueueContainer(ctrl, container, visibleJobs, getHtml, structK
                 if (entry.row.dataset.fmLastPct !== pctStr) {
                     if (entry.bar) {
                         entry.bar.style.transform = `scaleX(${pct / 100})`;
+                        entry.bar.setAttribute?.('aria-valuenow', String(pct));
                     }
                     entry.row.dataset.fmLastPct = pctStr;
                 }
@@ -761,14 +783,14 @@ export function renderUploadQueue(ctrl) {
 
             return `<div class="liveux-fm-row liveux-fm-text-sm liveux-fm-upload-row ${job.paused ? 'is-paused' : ''}" data-job-row="${safeJobId}" data-fm-last-pct="${pct}%" data-fm-last-text="${ctrl.escapeAttr(text)}">
                     <span class="liveux-fm-truncate" style="max-width:170px;" title="${ctrl.escapeAttr(job.file.name)}">${ctrl.escapeHtml(job.file.name)}</span>
-                    <div class="liveux-fm-progress"><div class="liveux-fm-progress-bar ${job.paused ? 'is-warning' : ''}" data-job-bar style="transform:scaleX(${pct / 100})"></div></div>
+                    <div class="liveux-fm-progress"><div class="liveux-fm-progress-bar ${job.paused ? 'is-warning' : ''}" data-job-bar role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${ctrl.escapeAttr(job.file.name)}" style="transform:scaleX(${pct / 100})"></div></div>
                     <span class="liveux-fm-mono liveux-fm-text-xs liveux-fm-shrink-0" data-job-status>${ctrl.escapeHtml(text)}</span>
                     <span class="liveux-fm-row-sm liveux-fm-shrink-0">${pauseResumeBtn}${cancelBtn}</span>
                 </div>`;
         }).join('');
 
         const moreHtml = hiddenCount > 0
-            ? `<div class="liveux-fm-muted liveux-fm-text-xs" style="text-align:center;padding:3px 0;">+${ctrl.escapeHtml(ctrl.formatNumber(hiddenCount))}</div>`
+            ? `<div class="liveux-fm-muted liveux-fm-text-xs" role="note" aria-label="${ctrl.escapeAttr(`+${ctrl.formatNumber(hiddenCount)}`)}" style="text-align:center;padding:3px 0;">+${ctrl.escapeHtml(ctrl.formatNumber(hiddenCount))}</div>`
             : '';
 
         cachedHtml = queueHeaderHtml + rowsHtml + moreHtml;

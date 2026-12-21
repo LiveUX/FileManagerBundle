@@ -15,6 +15,7 @@ use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use SplFileInfo;
 use Symfony\Contracts\Service\ResetInterface;
+use Throwable;
 use WeakMap;
 
 final class ThumbnailManager implements ResetInterface
@@ -128,7 +129,7 @@ final class ThumbnailManager implements ResetInterface
         $quality = min(100, max(10, (int) ($profile->thumbnail['quality'] ?? 80)));
         $fit = (string) ($profile->thumbnail['fit'] ?? 'contain');
         $baseScope = $profile->basePath !== ''
-            ? '|b:' . substr(md5(strtolower(rtrim(str_replace('\\', '/', $profile->basePath), '/'))), 0, 8)
+            ? '|b:' . substr(md5(PathNormalizer::foldCaseInsensitivePath(rtrim(str_replace('\\', '/', $profile->basePath), '/'))), 0, 8)
             : '';
 
         $spec = [
@@ -507,25 +508,29 @@ final class ThumbnailManager implements ResetInterface
         }
 
         $deleted = 0;
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::CHILD_FIRST,
-        );
+        try {
+            $iterator = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            );
 
-        /** @var SplFileInfo $file */
-        foreach ($iterator as $file) {
-            if ($file->isDir()) {
-                if (!$dryRun && !$file->isLink()) {
-                    @rmdir($file->getPathname());
+            /** @var SplFileInfo $file */
+            foreach ($iterator as $file) {
+                if ($file->isDir()) {
+                    if (!$dryRun && !$file->isLink()) {
+                        @rmdir($file->getPathname());
+                    }
+                    continue;
                 }
-                continue;
+                if ($file->isLink() || !$file->isFile() || !$this->isManagedCacheFile($file)) {
+                    continue;
+                }
+                if ($dryRun || @unlink($file->getPathname())) {
+                    ++$deleted;
+                }
             }
-            if ($file->isLink() || !$file->isFile() || !$this->isManagedCacheFile($file)) {
-                continue;
-            }
-            if ($dryRun || @unlink($file->getPathname())) {
-                ++$deleted;
-            }
+        } catch (Throwable) {
+            return $deleted;
         }
 
         return $deleted;
@@ -545,18 +550,22 @@ final class ThumbnailManager implements ResetInterface
         }
 
         $files = [];
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::LEAVES_ONLY,
-        );
+        try {
+            $iterator = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::LEAVES_ONLY,
+            );
 
-        /** @var SplFileInfo $file */
-        foreach ($iterator as $file) {
-            if ($file->isLink() || !$file->isFile() || !$this->isManagedCacheFile($file)) {
-                continue;
+            /** @var SplFileInfo $file */
+            foreach ($iterator as $file) {
+                if ($file->isLink() || !$file->isFile() || !$this->isManagedCacheFile($file)) {
+                    continue;
+                }
+                $normalized = str_replace('\\', '/', $file->getRealPath() ?: $file->getPathname());
+                $files[$normalized] = true;
             }
-            $normalized = str_replace('\\', '/', $file->getRealPath() ?: $file->getPathname());
-            $files[$normalized] = true;
+        } catch (Throwable) {
+            return $files;
         }
 
         return $files;
@@ -631,7 +640,9 @@ final class ThumbnailManager implements ResetInterface
     {
         $normalized = rtrim(str_replace('\\', '/', $path), '/');
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_strtolower($normalized, 'UTF-8') : $normalized;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')
+            ? PathNormalizer::foldCaseInsensitivePath($normalized)
+            : $normalized;
     }
 
     /**
@@ -677,17 +688,21 @@ final class ThumbnailManager implements ResetInterface
 
         $files = 0;
         $bytes = 0;
-        $iterator = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::LEAVES_ONLY,
-        );
+        try {
+            $iterator = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($resolved, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::LEAVES_ONLY,
+            );
 
-        /** @var SplFileInfo $file */
-        foreach ($iterator as $file) {
-            if ($file->isFile() && !$file->isLink() && $this->isManagedCacheFile($file)) {
-                ++$files;
-                $bytes += (int) $file->getSize();
+            /** @var SplFileInfo $file */
+            foreach ($iterator as $file) {
+                if (!$file->isLink() && $file->isFile() && $this->isManagedCacheFile($file)) {
+                    ++$files;
+                    $bytes += (int) $file->getSize();
+                }
             }
+        } catch (Throwable) {
+            return ['files' => $files, 'bytes' => $bytes];
         }
 
         return ['files' => $files, 'bytes' => $bytes];

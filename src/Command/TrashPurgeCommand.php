@@ -65,7 +65,17 @@ final class TrashPurgeCommand extends Command
 
                 return Command::FAILURE;
             }
-            $overrideDays = (int) $rawDays;
+            $digits = ltrim($rawDays, '0');
+            if ($digits === '') {
+                $overrideDays = 0;
+            } elseif (strlen($digits) > 18) {
+                $io->error(sprintf('Invalid --days value "%s". Value exceeds maximum allowed retention days.', (string) $daysOpt));
+
+                return Command::FAILURE;
+            } else {
+                $maxDays = intdiv(PHP_INT_MAX, 86400);
+                $overrideDays = min((int) $digits, $maxDays);
+            }
         }
 
         try {
@@ -168,7 +178,7 @@ final class TrashPurgeCommand extends Command
 
     private function countExpiredEntries(ProfileConfig $profile, string $volumeName, ?int $overrideDays): int
     {
-        $days = $overrideDays ?? (int) ($profile->trash['retention_days'] ?? 30);
+        $days = min(max(0, $overrideDays ?? (int) ($profile->trash['retention_days'] ?? 30)), intdiv(PHP_INT_MAX, 86400));
         $cutoff = time() - ($days * 86400);
         $count = 0;
 
@@ -190,7 +200,7 @@ final class TrashPurgeCommand extends Command
         $resolved = is_string($real) ? $real : $rawPath;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? PathNormalizer::foldCaseInsensitivePath($forward) : $forward;
     }
 
     private function normalizeTrashDirectory(string $rawTrashDir, PathNormalizer $pathNormalizer): string
@@ -207,7 +217,7 @@ final class TrashPurgeCommand extends Command
     private function buildPhysicalTrashKey(VolumeConfig $volume, string $trashDir): string
     {
         $trashKey = ($volume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin'))
-            ? mb_strtolower($trashDir, 'UTF-8')
+            ? PathNormalizer::foldCaseInsensitivePath($trashDir)
             : $trashDir;
         $driver = strtolower($volume->driver);
         $serviceId = trim((string) ($volume->driverOptions['service'] ?? ''));

@@ -79,12 +79,14 @@ final class EnrichMetadataCommand extends Command
         $force = (bool) $input->getOption('force');
         $dryRun = (bool) $input->getOption('dry-run');
         $rawLimit = is_string($limitOpt) ? trim($limitOpt) : '50';
-        if (!ctype_digit($rawLimit) || (int) $rawLimit < 1) {
+        $limitDigits = ltrim($rawLimit, '0');
+        $parsedLimit = $limitDigits !== '' ? filter_var($limitDigits, FILTER_VALIDATE_INT) : false;
+        if (!ctype_digit($rawLimit) || $parsedLimit === false || $parsedLimit < 1) {
             $io->error(sprintf('Invalid --limit value "%s". Expected a positive integer.', (string) $limitOpt));
 
             return Command::FAILURE;
         }
-        $limit = (int) $rawLimit;
+        $limit = $parsedLimit;
 
         try {
             $profiles = $this->scanner->resolveTargetProfiles($profileName);
@@ -249,6 +251,8 @@ final class EnrichMetadataCommand extends Command
             $this->metadataStorage->preload(array_map(static fn (array $item): string => $item['canonical'], $batch));
         }
 
+        $mimeTypes = \Symfony\Component\Mime\MimeTypes::getDefault();
+        $mimesByExt = [];
         foreach ($batch as $item) {
             if ($processedGlobal >= $limit) {
                 break;
@@ -260,7 +264,9 @@ final class EnrichMetadataCommand extends Command
             }
 
             $itemExt = $item['extension'];
-            $candidateMimes = $itemExt !== '' ? \Symfony\Component\Mime\MimeTypes::getDefault()->getMimeTypes($itemExt) : [];
+            $candidateMimes = $itemExt !== ''
+                ? ($mimesByExt[$itemExt] ??= $mimeTypes->getMimeTypes($itemExt))
+                : [];
             if ($candidateMimes !== [] && !$this->supportsAnyCandidateMime(array_values($candidateMimes))) {
                 ++$stats['skipped'];
                 continue;
@@ -298,7 +304,10 @@ final class EnrichMetadataCommand extends Command
     {
         $meta = $this->metadataStorage->get($canonical);
 
-        return $meta->alt !== null && ($meta->tags !== [] || $meta->title !== null || $meta->caption !== null);
+        return $meta->alt !== null
+            && $meta->title !== null
+            && $meta->caption !== null
+            && $meta->tags !== [];
     }
 
     /**
@@ -347,6 +356,6 @@ final class EnrichMetadataCommand extends Command
         $resolved = is_string($real) ? $real : $rawPath;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? PathNormalizer::foldCaseInsensitivePath($forward) : $forward;
     }
 }

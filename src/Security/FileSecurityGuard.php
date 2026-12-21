@@ -276,6 +276,11 @@ final class FileSecurityGuard implements ResetInterface
             mb_strtolower($foldedNfc, 'UTF-8'),
             mb_strtolower($foldedNfkc, 'UTF-8'),
             mb_strtolower($skeleton, 'UTF-8'),
+            PathNormalizer::foldCaseInsensitivePath($nfcBase),
+            PathNormalizer::foldCaseInsensitivePath($nfkcBase),
+            PathNormalizer::foldCaseInsensitivePath($foldedNfc),
+            PathNormalizer::foldCaseInsensitivePath($foldedNfkc),
+            PathNormalizer::foldCaseInsensitivePath($skeleton),
         ]) as $candidateLower) {
             $this->assertNotBlockedCandidate($candidateLower, $nfcBase);
         }
@@ -363,6 +368,11 @@ final class FileSecurityGuard implements ResetInterface
             mb_strtolower($foldedNfc, 'UTF-8'),
             mb_strtolower($foldedNfkc, 'UTF-8'),
             mb_strtolower($skeleton, 'UTF-8'),
+            PathNormalizer::foldCaseInsensitivePath($nfcBase),
+            PathNormalizer::foldCaseInsensitivePath($nfkcBase),
+            PathNormalizer::foldCaseInsensitivePath($foldedNfc),
+            PathNormalizer::foldCaseInsensitivePath($foldedNfkc),
+            PathNormalizer::foldCaseInsensitivePath($skeleton),
         ]) as $candidateLower) {
             $this->assertNotBlockedFolderCandidate($candidateLower, $nfcBase);
         }
@@ -725,7 +735,7 @@ final class FileSecurityGuard implements ResetInterface
         }
 
         $isAscii = UnicodeHelper::isPrintableAscii($cleanPath);
-        $lowerPath = $isAscii ? strtolower($cleanPath) : mb_strtolower(UnicodeHelper::toNfc($cleanPath), 'UTF-8');
+        $lowerPath = $isAscii ? strtolower($cleanPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($cleanPath)));
         if (str_starts_with($trashDir, $lowerPath . '/')) {
             throw new InvalidPathException('Cannot modify or delete an ancestor folder of the trash directory.', 'errors.trash_access_forbidden');
         }
@@ -916,12 +926,12 @@ final class FileSecurityGuard implements ResetInterface
         $prefix = $this->extractLeadingSegments($cleanPath, $trashSlashes + 1);
         $prefixAscii = $isAscii === true ? true : UnicodeHelper::isPrintableAscii($prefix);
 
-        $lowerPrefix = $prefixAscii ? strtolower($prefix) : mb_strtolower(UnicodeHelper::toNfc($prefix), 'UTF-8');
+        $lowerPrefix = $prefixAscii ? strtolower($prefix) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($prefix)));
         if ($lowerPrefix === $trashDir) {
             return true;
         }
-        if (!$prefixAscii || str_contains($lowerPrefix, ' ')) {
-            $trashSkeleton = $this->resolveTrashSkeleton($trashDir);
+        $trashSkeleton = $this->resolveTrashSkeleton($trashDir);
+        if ($trashSkeleton !== $trashDir || !$prefixAscii || str_contains($lowerPrefix, ' ')) {
             if ($trashSkeleton !== '') {
                 $skeletonPrefix = $prefixAscii
                     ? str_replace(' ', '', $lowerPrefix)
@@ -1255,16 +1265,28 @@ final class FileSecurityGuard implements ResetInterface
 
         $normalized = trim(str_replace('\\', '/', UnicodeHelper::trimSpaces($rawTrash)), '/');
         if ($normalized === '') {
-            $resolved = '';
+            $resolved = '.trash';
         } else {
-            $segments = array_values(array_filter(
-                explode('/', $normalized),
-                static fn (string $seg): bool => $seg !== '' && $seg !== '.',
-            ));
-            $joined = implode('/', $segments);
-            $resolved = UnicodeHelper::isPrintableAscii($joined)
-                ? strtolower($joined)
-                : mb_strtolower(UnicodeHelper::toNfc($joined), 'UTF-8');
+            $segments = [];
+            $hasParentTraversal = false;
+            foreach (explode('/', $normalized) as $seg) {
+                $trimmedSeg = UnicodeHelper::trimSpaces($seg);
+                if ($trimmedSeg === '..') {
+                    $hasParentTraversal = true;
+                    break;
+                }
+                if ($trimmedSeg !== '' && $trimmedSeg !== '.') {
+                    $segments[] = $trimmedSeg;
+                }
+            }
+            $joined = $hasParentTraversal ? '' : implode('/', $segments);
+            if ($joined === '') {
+                $resolved = '.trash';
+            } else {
+                $resolved = UnicodeHelper::isPrintableAscii($joined)
+                    ? strtolower($joined)
+                    : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($joined)));
+            }
         }
 
         if (count($this->trashDirCache) >= 256) {
@@ -1294,7 +1316,7 @@ final class FileSecurityGuard implements ResetInterface
             throw new UploadValidationException('Filename is invalid.', 'errors.invalid_filename');
         }
 
-        if ($strictOsChars && preg_match('/[:<>"|?*]/', $rawBase) === 1) {
+        if ($strictOsChars && (preg_match('/[:<>"|?*]/', $rawBase) === 1 || preg_match('/[:<>"|?*]/', UnicodeHelper::toNfkc($rawBase)) === 1)) {
             throw new UploadValidationException('Filename is invalid.', 'errors.invalid_filename');
         }
     }
@@ -1307,7 +1329,7 @@ final class FileSecurityGuard implements ResetInterface
                 continue;
             }
             $folded = UnicodeHelper::foldDotEquivalents(UnicodeHelper::visibleSkeleton(UnicodeHelper::toNfkc($segment)));
-            $parts[] = mb_strtolower($folded, 'UTF-8');
+            $parts[] = str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath($folded));
             if ($maxSegments !== null && count($parts) >= $maxSegments) {
                 break;
             }

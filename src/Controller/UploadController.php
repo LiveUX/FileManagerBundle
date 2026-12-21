@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Controller;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
@@ -61,25 +62,21 @@ final readonly class UploadController
         }
 
         try {
-            $profileName = $this->scalarPostString($post, 'profile', 'default');
-            $volumeName = $post['volume'] ?? null;
-            if (is_array($volumeName) || is_array($post['uploadId'] ?? null) || is_array($post['filename'] ?? null)) {
-                return $this->privateJsonResponse([
-                    'ok' => false,
-                    'error' => $this->messageTranslator->trans('errors.invalid_json', [], $this->messageTranslator->resolveLocale($request), 'Invalid request parameter.'),
-                ], Response::HTTP_BAD_REQUEST);
-            }
+            $rawProfile = $this->scalarPostString($post, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
+            $volumeName = $this->optionalPostString($post, 'volume');
             $directory = $this->scalarPostString($post, 'path', '');
-            $uploadId = $post['uploadId'] ?? null;
+            $uploadId = $this->optionalPostString($post, 'uploadId');
             $chunkIndex = $this->parseNonNegativePostInt($post, 'chunkIndex', 0);
             $totalChunks = $this->parseNonNegativePostInt($post, 'totalChunks', 1);
             if ($chunkIndex === null || $totalChunks === null || $totalChunks < 1) {
                 return $this->privateJsonResponse([
                     'ok' => false,
                     'error' => $this->messageTranslator->trans('errors.invalid_json', [], $this->messageTranslator->resolveLocale($request), 'Invalid request parameter.'),
+                    'code' => 'errors.invalid_json',
                 ], Response::HTTP_BAD_REQUEST);
             }
-            $originalName = $post['filename'] ?? null;
+            $originalName = $this->optionalPostString($post, 'filename');
 
             try {
                 $profile = $this->configProvider->getProfile($profileName);
@@ -95,6 +92,7 @@ final readonly class UploadController
                 return $this->privateJsonResponse([
                     'ok' => false,
                     'error' => $this->messageTranslator->trans('errors.no_file_uploaded', [], $locale, 'No file uploaded.'),
+                    'code' => 'errors.no_file_uploaded',
                 ], Response::HTTP_BAD_REQUEST);
             }
 
@@ -105,23 +103,29 @@ final readonly class UploadController
             // Release PHP session lock after CSRF validation (warming lazy security token first) so parallel_uploads run concurrently.
             SessionLockReleaser::release($request, $this->tokenStorage);
 
-            $resolvedVolumeName = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
+            $uploadedAt = new DateTimeImmutable();
+            $resolvedVolumeName = $volumeName !== null && $volumeName !== '' ? $volumeName : null;
             $result = $this->uploadManager->handleUpload(
                 profile: $profile,
                 uploadedFile: $file,
                 targetDirectory: $directory,
                 volumeName: $resolvedVolumeName,
-                uploadId: is_string($uploadId) ? $uploadId : null,
+                uploadId: $uploadId,
                 chunkIndex: $chunkIndex,
                 totalChunks: $totalChunks,
-                originalFilename: is_string($originalName) && $originalName !== '' ? $originalName : null,
+                originalFilename: $originalName !== null && $originalName !== '' ? $originalName : null,
+                fixedDate: $uploadedAt,
             );
 
-            return $this->privateJsonResponse($this->buildSuccessPayload($result, $locale, $profile, $resolvedVolumeName));
+            return $this->privateJsonResponse($this->buildSuccessPayload($result, $locale, $profile, $resolvedVolumeName, $uploadedAt));
         } catch (AccessDeniedException $e) {
             return $this->buildExceptionResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
-            return $this->buildExceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+            $status = $e->getCode() === Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                ? Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                : Response::HTTP_UNPROCESSABLE_ENTITY;
+
+            return $this->buildExceptionResponse($e, $status, $request, $profile);
         } catch (FileException $e) {
             return $this->buildUploadFailureResponse($e, $request, $profile);
         } catch (FilesystemException|RuntimeException $e) {
@@ -135,8 +139,12 @@ final readonly class UploadController
         $requestedVolume = null;
         try {
             $payload = $this->decodeRollbackJsonBody($request);
-            $profileName = $this->scalarPostString($payload, 'profile', 'default');
+            $rawProfile = $this->scalarPostString($payload, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $rawVol = $payload['volume'] ?? null;
+            if ($rawVol !== null && !is_string($rawVol)) {
+                throw new FileManagerException('Parameter "volume" must be a string.', 'errors.invalid_json');
+            }
             $requestedVolume = is_string($rawVol) && $rawVol !== '' ? $rawVol : null;
 
             try {
@@ -155,7 +163,7 @@ final readonly class UploadController
             $tokens = $this->extractRollbackTokens($payload);
             SessionLockReleaser::release($request, $this->tokenStorage);
 
-            if (count($tokens) === 1 && !isset($payload['rollbackTokens'])) {
+            if (count($tokens) === 1 && !array_key_exists('rollbackTokens', $payload)) {
                 $outcome = $this->rollbackService->rollbackByToken($tokens[0], $profile->name);
 
                 return $this->privateJsonResponse([
@@ -170,7 +178,7 @@ final readonly class UploadController
             $allOk = true;
             $allAccessDenied = true;
             $locale = $this->messageTranslator->resolveLocale($request, $profile);
-            $executeBatch = function () use ($tokens, $profile, $locale, &$results, &$deletedCount, &$allOk, &$allAccessDenied): void {
+            $executeBatch = function () use ($tokens, $profile, $locale, $requestedVolume, &$results, &$deletedCount, &$allOk, &$allAccessDenied): void {
                 foreach ($tokens as $tok) {
                     try {
                         $outcome = $this->rollbackService->rollbackByToken($tok, $profile->name);
@@ -199,7 +207,7 @@ final readonly class UploadController
                     } catch (FilesystemException|RuntimeException $e) {
                         $allOk = false;
                         $allAccessDenied = false;
-                        $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'upload_rollback', null);
+                        $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'upload_rollback', $requestedVolume);
                         $results[] = [
                             'ok' => false,
                             'deleted' => false,
@@ -224,7 +232,11 @@ final readonly class UploadController
         } catch (AccessDeniedException $e) {
             return $this->buildExceptionResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
-            return $this->buildExceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+            $status = $e->getCode() === Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                ? Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                : Response::HTTP_UNPROCESSABLE_ENTITY;
+
+            return $this->buildExceptionResponse($e, $status, $request, $profile);
         } catch (FilesystemException|RuntimeException $e) {
             return $this->buildUploadFailureResponse($e, $request, $profile, 'upload_rollback', $requestedVolume);
         }
@@ -254,6 +266,7 @@ final readonly class UploadController
         string $locale,
         ?ProfileConfig $profile = null,
         ?string $volumeName = null,
+        ?DateTimeImmutable $uploadedAt = null,
     ): array {
         $payload = ['ok' => true, ...$result];
         if (is_string($result['duplicateOf'] ?? null) && $result['duplicateOf'] !== '') {
@@ -274,8 +287,10 @@ final readonly class UploadController
             && $result['path'] !== ''
         ) {
             try {
-                $vol = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-                $payload['rollbackToken'] = $this->rollbackService->issueToken($profile, $vol, $result['path']);
+                $vol = $uploadedAt !== null
+                    ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $uploadedAt)
+                    : $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+                $payload['rollbackToken'] = $this->rollbackService->issueToken($profile, $vol, $result['path'], null, $uploadedAt);
             } catch (Throwable) {
                 // Never fail a completed upload if signing secret is unconfigured in minimal tests.
             }
@@ -290,13 +305,23 @@ final readonly class UploadController
     private function decodeRollbackJsonBody(Request $request): array
     {
         $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
-        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_ROLLBACK_JSON_BYTES)) {
-            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        if ($declaredLength !== '' && ctype_digit($declaredLength)) {
+            $lengthDigits = ltrim($declaredLength, '0');
+            if ($lengthDigits !== '' && (strlen($lengthDigits) > 18 || (int) $lengthDigits > self::MAX_ROLLBACK_JSON_BYTES)) {
+                throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json', [], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
+            }
         }
 
-        $rawBody = $request->getContent();
-        if (strlen($rawBody) > self::MAX_ROLLBACK_JSON_BYTES) {
-            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        $stream = $request->getContent(true);
+        try {
+            $rawBody = stream_get_contents($stream, self::MAX_ROLLBACK_JSON_BYTES + 1);
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+        if ($rawBody === false || strlen($rawBody) > self::MAX_ROLLBACK_JSON_BYTES) {
+            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json', [], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
         $decoded = json_decode($rawBody, true, 16);
@@ -315,7 +340,7 @@ final readonly class UploadController
     private function extractRollbackTokens(array $payload): array
     {
         $tokens = [];
-        if (isset($payload['rollbackTokens'])) {
+        if (array_key_exists('rollbackTokens', $payload)) {
             if (!is_array($payload['rollbackTokens'])) {
                 throw new FileManagerException('Parameter "rollbackTokens" must be an array of strings.', 'errors.invalid_json');
             }
@@ -328,7 +353,7 @@ final readonly class UploadController
                 }
                 $tokens[] = trim($raw);
             }
-        } elseif (isset($payload['rollbackToken'])) {
+        } elseif (array_key_exists('rollbackToken', $payload)) {
             if (!is_string($payload['rollbackToken']) || trim($payload['rollbackToken']) === '') {
                 throw new FileManagerException('Parameter "rollbackToken" must be a non-empty string.', 'errors.invalid_json');
             }
@@ -355,6 +380,7 @@ final readonly class UploadController
                 $locale,
                 'Upload request exceeds PHP post_max_size (%limit%).',
             ),
+            'code' => 'errors.php_post_max_size',
         ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
     }
 
@@ -423,18 +449,30 @@ final readonly class UploadController
      */
     private function scalarPostString(array $post, string $key, string $default = ''): string
     {
-        $val = $post[$key] ?? null;
-        if (is_string($val)) {
-            return $val;
+        if (!array_key_exists($key, $post) || $post[$key] === null) {
+            return $default;
         }
-        if (is_int($val) || is_float($val)) {
-            return (string) $val;
-        }
-        if (is_array($val)) {
+        $val = $post[$key];
+        if (!is_string($val)) {
             throw new FileManagerException(sprintf('Parameter "%s" must be a string.', $key), 'errors.invalid_json');
         }
 
-        return $default;
+        return $val;
+    }
+
+    /**
+     * @param array<string, mixed> $post
+     */
+    private function optionalPostString(array $post, string $key): ?string
+    {
+        if (!array_key_exists($key, $post) || $post[$key] === null) {
+            return null;
+        }
+        if (!is_string($post[$key])) {
+            throw new FileManagerException(sprintf('Parameter "%s" must be a string.', $key), 'errors.invalid_json');
+        }
+
+        return $post[$key];
     }
 
     private function buildPhpUploadErrorResponse(UploadedFile $file, string $locale): JsonResponse
@@ -450,13 +488,15 @@ final readonly class UploadController
                     $locale,
                     'Upload chunk exceeds PHP upload_max_filesize (%limit%).',
                 ),
-            ], Response::HTTP_UNPROCESSABLE_ENTITY);
+                'code' => 'errors.php_upload_max_filesize',
+            ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
         // Never echo PHP's raw upload error (untranslated, embeds the client-supplied filename).
         return $this->privateJsonResponse([
             'ok' => false,
             'error' => $this->messageTranslator->trans('errors.upload_failed', [], $locale, 'Upload failed.'),
+            'code' => 'errors.upload_failed',
         ], Response::HTTP_UNPROCESSABLE_ENTITY);
     }
 
@@ -470,7 +510,7 @@ final readonly class UploadController
         }
         $raw = $post[$key];
         if (is_int($raw)) {
-            return $raw >= 0 ? $raw : null;
+            return ($raw >= 0 && $raw <= 999_999_999) ? $raw : null;
         }
         if (!is_string($raw)) {
             return null;

@@ -976,7 +976,7 @@ test('browser_controller.js quota breakdown modal, folder badges, and custom UI 
 
     ctrl.cancelUploadJob('up_chunk_123456');
     assert.equal(ctrl.uploadJobs.length, 1, 'Cancelled job removed from queue');
-    assert.deepEqual(abortCalls, [{ action: 'abortUpload', uploadId: 'up_chunk_123456' }], 'Cancelling partial chunked upload notifies server abortUpload');
+    assert.deepEqual(abortCalls, [{ action: 'abortUpload', uploadId: 'up_chunk_123456', profile: '', volume: 'local', locale: 'en' }], 'Cancelling partial chunked upload notifies server abortUpload');
 
     // 10b. Chunk progress tick patches bar & status in-place without rebuilding innerHTML (prevents dropped clicks!)
     const barEl = createFakeElement('div');
@@ -2567,8 +2567,8 @@ test('Paket C optimizations: event delegation, incremental tree toggle, 0ms dial
     };
     d.frameUrlValue = '/_liveux-file-manager/dialog';
     d.profileValue = 'default';
-    d.loadedKey = 'default|volA|dir1|modal|0||||all';
-    d.loadedShellKey = 'default|||';
+    d.loadedKey = JSON.stringify(['default', 'volA', 'dir1', 'modal', 0, '', '', '', 'all']);
+    d.loadedShellKey = JSON.stringify(['default', '', '', '']);
     d.isDisconnected = false;
     let dialogFetches = 0;
     globalThis.fetch = async () => { dialogFetches += 1; throw new Error('Should not fetch when shell matches'); };
@@ -7432,7 +7432,7 @@ test('Deep Audit Hardening 9: upload_engine, navigation_async, context_menu, cru
         const crudSrc = fs.readFileSync(path.join(assetsDir, 'js/crud_modals_module.js'), 'utf8');
         const dragSrc = fs.readFileSync(path.join(assetsDir, 'js/drag_drop_module.js'), 'utf8');
         assert.match(crudSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*&&\s*!ctrl\.trashMode\s*&&\s*ctrl\.volumeValue\s*===\s*sourceVolume\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
-        assert.match(dragSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*&&\s*!ctrl\.trashMode\s*&&\s*ctrl\.volumeValue\s*===\s*viewVolume\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
+        assert.match(dragSrc, /if\s*\(\s*!ctrl\.isDisconnected\s*&&\s*!ctrl\.trashMode\s*&&\s*sameViewProfile\s*&&\s*ctrl\.volumeValue\s*===\s*viewVolume\s*\)\s*\{\s*ctrl\.clearSelection\(\);\s*\}/);
     } finally {
         globalThis.fetch = prevFetch;
         globalThis.window = prevWin;
@@ -8120,7 +8120,7 @@ test('Deep Audit Hardening 16: subfolder drop dedup, scoped setLoading, versione
     const imgEdSrc = fs.readFileSync(path.join(assetsDir, 'js/image_editor_module.js'), 'utf8');
     assert.match(imgEdSrc, /Math\.max\(Math\.abs\(dx\) \* rotW,\s*Math\.abs\(dy\) \* rotH \* targetRatio\)/);
     const dragSrc29 = fs.readFileSync(path.join(assetsDir, 'js/drag_drop_module.js'), 'utf8');
-    assert.match(dragSrc29, /if \(depth > MAX_SCAN_DEPTH\)\s*\{\s*scanTruncated = true;\s*return;\s*\}/);
+    assert.match(dragSrc29, /if \(depth > MAX_SCAN_DEPTH\)\s*\{\s*scanTruncReason = scanTruncReason \|\| 'depth';\s*return;\s*\}/);
 });
 
 test('Deep Audit Hardening 17 (Sweep 30): Editor.js destroyed guard, clipboard paste validation, single-picker ctx menu, lightbox focus, RTL submenu arrows, modal/picker a11y, Material card radii & build hygiene', async () => {

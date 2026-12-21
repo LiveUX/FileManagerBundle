@@ -8,8 +8,32 @@ export const SAFE_HASH_REF_RE = /^#[a-zA-Z0-9_.:-]+$/;
 
 const CSS_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 const TRIVIAL_SAFE_CSS_RE = /^(?:none|currentcolor|transparent|inherit|initial|unset|auto|#[0-9a-f]{3,8}|[a-z-]+)$/i;
-const CSS_URL_COMMENT_RE = /url\s*\([^)]*(?:\/\*|\*\/)/i;
-const CSS_DANGEROUS_TOKENS_RE = /@import|javascript:|vbscript:|expression\(|-moz-binding|behavior:|data:text\/html|data:image\/svg|(?:-webkit-)?image-set\(|(?:-webkit-)?cross-fade\(|(?:-moz-)?element\(|data:/i;
+const CSS_DANGEROUS_TOKENS_RE = /@import|javascript:|vbscript:|expression\(|-moz-binding|behavior:|(?:-webkit-)?image-set\(|(?:-webkit-)?cross-fade\(|(?:-moz-)?element\(|data:/i;
+
+function hasCommentInsideUrl(raw) {
+    const lower = raw.toLowerCase();
+    let idx = lower.indexOf('url');
+    while (idx !== -1) {
+        let pos = idx + 3;
+        while (pos < lower.length && lower.charCodeAt(pos) <= 32) {
+            pos += 1;
+        }
+        if (lower.charCodeAt(pos) === 40) {
+            const close = lower.indexOf(')', pos + 1);
+            if (close === -1) {
+                return false;
+            }
+            const inner = lower.slice(pos + 1, close);
+            if (inner.includes('/*') || inner.includes('*/')) {
+                return true;
+            }
+            idx = lower.indexOf('url', close + 1);
+            continue;
+        }
+        idx = lower.indexOf('url', idx + 3);
+    }
+    return false;
+}
 const CSS_UNSAFE_FUNC_RE = /(?:url|src|image)\((?!(["']?)#[a-z0-9_.:-]+\1\))/i;
 const CSS_ESCAPE_LINE_RE = /\\(?:\r\n|[\r\n\f])/g;
 const CSS_ESCAPE_CHAR_RE = /\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n\f0-9a-fA-F])/g;
@@ -56,7 +80,7 @@ export function hasUnsafeCssValue(rawCss) {
     if (!CSS_COMPLEX_SYNTAX_RE.test(raw)) {
         return hasDangerousCssTokens(raw);
     }
-    if (CSS_URL_COMMENT_RE.test(raw)) {
+    if (hasCommentInsideUrl(raw)) {
         return true;
     }
 
@@ -82,7 +106,8 @@ export function hasUnsafeCssValue(rawCss) {
     }
     const decoded = withoutComments.includes('\\') ? decodeCssEscapes(withoutComments) : withoutComments;
     const decodedAgain = decoded.includes('\\') ? decodeCssEscapes(decoded) : decoded;
-    if (decoded.replace(CSS_STRING_RE, '').includes('/*')) {
+    const decodedNoStr = decoded.replace(CSS_STRING_RE, '');
+    if (decodedNoStr.includes('/*') || decodedNoStr.includes('*/')) {
         return true;
     }
     if (hasDangerousCssTokens(raw)) {

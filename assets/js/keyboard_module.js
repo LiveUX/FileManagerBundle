@@ -41,7 +41,7 @@ export function navigateSelectionByArrow(ctrl, arrowKey) {
     } else if (effectiveArrow === 'ArrowLeft') {
         idx = Math.max(0, idx - 1);
     } else if (effectiveArrow === 'ArrowDown' || effectiveArrow === 'ArrowUp') {
-        idx = resolveVerticalArrowIndex(ctrl, cards, paths, idx, arrowKey);
+        idx = resolveVerticalArrowIndex(ctrl, cards, paths, idx, arrowKey, activeViewMode);
     }
 
     const nextPath = paths[idx];
@@ -51,10 +51,11 @@ export function navigateSelectionByArrow(ctrl, arrowKey) {
         return;
     }
     ctrl.selectedMap.clear();
+    const itemVolume = typeof nextItem.volume === 'string' ? nextItem.volume : ctrl.volumeValue;
     if (nextItem.kind === 'folder') {
-        ctrl.selectedMap.set(nextPath, { kind: 'folder', path: nextPath, name: nextItem.name, volume: ctrl.volumeValue });
+        ctrl.selectedMap.set(nextPath, { kind: 'folder', path: nextPath, name: nextItem.name, volume: itemVolume });
     } else {
-        ctrl.selectedMap.set(nextPath, { kind: 'file', path: nextPath, url: nextItem.url || '', name: nextItem.name });
+        ctrl.selectedMap.set(nextPath, { kind: 'file', path: nextPath, url: nextItem.url || '', name: nextItem.name, volume: itemVolume });
     }
     ctrl.lastSelectedPath = nextPath;
     ctrl.syncSelectionUi();
@@ -92,8 +93,8 @@ function measureCardGeometry(el, fallbackPath) {
  * preserving CSS `content-visibility: auto` on off-screen rows while remaining accurate across
  * mixed folder-tile and file-card grids and uneven final rows.
  */
-function resolveVerticalArrowIndex(ctrl, cards, paths, idx, arrowKey) {
-    if (ctrl.viewModeValue === 'list' || cards.length <= 1) {
+function resolveVerticalArrowIndex(ctrl, cards, paths, idx, arrowKey, activeViewMode = ctrl.viewModeValue) {
+    if (activeViewMode === 'list' || cards.length <= 1) {
         return arrowKey === 'ArrowDown'
             ? Math.min(paths.length - 1, idx + 1)
             : Math.max(0, idx - 1);
@@ -201,9 +202,9 @@ function trapFocusInOverlay(event, container) {
     if (!container || typeof container.querySelectorAll !== 'function' || typeof document === 'undefined') {
         return false;
     }
-    const selector = 'button:not([disabled]):not([hidden]):not(.liveux-fm-hidden), a[href]:not([hidden]):not(.liveux-fm-hidden), input:not([type="hidden"]):not([disabled]):not([hidden]):not(.liveux-fm-hidden), select:not([disabled]):not([hidden]):not(.liveux-fm-hidden), textarea:not([disabled]):not([hidden]):not(.liveux-fm-hidden), video[controls]:not([hidden]):not(.liveux-fm-hidden), audio[controls]:not([hidden]):not(.liveux-fm-hidden), iframe:not([hidden]):not(.liveux-fm-hidden), [tabindex]:not([tabindex="-1"]):not([hidden]):not(.liveux-fm-hidden)';
+    const selector = 'button:not(:disabled):not([hidden]):not(.liveux-fm-hidden), a[href]:not([hidden]):not(.liveux-fm-hidden), input:not([type="hidden"]):not(:disabled):not([hidden]):not(.liveux-fm-hidden), select:not(:disabled):not([hidden]):not(.liveux-fm-hidden), textarea:not(:disabled):not([hidden]):not(.liveux-fm-hidden), summary:not([hidden]):not(.liveux-fm-hidden), [contenteditable]:not([contenteditable="false"]):not([hidden]):not(.liveux-fm-hidden), video[controls]:not([hidden]):not(.liveux-fm-hidden), audio[controls]:not([hidden]):not(.liveux-fm-hidden), iframe:not([hidden]):not(.liveux-fm-hidden), [tabindex]:not([tabindex="-1"]):not(:disabled):not([hidden]):not(.liveux-fm-hidden)';
     const focusables = Array.from(container.querySelectorAll(selector)).filter((el) => {
-        if (el.hidden || el.closest?.('[hidden], .liveux-fm-hidden')) {
+        if (el.hidden || el.disabled || el.getAttribute?.('tabindex') === '-1' || el.closest?.('[hidden], .liveux-fm-hidden, [inert], [aria-hidden="true"], fieldset[disabled]')) {
             return false;
         }
         return true;
@@ -229,7 +230,7 @@ function trapFocusInOverlay(event, container) {
 }
 
 export function handleKeydown(ctrl, event, prePrevented = false) {
-    if (!prePrevented && event.defaultPrevented) {
+    if ((!prePrevented && event.defaultPrevented) || event.isComposing || event.keyCode === 229) {
         return;
     }
     if (event.key === 'Tab') {
@@ -465,12 +466,12 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         ctrl.selectAllVisible();
         return;
     }
-    if (mod && !event.shiftKey && keyLower === 'c' && caps.copy && ctrl.selectedMap.size > 0 && !String(window.getSelection?.() || '')) {
+    if (mod && !event.shiftKey && keyLower === 'c' && caps.copy && !ctrl.trashMode && ctrl.selectedMap.size > 0 && !String(window.getSelection?.() || '')) {
         event.preventDefault();
         ctrl.copyToClipboard('copy');
         return;
     }
-    if (mod && !event.shiftKey && keyLower === 'x' && caps.move && ctrl.selectedMap.size > 0 && !String(window.getSelection?.() || '')) {
+    if (mod && !event.shiftKey && keyLower === 'x' && caps.move && !ctrl.trashMode && ctrl.selectedMap.size > 0 && !String(window.getSelection?.() || '')) {
         event.preventDefault();
         ctrl.copyToClipboard('move');
         return;
@@ -544,7 +545,7 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         if (ctrl.selectedMap.size === 1) {
             const first = Array.from(ctrl.selectedMap.values())[0];
             if (first?.path) {
-                ctrl.openMoveModal(first.path, first.name, first.kind === 'folder');
+                ctrl.openMoveModal(first.path, first.name, first.kind === 'folder', typeof first.volume === 'string' ? first.volume : ctrl.volumeValue);
             }
         } else {
             ctrl.bulkMove();
@@ -553,13 +554,13 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         const item = ctrl.getSingleSelectedItem();
         if (item && item.kind !== 'folder') {
             event.preventDefault();
-            ctrl.openCloneModal(item.path, item.name);
+            ctrl.openCloneModal(item.path, item.name, typeof item.volume === 'string' ? item.volume : ctrl.volumeValue);
         }
     } else if (keyLower === 'i' && ctrl.selectedMap.size === 1 && caps.editMetadata && !ctrl.trashMode) {
         const item = ctrl.getSingleSelectedItem();
         if (item && item.kind === 'folder') {
             event.preventDefault();
-            ctrl.openFolderColorModal(item.path, item.name, item.color || '', item.icon || '');
+            ctrl.openFolderColorModal(item.path, item.name, item.color || '', item.icon || '', typeof item.volume === 'string' ? item.volume : ctrl.volumeValue);
         } else if (item) {
             event.preventDefault();
             ctrl.openFileMetadataModal(item);
@@ -568,7 +569,7 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         const item = ctrl.getSingleSelectedItem();
         if (item && item.kind !== 'folder' && item.isImage && ctrl.isEditableRasterExtension(item.extension)) {
             event.preventDefault();
-            ctrl.openImageEditorModal(item.path, item.name, item.url, item.downloadUrl);
+            ctrl.openImageEditorModal(item.path, item.name, item.url, item.downloadUrl, typeof item.volume === 'string' ? item.volume : ctrl.volumeValue);
         }
     } else if (keyLower === 'l' && ctrl.selectedMap.size === 1 && caps.download !== false && !ctrl.trashMode) {
         const item = ctrl.getSingleSelectedItem();
@@ -593,14 +594,14 @@ export function handleKeydown(ctrl, event, prePrevented = false) {
         const first = Array.from(ctrl.selectedMap.values())[0];
         if (first?.path) {
             event.preventDefault();
-            ctrl.openRenameModal(first.path, first.name);
+            ctrl.openRenameModal(first.path, first.name, typeof first.volume === 'string' ? first.volume : ctrl.volumeValue);
         }
     } else if (event.key === 'Enter' && ctrl.selectedMap.size > 0 && !ctrl.trashMode) {
         if (ctrl.selectedMap.size === 1) {
             const first = Array.from(ctrl.selectedMap.values())[0];
             if (first?.kind === 'folder') {
                 event.preventDefault();
-                ctrl.navigateTo(first.path, first.volume || ctrl.volumeValue);
+                ctrl.navigateTo(first.path, typeof first.volume === 'string' ? first.volume : ctrl.volumeValue);
                 return;
             }
             if (!ctrl.element.closest('dialog') && first?.path) {

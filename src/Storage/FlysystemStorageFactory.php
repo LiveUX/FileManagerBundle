@@ -148,7 +148,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             }
         }
 
-        return hash('sha256', (string) json_encode($normalized));
+        return hash('sha256', (string) json_encode($normalized, JSON_INVALID_UTF8_SUBSTITUTE));
     }
 
     /**
@@ -175,7 +175,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             }
         }
 
-        return hash('sha256', (string) json_encode($normalized));
+        return hash('sha256', (string) json_encode($normalized, JSON_INVALID_UTF8_SUBSTITUTE));
     }
 
     private function createLocalFilesystem(VolumeConfig $volume): FilesystemOperator
@@ -186,7 +186,8 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
 
         $resolvedPath = $this->pathResolver->resolve($volume->path);
         if (!is_dir($resolvedPath)) {
-            if (!@mkdir($resolvedPath, 0775, true) && !is_dir($resolvedPath)) {
+            $dirMode = $volume->private ? 0750 : 0775;
+            if (!@mkdir($resolvedPath, $dirMode, true) && !is_dir($resolvedPath)) {
                 throw new FileManagerException('Unable to initialize storage directory.', 'errors.storage_unavailable');
             }
         }
@@ -524,6 +525,7 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
         if (count($orderedPaths) < 2) {
             return [];
         }
+        $safeMax = max(1, $maxBytesPerObject);
         $commands = [];
         foreach ($orderedPaths as $rel) {
             $cleanRel = ltrim($rel, '/');
@@ -531,12 +533,12 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
             $commands[] = $client->getCommand('GetObject', [
                 'Bucket' => $bucket,
                 'Key' => $objectKey,
+                'Range' => sprintf('bytes=0-%d', $safeMax),
                 '@http' => ['stream' => true],
             ]);
         }
 
         $results = [];
-        $safeMax = max(1, $maxBytesPerObject);
         $this->executeS3CommandPool(
             $client,
             $commands,
@@ -556,8 +558,24 @@ final class FlysystemStorageFactory implements StorageFactoryInterface, ResetInt
                     $results[$orderedPaths[$idx]] = $body;
                 }
             },
-            static function (): void {
-                // Individual missing/unreadable sidecars fall back to sequential read / orphan recovery.
+            static function (mixed $reason, int|string $index) use (&$results, $orderedPaths): void {
+                $idx = (int) $index;
+                if (
+                    isset($orderedPaths[$idx])
+                    && is_object($reason)
+                    && (
+                        (method_exists($reason, 'getStatusCode') && (int) $reason->getStatusCode() === 416)
+                        || (method_exists($reason, 'getAwsErrorCode') && (string) $reason->getAwsErrorCode() === 'InvalidRange')
+                    )
+                ) {
+                    $resp = method_exists($reason, 'getResponse') ? $reason->getResponse() : null;
+                    $contentRange = is_object($resp) && method_exists($resp, 'getHeaderLine')
+                        ? trim((string) $resp->getHeaderLine('Content-Range'))
+                        : '';
+                    if ($contentRange === '' || str_ends_with($contentRange, '/0')) {
+                        $results[$orderedPaths[$idx]] = '';
+                    }
+                }
             },
         );
 

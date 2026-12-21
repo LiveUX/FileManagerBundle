@@ -52,10 +52,12 @@ final class DuplicatesCommand extends Command
         $profileName = is_string($profileArg) && trim($profileArg) !== '' ? trim($profileArg) : null;
         $volumeFilter = is_string($volumeOpt) && trim($volumeOpt) !== '' ? trim($volumeOpt) : null;
         $rawMinSize = is_string($minSizeOpt) ? trim($minSizeOpt) : '0';
-        if (!ctype_digit($rawMinSize)) {
+        $minSizeDigits = ltrim($rawMinSize, '0');
+        $parsedMinSize = $minSizeDigits === '' ? 0 : filter_var($minSizeDigits, FILTER_VALIDATE_INT);
+        if (!ctype_digit($rawMinSize) || $parsedMinSize === false) {
             return $this->fail($io, $output, $asJson, sprintf('Invalid --min-size value "%s". Expected a non-negative integer byte count.', (string) $minSizeOpt));
         }
-        $minSize = (int) $rawMinSize;
+        $minSize = $parsedMinSize;
 
         try {
             $profiles = $this->scanner->resolveTargetProfiles($profileName);
@@ -89,14 +91,14 @@ final class DuplicatesCommand extends Command
                     }
                     continue;
                 }
-                if ($this->scanner->volumeUsesDateTokens($profile, $volume->name) && !$asJson) {
-                    $io->note(sprintf('Volume "%s" on profile "%s" uses date tokens ({Y}/{m}/{d}): scanning current period only.', $volume->name, $profile->name));
-                }
                 $volKey = $this->buildPhysicalVolumeKey($volume);
                 if ($profileName === null && isset($seenPhysicalVolumes[$volKey])) {
                     continue;
                 }
                 $seenPhysicalVolumes[$volKey] = true;
+                if ($this->scanner->volumeUsesDateTokens($profile, $volume->name) && !$asJson) {
+                    $io->note(sprintf('Volume "%s" on profile "%s" uses date tokens ({Y}/{m}/{d}): scanning current period only.', $volume->name, $profile->name));
+                }
                 try {
                     $groups = $this->duplicateDetector->findAllDuplicates($profile, $volume->name, $minSize);
                 } catch (FileManagerException|FilesystemException $e) {
@@ -106,9 +108,14 @@ final class DuplicatesCommand extends Command
                 }
                 foreach ($groups as $hash => $entries) {
                     ++$totalGroups;
-                    $sizeEach = (int) ($entries[0]['size'] ?? 0);
-                    $wasted = $sizeEach * (count($entries) - 1);
-                    $totalWastedBytes += $wasted;
+                    $sizeEach = max(0, (int) ($entries[0]['size'] ?? 0));
+                    $dupCount = max(0, count($entries) - 1);
+                    $wasted = ($dupCount > 0 && $sizeEach > intdiv(PHP_INT_MAX, $dupCount))
+                        ? PHP_INT_MAX
+                        : ($sizeEach * $dupCount);
+                    $totalWastedBytes = ($wasted > PHP_INT_MAX - $totalWastedBytes)
+                        ? PHP_INT_MAX
+                        : ($totalWastedBytes + $wasted);
                     $paths = array_map(static fn (array $e): string => $e['path'], $entries);
 
                     $report[] = [
@@ -142,7 +149,7 @@ final class DuplicatesCommand extends Command
                 'reclaimableBytes' => $totalWastedBytes,
                 'reclaimableFormatted' => $this->scanner->formatBytes($totalWastedBytes),
                 'duplicates' => $report,
-            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR));
 
             return Command::SUCCESS;
         }
@@ -167,7 +174,7 @@ final class DuplicatesCommand extends Command
     private function fail(SymfonyStyle $io, OutputInterface $output, bool $asJson, string $message): int
     {
         if ($asJson) {
-            $output->writeln(json_encode(['error' => $message], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+            $output->writeln(json_encode(['error' => $message], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR));
         } else {
             $io->error($message);
         }
@@ -184,7 +191,7 @@ final class DuplicatesCommand extends Command
         $resolved = is_string($real) ? $real : $rawPath;
         $forward = rtrim(str_replace('\\', '/', $resolved), '/');
 
-        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_strtolower($forward, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? PathNormalizer::foldCaseInsensitivePath($forward) : $forward;
     }
 
     private function buildPhysicalVolumeKey(VolumeConfig $volume): string

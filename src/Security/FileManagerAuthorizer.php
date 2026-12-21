@@ -137,7 +137,7 @@ final class FileManagerAuthorizer implements ResetInterface
 
         $tokenId = $this->tokenIds[$token] ??= ++$this->nextTokenId;
 
-        return $tokenId . ':' . $token->getUserIdentifier() . ':' . implode(',', $token->getRoleNames());
+        return $tokenId . ':' . $token->getUserIdentifier() . ':' . implode("\0", $token->getRoleNames());
     }
 
     /**

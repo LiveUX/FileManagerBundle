@@ -12,6 +12,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
+use Throwable;
 
 /**
  * Installs LiveUX FileManagerBundle AI Agent Skills (SKILL.md) into the host project's
@@ -142,7 +143,13 @@ final class InstallSkillsCommand extends Command
             foreach ($selectedSkills as $skillName => $sourceDir) {
                 $skillNameStr = (string) $skillName;
                 $targetPath = $destRoot . DIRECTORY_SEPARATOR . $skillNameStr;
-                $status = $this->installSingleSkill($sourceDir, $targetPath, $useSymlink, $force, $dryRun);
+                try {
+                    $status = $this->installSingleSkill($sourceDir, $targetPath, $useSymlink, $force, $dryRun);
+                } catch (RuntimeException $e) {
+                    $io->error($e->getMessage());
+
+                    return Command::FAILURE;
+                }
                 if ($status === 'skipped') {
                     ++$skipped;
                 } else {
@@ -219,7 +226,7 @@ final class InstallSkillsCommand extends Command
         foreach ($availableSkills as $name => $dir) {
             $nameStr = (string) $name;
             foreach ($tokens as $token) {
-                if ($nameStr === $token || str_ends_with($nameStr, '-' . $token) || str_contains($nameStr, $token)) {
+                if (str_contains($nameStr, $token)) {
                     $matched[$nameStr] = $dir;
                     break;
                 }
@@ -318,7 +325,7 @@ final class InstallSkillsCommand extends Command
     {
         $clean = rtrim(str_replace('\\', '/', $path), '/');
         if (\PHP_OS_FAMILY === 'Windows' || \PHP_OS_FAMILY === 'Darwin') {
-            return mb_strtolower($clean, 'UTF-8');
+            return PathNormalizer::foldCaseInsensitivePath($clean);
         }
 
         return $clean;
@@ -390,17 +397,71 @@ final class InstallSkillsCommand extends Command
             throw new RuntimeException(sprintf('Unable to create destination directory "%s".', $parentDir));
         }
 
+        if ($useSymlink) {
+            if ($exists) {
+                $backupPath = $parentDir . DIRECTORY_SEPARATOR . '.' . basename($targetPath) . '.bak.' . bin2hex(random_bytes(4));
+                if (!@rename($targetPath, $backupPath)) {
+                    throw new RuntimeException(sprintf('Unable to replace existing skill "%s".', $targetPath));
+                }
+                if (@symlink($sourceDir, $targetPath)) {
+                    $this->removePath($backupPath);
+
+                    return 'symlinked';
+                }
+                try {
+                    $this->copyDirectory($sourceDir, $targetPath);
+                    $this->removePath($backupPath);
+
+                    return 'copied (symlink fallback)';
+                } catch (Throwable $e) {
+                    $this->removePath($targetPath);
+                    if (!@rename($backupPath, $targetPath)) {
+                        throw new RuntimeException(sprintf('Unable to restore existing skill "%s" after failed replacement; backup kept at "%s".', $targetPath, $backupPath), 0, $e);
+                    }
+
+                    throw $e;
+                }
+            }
+            if (@symlink($sourceDir, $targetPath)) {
+                return 'symlinked';
+            }
+        }
+
         if ($exists) {
+            $tmpPath = $parentDir . DIRECTORY_SEPARATOR . '.' . basename($targetPath) . '.tmp.' . bin2hex(random_bytes(4));
+            $backupPath = $parentDir . DIRECTORY_SEPARATOR . '.' . basename($targetPath) . '.bak.' . bin2hex(random_bytes(4));
+            try {
+                $this->copyDirectory($sourceDir, $tmpPath);
+            } catch (Throwable $e) {
+                $this->removePath($tmpPath);
+
+                throw $e;
+            }
+            if (!@rename($targetPath, $backupPath)) {
+                $this->removePath($tmpPath);
+                throw new RuntimeException(sprintf('Unable to replace existing skill "%s".', $targetPath));
+            }
+            if (!@rename($tmpPath, $targetPath)) {
+                $this->removePath($tmpPath);
+                if (!@rename($backupPath, $targetPath)) {
+                    throw new RuntimeException(sprintf('Unable to finalize skill "%s" and could not restore backup kept at "%s".', $targetPath, $backupPath));
+                }
+                throw new RuntimeException(sprintf('Unable to finalize skill "%s".', $targetPath));
+            }
+            $this->removePath($backupPath);
+
+            return 'overwritten';
+        }
+
+        try {
+            $this->copyDirectory($sourceDir, $targetPath);
+        } catch (Throwable $e) {
             $this->removePath($targetPath);
+
+            throw $e;
         }
 
-        if ($useSymlink && @symlink($sourceDir, $targetPath)) {
-            return 'symlinked';
-        }
-
-        $this->copyDirectory($sourceDir, $targetPath);
-
-        return $useSymlink ? 'copied (symlink fallback)' : ($exists ? 'overwritten' : 'copied');
+        return $useSymlink ? 'copied (symlink fallback)' : 'copied';
     }
 
     private function copyDirectory(string $source, string $destination): void
@@ -411,7 +472,7 @@ final class InstallSkillsCommand extends Command
 
         $entries = scandir($source);
         if ($entries === false) {
-            return;
+            throw new RuntimeException(sprintf('Unable to read directory "%s".', $source));
         }
 
         foreach ($entries as $entry) {
@@ -434,8 +495,8 @@ final class InstallSkillsCommand extends Command
     private function removePath(string $path): void
     {
         if (is_link($path)) {
-            // On Windows, directory symlinks require rmdir() rather than unlink().
-            if (!@unlink($path) && is_dir($path)) {
+            // On Windows, directory symlinks (including dangling ones) require rmdir() rather than unlink().
+            if (!@unlink($path)) {
                 @rmdir($path);
             }
 

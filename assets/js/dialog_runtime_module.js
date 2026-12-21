@@ -11,16 +11,17 @@ const ALLOWED_MOBILE_MODES = new Set(['auto', 'fullscreen', 'sheet']);
 const DANGEROUS_TAG_SET = new Set([
     'script', 'iframe', 'object', 'embed', 'base', 'meta', 'link', 'style', 'applet', 'frame', 'frameset',
     'foreignobject', 'animate', 'animatemotion', 'animatetransform', 'animatecolor', 'set', 'feimage', 'handler', 'listener',
+    'noscript', 'noembed', 'noframes', 'xmp', 'plaintext', 'portal', 'fencedframe', 'param',
 ]);
 const SVG_PRESENTATION_ATTRS = new Set([
     'style', 'filter', 'fill', 'stroke', 'clip-path', 'mask', 'cursor',
     'marker', 'marker-start', 'marker-mid', 'marker-end', 'background',
 ]);
 const URL_LIKE_ATTRS = new Set([
-    'data-action', 'formaction', 'action', 'href', 'src', 'xlink:href', 'poster', 'srcset', 'imagesrcset',
+    'data-action', 'formaction', 'action', 'href', 'src', 'xlink:href', 'poster', 'srcset', 'imagesrcset', 'cite', 'longdesc', 'manifest', 'usemap',
 ]);
 const SCHEME_DENY_ATTRS = new Set([
-    'href', 'src', 'xlink:href', 'formaction', 'action', 'poster', 'srcset', 'imagesrcset',
+    'href', 'src', 'xlink:href', 'formaction', 'action', 'poster', 'srcset', 'imagesrcset', 'cite', 'longdesc', 'manifest', 'usemap',
 ]);
 
 export function hasUnsafeCssValue(rawCss) {
@@ -45,7 +46,7 @@ export function sanitizeHtmlFragment(html) {
                     const attr = attrs[i];
                     const name = attr.name.toLowerCase();
                     const localName = String(attr.localName || name.split(':').pop() || '').toLowerCase();
-                    if (name.startsWith('on') || localName.startsWith('on') || name === 'srcdoc' || localName === 'srcdoc' || name === 'xml:base' || localName === 'base') {
+                    if (name.startsWith('on') || localName.startsWith('on') || name === 'srcdoc' || localName === 'srcdoc' || name === 'xml:base' || localName === 'base' || name === 'ping' || name === 'is') {
                         el.removeAttribute(attr.name);
                         continue;
                     }
@@ -70,7 +71,7 @@ export function sanitizeHtmlFragment(html) {
                     }
                     if (
                         compactVal.includes(':')
-                        && (SCHEME_DENY_ATTRS.has(name) || localName === 'href' || localName === 'src')
+                        && SCHEME_DENY_ATTRS.has(localName)
                         && /^(javascript|vbscript|data):/i.test(compactVal)
                     ) {
                         el.removeAttribute(attr.name);
@@ -81,7 +82,7 @@ export function sanitizeHtmlFragment(html) {
                         continue;
                     }
                     if (
-                        (el.localName === 'use' || el.localName === 'image')
+                        (tagLower === 'use' || tagLower === 'image')
                         && (name === 'href' || name === 'xlink:href' || localName === 'href')
                         && !SAFE_HASH_REF_RE.test(val)
                     ) {
@@ -89,7 +90,7 @@ export function sanitizeHtmlFragment(html) {
                     }
                 }
             }
-            if (el.tagName === 'TEMPLATE' && el.content) {
+            if (tagLower === 'template' && el.content) {
                 scrubNodeTree(el.content);
             }
         }
@@ -210,12 +211,12 @@ export async function completeDialogResponse(ctrl, res, ctx) {
         throw new Error(ctrl.errorMessageValue);
     }
     const rawHtml = await res.text();
-    const sanitizedFragment = typeof ctrl.sanitizeHtmlFragment === 'function'
-        ? ctrl.sanitizeHtmlFragment(rawHtml)
-        : sanitizeHtmlFragment(rawHtml);
     if (ctrl.isDisconnected || controller.signal.aborted || ctrl.fetchController !== controller || ctrl.hasBodyTarget === false || !ctrl.bodyTarget) {
         return;
     }
+    const sanitizedFragment = typeof ctrl.sanitizeHtmlFragment === 'function'
+        ? ctrl.sanitizeHtmlFragment(rawHtml)
+        : sanitizeHtmlFragment(rawHtml);
     const browserRoot = sanitizedFragment.querySelector?.('[data-controller~="liveux--file-manager-bundle--browser"]');
     if (browserRoot && browserRoot.dataset) {
         browserRoot.dataset.explicitVolume = volume !== '' ? '1' : '0';

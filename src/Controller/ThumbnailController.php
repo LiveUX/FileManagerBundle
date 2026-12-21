@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Controller;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\SymbolicLinkEncountered;
@@ -80,7 +81,7 @@ final readonly class ThumbnailController
         ) {
             throw new BadRequestHttpException('Invalid query parameter.');
         }
-        $profileName = is_string($q['profile'] ?? null) ? $q['profile'] : 'default';
+        $profileName = is_string($q['profile'] ?? null) && $q['profile'] !== '' ? $q['profile'] : 'default';
         $volumeName = $q['volume'] ?? null;
         $rawPath = is_string($q['path'] ?? null) ? $q['path'] : '';
         $profile = null;
@@ -100,10 +101,11 @@ final readonly class ThumbnailController
 
         $locale = $this->messageTranslator->resolveLocale($request, $profile);
 
+        $requestDate = new DateTimeImmutable();
         try {
             $volStr = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
             $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volStr);
-            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume, $profile);
+            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume, $profile, $requestDate);
         } catch (AccessDeniedException $e) {
             throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
         } catch (FileManagerException $e) {
@@ -123,12 +125,12 @@ final readonly class ThumbnailController
         SessionLockReleaser::release($request, $this->tokenStorage);
 
         $resolvedFilesystem = null;
-        $getFilesystem = function () use (&$resolvedFilesystem, $profile, $volume, $locale): FilesystemOperator {
+        $getFilesystem = function () use (&$resolvedFilesystem, $profile, $volume, $locale, $requestDate): FilesystemOperator {
             if ($resolvedFilesystem !== null) {
                 return $resolvedFilesystem;
             }
             try {
-                return $resolvedFilesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+                return $resolvedFilesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $requestDate);
             } catch (FileManagerException $e) {
                 throw new BadRequestHttpException($this->messageTranslator->translateException($e, $locale), $e);
             }
@@ -660,7 +662,10 @@ final readonly class ThumbnailController
     private function emptyStatusResponse(int $statusCode): Response
     {
         $response = new Response('', $statusCode);
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
+        $response->headers->set('Content-Security-Policy', "default-src 'none'");
+        $response->headers->set('Referrer-Policy', 'no-referrer');
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
 
         return $response;
@@ -901,6 +906,9 @@ final readonly class ThumbnailController
         $errResp = new Response($this->messageTranslator->translateException($e, $locale), Response::HTTP_SERVICE_UNAVAILABLE);
         $errResp->headers->set('Content-Type', 'text/plain; charset=UTF-8');
         $errResp->headers->set('X-Content-Type-Options', 'nosniff');
+        $errResp->headers->set('Content-Security-Policy', "default-src 'none'");
+        $errResp->headers->set('Referrer-Policy', 'no-referrer');
+        $errResp->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $errResp->headers->set('Cache-Control', 'private, no-store, max-age=0');
 
         return $errResp;

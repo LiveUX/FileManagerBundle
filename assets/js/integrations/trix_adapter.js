@@ -32,7 +32,7 @@ export async function openFileManagerForTrix(trixElement, options = {}) {
     const TrixAttachment = typeof window !== 'undefined' ? window.Trix?.Attachment : null;
 
     for (const file of effectiveFiles) {
-        const rawUrl = file.url || file.path || '';
+        const rawUrl = file?.url || file?.path || '';
         if (!isSafeUrl(rawUrl)) {
             continue;
         }

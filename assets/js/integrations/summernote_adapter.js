@@ -50,7 +50,7 @@ export async function openFileManagerForSummernote(summernoteTarget, options = {
     const doc = typeof document !== 'undefined' ? document : null;
 
     for (const file of effectiveFiles) {
-        const rawUrl = file.url || file.path || '';
+        const rawUrl = file?.url || file?.path || '';
         if (!isSafeUrl(rawUrl)) {
             continue;
         }
@@ -85,7 +85,7 @@ export async function openFileManagerForSummernote(summernoteTarget, options = {
                     jq.summernote('insertNode', doc.createTextNode(' '));
                 }
             } else {
-                jq.summernote('createLink', { text: name, url, isNewWindow: false });
+                jq.summernote('createLink', { text: name, url, isNewWindow: false, rel: 'noopener noreferrer' });
                 if (typeof jq.data === 'function') {
                     try {
                         const lastRange = jq.summernote('editor.getLastRange');

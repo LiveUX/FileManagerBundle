@@ -112,9 +112,16 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         }
         // Keep listener subscribed if host app replaced ConfigProviderInterface with a custom/DB provider
         // or registered additional config providers beyond the built-in YamlConfigProvider.
+        if (!$container->hasParameter('liveux_file_manager.profiles')) {
+            return;
+        }
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
         foreach ($profiles as $profileCfg) {
-            if (is_array($profileCfg) && ($profileCfg['security']['audit_log'] ?? false) !== false) {
+            if (!is_array($profileCfg)) {
+                continue;
+            }
+            $auditVal = $profileCfg['security']['audit_log'] ?? null;
+            if ($auditVal !== null && $auditVal !== false) {
                 return;
             }
         }
@@ -142,6 +149,9 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         }
 
         $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
+        if (!$container->hasParameter('liveux_file_manager.profiles')) {
+            return;
+        }
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
 
         $defaultsMeta = is_array($defaults['metadata'] ?? null) ? $defaults['metadata'] : [];
@@ -171,7 +181,6 @@ final class DetectExternalVotersPass implements CompilerPassInterface
         if (!$container->hasParameter('liveux_file_manager.profiles')) {
             return;
         }
-
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
         if ($profiles === []) {
             return;
@@ -207,6 +216,9 @@ final class DetectExternalVotersPass implements CompilerPassInterface
 
         $defaults = $this->readContainerArrayParameter($container, 'liveux_file_manager.defaults');
         $defaultsCache = is_array($defaults['cache'] ?? null) ? $defaults['cache'] : [];
+        if (!$container->hasParameter('liveux_file_manager.profiles')) {
+            return;
+        }
         $profiles = $this->readContainerArrayParameter($container, 'liveux_file_manager.profiles');
         $volumes = $this->readContainerArrayParameter($container, 'liveux_file_manager.volumes');
 

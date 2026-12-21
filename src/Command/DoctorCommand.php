@@ -75,8 +75,8 @@ final class DoctorCommand extends Command
         $hasErrors = false;
 
         foreach ($this->configProvider->getProfileNames() as $profileName) {
-            $profile = $this->configProvider->getProfile($profileName);
             try {
+                $profile = $this->configProvider->getProfile($profileName);
                 $rawVolumes = $this->volumeRegistry->getRawVolumesForProfile($profile);
             } catch (Throwable $e) {
                 $hasErrors = true;
@@ -129,7 +129,7 @@ final class DoctorCommand extends Command
 
         $target = (string) ($volume->path ?? ($volume->driverOptions['bucket'] ?? ($volume->driverOptions['service'] ?? $volume->driver)));
 
-        if ($volume->driver === 'LocalFileSystem') {
+        if ($volume->isLocalFilesystem()) {
             if ($volume->path === null || trim($volume->path) === '') {
                 return ['ERROR', 'LocalFileSystem volume is missing a configured "path" option.'];
             }
@@ -146,13 +146,13 @@ final class DoctorCommand extends Command
             return ['OK', sprintf('%s (pass --check-remote to probe live)', $target)];
         }
 
-        return $this->probeRemoteVolume($profile, $volume, $target);
+        return $this->probeRemoteVolume($volume, $target);
     }
 
     private function findNearestExistingAncestor(string $path): ?string
     {
         $cursor = $path;
-        for ($i = 0; $i < 16; ++$i) {
+        while ($cursor !== '') {
             if (is_dir($cursor)) {
                 return $cursor;
             }
@@ -169,11 +169,11 @@ final class DoctorCommand extends Command
     /**
      * @return array{0: string, 1: string}
      */
-    private function probeRemoteVolume(ProfileConfig $profile, VolumeConfig $volume, string $target): array
+    private function probeRemoteVolume(VolumeConfig $volume, string $target): array
     {
         $start = microtime(true);
         try {
-            $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+            $filesystem = $this->volumeRegistry->getStorageFactory()->create($volume);
             foreach ($filesystem->listContents('', false) as $_) {
                 break;
             }
@@ -210,7 +210,7 @@ final class DoctorCommand extends Command
             return 'Access denied (HTTP 403) — verify bucket permissions or S3 access key scope.';
         }
 
-        $short = (new CloudErrorClassifier())->sanitizeDiagnosticText($exception->getMessage());
+        $short = (new CloudErrorClassifier())->sanitizeDiagnosticText($combined);
 
         return mb_strlen($short, 'UTF-8') > 140 ? mb_substr($short, 0, 137, 'UTF-8') . '...' : $short;
     }

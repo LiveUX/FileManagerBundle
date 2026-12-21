@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use DateTimeImmutable;
 use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemException;
@@ -141,13 +142,16 @@ final class TrashManager implements ResetInterface
         ?int $precomputedSize = null,
         ?bool $precomputedIsFolder = null,
         ?array $preScannedEntries = null,
+        ?VolumeConfig $resolvedVolume = null,
+        ?FilesystemOperator $resolvedFilesystem = null,
     ): TrashEntry {
         if (!$this->isEnabled($profile)) {
             throw new AccessDeniedException('Trash is disabled for this profile.', 'errors.access_denied');
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $resolvedFilesystem ?? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $cleanPath = $this->pathNormalizer->normalize($path);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
         $this->fileSecurityGuard->assertNotTrashAncestor($cleanPath, $profile);
@@ -157,81 +161,111 @@ final class TrashManager implements ResetInterface
         }
 
         $pendingPurgedEvents = [];
-        $entry = $this->withTrashLock($profile, $volume, function () use ($profile, $volume, $filesystem, $cleanPath, $deletedBy, $precomputedSize, $precomputedIsFolder, $preScannedEntries, &$pendingPurgedEvents): TrashEntry {
-            if ($precomputedIsFolder !== null) {
-                $isFolder = $precomputedIsFolder;
-            } else {
-                $isFolder = $filesystem->directoryExists($cleanPath);
-                if (!$isFolder && !$filesystem->fileExists($cleanPath)) {
-                    throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
-                }
-            }
-
-            $size = $precomputedSize !== null
-                ? max(0, $precomputedSize)
-                : ($isFolder ? $this->calculateFolderSize($filesystem, $cleanPath) : $filesystem->fileSize($cleanPath));
-            $entriesToEvict = $this->planFifoTrashEvictions($profile, $volume->name, $size);
-            $trashId = date('Ymd_His') . '_' . substr(bin2hex(random_bytes(4)), 0, 8);
-            $trashDir = $this->getTrashDir($profile);
-            $entryDir = $trashDir . '/' . $trashId;
-            $itemName = PathNormalizer::basenameUtf8($cleanPath);
-            $payloadPath = $entryDir . '/' . $itemName;
-            $metaPath = $entryDir . '/.meta.json';
-
-            $plannedEntries = null;
-            if ($isFolder && !$volume->isLocalFilesystem() && $preScannedEntries !== null) {
-                $plannedEntries = [];
-                foreach ($preScannedEntries as $item) {
-                    $relative = ltrim(substr($item['path'], strlen($cleanPath)), '/');
-                    $plannedEntries[] = [
-                        'attr' => $item['attr'],
-                        'src' => $item['path'],
-                        'dst' => $this->pathNormalizer->join($payloadPath, $relative),
-                    ];
-                }
-            }
-
-            $sourceRemovalStarted = false;
-            try {
-                if ($volume->isLocalFilesystem()) {
-                    $filesystem->createDirectory($entryDir);
-                }
-                $this->moveItem($filesystem, $volume, $cleanPath, $payloadPath, $isFolder, $plannedEntries, $sourceRemovalStarted);
-            } catch (Throwable $e) {
-                if (!$sourceRemovalStarted) {
-                    try {
-                        $filesystem->deleteDirectory($entryDir);
-                    } catch (Throwable) {
-                        // Best-effort cleanup of partially copied non-local folder before source removal.
+        $primaryError = null;
+        try {
+            $entry = $this->withTrashLock($profile, $volume, function () use ($profile, $volume, $filesystem, $cleanPath, $deletedBy, $precomputedSize, $precomputedIsFolder, $preScannedEntries, &$pendingPurgedEvents): TrashEntry {
+                if ($precomputedIsFolder !== null) {
+                    $isFolder = $precomputedIsFolder;
+                } else {
+                    $isFolder = $filesystem->directoryExists($cleanPath);
+                    if (!$isFolder && !$filesystem->fileExists($cleanPath)) {
+                        throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
                     }
                 }
-                throw $e;
-            }
 
-            $entry = new TrashEntry(
-                id: $trashId,
-                name: $itemName,
-                originalPath: $cleanPath,
-                volume: $volume->name,
-                isFolder: $isFolder,
-                size: $size,
-                deletedAt: time(),
-                deletedBy: $deletedBy,
-            );
+                $size = $precomputedSize !== null
+                    ? max(0, $precomputedSize)
+                    : ($isFolder ? $this->calculateFolderSize($filesystem, $cleanPath) : $filesystem->fileSize($cleanPath));
+                $entriesToEvict = $this->planFifoTrashEvictions($profile, $volume->name, $size, null, [], $volume, $filesystem);
+                $trashId = date('Ymd_His') . '_' . substr(bin2hex(random_bytes(4)), 0, 8);
+                $trashDir = $this->getTrashDir($profile);
+                $entryDir = $trashDir . '/' . $trashId;
+                $itemName = PathNormalizer::basenameUtf8($cleanPath);
+                $payloadPath = $entryDir . '/' . $itemName;
+                $metaPath = $entryDir . '/.meta.json';
 
-            $this->persistMetaEntry($filesystem, $volume, $metaPath, $entry, $profile->basePath);
-            $this->recordBatchTrashAddition($profile, $volume, $entry);
+                $plannedEntries = null;
+                if ($isFolder && !$volume->isLocalFilesystem() && $preScannedEntries !== null) {
+                    $plannedEntries = [];
+                    foreach ($preScannedEntries as $item) {
+                        $relative = ltrim(substr($item['path'], strlen($cleanPath)), '/');
+                        $plannedEntries[] = [
+                            'attr' => $item['attr'],
+                            'src' => $item['path'],
+                            'dst' => $this->pathNormalizer->join($payloadPath, $relative),
+                        ];
+                    }
+                }
 
-            if ($entriesToEvict !== []) {
-                $this->evictPlannedTrashEntriesLocked($profile, $volume, $filesystem, $entriesToEvict, [$cleanPath => true], $pendingPurgedEvents);
-            }
+                $sourceRemovalStarted = false;
+                try {
+                    if ($volume->isLocalFilesystem()) {
+                        $filesystem->createDirectory($entryDir);
+                    }
+                    $this->moveItem($filesystem, $volume, $cleanPath, $payloadPath, $isFolder, $plannedEntries, $sourceRemovalStarted);
+                } catch (Throwable $e) {
+                    if (!$sourceRemovalStarted) {
+                        try {
+                            $filesystem->deleteDirectory($entryDir);
+                        } catch (Throwable) {
+                            // Best-effort cleanup of partially copied non-local folder before source removal.
+                        }
+                    }
+                    throw $e;
+                }
+
+                $entry = new TrashEntry(
+                    id: $trashId,
+                    name: $itemName,
+                    originalPath: $cleanPath,
+                    volume: $volume->name,
+                    isFolder: $isFolder,
+                    size: $size,
+                    deletedAt: time(),
+                    deletedBy: $deletedBy,
+                );
+
+                try {
+                    $this->persistMetaEntry($filesystem, $volume, $metaPath, $entry, $profile->basePath);
+                } catch (Throwable $metaError) {
+                    try {
+                        $rollbackStarted = false;
+                        $this->moveItem($filesystem, $volume, $payloadPath, $cleanPath, $isFolder, null, $rollbackStarted);
+                        $filesystem->deleteDirectory($entryDir);
+                    } catch (Throwable) {
+                        // Preserve trash payload if rollback fails so data is never silently lost.
+                    }
+                    throw $metaError;
+                }
+                $this->recordBatchTrashAddition($profile, $volume, $entry);
+
+                if ($entriesToEvict !== []) {
+                    try {
+                        $this->evictPlannedTrashEntriesLocked($profile, $volume, $filesystem, $entriesToEvict, [$cleanPath => true], $pendingPurgedEvents);
+                    } catch (Throwable) {
+                        // Entry is already committed in trash; never report the committed move as failed on eviction error.
+                        $this->resetAfterFailedEviction($profile, $volume);
+                    }
+                }
+
+                return $entry;
+            });
 
             return $entry;
-        });
-
-        $this->dispatchOrDeferPurgedEvents($profile, $volume, $pendingPurgedEvents);
-
-        return $entry;
+        } catch (Throwable $e) {
+            $primaryError = $e;
+            throw $e;
+        } finally {
+            if ($pendingPurgedEvents !== []) {
+                try {
+                    $this->dispatchOrDeferPurgedEvents($profile, $volume, $pendingPurgedEvents);
+                } catch (Throwable $dispatchError) {
+                    if ($primaryError === null) {
+                        throw $dispatchError;
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -250,6 +284,8 @@ final class TrashManager implements ResetInterface
         ?string $volumeName = null,
         ?string $deletedBy = null,
         array &$completedEntries = [],
+        ?VolumeConfig $resolvedVolume = null,
+        ?FilesystemOperator $resolvedFilesystem = null,
     ): array {
         if (!$this->isEnabled($profile)) {
             throw new AccessDeniedException('Trash is disabled for this profile.', 'errors.access_denied');
@@ -258,8 +294,9 @@ final class TrashManager implements ResetInterface
             return [];
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $resolvedFilesystem ?? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
 
         $singleFiles = [];
         $fallbackItems = [];
@@ -349,15 +386,17 @@ final class TrashManager implements ResetInterface
                             continue;
                         }
                         $copiedSources[] = $cleanPathStr;
-                        $copiedBytes += max(0, $info['item']['totalBytes']);
-                        $json = json_encode($info['entry']->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-                        if (is_string($json)) {
-                            $metaWrites[] = [
-                                'path' => $info['metaPath'],
-                                'body' => $json,
-                                'contentType' => 'application/json',
-                            ];
+                        $itemBytes = max(0, $info['item']['totalBytes']);
+                        $copiedBytes = ($itemBytes > PHP_INT_MAX - $copiedBytes) ? PHP_INT_MAX : ($copiedBytes + $itemBytes);
+                        $json = json_encode($info['entry']->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+                        if (!is_string($json)) {
+                            throw new FileManagerException('Unable to serialize trash metadata.', 'errors.action_failed');
                         }
+                        $metaWrites[] = [
+                            'path' => $info['metaPath'],
+                            'body' => $json,
+                            'contentType' => 'application/json',
+                        ];
                     }
 
                     if ($copiedSources === []) {
@@ -369,7 +408,7 @@ final class TrashManager implements ResetInterface
                     /** @var array<string, true> $writtenFallbackIds */
                     $writtenFallbackIds = [];
                     try {
-                        $entriesToEvict = $this->planFifoTrashEvictions($profile, $volume->name, $copiedBytes, $preCopyTrashEntries, $plannedTrashIds);
+                        $entriesToEvict = $this->planFifoTrashEvictions($profile, $volume->name, $copiedBytes, $preCopyTrashEntries, $plannedTrashIds, $volume, $filesystem);
 
                         $writtenMeta = count($metaWrites) >= 2
                             ? $storageFactory->batchWriteS3Objects($volume, $metaWrites, $filesystem, 6)
@@ -416,29 +455,75 @@ final class TrashManager implements ResetInterface
                         throw $e;
                     }
 
-                    $deletedOriginals = count($copiedSources) >= 2
-                        ? $storageFactory->batchDeleteS3Objects($volume, $copiedSources, $filesystem)
-                        : [];
-
-                    // Record every batch-deleted original FIRST before sequential fallbacks so a partial failure
-                    // never loses tracking or skips FIFO eviction for already-trashed items.
                     $protectedOrigPaths = [];
-                    foreach ($copiedSources as $cleanPath) {
-                        if (isset($deletedOriginals[$cleanPath])) {
-                            $entry = $planned[$cleanPath]['entry'];
-                            $this->recordBatchTrashAddition($profile, $volume, $entry);
-                            $entries[$cleanPath] = $entry;
-                            $completedEntries[$cleanPath] = $entry;
-                            $protectedOrigPaths[$cleanPath] = true;
-                        }
-                    }
-                    $deletePrimaryException = null;
+                    $ambiguousRetainedPaths = [];
+                    $failedDeletePath = null;
                     try {
+                        try {
+                            $deletedOriginals = count($copiedSources) >= 2
+                                ? $storageFactory->batchDeleteS3Objects($volume, $copiedSources, $filesystem)
+                                : [];
+                        } catch (Throwable $batchDelErr) {
+                            $probeMap = [];
+                            try {
+                                $probeMap = count($copiedSources) >= 2
+                                    ? $storageFactory->batchHeadS3Objects($volume, $copiedSources, $filesystem)
+                                    : [];
+                            } catch (Throwable) {
+                                $probeMap = [];
+                            }
+                            $uncommittedSources = [];
+                            $uncommittedFallbackIds = [];
+                            foreach ($copiedSources as $cleanPath) {
+                                if (isset($probeMap[$cleanPath]['exists'])) {
+                                    $sourceState = $probeMap[$cleanPath]['exists'] ? 'present' : 'gone';
+                                } else {
+                                    try {
+                                        $sourceState = $filesystem->fileExists($cleanPath) ? 'present' : 'gone';
+                                    } catch (Throwable) {
+                                        $sourceState = 'unknown';
+                                    }
+                                }
+                                if ($sourceState === 'gone') {
+                                    $entry = $planned[$cleanPath]['entry'];
+                                    $this->recordBatchTrashAddition($profile, $volume, $entry);
+                                    $entries[$cleanPath] = $entry;
+                                    $completedEntries[$cleanPath] = $entry;
+                                    $protectedOrigPaths[$cleanPath] = true;
+                                    continue;
+                                }
+                                if ($sourceState === 'unknown') {
+                                    $ambiguousRetainedPaths[$cleanPath] = true;
+                                    continue;
+                                }
+                                $uncommittedSources[] = $cleanPath;
+                                $tId = $planned[$cleanPath]['trashId'];
+                                if (isset($writtenFallbackIds[$tId])) {
+                                    $uncommittedFallbackIds[] = $tId;
+                                }
+                            }
+
+                            throw $batchDelErr;
+                        }
+
+                        // Record every batch-deleted original FIRST before sequential fallbacks so a partial failure
+                        // never loses tracking or skips FIFO eviction for already-trashed items.
+                        foreach ($copiedSources as $cleanPath) {
+                            if (isset($deletedOriginals[$cleanPath])) {
+                                $entry = $planned[$cleanPath]['entry'];
+                                $this->recordBatchTrashAddition($profile, $volume, $entry);
+                                $entries[$cleanPath] = $entry;
+                                $completedEntries[$cleanPath] = $entry;
+                                $protectedOrigPaths[$cleanPath] = true;
+                            }
+                        }
                         foreach ($copiedSources as $cleanPath) {
                             if (isset($deletedOriginals[$cleanPath])) {
                                 continue;
                             }
+                            $failedDeletePath = $cleanPath;
                             $filesystem->delete($cleanPath);
+                            $failedDeletePath = null;
                             $entry = $planned[$cleanPath]['entry'];
                             $this->recordBatchTrashAddition($profile, $volume, $entry);
                             $entries[$cleanPath] = $entry;
@@ -446,11 +531,31 @@ final class TrashManager implements ResetInterface
                             $protectedOrigPaths[$cleanPath] = true;
                         }
                     } catch (Throwable $deleteErr) {
-                        $deletePrimaryException = $deleteErr;
+                        // On ambiguous remote delete failures (e.g. timeout/5xx after server-side delete),
+                        // preserve the trash copy unless the source is confirmed still present.
+                        // Only emit commit/eviction tracking when the source is confirmed gone (fileExists() === false);
+                        // if the existence probe itself fails (e.g. 403), retain the copy without false deletion events.
+                        if ($failedDeletePath !== null && !isset($protectedOrigPaths[$failedDeletePath])) {
+                            $sourceState = 'unknown';
+                            try {
+                                $sourceState = $filesystem->fileExists($failedDeletePath) ? 'present' : 'gone';
+                            } catch (Throwable) {
+                                $sourceState = 'unknown';
+                            }
+                            if ($sourceState === 'gone') {
+                                $entry = $planned[$failedDeletePath]['entry'];
+                                $this->recordBatchTrashAddition($profile, $volume, $entry);
+                                $entries[$failedDeletePath] = $entry;
+                                $completedEntries[$failedDeletePath] = $entry;
+                                $protectedOrigPaths[$failedDeletePath] = true;
+                            } elseif ($sourceState === 'unknown') {
+                                $ambiguousRetainedPaths[$failedDeletePath] = true;
+                            }
+                        }
                         $uncommittedSources = [];
                         $uncommittedFallbackIds = [];
                         foreach ($copiedSources as $cleanPath) {
-                            if (isset($protectedOrigPaths[$cleanPath])) {
+                            if (isset($protectedOrigPaths[$cleanPath]) || isset($ambiguousRetainedPaths[$cleanPath])) {
                                 continue;
                             }
                             $uncommittedSources[] = $cleanPath;
@@ -459,39 +564,42 @@ final class TrashManager implements ResetInterface
                                 $uncommittedFallbackIds[] = $tId;
                             }
                         }
-                        $this->rollbackBatchTrashCopies(
-                            $filesystem,
-                            $volume,
-                            $storageFactory,
-                            $planned,
-                            $uncommittedSources,
-                            $uncommittedFallbackIds,
-                            $profile->basePath,
-                        );
+                        if ($uncommittedSources !== [] || $uncommittedFallbackIds !== []) {
+                            $this->rollbackBatchTrashCopies(
+                                $filesystem,
+                                $volume,
+                                $storageFactory,
+                                $planned,
+                                $uncommittedSources,
+                                $uncommittedFallbackIds,
+                                $profile->basePath,
+                            );
+                        }
 
                         throw $deleteErr;
                     } finally {
-                        if ($entriesToEvict !== [] && $protectedOrigPaths !== []) {
+                        if ($entriesToEvict !== [] && ($protectedOrigPaths !== [] || $ambiguousRetainedPaths !== [])) {
                             try {
                                 $effectiveEvictions = $entriesToEvict;
                                 if (count($protectedOrigPaths) < count($copiedSources)) {
                                     $actualTrashedBytes = 0;
-                                    foreach (array_keys($protectedOrigPaths) as $committedPath) {
-                                        $actualTrashedBytes += max(0, $planned[$committedPath]['entry']->size);
+                                    foreach (array_keys($protectedOrigPaths + $ambiguousRetainedPaths) as $retainedPath) {
+                                        $itemBytes = max(0, $planned[$retainedPath]['entry']->size);
+                                        $actualTrashedBytes = ($itemBytes > PHP_INT_MAX - $actualTrashedBytes) ? PHP_INT_MAX : ($actualTrashedBytes + $itemBytes);
                                     }
                                     try {
-                                        $effectiveEvictions = $this->planFifoTrashEvictions($profile, $volume->name, $actualTrashedBytes, $preCopyTrashEntries, $plannedTrashIds);
+                                        $effectiveEvictions = $this->planFifoTrashEvictions($profile, $volume->name, $actualTrashedBytes, $preCopyTrashEntries, $plannedTrashIds, $volume, $filesystem);
                                     } catch (Throwable) {
                                         $effectiveEvictions = [];
+                                        $this->resetAfterFailedEviction($profile, $volume);
                                     }
                                 }
                                 if ($effectiveEvictions !== []) {
-                                    $this->evictPlannedTrashEntriesLocked($profile, $volume, $filesystem, $effectiveEvictions, $protectedOrigPaths, $pendingPurgedEvents);
+                                    $this->evictPlannedTrashEntriesLocked($profile, $volume, $filesystem, $effectiveEvictions, $protectedOrigPaths + $ambiguousRetainedPaths, $pendingPurgedEvents);
                                 }
-                            } catch (Throwable $evictErr) {
-                                if ($deletePrimaryException === null) {
-                                    throw $evictErr;
-                                }
+                            } catch (Throwable) {
+                                // Committed items are already in trash; never report the committed batch move as failed on eviction error.
+                                $this->resetAfterFailedEviction($profile, $volume);
                             }
                         }
                     }
@@ -529,6 +637,8 @@ final class TrashManager implements ResetInterface
                 $item['totalBytes'],
                 $item['isFolder'],
                 $item['preScannedEntries'] ?? null,
+                $volume,
+                $filesystem,
             );
             $entries[$item['cleanPath']] = $entry;
             $completedEntries[$item['cleanPath']] = $entry;
@@ -540,10 +650,16 @@ final class TrashManager implements ResetInterface
     /**
      * @return list<TrashEntry>
      */
-    public function listTrash(ProfileConfig $profile, ?string $volumeName = null, bool $enforceVoter = false): array
-    {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+    public function listTrash(
+        ProfileConfig $profile,
+        ?string $volumeName = null,
+        bool $enforceVoter = false,
+        ?VolumeConfig $resolvedVolume = null,
+        ?FilesystemOperator $resolvedFilesystem = null,
+    ): array {
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $resolvedFilesystem ?? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $trashDir = $this->getTrashDir($profile);
 
         if ($volume->isLocalFilesystem() && !$filesystem->directoryExists($trashDir)) {
@@ -619,8 +735,9 @@ final class TrashManager implements ResetInterface
         }
 
         $safeId = $this->validateTrashId($trashId);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $entryDir = $this->getTrashDir($profile) . '/' . $safeId;
         if ($volume->isLocalFilesystem() && !$filesystem->directoryExists($entryDir)) {
             return null;
@@ -641,8 +758,9 @@ final class TrashManager implements ResetInterface
         }
 
         $safeId = $this->validateTrashId($trashId);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $entryDir = $this->getTrashDir($profile) . '/' . $safeId;
 
         $restoredData = $this->withTrashLock($profile, $volume, function () use ($profile, $volume, $filesystem, $entryDir, $safeId, $enforceVoter, $prefetchedEntry): array {
@@ -746,7 +864,7 @@ final class TrashManager implements ResetInterface
             };
 
             [$targetPath, $preScannedRestoreEntries] = $this->quotaChecker !== null
-                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeRestoreMove, true, $restoreParentDir)
+                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeRestoreMove, true, $restoreParentDir, $volume)
                 : $executeRestoreMove();
             $this->deleteLocalFallbackEntry($volume, $safeId, $profile->basePath);
             $this->recordBatchTrashRemoval($profile, $volume, $safeId);
@@ -798,8 +916,9 @@ final class TrashManager implements ResetInterface
         }
 
         $safeId = $this->validateTrashId($trashId);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $knownHasLegacyMeta = $prefetchedEntry !== null
             ? $this->preloadLegacyMetaPresence($profile, $volume, [$prefetchedEntry])
             : null;
@@ -1043,9 +1162,10 @@ final class TrashManager implements ResetInterface
             return 0;
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
-        $days = $overrideDays ?? (int) ($profile->trash['retention_days'] ?? 30);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
+        $days = min(max(0, $overrideDays ?? (int) ($profile->trash['retention_days'] ?? 30)), intdiv(PHP_INT_MAX, 86400));
         $purgeAll = $days <= 0;
         $cutoff = time() - ($days * 86400);
 
@@ -1055,10 +1175,17 @@ final class TrashManager implements ResetInterface
         try {
             $purged = $this->withTrashLock($profile, $volume, function () use ($profile, $volume, $filesystem, $purgeAll, $cutoff, $enforceVoter, $requireAnyCandidate, &$pendingEvents): int {
                 $candidates = [];
-                foreach ($this->listTrash($profile, $volume->name, $enforceVoter) as $entry) {
+                foreach ($this->listTrash($profile, $volume->name, $enforceVoter, $volume, $filesystem) as $entry) {
                     if ($purgeAll || $entry->deletedAt <= $cutoff) {
-                        if ($enforceVoter && !$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::TRASH_PURGE, $entry->originalPath, $volume->name)) {
-                            continue;
+                        if ($enforceVoter) {
+                            try {
+                                $normalizedOrig = $this->pathNormalizer->normalize($entry->originalPath);
+                            } catch (Throwable) {
+                                continue;
+                            }
+                            if (!$this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::TRASH_PURGE, $normalizedOrig, $volume->name)) {
+                                continue;
+                            }
                         }
                         $candidates[] = $entry;
                     }
@@ -1073,12 +1200,14 @@ final class TrashManager implements ResetInterface
                 }
 
                 $knownHasLegacyMeta = $this->preloadLegacyMetaPresence($profile, $volume, $candidates);
-                $batchDeletedIds = $this->batchDeleteS3SingleFileTrashEntries($profile, $volume, $filesystem, $candidates, false);
+                $batchDeletedIds = $this->batchDeleteS3SingleFileTrashEntries($profile, $volume, $filesystem, $candidates, $enforceVoter);
+                $orderedCandidates = $this->orderBatchDeletedFirst($candidates, $batchDeletedIds);
                 $count = 0;
                 $deniedCount = 0;
                 $purgedIds = [];
+                $firstUnexpectedError = null;
                 try {
-                    foreach ($candidates as $entry) {
+                    foreach ($orderedCandidates as $entry) {
                         try {
                             $safeId = $this->validateTrashId($entry->id);
                             $skipDirDelete = isset($batchDeletedIds[$safeId]);
@@ -1090,15 +1219,22 @@ final class TrashManager implements ResetInterface
                             }
                         } catch (AccessDeniedException) {
                             if (!$enforceVoter) {
-                                throw new AccessDeniedException('Access denied.', 'errors.access_denied');
+                                $firstUnexpectedError ??= new AccessDeniedException('Access denied.', 'errors.access_denied');
+                                continue;
                             }
                             ++$deniedCount;
+                        } catch (Throwable $entryErr) {
+                            $firstUnexpectedError ??= $entryErr;
                         }
                     }
                 } finally {
                     if ($purgedIds !== []) {
                         $this->deleteLocalFallbackEntriesBatch($volume, $purgedIds, $profile->basePath);
                     }
+                }
+
+                if ($firstUnexpectedError !== null) {
+                    throw $firstUnexpectedError;
                 }
 
                 if ($requireAnyCandidate && $count === 0 && $deniedCount > 0) {
@@ -1230,10 +1366,11 @@ final class TrashManager implements ResetInterface
         $count = 0;
         foreach ($filesystem->listContents($folderPath, true) as $attr) {
             if (++$count > self::MAX_TRASH_MOVE_ITEMS) {
-                break;
+                throw new FileManagerException(sprintf('Folder exceeds maximum move item limit (%d).', self::MAX_TRASH_MOVE_ITEMS), 'errors.copy_limit_exceeded', ['%max%' => self::MAX_TRASH_MOVE_ITEMS]);
             }
             if ($attr instanceof FileAttributes) {
-                $bytes += (int) ($attr->fileSize() ?? 0);
+                $fileSize = max(0, (int) ($attr->fileSize() ?? 0));
+                $bytes = $bytes > PHP_INT_MAX - $fileSize ? PHP_INT_MAX : $bytes + $fileSize;
             }
         }
 
@@ -1256,6 +1393,8 @@ final class TrashManager implements ResetInterface
         int $incomingBytes,
         ?array $preScannedEntries = null,
         array $excludedTrashIds = [],
+        ?VolumeConfig $resolvedVolume = null,
+        ?FilesystemOperator $resolvedFilesystem = null,
     ): array {
         $rawMaxSize = $this->resolveRawTrashMaxSize($profile);
         $maxBytes = ByteSizeParser::parse($rawMaxSize !== '' ? $rawMaxSize : null);
@@ -1268,9 +1407,10 @@ final class TrashManager implements ResetInterface
             throw new FileManagerException(sprintf('Item exceeds the trash size limit (%s). Use permanent delete instead.', $rawMaxSize), 'errors.trash_item_too_large', ['%max%' => $rawMaxSize]);
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         if ($preScannedEntries === null) {
-            $oldestFirst = $this->listTrashForPlanning($profile, $volume);
+            $oldestFirst = $this->listTrashForPlanning($profile, $volume, $resolvedFilesystem);
         } elseif (array_is_list($preScannedEntries)) {
             $oldestFirst = [];
             foreach (array_reverse($preScannedEntries) as $item) {
@@ -1284,28 +1424,29 @@ final class TrashManager implements ResetInterface
         }
         $currentBytes = 0;
         foreach ($oldestFirst as $item) {
-            $currentBytes += max(0, $item->size);
+            $itemSize = max(0, $item->size);
+            $currentBytes = ($itemSize > PHP_INT_MAX - $currentBytes) ? PHP_INT_MAX : ($currentBytes + $itemSize);
         }
 
-        if (($currentBytes + $incomingBytes) <= $maxBytes) {
+        if ($incomingBytes <= $maxBytes && $currentBytes <= $maxBytes - $incomingBytes) {
             return [];
         }
 
         $evictEntries = [];
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
+        $filesystem = $resolvedFilesystem ?? $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $trashDir = $this->getTrashDir($profile);
         foreach ($oldestFirst as $old) {
-            if (($currentBytes + $incomingBytes) <= $maxBytes) {
+            if ($incomingBytes <= $maxBytes && $currentBytes <= $maxBytes - $incomingBytes) {
                 break;
             }
-            if (!$this->canEvictTrashEntry($filesystem, $trashDir, $profile, $volumeName, $old)) {
+            if (!$this->canEvictTrashEntry($filesystem, $trashDir, $profile, $volume->name, $old)) {
                 continue;
             }
             $evictEntries[] = $old;
             $currentBytes = max(0, $currentBytes - max(0, $old->size));
         }
 
-        if (($currentBytes + $incomingBytes) > $maxBytes) {
+        if ($incomingBytes > $maxBytes || $currentBytes > $maxBytes - $incomingBytes) {
             throw new AccessDeniedException('Trash capacity is full and you do not have permission to purge older trash items.', 'errors.trash_item_too_large', ['%max%' => $rawMaxSize]);
         }
 
@@ -1338,31 +1479,82 @@ final class TrashManager implements ResetInterface
             ? ($this->bulkBatchProtectedOrigPaths[$this->buildBatchTrashCacheKey($profile, $volume)] ?? [])
             : [];
         $effectiveProtected = $protectedOrigPaths + $batchProtected;
+        $orderedEntries = $this->orderBatchDeletedFirst($evictEntries, $batchDeletedIds);
         $evictedIds = [];
+        $firstError = null;
         try {
-            foreach ($evictEntries as $entry) {
-                $safeId = $this->validateTrashId($entry->id);
-                $evictedEvent = $this->deletePermanentlyLocked(
-                    $profile,
-                    $volume,
-                    $filesystem,
-                    $safeId,
-                    false,
-                    $entry,
-                    true,
-                    isset($batchDeletedIds[$safeId]),
-                    $knownHasLegacyMeta,
-                    $effectiveProtected,
-                );
-                if ($evictedEvent !== null) {
-                    $events[] = $evictedEvent;
-                    $evictedIds[] = $safeId;
+            foreach ($orderedEntries as $entry) {
+                try {
+                    $safeId = $this->validateTrashId($entry->id);
+                    $evictedEvent = $this->deletePermanentlyLocked(
+                        $profile,
+                        $volume,
+                        $filesystem,
+                        $safeId,
+                        false,
+                        $entry,
+                        true,
+                        isset($batchDeletedIds[$safeId]),
+                        $knownHasLegacyMeta,
+                        $effectiveProtected,
+                    );
+                    if ($evictedEvent !== null) {
+                        $events[] = $evictedEvent;
+                        $evictedIds[] = $safeId;
+                    }
+                } catch (Throwable $entryErr) {
+                    $firstError ??= $entryErr;
                 }
             }
         } finally {
             if ($evictedIds !== []) {
                 $this->deleteLocalFallbackEntriesBatch($volume, $evictedIds, $profile->basePath);
             }
+        }
+        if ($firstError !== null) {
+            throw $firstError;
+        }
+    }
+
+    /**
+     * Places entries already deleted in the S3 batch call ahead of remaining items so an error
+     * on another entry never skips event dispatch, cache invalidation, or fallback cleanup.
+     *
+     * @param list<TrashEntry>    $entries
+     * @param array<string, true> $batchDeletedIds
+     *
+     * @return list<TrashEntry>
+     */
+    private function orderBatchDeletedFirst(array $entries, array $batchDeletedIds): array
+    {
+        if ($batchDeletedIds === []) {
+            return $entries;
+        }
+
+        $deletedFirst = [];
+        $remaining = [];
+        foreach ($entries as $entry) {
+            $safeKey = $entry->id;
+            try {
+                $safeKey = $this->validateTrashId($entry->id);
+            } catch (Throwable) {
+            }
+            if (isset($batchDeletedIds[$safeKey])) {
+                $deletedFirst[] = $entry;
+            } else {
+                $remaining[] = $entry;
+            }
+        }
+
+        return array_merge($deletedFirst, $remaining);
+    }
+
+    private function resetAfterFailedEviction(ProfileConfig $profile, VolumeConfig $volume): void
+    {
+        unset($this->bulkBatchTrashCache[$this->buildBatchTrashCacheKey($profile, $volume)]);
+        try {
+            $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name, $volume);
+        } catch (Throwable) {
         }
     }
 
@@ -1372,11 +1564,11 @@ final class TrashManager implements ResetInterface
      *
      * @return array<string, TrashEntry>
      */
-    private function listTrashForPlanning(ProfileConfig $profile, VolumeConfig $volume): array
+    private function listTrashForPlanning(ProfileConfig $profile, VolumeConfig $volume, ?FilesystemOperator $resolvedFilesystem = null): array
     {
         if ($this->bulkBatchDepth <= 0) {
             $oldestFirst = [];
-            foreach (array_reverse($this->listTrash($profile, $volume->name)) as $entry) {
+            foreach (array_reverse($this->listTrash($profile, $volume->name, false, $volume, $resolvedFilesystem)) as $entry) {
                 $oldestFirst[$entry->id] = $entry;
             }
 
@@ -1386,7 +1578,7 @@ final class TrashManager implements ResetInterface
         $batchKey = $this->buildBatchTrashCacheKey($profile, $volume);
         if (!isset($this->bulkBatchTrashCache[$batchKey])) {
             $oldestFirst = [];
-            foreach (array_reverse($this->listTrash($profile, $volume->name)) as $entry) {
+            foreach (array_reverse($this->listTrash($profile, $volume->name, false, $volume, $resolvedFilesystem)) as $entry) {
                 $oldestFirst[$entry->id] = $entry;
             }
             $this->bulkBatchTrashCache[$batchKey] = $oldestFirst;
@@ -1534,13 +1726,13 @@ final class TrashManager implements ResetInterface
 
     private function resolveTrashLockScope(ProfileConfig $profile, VolumeConfig $volume): string
     {
-        $trashDir = mb_strtolower($this->getTrashDir($profile), 'UTF-8');
+        $trashDir = PathNormalizer::foldCaseInsensitivePath($this->getTrashDir($profile));
         if ($volume->isLocalFilesystem() && $volume->path !== null) {
             $real = @realpath($volume->path);
             $resolved = is_string($real) ? $real : $volume->path;
             $normalized = rtrim(str_replace('\\', '/', $resolved), '/');
             if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
-                $normalized = mb_strtolower($normalized, 'UTF-8');
+                $normalized = PathNormalizer::foldCaseInsensitivePath($normalized);
             }
 
             return 'local|' . $normalized . '|' . $trashDir;
@@ -1603,8 +1795,11 @@ final class TrashManager implements ResetInterface
             return;
         }
 
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $effectiveTotal = max(0, $totalBytes, $maxSingleItemBytes);
-        $this->planFifoTrashEvictions($profile, $volumeName, $effectiveTotal);
+        $this->planFifoTrashEvictions($profile, $volume->name, $effectiveTotal, null, [], $volume, $filesystem);
     }
 
     private function canEvictTrashEntry(
@@ -1676,9 +1871,9 @@ final class TrashManager implements ResetInterface
         TrashEntry $entry,
         string $basePath = '',
     ): void {
-        $json = json_encode($entry->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $json = json_encode($entry->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         if (!is_string($json)) {
-            return;
+            throw new FileManagerException('Unable to serialize trash metadata.', 'errors.action_failed');
         }
 
         try {
@@ -1723,11 +1918,14 @@ final class TrashManager implements ResetInterface
         if ($prefetchedMetaJson !== null) {
             $decoded = json_decode($prefetchedMetaJson, true);
             if (is_array($decoded)) {
-                return TrashEntry::fromArray($decoded);
+                $prefetchedEntry = TrashEntry::fromArray($decoded);
+                if ($prefetchedEntry->id === $trashId) {
+                    return $prefetchedEntry;
+                }
             }
         }
 
-        $entry = $this->readMetaEntry($filesystem, $entryDir . '/.meta.json');
+        $entry = $this->readMetaEntry($filesystem, $entryDir . '/.meta.json', $trashId);
         if ($entry !== null) {
             return $entry;
         }
@@ -1744,7 +1942,7 @@ final class TrashManager implements ResetInterface
         return $allowOrphanRecovery ? $this->recoverOrphanEntry($filesystem, $volume, $entryDir, $trashId) : null;
     }
 
-    private function readMetaEntry(FilesystemOperator $filesystem, string $metaPath): ?TrashEntry
+    private function readMetaEntry(FilesystemOperator $filesystem, string $metaPath, string $expectedTrashId): ?TrashEntry
     {
         try {
             $raw = $filesystem->read($metaPath);
@@ -1753,8 +1951,12 @@ final class TrashManager implements ResetInterface
         }
 
         $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return null;
+        }
+        $entry = TrashEntry::fromArray($decoded);
 
-        return is_array($decoded) ? TrashEntry::fromArray($decoded) : null;
+        return $entry->id === $expectedTrashId ? $entry : null;
     }
 
     private function recoverOrphanEntry(
@@ -1897,7 +2099,7 @@ final class TrashManager implements ResetInterface
                 return;
             }
 
-            $json = json_encode($next, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            $json = json_encode($next, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
             if (!is_string($json)) {
                 $this->failFallbackWrite($throwOnFailure);
 
@@ -1974,21 +2176,22 @@ final class TrashManager implements ResetInterface
             $rollbackKeys[] = $planned[$cleanPath]['metaPath'];
         }
         if ($rollbackKeys !== []) {
-            try {
-                $rollbackDeleted = count($rollbackKeys) >= 2
-                    ? $storageFactory->batchDeleteS3Objects($volume, $rollbackKeys, $filesystem)
-                    : [];
-                foreach ($rollbackKeys as $rbKey) {
-                    if (!isset($rollbackDeleted[$rbKey])) {
-                        try {
-                            $filesystem->delete($rbKey);
-                        } catch (Throwable) {
-                            // Best-effort orphan cleanup.
-                        }
+            $rollbackDeleted = [];
+            if (count($rollbackKeys) >= 2) {
+                try {
+                    $rollbackDeleted = $storageFactory->batchDeleteS3Objects($volume, $rollbackKeys, $filesystem);
+                } catch (Throwable) {
+                    $rollbackDeleted = [];
+                }
+            }
+            foreach ($rollbackKeys as $rbKey) {
+                if (!isset($rollbackDeleted[$rbKey])) {
+                    try {
+                        $filesystem->delete($rbKey);
+                    } catch (Throwable) {
+                        // Best-effort orphan cleanup.
                     }
                 }
-            } catch (Throwable) {
-                // Best-effort orphan cleanup.
             }
         }
         if ($fallbackIds !== []) {
@@ -2375,7 +2578,12 @@ final class TrashManager implements ResetInterface
             ? sprintf('%s_restored_%s.%s', $base, bin2hex(random_bytes(4)), $ext)
             : sprintf('%s_restored_%s', $base, bin2hex(random_bytes(4)));
 
-        return $this->buildValidatedRestoreCandidate($dir, $fallbackName, $isFolder, $profile);
+        $candidate = $this->buildValidatedRestoreCandidate($dir, $fallbackName, $isFolder, $profile);
+        if ($filesystem->fileExists($candidate) || $filesystem->directoryExists($candidate)) {
+            throw new FileManagerException(sprintf('Target "%s" already exists.', $fallbackName), 'errors.target_exists', ['%name%' => $fallbackName]);
+        }
+
+        return $candidate;
     }
 
     private function buildValidatedRestoreCandidate(string $dir, string $leafName, bool $isFolder, ProfileConfig $profile): string

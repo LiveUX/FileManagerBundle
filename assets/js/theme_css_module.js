@@ -3,18 +3,9 @@
  * Loaded on demand only when a non-default theme is active and `core.css` is not already present.
  */
 
-import { isCoreCssLoaded, waitForStylesheetLink } from './url_guard_module.js';
+import { isCoreCssLoaded, LAZY_BUILTIN_THEMES, waitForStylesheetLink } from './url_guard_module.js';
 
-export const LAZY_BUILTIN_THEMES = new Set([
-    'tailwind',
-    'shadcn',
-    'flowbite',
-    'daisyui',
-    'tabler',
-    'preline',
-    'material',
-    'unstyled',
-]);
+export { LAZY_BUILTIN_THEMES };
 
 function isCoreCssPresent() {
     return isCoreCssLoaded();
@@ -24,7 +15,7 @@ export function loadBuiltinThemeCss(theme, timeoutOrOpts = 180) {
     const timeoutMs = typeof timeoutOrOpts === 'number' ? timeoutOrOpts : (timeoutOrOpts?.timeoutMs ?? 180);
     const skipCoreCheck = typeof timeoutOrOpts === 'object' && Boolean(timeoutOrOpts?.skipCoreCheck);
     const clean = String(theme || '').trim();
-    if (!clean || clean === 'bootstrap5' || !LAZY_BUILTIN_THEMES.has(clean)) {
+    if (!clean || !LAZY_BUILTIN_THEMES.has(clean)) {
         return Promise.resolve();
     }
     if (typeof document === 'undefined') {

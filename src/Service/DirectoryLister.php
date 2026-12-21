@@ -2195,17 +2195,19 @@ final class DirectoryLister implements ResetInterface
             if ($attributes instanceof FileAttributes) {
                 $lowerPath = UnicodeHelper::isPrintableAscii($itemPath)
                     ? strtolower($itemPath)
-                    : mb_strtolower($itemPath, 'UTF-8');
+                    : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($itemPath)));
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
                 if ($inTrash) {
-                    $quotaBytes += (int) ($attributes->fileSize() ?? 0);
+                    $fileBytes = max(0, (int) ($attributes->fileSize() ?? 0));
+                    $quotaBytes = ($fileBytes > PHP_INT_MAX - $quotaBytes) ? PHP_INT_MAX : ($quotaBytes + $fileBytes);
                     ++$quotaFiles;
                     continue;
                 }
                 if ($this->hasIgnoredSegment($itemPath, $profile)) {
                     continue;
                 }
-                $quotaBytes += (int) ($attributes->fileSize() ?? 0);
+                $fileBytes = max(0, (int) ($attributes->fileSize() ?? 0));
+                $quotaBytes = ($fileBytes > PHP_INT_MAX - $quotaBytes) ? PHP_INT_MAX : ($quotaBytes + $fileBytes);
                 ++$quotaFiles;
             } elseif ($this->hasIgnoredSegment($itemPath, $profile)) {
                 continue;
@@ -2365,7 +2367,12 @@ final class DirectoryLister implements ResetInterface
     {
         $raw = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
         try {
-            return mb_strtolower($this->pathNormalizer->normalize($raw), 'UTF-8');
+            $normalized = $this->pathNormalizer->normalize($raw);
+            if ($normalized === '') {
+                return '.trash';
+            }
+
+            return str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($normalized)));
         } catch (Throwable) {
             return '.trash';
         }

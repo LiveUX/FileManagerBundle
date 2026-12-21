@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use DateTimeImmutable;
 use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
@@ -90,7 +91,7 @@ final readonly class ZipArchiveService
     /**
      * @param list<string> $paths
      */
-    public function createTempZip(ProfileConfig $profile, array $paths, ?string $volumeName = null): string
+    public function createTempZip(ProfileConfig $profile, array $paths, ?string $volumeName = null, ?DateTimeImmutable $fixedDate = null): string
     {
         if (!$this->isAvailableForProfile($profile)) {
             throw new FileManagerException('ZIP download is disabled or PHP ext-zip is not available on this server.', 'errors.zip_unavailable');
@@ -98,10 +99,11 @@ final readonly class ZipArchiveService
 
         $maxFiles = max(1, (int) ($profile->zip['max_files'] ?? 100));
         $maxBytes = ByteSizeParser::parse((string) ($profile->zip['max_total_size'] ?? '250M'));
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = $fixedDate ?? new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
 
-        $entriesToZip = $this->expandPathsForZip($filesystem, $profile, $volume->name, $paths, $maxFiles);
+        $entriesToZip = $this->expandPathsForZip($filesystem, $profile, $volume->name, $paths, $maxFiles, $volume);
         if ($entriesToZip === []) {
             throw new FileManagerException('No valid files found to include in ZIP archive.', 'errors.zip_no_files');
         }
@@ -144,32 +146,28 @@ final readonly class ZipArchiveService
                     : null);
 
                 if ($localFile !== null && is_readable($localFile)) {
-                    if ($preResolvedLocal !== null && $item['size'] !== null) {
-                        $actualBytes = $item['size'];
-                    } else {
-                        $fileBytes = @filesize($localFile);
-                        $actualBytes = is_int($fileBytes) ? $fileBytes : ($item['size'] ?? $filesystem->fileSize($cleanPath));
-                    }
-                    if ($maxBytes > 0 && ($totalBytes + $actualBytes) > $maxBytes) {
+                    $fileBytes = @filesize($localFile);
+                    $actualBytes = is_int($fileBytes) ? $fileBytes : ($item['size'] ?? $filesystem->fileSize($cleanPath));
+                    if ($maxBytes > 0 && ($actualBytes > $maxBytes || $totalBytes > $maxBytes - $actualBytes)) {
                         throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
                     }
-                    $totalBytes += $actualBytes;
+                    $totalBytes = ($actualBytes > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $actualBytes);
                     $this->addArchiveEntry($zip, $localFile, $entryName);
                     continue;
                 }
 
                 if (isset($prefetchedCloud[$cleanPath])) {
                     $pre = $prefetchedCloud[$cleanPath];
-                    if ($maxBytes > 0 && ($totalBytes + $pre['bytes']) > $maxBytes) {
+                    if ($maxBytes > 0 && ($pre['bytes'] > $maxBytes || $totalBytes > $maxBytes - $pre['bytes'])) {
                         throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
                     }
-                    $totalBytes += $pre['bytes'];
+                    $totalBytes = ($pre['bytes'] > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $pre['bytes']);
                     $this->addArchiveEntry($zip, $pre['path'], $entryName);
                     continue;
                 }
 
                 $declaredSize = $item['size'] ?? $filesystem->fileSize($cleanPath);
-                if ($maxBytes > 0 && ($totalBytes + $declaredSize) > $maxBytes) {
+                if ($maxBytes > 0 && ($declaredSize > $maxBytes || $totalBytes > $maxBytes - $declaredSize)) {
                     throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
                 }
 
@@ -177,7 +175,7 @@ final readonly class ZipArchiveService
                 $staged = $this->stageFileToTemp($filesystem, $cleanPath, $remainingBudget);
                 $entryTemp = $staged['path'];
                 $stagedTemps[] = $entryTemp;
-                $totalBytes += $staged['bytes'];
+                $totalBytes = ($staged['bytes'] > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $staged['bytes']);
                 if ($maxBytes > 0 && $totalBytes > $maxBytes) {
                     throw new FileManagerException('Selected files exceed the maximum allowed ZIP archive size.', 'errors.zip_max_size');
                 }
@@ -366,8 +364,9 @@ final readonly class ZipArchiveService
         string $volumeName,
         array $paths,
         int $maxFiles,
+        ?VolumeConfig $resolvedVolume = null,
     ): array {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $isRemote = !$volume->isLocalFilesystem();
         $entries = [];
         $seenStorage = [];
@@ -565,14 +564,15 @@ final readonly class ZipArchiveService
 
         $cleanArchive = $this->pathNormalizer->normalize($archivePath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanArchive, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertExtractGranted($profile, $cleanArchive, $volume->name);
 
         if ($cleanArchive === '' || PathNormalizer::extensionUtf8($cleanArchive) !== 'zip') {
             throw new FileManagerException('Only .zip archives can be extracted.', 'errors.zip_invalid_archive');
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         if (!$filesystem->fileExists($cleanArchive)) {
             throw new FileManagerException('Archive file not found.', 'errors.file_not_found');
         }
@@ -625,7 +625,7 @@ final readonly class ZipArchiveService
                 &$verifiedAncestorDirs,
                 &$verifiedCreatableSubdirs,
             ): array {
-                /** @var list<array{path: string, tempFile: string, contentType: string, canonical: string, finalBytes: int, entryHash: ?string}> $pendingCloudWrites */
+                /** @var list<array{path: string, tempFile: string, contentType: string, canonical: string, finalBytes: int}> $pendingCloudWrites */
                 $pendingCloudWrites = [];
                 /** @var array<string, true> $pendingCloudPaths */
                 $pendingCloudPaths = [];
@@ -659,7 +659,7 @@ final readonly class ZipArchiveService
                     $maxRatio = max(1, (int) ($profile->zip['max_compression_ratio'] ?? 100));
 
                     // Fail closed on capped quota scans (MAX_SCANNED_ITEMS) and already-exceeded volumes in a single scan.
-                    $quotaSummary = $this->quotaChecker?->assertAndGetQuotaSummary($profile, $volume->name, 0);
+                    $quotaSummary = $this->quotaChecker?->assertAndGetQuotaSummary($profile, $volume->name, 0, $volume);
                     $quotaEnabled = ($quotaSummary['enabled'] ?? false) === true;
                     $initialUsedBytes = (int) ($quotaSummary['usedBytes'] ?? 0);
                     $maxQuotaBytes = (int) ($quotaSummary['maxBytes'] ?? 0);
@@ -900,7 +900,7 @@ final readonly class ZipArchiveService
                                 $errName = PathNormalizer::basenameUtf8($destPath);
                                 throw new UploadValidationException(sprintf('File "%s" exceeds maximum allowed size (%s).', $errName, $effectiveMaxLabel), 'errors.upload_too_large', ['%name%' => $errName, '%max%' => $effectiveMaxLabel]);
                             }
-                            $cumulativeFinalBytes += $finalBytes;
+                            $cumulativeFinalBytes = ($finalBytes > PHP_INT_MAX - $cumulativeFinalBytes) ? PHP_INT_MAX : ($cumulativeFinalBytes + $finalBytes);
                             if ($maxTotalBytes > 0 && $cumulativeFinalBytes > $maxTotalBytes) {
                                 throw new FileManagerException('Extracted archive exceeds maximum allowed size.', 'errors.zip_extract_too_large');
                             }
@@ -913,7 +913,9 @@ final readonly class ZipArchiveService
                                 }
                             }
                             $netDelta = $finalBytes - $existingBytes;
-                            $cumulativeNetDelta += $netDelta;
+                            $cumulativeNetDelta = ($netDelta > 0 && $cumulativeNetDelta > PHP_INT_MAX - $netDelta)
+                                ? PHP_INT_MAX
+                                : ($cumulativeNetDelta + $netDelta);
                             if ($quotaEnabled && $maxQuotaBytes > 0 && $netDelta > 0 && ($initialUsedBytes + $cumulativeNetDelta) > $maxQuotaBytes) {
                                 $limitLabel = $profile->storageQuota ?? (string) $maxQuotaBytes;
                                 throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
@@ -949,7 +951,6 @@ final readonly class ZipArchiveService
                                     'contentType' => $mime,
                                     'canonical' => $canonical,
                                     'finalBytes' => $finalBytes,
-                                    'entryHash' => $entryHash,
                                 ];
                                 $pendingCloudPaths[$destPath] = true;
                                 $handedToBatch = true;
@@ -1013,7 +1014,7 @@ final readonly class ZipArchiveService
                     }
                     $this->releaseHeldCloudReservations($heldCloudReservations, $heldCloudDirLeases);
                     if ($extracted > 0 || $createdDirs > 0) {
-                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name, $volume);
                     }
                 }
             };
@@ -1021,7 +1022,7 @@ final readonly class ZipArchiveService
             // Always use volume-wide lock (null scope) because archives can extract into arbitrary nested subdirectories
             // and enforce volume-wide duplicate_detection.policy=reject against concurrent uploads.
             return $this->quotaChecker !== null
-                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock, true, null)
+                ? $this->quotaChecker->withQuotaLock($profile, $volume->name, $extractUnderLock, true, null, $volume)
                 : $extractUnderLock();
         } catch (Throwable $e) {
             $primaryException = $e;
@@ -1208,6 +1209,9 @@ final readonly class ZipArchiveService
             $fallbackName = $ext !== '' ? sprintf('%s-%s.%s', $base, $suffix, $ext) : sprintf('%s-%s', $base, $suffix);
             $finalName = $fallbackName;
             $next = $this->pathNormalizer->join($dir, $fallbackName);
+            if ($existsCheck($next)) {
+                throw new UploadValidationException(sprintf('File "%s" already exists.', $finalName), 'errors.upload_file_exists', ['%name%' => $finalName]);
+            }
         }
 
         $this->fileSecurityGuard->assertSafeFilename($finalName);
@@ -1485,6 +1489,9 @@ final readonly class ZipArchiveService
 
         $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, PathNormalizer::dirnameUtf8($destPath), $profile->basePath);
         $normKey = CloudPathReservationStore::normalizeEntryKey($destPath);
+        if (($heldCloudReservations[$canonicalDirKey][$normKey] ?? null) === $destPath) {
+            return;
+        }
 
         $status = CloudPathReservationStore::withLockedReservations(
             $canonicalDirKey,
@@ -1499,12 +1506,15 @@ final readonly class ZipArchiveService
                     return 'reserved';
                 }
 
-                return 'ok';
+                return 'busy';
             },
         );
 
         if ($status === 'dir_exists') {
             throw new FileManagerException(sprintf('Cannot overwrite existing folder "%s" with extracted file.', $destPath), 'errors.destination_exists', ['%name%' => PathNormalizer::basenameUtf8($destPath)]);
+        }
+        if ($status === 'busy') {
+            throw new FileManagerException(sprintf('Target "%s" is currently locked by another operation. Please retry.', $destPath), 'errors.destination_exists', ['%name%' => PathNormalizer::basenameUtf8($destPath)]);
         }
 
         if ($status === 'reserved') {
@@ -1535,12 +1545,12 @@ final readonly class ZipArchiveService
 
         $status = CloudPathReservationStore::withLockedReservations(
             $canonicalDirKey,
-            function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $volume, $destPath, $normKey, $heldExactPath): string {
+            function (array &$reserved, int $now, array $dirLeases = []) use ($filesystem, $volume, $destPath, $normKey): string {
                 if (isset($dirLeases[$normKey])) {
                     return 'dir_exists';
                 }
 
-                if (isset($reserved[$normKey]) && $heldExactPath !== $destPath) {
+                if (isset($reserved[$normKey])) {
                     return 'reserved';
                 }
 
@@ -2256,7 +2266,7 @@ final readonly class ZipArchiveService
      */
     private function deduplicateName(string $name, array &$usedNames): string
     {
-        $key = mb_strtolower($name, 'UTF-8');
+        $key = PathNormalizer::foldCaseInsensitivePath($name);
         if (!isset($usedNames[$key])) {
             $usedNames[$key] = 1;
 
@@ -2272,7 +2282,7 @@ final readonly class ZipArchiveService
             ++$index;
             $candidateLeaf = $ext !== '' ? sprintf('%s-%d.%s', $base, $index, $ext) : sprintf('%s-%d', $base, $index);
             $candidate = $dir !== '' ? $dir . '/' . $candidateLeaf : $candidateLeaf;
-            $candidateKey = mb_strtolower($candidate, 'UTF-8');
+            $candidateKey = PathNormalizer::foldCaseInsensitivePath($candidate);
         } while (isset($usedNames[$candidateKey]));
 
         $usedNames[$key] = $index;

@@ -40,25 +40,40 @@ final readonly class CloudErrorClassifier
         ?string $volumeName = null,
         ?string $driver = null,
     ): array {
-        $classified = $this->classify($exception);
+        $signals = $this->extractSignals($exception);
+        $classified = $this->classifyFromSignals($signals);
 
         if ($this->logger !== null) {
             $this->logger->error(
                 'LiveUX FileManager cloud storage error [{operation}] on volume "{volume}" ({driver}): {translationKey}',
                 [
                     'operation' => $operation,
-                    'volume' => $volumeName ?? 'default',
+                    'volume' => $this->sanitizeVolumeLabel($volumeName),
                     'driver' => $driver ?? 'unknown',
                     'translationKey' => $classified['translationKey'],
                     'providerCode' => $classified['providerCode'],
                     'httpStatus' => $classified['httpStatus'],
                     'exceptionClass' => $exception::class,
-                    'summary' => $this->sanitizeDiagnosticText($this->collectCombinedMessage($exception)),
+                    'summary' => $this->sanitizeDiagnosticText($signals['logSummary']),
                 ],
             );
         }
 
         return $classified;
+    }
+
+    private function sanitizeVolumeLabel(?string $volumeName): string
+    {
+        if ($volumeName === null || $volumeName === '') {
+            return 'default';
+        }
+        $clean = preg_replace('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/u', '', $volumeName) ?? '';
+        $clean = trim($clean);
+        if ($clean === '') {
+            return 'default';
+        }
+
+        return strlen($clean) > 64 ? substr($clean, 0, 64) : $clean;
     }
 
     /**
@@ -74,7 +89,22 @@ final readonly class CloudErrorClassifier
      */
     public function classify(Throwable $exception): array
     {
-        $signals = $this->extractSignals($exception);
+        return $this->classifyFromSignals($this->extractSignals($exception));
+    }
+
+    /**
+     * @param array{providerCode: ?string, statusCode: ?int, combinedMessage: string, logSummary: string, leafMessage: string} $signals
+     *
+     * @return array{
+     *     translationKey: string,
+     *     fallbackMessage: string,
+     *     httpStatus: int,
+     *     providerCode: ?string,
+     *     debugHint: ?string
+     * }
+     */
+    private function classifyFromSignals(array $signals): array
+    {
         $providerCode = $signals['providerCode'];
         $status = $signals['statusCode'];
         $haystack = strtolower($signals['combinedMessage']);
@@ -289,7 +319,7 @@ final readonly class CloudErrorClassifier
     }
 
     /**
-     * @return array{providerCode: ?string, statusCode: ?int, combinedMessage: string, leafMessage: string}
+     * @return array{providerCode: ?string, statusCode: ?int, combinedMessage: string, logSummary: string, leafMessage: string}
      */
     private function extractSignals(Throwable $exception): array
     {
@@ -310,8 +340,11 @@ final readonly class CloudErrorClassifier
 
             if ($providerCode === null && method_exists($cursor, 'getAwsErrorCode')) {
                 $rawCode = $cursor->getAwsErrorCode();
-                if (is_string($rawCode) && trim($rawCode) !== '') {
-                    $providerCode = trim($rawCode);
+                if (is_string($rawCode)) {
+                    $trimmedCode = trim($rawCode);
+                    if ($trimmedCode !== '' && preg_match('/^[A-Za-z0-9_.-]{2,64}$/', $trimmedCode) === 1) {
+                        $providerCode = $trimmedCode;
+                    }
                 }
             }
 
@@ -344,25 +377,9 @@ final readonly class CloudErrorClassifier
             'providerCode' => $providerCode,
             'statusCode' => $statusCode,
             'combinedMessage' => $combined,
+            'logSummary' => implode(' -> ', $messages),
             'leafMessage' => $leafMessage,
         ];
-    }
-
-    private function collectCombinedMessage(Throwable $exception): string
-    {
-        $parts = [];
-        $cursor = $exception;
-        $depth = 0;
-        while ($cursor !== null && $depth < self::MAX_CHAIN_DEPTH) {
-            ++$depth;
-            $msg = trim($cursor->getMessage());
-            if ($msg !== '') {
-                $parts[] = $msg;
-            }
-            $cursor = $cursor->getPrevious();
-        }
-
-        return implode(' -> ', $parts);
     }
 
     private function buildDebugHint(?string $providerCode, ?int $statusCode, string $leafMessage): string
@@ -375,43 +392,289 @@ final readonly class CloudErrorClassifier
             $prefixParts[] = 'HTTP ' . $statusCode;
         }
         $cleanLeaf = $this->sanitizeDiagnosticText($leafMessage);
-
-        return $prefixParts !== []
+        $hint = $prefixParts !== []
             ? '[' . implode(' / ', $prefixParts) . '] ' . $cleanLeaf
             : $cleanLeaf;
+
+        if (strlen($hint) > self::MAX_DEBUG_HINT_LENGTH) {
+            return mb_strcut($hint, 0, self::MAX_DEBUG_HINT_LENGTH - 3, 'UTF-8') . '...';
+        }
+
+        return $hint;
     }
 
     public function sanitizeDiagnosticText(string $raw): string
     {
+        return $this->sanitizeDiagnosticTextInternal($raw, 0);
+    }
+
+    private function sanitizeDiagnosticTextInternal(string $raw, int $depth): string
+    {
         $clean = preg_replace(
-            '/([a-z][a-z0-9+.-]*:\/\/)([^@\/\s]+@)/i',
+            '/([a-z][a-z0-9+.-]*:\/\/)([^\/\s]+@)/i',
             '$1[REDACTED]@',
             $raw,
-        ) ?? $raw;
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
         $clean = preg_replace(
-            '/(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|Signature|sig|secret|password|token|key)=([^&\s"\'<>]+)/i',
-            '$1=[REDACTED]',
+            '/(^|[\s"\'(,;])(?!(?:mailto|email|from|to|cc|bcc|reply-to|contact|owner|account|sender|recipient):)([^\s:@\/"\'()]+):([^\s@\/"\'()]+)@([a-z0-9.-]+)/i',
+            '$1$2:[REDACTED]@$4',
             $clean,
-        ) ?? $clean;
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
         $clean = preg_replace(
-            '/\b(Proxy-Authorization|X-Amz-Security-Token|X-Api-Key)\s*:\s*[^\r\n]+/i',
+            '/\b(Proxy-Authorization|X-Amz-Security-Token|X-Amz-Signature|X-Api-Key|Set-Cookie|Cookie)\s*:\s*(?:\\\\.|"(?:\\\\.|[^"\\\\])*(?:"|$)|[^\r\n"\\\\])+(?:\\\\)?/i',
             '$1: [REDACTED]',
             $clean,
-        ) ?? $clean;
-        $clean = preg_replace('/(Authorization:\s*)([^\r\n]+)/i', '$1[REDACTED]', $clean) ?? $clean;
-        $clean = preg_replace(
-            '/"([a-z0-9_.-]*(?:secret|password|token|private_key|access_key|api_key)[a-z0-9_.-]*)"\s*:\s*"[^"]*"/i',
-            '"$1":"[REDACTED]"',
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = preg_replace('/\b(Authorization\s*:\s*)(?:\\\\.|"(?:\\\\.|[^"\\\\])*(?:"|$)|[^\r\n"\\\\])+(?:\\\\)?/i', '$1[REDACTED]', $clean);
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = preg_replace_callback(
+            '/\b(Bearer)[\s:]+([a-z0-9_.-]+=(?:\\\\"(?:\\\\[^"]|[^"\\\\])*(?:\\\\"|$)|"(?:\\\\.|[^"\\\\])*(?:"|$)|\'(?:\\\\.|[^\'\\\\])*(?:\'|$))|\\\\"(?:\\\\[^"]|[^"\\\\])*(?:\\\\"|$)|"(?:\\\\.|[^"\\\\])*(?:"|$)|\'(?:\\\\.|[^\'\\\\])*(?:\'|$)|[^\s"\'<>\\\\]+)/i',
+            static function (array $m): string {
+                $lowerVal = strtolower($m[2]);
+                if ($lowerVal === 'token' || $lowerVal === '[redacted]') {
+                    return $m[0];
+                }
+
+                return $m[1] . ' [REDACTED]';
+            },
             $clean,
-        ) ?? $clean;
-        $clean = preg_replace('/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/', '[REDACTED]', $clean) ?? $clean;
-        $clean = preg_replace('/\s+/', ' ', trim($clean)) ?? trim($clean);
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = preg_replace_callback(
+            '/(?<![a-z0-9_.-])([a-z0-9_.-]+)=(\\\\"(?:\\\\[^"]|[^"\\\\])*(?:\\\\"|$)|"(?:\\\\.|[^"\\\\])*(?:"|$)|\'(?:\\\\.|[^\'\\\\])*(?:\'|$)|[^?&\s"\'<>\\\\]+)/i',
+            function (array $m) use ($depth): string {
+                if ($this->isSensitiveKey($m[1])) {
+                    return $m[1] . '=[REDACTED]';
+                }
+                if ($depth < 2 && strlen($m[2]) >= 4 && str_starts_with($m[2], '\\"') && str_ends_with($m[2], '\\"')) {
+                    return $m[1] . '=\\"' . $this->sanitizeNestedValue(substr($m[2], 2, -2), $depth + 1) . '\\"';
+                }
+                if ($depth < 2 && strlen($m[2]) >= 2 && ($m[2][0] === '"' || $m[2][0] === "'")) {
+                    $q = $m[2][0];
+                    $inner = str_ends_with($m[2], $q) ? substr($m[2], 1, -1) : substr($m[2], 1);
+                    $sanitizedInner = $this->sanitizeNestedValue($inner, $depth + 1);
+
+                    return $m[1] . '=' . $q . $sanitizedInner . (str_ends_with($m[2], $q) ? $q : '');
+                }
+                if ($depth < 2 && preg_match('/%(?:25){0,4}3d/i', $m[2]) === 1) {
+                    return $m[1] . '=' . $this->redactPercentEncodedSecrets($m[2]);
+                }
+
+                return $m[0];
+            },
+            $clean,
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = preg_replace_callback(
+            '/(?<![a-z0-9_.-])([a-z0-9_.-]+)\s*:\s*(\\\\"(?:\\\\[^"]|[^"\\\\])*(?:\\\\"|$)|"(?:\\\\.|[^"\\\\])*(?:"|$)|\'(?:\\\\.|[^\'\\\\])*(?:\'|$)|[^\s,;}"\'<>\\\\]+)/i',
+            function (array $m) use ($depth): string {
+                if ($this->isSensitiveKey($m[1])) {
+                    return $m[1] . ': [REDACTED]';
+                }
+                if ($depth < 2 && strlen($m[2]) >= 4 && str_starts_with($m[2], '\\"') && str_ends_with($m[2], '\\"')) {
+                    return $m[1] . ': \\"' . $this->sanitizeNestedValue(substr($m[2], 2, -2), $depth + 1) . '\\"';
+                }
+                if ($depth < 2 && strlen($m[2]) >= 2 && ($m[2][0] === '"' || $m[2][0] === "'")) {
+                    $q = $m[2][0];
+                    $inner = str_ends_with($m[2], $q) ? substr($m[2], 1, -1) : substr($m[2], 1);
+
+                    return $m[1] . ': ' . $q . $this->sanitizeNestedValue($inner, $depth + 1) . (str_ends_with($m[2], $q) ? $q : '');
+                }
+
+                return $m[0];
+            },
+            $clean,
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = preg_replace_callback(
+            '/"([a-z0-9_.-]+)"\s*:\s*("(?:\\\\.|[^"\\\\])*(?:"|$)|true|false|null|-?\d+(?:\.\d+)?)/i',
+            function (array $m) use ($depth): string {
+                $isQuoted = $m[2][0] === '"';
+                if ($this->isSensitiveKey($m[1])) {
+                    return '"' . $m[1] . '":"[REDACTED]"';
+                }
+                if ($depth < 2 && $isQuoted && strlen($m[2]) > 2) {
+                    $closed = str_ends_with($m[2], '"');
+                    $inner = $closed ? substr($m[2], 1, -1) : substr($m[2], 1);
+
+                    return '"' . $m[1] . '":"' . $this->sanitizeNestedValue($inner, $depth + 1) . ($closed ? '"' : '');
+                }
+
+                return $m[0];
+            },
+            $clean,
+        );
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = $this->redactPercentEncodedSecrets($clean);
+        $clean = preg_replace('/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/', '[REDACTED]', $clean);
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $xmlSlice = strlen($clean) > 4096 ? mb_strcut($clean, 0, 4096, 'UTF-8') : $clean;
+        $xmlTags = 'AWSAccessKeyId|SecretAccessKey|SessionToken|SignatureProvided|Signature|AccessKeyId|AccessKey|SecretKey|ApiKey|ClientSecret|PrivateKey|SecurityToken|SessionId|Passphrase|Password|Secret|Token|Authorization';
+        $cleanXml = preg_replace(
+            '/<((?:[A-Za-z0-9_.-]+:)?(?:' . $xmlTags . '))(?:\s[^>]*?)?(?:\/>|>(?:(?!<\/\1\s*>)[\s\S])*?(?:<\/\1\s*>|$))/i',
+            '<$1>[REDACTED]</$1>',
+            $xmlSlice,
+        );
+        if (!is_string($cleanXml)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $cleanXml = preg_replace(
+            '/&lt;((?:[A-Za-z0-9_.-]+:)?(?:' . $xmlTags . '))(?:\s(?:(?!&gt;)[\s\S])*?)?(?:\/&gt;|&gt;(?:(?!&lt;\/\1\s*&gt;)[\s\S])*?(?:&lt;\/\1\s*&gt;|$))/i',
+            '&lt;$1&gt;[REDACTED]&lt;/$1&gt;',
+            $cleanXml,
+        );
+        if (!is_string($cleanXml)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
+        $clean = $cleanXml;
+        if ($depth > 0) {
+            return $clean;
+        }
         $clean = mb_scrub($clean, 'UTF-8');
+        $clean = preg_replace('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/u', ' ', trim($clean));
+        if (!is_string($clean)) {
+            return '[DIAGNOSTIC REDACTED]';
+        }
 
         if (strlen($clean) > self::MAX_DEBUG_HINT_LENGTH) {
             return mb_strcut($clean, 0, self::MAX_DEBUG_HINT_LENGTH - 3, 'UTF-8') . '...';
         }
 
         return $clean;
+    }
+
+    private function isSensitiveKey(string $key): bool
+    {
+        $lower = strtolower($key);
+        $compact = str_replace(['_', '-', '.'], '', $lower);
+        $exactKeys = [
+            'sig',
+            'signature',
+            'signatureprovided',
+            'xamzsignature',
+            'xamzcredential',
+            'xamzsecuritytoken',
+            'xapikey',
+            'awsaccesskeyid',
+            'secretaccesskey',
+            'sessiontoken',
+            'securitytoken',
+            'accesskey',
+            'accesskeyid',
+            'secretkey',
+            'privatekey',
+            'apikey',
+            'clientsecret',
+            'password',
+            'passwd',
+            'userpwd',
+            'urlsig',
+            'googleaccessid',
+            'sessionid',
+            'jsessionid',
+            'phpsessid',
+            'secret',
+            'token',
+            'authorization',
+            'proxyauthorization',
+            'cookie',
+            'setcookie',
+            'jwt',
+            'hmac',
+            'otp',
+        ];
+        if (in_array($compact, $exactKeys, true)) {
+            return true;
+        }
+
+        if (
+            in_array($compact, [
+                'continuationtoken',
+                'nextcontinuationtoken',
+                'pagetoken',
+                'nexttoken',
+                'resumptiontoken',
+                'cancellationtoken',
+                'scrolltoken',
+                'cursortoken',
+                'synctoken',
+            ], true)
+        ) {
+            return false;
+        }
+
+        if (
+            str_contains($compact, 'secret')
+            || str_contains($compact, 'password')
+            || str_contains($compact, 'passwd')
+            || str_contains($compact, 'passphrase')
+            || str_contains($compact, 'credential')
+            || str_contains($compact, 'signingkey')
+            || str_contains($compact, 'encryptionkey')
+            || str_contains($compact, 'customerkey')
+            || str_contains($compact, 'privatekey')
+            || str_contains($compact, 'apikey')
+            || str_contains($compact, 'accesskey')
+            || str_contains($compact, 'sessiontoken')
+            || str_contains($compact, 'securitytoken')
+            || str_contains($compact, 'signature')
+            || str_ends_with($compact, 'token')
+        ) {
+            return true;
+        }
+
+        return preg_match('/(?:^|[_.-])(token|sig|pwd|jwt|hmac|otp)(?:$|[_.-])/', $lower) === 1;
+    }
+
+    private function sanitizeNestedValue(string $inner, int $nextDepth): string
+    {
+        if (str_contains($inner, '\\"')) {
+            $unescaped = preg_replace('/(?<!\\\\)((?:\\\\\\\\)*)\\\\"/', '$1"', $inner);
+            if (!is_string($unescaped)) {
+                return '[DIAGNOSTIC REDACTED]';
+            }
+            $sanitized = $this->sanitizeDiagnosticTextInternal($unescaped, $nextDepth);
+            $reEscaped = preg_replace('/(?<!\\\\)((?:\\\\\\\\)*)"/', '$1\\"', $sanitized);
+
+            return is_string($reEscaped) ? $reEscaped : '[DIAGNOSTIC REDACTED]';
+        }
+
+        return $this->sanitizeDiagnosticTextInternal($inner, $nextDepth);
+    }
+
+    private function redactPercentEncodedSecrets(string $value): string
+    {
+        if (preg_match('/%(?:25){0,4}3d/i', $value) !== 1) {
+            return $value;
+        }
+
+        $redacted = preg_replace_callback(
+            '/(?<![a-z0-9_.-])([a-z0-9_.-]+)(%(?:25){0,4}3d)((?:(?!%(?:25){0,4}26|&|\s|["\'<>]).)*)/i',
+            fn (array $m): string => $this->isSensitiveKey($m[1]) ? ($m[1] . $m[2] . '[REDACTED]') : $m[0],
+            $value,
+        );
+
+        return is_string($redacted) ? $redacted : '[DIAGNOSTIC REDACTED]';
     }
 }

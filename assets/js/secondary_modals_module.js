@@ -68,9 +68,19 @@ export async function openQuotaDetailsModal(ctrl) {
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     const loadingNode = ctrl.modalBodyTarget.querySelector('.liveux-fm-usage-loading');
 
+    const sourceVolume = ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue;
     const signal = ctrl.createModalActionSignal?.();
-    const data = await ctrl.callActionJson('quotaDetails', {}, { silent: true, signal });
-    if (ctrl.isDisconnected || !ctrl.isModalOpen() || !loadingNode || ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget?.contains(loadingNode)) {
+    const data = await ctrl.callActionJson('quotaDetails', { profile: sourceProfile, volume: sourceVolume }, { silent: true, signal });
+    if (
+        ctrl.isDisconnected
+        || !ctrl.isModalOpen()
+        || !loadingNode
+        || ctrl.hasModalBodyTarget === false
+        || !ctrl.modalBodyTarget?.contains(loadingNode)
+        || ctrl.volumeValue !== sourceVolume
+        || ctrl.profileValue !== sourceProfile
+    ) {
         return;
     }
 
@@ -101,7 +111,7 @@ export async function openQuotaDetailsModal(ctrl) {
             if (ctrl.isMobileSidebarOpen?.()) {
                 ctrl.closeMobileSidebar();
             }
-            ctrl.navigateTo(targetPath);
+            ctrl.navigateTo(targetPath, sourceVolume);
         });
     });
     const firstFocusable = ctrl.modalBodyTarget.querySelector('button:not([disabled]), [tabindex="0"]');
@@ -144,8 +154,8 @@ export function renderQuotaDetailsHtml(ctrl, data) {
     for (const cat of categories) {
         const p = Math.max(0, Math.min(100, Number(cat.percent) || 0));
         if (p > 0) {
-            const color = (Object.hasOwn(catColors, cat.key) ? catColors[cat.key] : '#64748b');
-            const lbl = (Object.hasOwn(catLabels, cat.key) ? catLabels[cat.key] : cat.key);
+            const color = (Object.prototype.hasOwnProperty.call(catColors, cat.key) ? catColors[cat.key] : '#64748b');
+            const lbl = (Object.prototype.hasOwnProperty.call(catLabels, cat.key) ? catLabels[cat.key] : cat.key);
             const catFmt = fmtBytesOr(cat.bytes, cat.formatted);
             segments.push(`<span class="liveux-fm-quota-seg" style="width:${p}%;background:${color};" title="${ctrl.escapeAttr(`${lbl}: ${catFmt} (${p}%)`)}"></span>`);
         }
@@ -156,8 +166,8 @@ export function renderQuotaDetailsHtml(ctrl, data) {
     }
 
     const legendHtml = categories.map((cat) => {
-        const color = (Object.hasOwn(catColors, cat.key) ? catColors[cat.key] : '#64748b');
-        const lbl = (Object.hasOwn(catLabels, cat.key) ? catLabels[cat.key] : cat.key);
+        const color = (Object.prototype.hasOwnProperty.call(catColors, cat.key) ? catColors[cat.key] : '#64748b');
+        const lbl = (Object.prototype.hasOwnProperty.call(catLabels, cat.key) ? catLabels[cat.key] : cat.key);
         const catFmt = fmtBytesOr(cat.bytes, cat.formatted);
         return `<div class="liveux-fm-quota-cat">
             <span class="liveux-fm-quota-dot" style="background:${color};"></span>
@@ -220,7 +230,7 @@ export function renderQuotaDetailsHtml(ctrl, data) {
                 </div>
             </div>
 
-            <div class="liveux-fm-quota-stacked" aria-label="${ctrl.escapeAttr(ctrl.t('quota.by_type'))}">${segments.join('')}</div>
+            <div class="liveux-fm-quota-stacked" role="group" aria-label="${ctrl.escapeAttr(ctrl.t('quota.by_type'))}">${segments.join('')}</div>
             <div class="liveux-fm-quota-legend">${legendHtml}${trashRow}</div>
 
             <div class="liveux-fm-quota-cols">
@@ -242,20 +252,22 @@ export function renderQuotaDetailsHtml(ctrl, data) {
 }
 
 export async function openFolderColorModal(ctrl, path, name, currentColor, currentIcon = '', targetVolume = null) {
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const modalToken = ctrl._modalOpenToken;
     const startNav = ctrl.navToken;
     let badgePaths = {};
     let renderBadgeSvg = () => '';
     try {
         const mod = await loadFolderBadgesModule();
-        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav) {
+        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav || (ctrl.profileValue || '') !== sourceProfile) {
             return;
         }
         badgePaths = mod?.BUILTIN_FOLDER_BADGE_PATHS || {};
         renderBadgeSvg = mod?.renderBuiltinFolderBadgeSvg || (() => '');
     } catch (_) {
-        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav) {
+        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav || (ctrl.profileValue || '') !== sourceProfile) {
             return;
         }
     }
@@ -409,36 +421,105 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
     };
 
     swatchBtns.forEach((btn) => {
-        btn.addEventListener('click', () => syncPreview(btn.dataset.pickColor || '', pickedIcon));
+        btn.addEventListener('click', () => {
+            ctrl.cancelScheduledRender?.('_colorPreviewRaf');
+            pendingNativeColor = null;
+            hexInput?.removeAttribute('aria-invalid');
+            syncPreview(btn.dataset.pickColor || '', pickedIcon);
+        });
     });
     iconBtns.forEach((btn) => {
-        btn.addEventListener('click', () => syncPreview(pickedColor, btn.dataset.pickIcon || ''));
+        btn.addEventListener('click', () => {
+            ctrl.cancelScheduledRender?.('_colorPreviewRaf');
+            if (pendingNativeColor !== null) {
+                pickedColor = pendingNativeColor;
+                pendingNativeColor = null;
+            }
+            if (hexInput?.getAttribute?.('aria-invalid') === 'true') {
+                const preservedHex = hexInput.value;
+                syncPreview(pickedColor, btn.dataset.pickIcon || '');
+                hexInput.value = preservedHex;
+                hexInput.setAttribute('aria-invalid', 'true');
+            } else {
+                syncPreview(pickedColor, btn.dataset.pickIcon || '');
+            }
+        });
     });
+    let pendingNativeColor = null;
     nativeInput?.addEventListener('input', (e) => {
         const nextVal = e.target.value;
+        pendingNativeColor = nextVal;
+        hexInput?.removeAttribute('aria-invalid');
         if (typeof ctrl.scheduleCoalescedRender === 'function') {
             ctrl.scheduleCoalescedRender('_colorPreviewRaf', () => {
+                pendingNativeColor = null;
                 if (!previewSvg || previewSvg.isConnected !== false) {
                     syncPreview(nextVal, pickedIcon);
                 }
             });
         } else {
+            pendingNativeColor = null;
             syncPreview(nextVal, pickedIcon);
         }
     });
+    const normalizeHexInput = (raw) => {
+        const v = String(raw || '').trim();
+        if (v === '') {
+            return '';
+        }
+        if (/^#[0-9a-f]{6}$/i.test(v)) {
+            return v.toLowerCase();
+        }
+        const shortMatch = v.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i);
+        if (shortMatch) {
+            return `#${shortMatch[1]}${shortMatch[1]}${shortMatch[2]}${shortMatch[2]}${shortMatch[3]}${shortMatch[3]}`.toLowerCase();
+        }
+        return null;
+    };
     hexInput?.addEventListener('input', (e) => {
-        const v = e.target.value.trim();
-        if (v === '' || /^#[0-9a-f]{6}$/i.test(v)) {
-            syncPreview(v, pickedIcon);
+        const normalized = normalizeHexInput(e.target.value);
+        if (normalized !== null) {
+            hexInput.removeAttribute('aria-invalid');
+            ctrl.cancelScheduledRender?.('_colorPreviewRaf');
+            pendingNativeColor = null;
+            syncPreview(normalized, pickedIcon);
+        } else {
+            ctrl.cancelScheduledRender?.('_colorPreviewRaf');
+            pendingNativeColor = null;
+            hexInput.setAttribute('aria-invalid', 'true');
         }
     });
-    ctrl.modalBodyTarget.querySelector('[data-color-reset]')?.addEventListener('click', () => syncPreview('', ''));
+    ctrl.modalBodyTarget.querySelector('[data-color-reset]')?.addEventListener('click', () => {
+        ctrl.cancelScheduledRender?.('_colorPreviewRaf');
+        pendingNativeColor = null;
+        hexInput?.removeAttribute('aria-invalid');
+        syncPreview('', '');
+    });
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-color-save]')?.addEventListener('click', async () => {
+        ctrl.cancelScheduledRender?.('_colorPreviewRaf');
+        if (pendingNativeColor !== null) {
+            const flushedColor = pendingNativeColor;
+            pendingNativeColor = null;
+            syncPreview(flushedColor, pickedIcon);
+        }
+        if (hexInput) {
+            const normalized = normalizeHexInput(hexInput.value);
+            if (normalized === null) {
+                hexInput.setAttribute('aria-invalid', 'true');
+                hexInput.focus?.({ preventScroll: true });
+                return;
+            }
+            hexInput.removeAttribute('aria-invalid');
+            pickedColor = normalized;
+        }
         ctrl.closeModal();
         const nextColor = pickedColor || null;
         const nextIcon = pickedIcon || null;
-        if (await ctrl.callAction('saveMetadata', { path, volume: sourceVolume, color: nextColor, icon: nextIcon })) {
+        if (await ctrl.callAction('saveMetadata', { profile: sourceProfile, locale: sourceLocale, path, volume: sourceVolume, color: nextColor, icon: nextIcon })) {
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             const parentDir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
             const dirItems = ctrl.dirCache?.get?.(ctrl.cacheKey(sourceVolume, parentDir));
             if (Array.isArray(dirItems)) {
@@ -552,7 +633,8 @@ export async function openFolderColorModal(ctrl, path, name, currentColor, curre
 
 export function openFileMetadataModal(ctrl, item) {
     const meta = item.meta || {};
-    let focal = meta.focalPoint && Number.isFinite(Number(meta.focalPoint.x)) && Number.isFinite(Number(meta.focalPoint.y))
+    const isFocalCoord = (v) => (typeof v === 'number' || (typeof v === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(v.trim()))) && Number.isFinite(Number(v));
+    let focal = meta.focalPoint && isFocalCoord(meta.focalPoint.x) && isFocalCoord(meta.focalPoint.y)
         ? { x: ctrl.clampUnit(meta.focalPoint.x), y: ctrl.clampUnit(meta.focalPoint.y) }
         : null;
     const tagsStr = Array.isArray(meta.tags) ? meta.tags.join(', ') : '';
@@ -653,6 +735,9 @@ export function openFileMetadataModal(ctrl, item) {
     });
 
     const form = ctrl.modalBodyTarget.querySelector('[data-fm-file-meta-form]');
+    const sourceVolume = typeof item.volume === 'string' ? item.volume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const aiBtn = ctrl.modalBodyTarget.querySelector('[data-ai-suggest]');
     aiBtn?.addEventListener('click', async () => {
         if (aiBtn.disabled) {
@@ -663,7 +748,7 @@ export function openFileMetadataModal(ctrl, item) {
         aiBtn.textContent = `⏳ ${ctrl.t('actions.ai_generating')}`;
         try {
             const signal = ctrl.createModalActionSignal?.();
-            const data = await ctrl.callActionJson('suggestFileMetadata', { path: item.path }, { signal });
+            const data = await ctrl.callActionJson('suggestFileMetadata', { profile: sourceProfile, locale: sourceLocale, volume: sourceVolume, path: item.path }, { signal });
             if (ctrl.isDisconnected || signal?.aborted) {
                 return;
             }
@@ -705,8 +790,9 @@ export function openFileMetadataModal(ctrl, item) {
         const nextAlt = String(fd.get('alt') || '').trim() || null;
         const nextTitle = String(fd.get('title') || '').trim() || null;
         const nextCaption = String(fd.get('caption') || '').trim() || null;
-        const sourceVolume = ctrl.volumeValue;
         const ok = await ctrl.callAction('saveFileMetadata', {
+            profile: sourceProfile,
+            locale: sourceLocale,
             volume: sourceVolume,
             path: item.path,
             alt: nextAlt,
@@ -716,6 +802,9 @@ export function openFileMetadataModal(ctrl, item) {
             focalPoint: focal,
         });
         if (ok) {
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             // Patch cached file metadata in-place on item.meta so Inspector, modals, and search reflect changes without blowing caches
             const nextMeta = (item.meta && typeof item.meta === 'object') ? { ...item.meta } : {};
             if (nextAlt !== null) { nextMeta.alt = nextAlt; } else { delete nextMeta.alt; }
@@ -733,6 +822,13 @@ export function openFileMetadataModal(ctrl, item) {
                 if (cachedCopy) {
                     cachedCopy.meta = item.meta ? { ...item.meta } : null;
                     ctrl._itemSearchCache?.delete?.(cachedCopy);
+                }
+            }
+            if (Array.isArray(ctrl.recursiveItems) && sourceVolume === ctrl.volumeValue) {
+                const recCopy = ctrl.recursiveItems.find((entry) => entry && entry !== item && entry.path === item.path);
+                if (recCopy) {
+                    recCopy.meta = item.meta ? { ...item.meta } : null;
+                    ctrl._itemSearchCache?.delete?.(recCopy);
                 }
             }
             if (typeof ctrl.invalidateScope === 'function') {
@@ -801,6 +897,9 @@ export function openShareLinkModal(ctrl, item) {
         return;
     }
 
+    const sourceVolume = typeof item.volume === 'string' ? item.volume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const ttlSelect = ctrl.modalBodyTarget.querySelector('[data-share-ttl]');
     const inlineCb = ctrl.modalBodyTarget.querySelector('[data-share-inline]');
     const genBtn = ctrl.modalBodyTarget.querySelector('[data-share-generate]');
@@ -820,12 +919,17 @@ export function openShareLinkModal(ctrl, item) {
             const ttl = parseInt(ttlSelect?.value || '86400', 10) || 86400;
             const inline = Boolean(inlineCb?.checked);
             const signal = ctrl.createModalActionSignal?.();
-            const data = await ctrl.callActionJson('createShareLink', { path: item.path, ttl, inline }, { signal });
+            const data = await ctrl.callActionJson('createShareLink', { profile: sourceProfile, locale: sourceLocale, volume: sourceVolume, path: item.path, ttl, inline }, { signal });
             if (ctrl.isDisconnected || signal?.aborted || !data || !data.ok || !data.url) {
                 return;
             }
+            const shareUrl = String(data.url);
+            if (typeof ctrl.isSafeHttpOrPathUrl === 'function' && !ctrl.isSafeHttpOrPathUrl(shareUrl)) {
+                ctrl.showStatus?.(ctrl.t('errors.action_failed'), 'danger');
+                return;
+            }
             if (urlInput) {
-                urlInput.value = String(data.url);
+                urlInput.value = shareUrl;
             }
             if (expiryEl && data.expiresAt) {
                 const formatted = ctrl.formatDateTime(data.expiresAt, 'medium', 'short');
@@ -859,7 +963,7 @@ export function openShareLinkModal(ctrl, item) {
             return;
         }
         const copied = await ctrl.copyTextToClipboard(val);
-        if (ctrl.isDisconnected) {
+        if (ctrl.isDisconnected || !copyBtn.isConnected) {
             return;
         }
         if (!copied) {

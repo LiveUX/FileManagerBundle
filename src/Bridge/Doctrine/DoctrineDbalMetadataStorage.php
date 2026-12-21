@@ -479,6 +479,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 ? 'ON DUPLICATE KEY UPDATE canonical_key = VALUES(canonical_key), payload = VALUES(payload), updated_at = VALUES(updated_at)'
                 : 'AS new_row ON DUPLICATE KEY UPDATE canonical_key = new_row.canonical_key, payload = new_row.payload, updated_at = new_row.updated_at');
 
+        usort($rows, static fn (array $a, array $b): int => strcmp($a['key_hash'], $b['key_hash']));
         foreach (array_chunk($rows, 100) as $chunk) {
             $tuples = [];
             $params = [];
@@ -632,73 +633,68 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
                 return;
             }
 
-            $hashesToDelete = [];
-            foreach ($exactTargets as $hash) {
-                $hashesToDelete[$hash] = true;
-            }
-
             $targetEntries = [];
             foreach ($targets as $canonicalKey => $prefix) {
                 $targetEntries[] = ['canonical' => (string) $canonicalKey, 'prefix' => $prefix];
             }
+            usort($targetEntries, static fn (array $a, array $b): int => strcmp($a['canonical'], $b['canonical']));
 
-            foreach (array_chunk($targetEntries, 25) as $chunk) {
-                $clauses = [];
-                $params = [];
-                foreach ($chunk as $idx => $item) {
-                    [$clause, $cParams] = $this->buildPrefixWhere($c, $item['canonical']);
-                    $renamedClause = str_replace(
-                        [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
-                        [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
-                        $clause,
-                    );
-                    $clauses[] = '(' . $renamedClause . ')';
-                    foreach ($cParams as $pk => $pv) {
-                        $newKey = match ($pk) {
-                            'hash' => 'h' . $idx,
-                            'prefix191' => 'p191_' . $idx,
-                            'rangeStart' => 'rs_' . $idx,
-                            'rangeEnd' => 're_' . $idx,
-                            'prefix' => 'p' . $idx,
-                            default => $pk . '_' . $idx,
-                        };
-                        $params[$newKey] = $pv;
-                    }
+            $c->transactional(function (Connection $tx) use ($exactTargets, $targetEntries, $quotedTable): void {
+                $hashesToDelete = [];
+                foreach ($exactTargets as $hash) {
+                    $hashesToDelete[$hash] = true;
                 }
+                $forUpdate = $this->forUpdateSuffix($tx);
 
-                $rows = $c->fetchAllAssociative(
-                    sprintf('SELECT key_hash, canonical_key FROM %s WHERE %s', $quotedTable, implode(' OR ', $clauses)),
-                    $params,
-                );
-
-                foreach ($rows as $row) {
-                    $rowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) ($row['canonical_key'] ?? ''));
-                    $rowHash = (string) ($row['key_hash'] ?? '');
-                    if ($rowHash === '') {
-                        continue;
+                foreach (array_chunk($targetEntries, 25) as $chunk) {
+                    $clauses = [];
+                    $params = [];
+                    foreach ($chunk as $idx => $item) {
+                        [$clause, $cParams] = $this->buildPrefixWhere($tx, $item['canonical']);
+                        $renamedClause = str_replace(
+                            [':hash', ':prefix191', ':rangeStart', ':rangeEnd', ':prefix'],
+                            [':h' . $idx, ':p191_' . $idx, ':rs_' . $idx, ':re_' . $idx, ':p' . $idx],
+                            $clause,
+                        );
+                        $clauses[] = '(' . $renamedClause . ')';
+                        foreach ($cParams as $pk => $pv) {
+                            $newKey = match ($pk) {
+                                'hash' => 'h' . $idx,
+                                'prefix191' => 'p191_' . $idx,
+                                'rangeStart' => 'rs_' . $idx,
+                                'rangeEnd' => 're_' . $idx,
+                                'prefix' => 'p' . $idx,
+                                default => $pk . '_' . $idx,
+                            };
+                            $params[$newKey] = $pv;
+                        }
                     }
-                    foreach ($chunk as $item) {
-                        if ($rowKey === $item['canonical'] || str_starts_with($rowKey, $item['prefix'])) {
-                            $hashesToDelete[$rowHash] = true;
-                            break;
+
+                    $rows = $tx->fetchAllAssociative(
+                        sprintf('SELECT key_hash, canonical_key FROM %s WHERE %s%s', $quotedTable, implode(' OR ', $clauses), $forUpdate),
+                        $params,
+                    );
+
+                    foreach ($rows as $row) {
+                        $rowKey = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc((string) ($row['canonical_key'] ?? ''));
+                        $rowHash = (string) ($row['key_hash'] ?? '');
+                        if ($rowHash === '') {
+                            continue;
+                        }
+                        foreach ($chunk as $item) {
+                            if ($rowKey === $item['canonical'] || str_starts_with($rowKey, $item['prefix'])) {
+                                $hashesToDelete[$rowHash] = true;
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            if ($hashesToDelete === []) {
-                return;
-            }
+                if ($hashesToDelete === []) {
+                    return;
+                }
 
-            $hashList = array_keys($hashesToDelete);
-            if (count($hashList) <= 400) {
-                $this->deleteKeyHashesBatch($c, $hashList);
-
-                return;
-            }
-
-            $c->transactional(function (Connection $tx) use ($hashList): void {
-                $this->deleteKeyHashesBatch($tx, $hashList);
+                $this->deleteKeyHashesBatch($tx, array_keys($hashesToDelete));
             });
         });
 
@@ -826,12 +822,6 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($normalizedPairs, $prefixQueries, $exactHashQueries, $quotedTable, $now): void {
-            // Fast-path existence probe (SELECT 1 LIMIT 1) avoids transferring full JSON payloads twice
-            // and skips BEGIN/COMMIT completely on metadata-free moves.
-            if (!$this->hasAnyRelocationRows($c, $quotedTable, $exactHashQueries, $prefixQueries)) {
-                return;
-            }
-
             $c->transactional(function (Connection $tx) use ($normalizedPairs, $exactHashQueries, $prefixQueries, $quotedTable, $now): void {
                 $fetchedByHash = $this->fetchRelocationRows($tx, $quotedTable, $exactHashQueries, $prefixQueries);
                 if ($fetchedByHash === []) {
@@ -909,11 +899,6 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $now = (new DateTimeImmutable())->format('Y-m-d H:i:s');
 
         $this->executeWriteWithAutoTable($conn, function (Connection $c) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
-            // Fast-path existence probe (SELECT 1 LIMIT 1) avoids transferring full JSON payloads twice.
-            if (!$this->hasAnyCopyPrefixRows($c, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix)) {
-                return;
-            }
-
             $c->transactional(function (Connection $tx) use ($sourceCanonicalPrefix, $targetCanonicalPrefix, $quotedTable, $now): void {
                 $rows = $this->fetchCopyPrefixRows($tx, $quotedTable, $sourceCanonicalPrefix, $targetCanonicalPrefix);
                 if ($rows === []) {
@@ -977,11 +962,19 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         $this->itemCache = [];
     }
 
+    public function evict(string $canonicalKey): void
+    {
+        $nfc = \LiveUX\FileManagerBundle\Util\UnicodeHelper::toNfc($canonicalKey);
+        unset($this->itemCache[$canonicalKey], $this->itemCache[$nfc]);
+        $this->memoryCache = null;
+    }
+
     public function reset(): void
     {
         $this->memoryCache = null;
         $this->itemCache = [];
         $this->legacyMysqlSyntaxCache = null;
+        $this->tableVerified = false;
     }
 
     public function getTableName(): string
@@ -1331,44 +1324,6 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
     /**
      * @param array<string, true> $exactHashQueries
      * @param array<string, true> $prefixQueries
-     */
-    private function hasAnyRelocationRows(
-        Connection $conn,
-        string $quotedTable,
-        array $exactHashQueries,
-        array $prefixQueries,
-    ): bool {
-        $platform = $conn->getDatabasePlatform();
-        if ($exactHashQueries !== []) {
-            foreach (array_chunk(array_keys($exactHashQueries), 200) as $hashChunk) {
-                $placeholders = implode(', ', array_fill(0, count($hashChunk), '?'));
-                $sql = $platform->modifyLimitQuery(
-                    sprintf('SELECT 1 FROM %s WHERE key_hash IN (%s)', $quotedTable, $placeholders),
-                    1,
-                );
-                if ($conn->fetchOne($sql, $hashChunk) !== false) {
-                    return true;
-                }
-            }
-        }
-
-        foreach (array_chunk(array_keys($prefixQueries), 25) as $chunk) {
-            [$where, $params] = $this->buildPrefixChunkWhere($conn, $chunk);
-            $sql = $platform->modifyLimitQuery(
-                sprintf('SELECT 1 FROM %s WHERE %s', $quotedTable, $where),
-                1,
-            );
-            if ($conn->fetchOne($sql, $params) !== false) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * @param array<string, true> $exactHashQueries
-     * @param array<string, true> $prefixQueries
      *
      * @return array<string, array<string, mixed>>
      */
@@ -1378,12 +1333,15 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         array $exactHashQueries,
         array $prefixQueries,
     ): array {
+        $forUpdate = $this->forUpdateSuffix($conn);
         $fetchedByHash = [];
         if ($exactHashQueries !== []) {
-            foreach (array_chunk(array_keys($exactHashQueries), 200) as $hashChunk) {
+            $sortedExactHashes = array_keys($exactHashQueries);
+            sort($sortedExactHashes, SORT_STRING);
+            foreach (array_chunk($sortedExactHashes, 200) as $hashChunk) {
                 $placeholders = implode(', ', array_fill(0, count($hashChunk), '?'));
                 $rows = $conn->fetchAllAssociative(
-                    sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE key_hash IN (%s)', $quotedTable, $placeholders),
+                    sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE key_hash IN (%s)%s', $quotedTable, $placeholders, $forUpdate),
                     $hashChunk,
                 );
                 foreach ($rows as $row) {
@@ -1395,10 +1353,12 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             }
         }
 
-        foreach (array_chunk(array_keys($prefixQueries), 25) as $chunk) {
+        $sortedPrefixQueries = array_keys($prefixQueries);
+        sort($sortedPrefixQueries, SORT_STRING);
+        foreach (array_chunk($sortedPrefixQueries, 25) as $chunk) {
             [$where, $params] = $this->buildPrefixChunkWhere($conn, $chunk);
             $rows = $conn->fetchAllAssociative(
-                sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, $where),
+                sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s%s', $quotedTable, $where, $forUpdate),
                 $params,
             );
             foreach ($rows as $row) {
@@ -1445,21 +1405,6 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         return [implode(' OR ', $clauses), $params];
     }
 
-    private function hasAnyCopyPrefixRows(
-        Connection $conn,
-        string $quotedTable,
-        string $sourceCanonicalPrefix,
-        string $targetCanonicalPrefix,
-    ): bool {
-        [$where, $params] = $this->buildCopyPrefixWhere($conn, $sourceCanonicalPrefix, $targetCanonicalPrefix);
-        $sql = $conn->getDatabasePlatform()->modifyLimitQuery(
-            sprintf('SELECT 1 FROM %s WHERE %s', $quotedTable, $where),
-            1,
-        );
-
-        return $conn->fetchOne($sql, $params) !== false;
-    }
-
     /**
      * @return list<array<string, mixed>>
      */
@@ -1472,9 +1417,19 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         [$where, $params] = $this->buildCopyPrefixWhere($conn, $sourceCanonicalPrefix, $targetCanonicalPrefix);
 
         return $conn->fetchAllAssociative(
-            sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s', $quotedTable, $where),
+            sprintf('SELECT key_hash, canonical_key, payload FROM %s WHERE %s%s', $quotedTable, $where, $this->forUpdateSuffix($conn)),
             $params,
         );
+    }
+
+    private function forUpdateSuffix(Connection $conn): string
+    {
+        $platform = $conn->getDatabasePlatform();
+        if ($platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform) {
+            return ' FOR UPDATE';
+        }
+
+        return '';
     }
 
     /**
@@ -1675,6 +1630,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         if ($unique === []) {
             return;
         }
+        sort($unique, SORT_STRING);
 
         $quotedTable = $this->quoteIdentifier($conn, $this->tableName);
         foreach (array_chunk($unique, 400) as $chunk) {
@@ -1690,8 +1646,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
     {
         $class = strtolower($platform::class);
         if (
-            $class === 'doctrine\\dbal\\platforms\\mysqlplatform'
-            || str_contains($class, 'mariadb')
+            str_contains($class, 'mariadb')
             || str_contains($class, 'mysql57')
         ) {
             return true;
@@ -1706,7 +1661,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         }
 
         $serverVersion = self::readConnectionServerVersion($conn);
-        $isLegacy = $serverVersion !== '' && self::isLegacyMysqlServerVersion($serverVersion);
+        $isLegacy = $serverVersion === '' || self::isLegacyMysqlServerVersion($serverVersion);
         $this->legacyMysqlSyntaxCache[$conn] = $isLegacy;
 
         return $isLegacy;
@@ -1729,7 +1684,7 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
             return version_compare($m[1], '8.0.19', '<');
         }
 
-        return false;
+        return true;
     }
 
     private static function readConnectionServerVersion(object $conn): string
@@ -1737,8 +1692,11 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         if ($conn instanceof Connection) {
             try {
                 $params = $conn->getParams();
-                if (is_string($params['serverVersion'] ?? null) && trim($params['serverVersion']) !== '') {
-                    return trim($params['serverVersion']);
+                if (is_string($params['serverVersion'] ?? null)) {
+                    $candidate = trim($params['serverVersion']);
+                    if ($candidate !== '' && (stripos($candidate, 'mariadb') !== false || preg_match('/\d+\.\d+\.\d+/', $candidate) === 1)) {
+                        return $candidate;
+                    }
                 }
             } catch (Throwable) {
             }
@@ -1747,8 +1705,11 @@ final class DoctrineDbalMetadataStorage implements FolderMetadataStorageInterfac
         if (is_callable([$conn, 'getServerVersion'])) {
             try {
                 $ver = $conn->getServerVersion();
-                if (is_string($ver) && trim($ver) !== '') {
-                    return trim($ver);
+                if (is_string($ver)) {
+                    $candidate = trim($ver);
+                    if ($candidate !== '' && (stripos($candidate, 'mariadb') !== false || preg_match('/\d+\.\d+\.\d+/', $candidate) === 1)) {
+                        return $candidate;
+                    }
                 }
             } catch (Throwable) {
             }

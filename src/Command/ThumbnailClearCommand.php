@@ -192,6 +192,13 @@ final class ThumbnailClearCommand extends Command
                 ));
                 continue;
             }
+            if ($this->scanner->volumeUsesDateTokens($profile, $volume->name)) {
+                $io?->warning(sprintf(
+                    'Profile "%s" volume "%s" uses dynamic date tokens; only the current date path is scanned.',
+                    $profile->name,
+                    $volume->name,
+                ));
+            }
             foreach ($this->scanner->iterateRasterImages($profile, $volume, $subPath, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS) as $img) {
                 if ($this->thumbnailManager->deleteCachedThumbnailIfPresent($profile, $img['canonical'], $dryRun)) {
                     ++$deleted;
@@ -360,18 +367,21 @@ final class ThumbnailClearCommand extends Command
         $trashDir = is_string($profile->trash['directory'] ?? null)
             ? trim($profile->trash['directory'])
             : '.trash';
+        $physicalLocation = $volume->isLocalFilesystem()
+            ? (string) ($volume->path ?? '')
+            : implode('|', [
+                (string) ($volume->driverOptions['bucket'] ?? ''),
+                (string) ($volume->driverOptions['prefix'] ?? ''),
+                $endpoint,
+                $service,
+            ]);
 
         return $volume->driver
-            . '|' . $volume->name
-            . '|' . ($volume->path ?? '')
-            . '|' . (string) ($volume->driverOptions['bucket'] ?? '')
-            . '|' . (string) ($volume->driverOptions['prefix'] ?? '')
-            . '|' . $endpoint
-            . '|' . $service
-            . '|' . $profile->basePath
+            . '|' . $physicalLocation
+            . '|' . trim(str_replace('\\', '/', $profile->basePath), '/')
             . '|' . ($profile->ignoreDotFiles ? '1' : '0')
             . '|' . $trashDir
-            . '|' . implode(',', $profile->excludePatterns);
+            . '|' . json_encode($profile->excludePatterns, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     /**
@@ -467,7 +477,7 @@ final class ThumbnailClearCommand extends Command
         $normalized = str_replace('\\', '/', rtrim($real !== false ? $real : $dir, '/\\'));
 
         return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')
-            ? mb_strtolower($normalized, 'UTF-8')
+            ? PathNormalizer::foldCaseInsensitivePath($normalized)
             : $normalized;
     }
 

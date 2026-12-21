@@ -124,7 +124,7 @@ final class AssetUsageGuardService
         }
 
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getStorageFactory()->create($volume);
         $maxReferences = $this->resolveMaxReferences($profile);
 
         $items = [];

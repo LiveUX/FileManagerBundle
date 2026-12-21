@@ -13,9 +13,17 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
         return;
     }
     const targetDir = typeof overrideTargetDir === 'string' ? overrideTargetDir : ctrl.pathValue;
-    const targetVolume = typeof overrideTargetVolume === 'string' && overrideTargetVolume !== '' ? overrideTargetVolume : ctrl.volumeValue;
+    const targetVolume = typeof overrideTargetVolume === 'string' ? overrideTargetVolume : ctrl.volumeValue;
     const sourceVolume = ctrl.clipboard.volume;
+    const clipProfile = typeof ctrl.clipboard.profile === 'string' ? ctrl.clipboard.profile : (ctrl.profileValue || '');
+    const viewProfile = ctrl.profileValue || '';
+    if (clipProfile !== viewProfile) {
+        return;
+    }
     const validPaths = ctrl.clipboard.paths.filter((p) => {
+        if (!p) {
+            return false;
+        }
         if (sourceVolume !== targetVolume) {
             return true;
         }
@@ -48,6 +56,7 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
             return !item || item.kind !== 'file';
         });
         const ok = await ctrl.callAction('bulkMove', {
+            profile: viewProfile,
             volume: sourceVolume,
             paths: validPaths,
             targetDir,
@@ -55,36 +64,39 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
             isCopy,
         });
         if (ok) {
+            const sameViewProfile = (ctrl.profileValue || '') === viewProfile;
             if (!isCopy) {
                 if (ctrl.clipboard === pastedClipboard) {
                     ctrl.clipboard = null;
                 } else {
-                    pruneClipboardPaths(ctrl, validPaths, sourceVolume);
+                    pruneClipboardPaths(ctrl, validPaths, sourceVolume, viewProfile);
                 }
             }
-            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
+            if (!ctrl.isDisconnected && !ctrl.trashMode && sameViewProfile && ctrl.volumeValue === viewVolume) {
                 ctrl.clearSelection();
             }
             const needsTree = involvesFolder || caps.showFolderItemCount === true;
-            if (!involvesFolder && typeof ctrl.invalidateScope === 'function') {
-                const srcDirs = isCopy
-                    ? []
-                    : Array.from(new Set(validPaths.map((p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''))));
-                if (sourceVolume === targetVolume) {
-                    ctrl.invalidateScope(targetVolume, Array.from(new Set([...srcDirs, targetDir || ''])), { tree: needsTree });
-                } else {
-                    if (srcDirs.length > 0) {
-                        ctrl.invalidateScope(sourceVolume, srcDirs, { tree: needsTree });
+            if (sameViewProfile) {
+                if (!involvesFolder && typeof ctrl.invalidateScope === 'function') {
+                    const srcDirs = isCopy
+                        ? []
+                        : Array.from(new Set(validPaths.map((p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''))));
+                    if (sourceVolume === targetVolume) {
+                        ctrl.invalidateScope(targetVolume, Array.from(new Set([...srcDirs, targetDir || ''])), { tree: needsTree });
+                    } else {
+                        if (srcDirs.length > 0) {
+                            ctrl.invalidateScope(sourceVolume, srcDirs, { tree: needsTree });
+                        }
+                        ctrl.invalidateScope(targetVolume, [targetDir || ''], { tree: needsTree });
                     }
-                    ctrl.invalidateScope(targetVolume, [targetDir || ''], { tree: needsTree });
+                } else {
+                    ctrl.invalidateClientCaches();
                 }
-            } else {
-                ctrl.invalidateClientCaches();
-            }
-            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
-                await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
-            } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === viewVolume && needsTree) {
-                await ctrl.refreshFullTree(true);
+                if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
+                    await ctrl.refreshDirectoryAndTree({ includeTree: needsTree, allowFallback: true, syncActive: true });
+                } else if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === viewVolume && needsTree) {
+                    await ctrl.refreshFullTree(true);
+                }
             }
         }
     } finally {
@@ -98,7 +110,7 @@ export async function pasteClipboard(ctrl, overrideTargetDir = null, overrideTar
 export async function downloadZip(ctrl) {
     const paths = Array.from(ctrl.selectedMap.keys());
     const zipUrl = ctrl._getApiUrl?.('zipUrlValue') ?? ctrl.zipUrlValue;
-    if (ctrl.zipDownloading || paths.length === 0 || !zipUrl) {
+    if (ctrl.zipDownloading || paths.length === 0 || !zipUrl || (typeof ctrl.isSafeHttpOrPathUrl === 'function' && !ctrl.isSafeHttpOrPathUrl(zipUrl))) {
         return;
     }
     ctrl.zipDownloading = true;
@@ -121,9 +133,17 @@ export async function downloadZip(ctrl) {
             return;
         }
         if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
+            const rawErrData = await res.json().catch(() => ({}));
+            const errData = rawErrData && typeof rawErrData === 'object' && !Array.isArray(rawErrData) ? rawErrData : {};
             if (!ctrl.isDisconnected) {
                 ctrl.showStatus(errData.error || ctrl.t('errors.zip_failed'), 'danger');
+            }
+            return;
+        }
+        const contentType = String(res.headers?.get?.('Content-Type') || '').toLowerCase();
+        if (contentType && (contentType.includes('text/html') || contentType.includes('application/json') || contentType.includes('text/plain'))) {
+            if (!ctrl.isDisconnected) {
+                ctrl.showStatus(ctrl.t('errors.zip_failed'), 'danger');
             }
             return;
         }
@@ -160,7 +180,7 @@ export async function downloadZip(ctrl) {
     }
 }
 
-export async function extractZipArchive(ctrl, path) {
+export async function extractZipArchive(ctrl, path, eventOrScope = null) {
     if (!path || ctrl.isExtractingZip) {
         return;
     }
@@ -169,12 +189,15 @@ export async function extractZipArchive(ctrl, path) {
     if (extractBtn) {
         extractBtn.disabled = true;
     }
-    const sourceVolume = ctrl.volumeValue;
+    const sourceVolume = typeof eventOrScope?.sourceVolume === 'string' ? eventOrScope.sourceVolume : ctrl.volumeValue;
+    const sourceProfile = typeof eventOrScope?.sourceProfile === 'string' ? eventOrScope.sourceProfile : ctrl.profileValue;
     try {
-        if (await ctrl.callAction('extractZip', { path })) {
-            ctrl.invalidateClientCaches();
-            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
-                await ctrl.refreshDirectoryAndTree();
+        if (await ctrl.callAction('extractZip', { path, profile: sourceProfile, volume: sourceVolume })) {
+            if (!ctrl.isDisconnected && (ctrl.profileValue || '') === sourceProfile) {
+                ctrl.invalidateClientCaches();
+                if (!ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
+                    await ctrl.refreshDirectoryAndTree();
+                }
             }
         }
     } finally {
@@ -221,30 +244,33 @@ export async function copyTextToClipboard(ctrl, text) {
 
 export async function toggleFolderPin(ctrl, path, targetVolume = null) {
     const key = String(path ?? '');
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
-    const pinKey = `${sourceVolume || ''}::${key}`;
-    if (!key || ctrl.isTogglingPin || (ctrl.togglingPinPaths && ctrl.togglingPinPaths.has(pinKey))) {
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const pinKey = `${sourceProfile}::${sourceVolume || ''}::${key}`;
+    if (!key || (ctrl.togglingPinPaths && ctrl.togglingPinPaths.has(pinKey))) {
         return;
     }
     if (!ctrl.togglingPinPaths) {
         ctrl.togglingPinPaths = new Set();
     }
-    ctrl.isTogglingPin = true;
     ctrl.togglingPinPaths.add(pinKey);
+    ctrl.isTogglingPin = ctrl.togglingPinPaths.size > 0;
     const pinBtn = ctrl.hasInspectorTarget ? ctrl.inspectorTarget.querySelector?.('[data-insp-pin]') : null;
     if (pinBtn) {
         pinBtn.disabled = true;
     }
     try {
-        if (await ctrl.callAction('togglePin', { path: key, volume: sourceVolume })) {
+        const pinResult = await ctrl.callActionJson('togglePin', { path: key, profile: sourceProfile, volume: sourceVolume });
+        if (pinResult && (ctrl.profileValue || '') === sourceProfile) {
+            const serverPinned = typeof pinResult.pinned === 'boolean' ? pinResult.pinned : null;
             const parentDir = key.includes('/') ? key.slice(0, key.lastIndexOf('/')) : '';
             const vol = sourceVolume;
-            let nextPinned = null;
+            let nextPinned = serverPinned;
             const treeList = ctrl.treeCache?.get?.(vol);
             if (Array.isArray(treeList)) {
                 const node = treeList.find((f) => f?.path === key);
                 if (node) {
-                    nextPinned = !Boolean(node.pinned);
+                    nextPinned = nextPinned !== null ? nextPinned : !Boolean(node.pinned);
                     node.pinned = nextPinned;
                 }
             }
@@ -308,7 +334,8 @@ export async function toggleFolderPin(ctrl, path, targetVolume = null) {
     } finally {
         ctrl.togglingPinPaths.delete(pinKey);
         ctrl.isTogglingPin = ctrl.togglingPinPaths.size > 0;
-        if (pinBtn && pinBtn.isConnected !== false) {
+        const activeBtn = ctrl.hasInspectorTarget ? ctrl.inspectorTarget.querySelector?.('[data-insp-pin]') : null;
+        if (pinBtn && pinBtn.isConnected !== false && pinBtn === activeBtn && (ctrl.profileValue || '') === sourceProfile && ctrl.volumeValue === sourceVolume) {
             pinBtn.disabled = false;
         }
     }
@@ -322,20 +349,28 @@ export async function clearCache(ctrl, eventOrScope) {
     const scope = typeof eventOrScope === 'string'
         ? (eventOrScope || 'dir')
         : (eventOrScope?.scope || eventOrScope?.currentTarget?.dataset?.scope || 'dir');
+    const sourceVolume = typeof eventOrScope?.sourceVolume === 'string' ? eventOrScope.sourceVolume : (ctrl.volumeValue || '');
+    const sourceProfile = typeof eventOrScope?.sourceProfile === 'string' ? eventOrScope.sourceProfile : (ctrl.profileValue || '');
+    const sourcePath = typeof eventOrScope?.sourcePath === 'string' ? eventOrScope.sourcePath : (ctrl.pathValue || '');
     ctrl.closeSettingsPopover();
-    if (await ctrl.callAction('clearCache', { scope, path: ctrl.pathValue })) {
-        ctrl.invalidateClientCaches();
-        if (!ctrl.isDisconnected) {
-            if (ctrl.trashMode) {
-                await ctrl.refreshFullTree(true);
-            } else {
-                await ctrl.refreshDirectoryAndTree();
+    if (await ctrl.callAction('clearCache', { scope, path: sourcePath, profile: sourceProfile, volume: sourceVolume })) {
+        if (!ctrl.isDisconnected && (ctrl.profileValue || '') === sourceProfile) {
+            ctrl.invalidateClientCaches();
+            if (ctrl.volumeValue === sourceVolume) {
+                if (ctrl.trashMode) {
+                    await ctrl.refreshFullTree(true);
+                } else {
+                    await ctrl.refreshDirectoryAndTree();
+                }
             }
         }
     }
 }
 
 export function copyToClipboard(ctrl, mode, explicitPaths = null, snapshot = null, targetVolume = null) {
+    if (ctrl.trashMode) {
+        return;
+    }
     const caps = ctrl.getCapabilities();
     if (mode === 'copy' && !caps.copy) {
         return;
@@ -351,7 +386,8 @@ export function copyToClipboard(ctrl, mode, explicitPaths = null, snapshot = nul
     }
     const sourceVolume = snapshot?.volume !== undefined
         ? snapshot.volume
-        : ((typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue);
+        : (typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue);
+    const sourceProfile = typeof snapshot?.profile === 'string' ? snapshot.profile : (ctrl.profileValue || '');
     let kinds;
     if (snapshot?.kinds && typeof snapshot.kinds === 'object') {
         kinds = snapshot.kinds;
@@ -367,17 +403,19 @@ export function copyToClipboard(ctrl, mode, explicitPaths = null, snapshot = nul
             }
         }
     }
-    ctrl.clipboard = { mode, volume: sourceVolume, paths, kinds };
+    ctrl.clipboard = { mode, profile: sourceProfile, volume: sourceVolume, paths, kinds };
     ctrl.showStatus(ctrl.t(mode === 'copy' ? 'messages.clipboard_copied' : 'messages.clipboard_cut', { count: paths.length }), 'info');
     ctrl.syncSelectionUi();
 }
 
-export function pruneClipboardPaths(ctrl, affectedPaths, volume = ctrl.volumeValue) {
+export function pruneClipboardPaths(ctrl, affectedPaths, volume = ctrl.volumeValue, profile = ctrl.profileValue) {
     if (!ctrl.clipboard || !Array.isArray(ctrl.clipboard.paths) || ctrl.clipboard.paths.length === 0) {
         return;
     }
-    const targetVol = volume || ctrl.volumeValue;
-    if (ctrl.clipboard.volume && targetVol && ctrl.clipboard.volume !== targetVol) {
+    const targetVol = typeof volume === 'string' ? volume : ctrl.volumeValue;
+    const targetProfile = typeof profile === 'string' ? profile : (ctrl.profileValue || '');
+    const clipProfile = typeof ctrl.clipboard.profile === 'string' ? ctrl.clipboard.profile : (ctrl.profileValue || '');
+    if (clipProfile !== targetProfile || ctrl.clipboard.volume !== targetVol) {
         return;
     }
     const affectedSet = new Set();
@@ -410,7 +448,7 @@ export function renderClipboardBar(ctrl) {
     const count = ctrl.clipboard.paths.length;
     const isCut = ctrl.clipboard.mode === 'move';
     if (ctrl.hasClipboardCountTarget) {
-        ctrl.clipboardCountTarget.textContent = String(count);
+        ctrl.clipboardCountTarget.textContent = typeof ctrl.formatNumber === 'function' ? ctrl.formatNumber(count) : String(count);
     }
     if (ctrl.hasClipboardLabelTarget) {
         const firstName = ctrl.clipboard.paths[0].split('/').pop() || ctrl.clipboard.paths[0];
@@ -420,8 +458,10 @@ export function renderClipboardBar(ctrl) {
     }
     if (ctrl.hasClipboardPasteBtnTarget) {
         const curDir = ctrl.pathValue || '';
+        const clipProfile = typeof ctrl.clipboard.profile === 'string' ? ctrl.clipboard.profile : (ctrl.profileValue || '');
+        const sameProfile = clipProfile === (ctrl.profileValue || '');
         const sameVol = ctrl.clipboard.volume === ctrl.volumeValue;
-        const hasValidTarget = ctrl.clipboard.paths.some((p) => {
+        const hasValidTarget = sameProfile && ctrl.clipboard.paths.some((p) => {
             if (!sameVol) {
                 return true;
             }

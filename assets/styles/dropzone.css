@@ -3,7 +3,7 @@
     --dz-bg: var(--liveux-fm-dz-bg, #ffffff);
     --dz-fg: var(--liveux-fm-dz-fg, #09090b);
     --dz-muted: var(--liveux-fm-dz-muted, #f4f4f5);
-    --dz-muted-fg: var(--liveux-fm-dz-muted-fg, #71717a);
+    --dz-muted-fg: var(--liveux-fm-dz-muted-fg, #63636b);
     --dz-border: var(--liveux-fm-dz-border, #e4e4e7);
     --dz-ring: var(--liveux-fm-dz-ring, #18181b);
     --dz-primary: var(--liveux-fm-dz-primary, #18181b);
@@ -91,6 +91,7 @@
 .liveux-fm-dz-refresh:focus-visible,
 .liveux-fm-dz-cancel:focus-visible,
 .liveux-fm-dz-lib-card:focus-visible,
+.liveux-fm-dz-lib-more:focus-visible,
 .liveux-fm-dz-sel-remove:focus-visible {
     outline: 2px solid var(--dz-ring);
     outline-offset: 2px;
@@ -260,6 +261,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: plaintext;
     color: var(--dz-fg);
 }
 
@@ -381,6 +383,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: plaintext;
     color: var(--dz-fg);
 }
 
@@ -403,6 +406,7 @@
     border: 1px solid var(--dz-destructive);
     color: var(--dz-destructive);
     background: transparent;
+    overflow-wrap: anywhere;
 }
 
 .liveux-fm-dz-selected {
@@ -460,6 +464,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    unicode-bidi: plaintext;
 }
 
 .liveux-fm-dz-sel-sub {
@@ -485,13 +490,21 @@
 }
 
 .liveux-fm-dz-sel-status.is-queued {
+    background: rgba(24, 24, 27, 0.08);
     background: color-mix(in srgb, var(--dz-primary) 10%, transparent);
     color: var(--dz-fg);
 }
 
+:is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-dz:not([data-fm-color-scheme="light"]) .liveux-fm-dz-sel-status.is-queued,
+.liveux-fm-dz[data-fm-color-scheme="dark"] .liveux-fm-dz-sel-status.is-queued {
+    background: rgba(250, 250, 250, 0.12);
+    background: color-mix(in srgb, var(--dz-primary) 14%, transparent);
+}
+
 .liveux-fm-dz-sel-status.is-uploaded {
+    background: rgba(22, 163, 74, 0.15);
     background: color-mix(in srgb, #16a34a 15%, transparent);
-    color: #15803d;
+    color: #166534;
 }
 
 :is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-dz:not([data-fm-color-scheme="light"]) .liveux-fm-dz-sel-status.is-uploaded,
@@ -500,11 +513,17 @@
 }
 
 .liveux-fm-dz-sel-status.is-error {
+    background: rgba(220, 38, 38, 0.12);
     background: color-mix(in srgb, var(--dz-destructive) 14%, transparent);
-    color: var(--dz-destructive);
+    color: #991b1b;
     max-width: 100%;
     overflow-wrap: anywhere;
     border-radius: 0.375rem;
+}
+
+:is([data-bs-theme="dark"], .dark, [data-theme="dark"]) .liveux-fm-dz:not([data-fm-color-scheme="light"]) .liveux-fm-dz-sel-status.is-error,
+.liveux-fm-dz[data-fm-color-scheme="dark"] .liveux-fm-dz-sel-status.is-error {
+    color: #f87171;
 }
 
 .liveux-fm-dz-sel-item.is-queued {
@@ -512,6 +531,7 @@
 }
 
 .liveux-fm-dz-sel-item.is-error {
+    border-color: rgba(220, 38, 38, 0.55);
     border-color: color-mix(in srgb, var(--dz-destructive) 55%, var(--dz-border));
 }
 
@@ -719,10 +739,48 @@
     border-radius: 999px;
 }
 
+.liveux-fm-dz--avatar .liveux-fm-dz-sel-item.is-error {
+    border-radius: var(--dz-radius);
+}
+
 .liveux-fm-dz--avatar .liveux-fm-dz-sel-thumb {
     width: 3rem;
     height: 3rem;
     flex: 0 0 3rem;
     border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .liveux-fm-dz,
+    .liveux-fm-dz *,
+    .liveux-fm-dz *::before,
+    .liveux-fm-dz *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+    }
+}
+
+@media (forced-colors: active) {
+    .liveux-fm-dz-progress-bar {
+        forced-color-adjust: none;
+        background: Highlight;
+        border: 1px solid CanvasText;
+    }
+    .liveux-fm-dz-tab.is-active,
+    .liveux-fm-dz-lib-card.is-selected {
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
+    }
+    .liveux-fm-dz-lib-check {
+        forced-color-adjust: none;
+        background: Highlight;
+        color: HighlightText;
+        border: 1px solid CanvasText;
+    }
+    .liveux-fm-dz-area.is-dragover {
+        border-color: Highlight;
+        outline: 2px dashed Highlight;
+    }
 }
 

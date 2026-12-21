@@ -883,7 +883,7 @@ final class MetadataSyncListener implements EventSubscriberInterface, ResetInter
         }
 
         $fs = $volumeRegistry->getFilesystem($profile, $volume->name);
-        $normalizer = new PathNormalizer();
+        $normalizer = $this->pathNormalizer ??= new PathNormalizer();
         $existingPaths = [];
         foreach ($fs->listContents($targetFolderPath, true) as $attr) {
             try {

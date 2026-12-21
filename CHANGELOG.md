@@ -9,6 +9,28 @@ This project adheres to [Semantic Versioning](https://semver.org/) and follows [
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-21
+
+### Security
+- **Diagnostic Secret Redaction Hardening (`CloudErrorClassifier`):** Added bounded nested-secret redaction for escaped JSON (`\"...\"`), unquoted numeric JSON scalars (`otp`, `token`), multi-part `Cookie`/`Authorization: Digest` headers, unclosed/truncated quotes, schemeless `user:pass@host` (excluding benign email/header prefixes), XML self-closing/escaped tags, bounded multi-level percent-encoding (`%3D` / `%253D` / `%25253D`), and non-backtracking `(?<![a-z0-9_.-])` / `Bearer[\s:]+` patterns while allowing benign pagination tokens.
+- **Query Parameter `+` & NFKC Filename Bypass Fixes (`FileManagerPickerType`, `PathNormalizer`, `FileSecurityGuard`):** Normalized form-urlencoded `+` → `' '` and enforced `assertSafeFilename()` on query candidates (`?path=shell.php+`, `+.htaccess`, `+..`, `con+`), and blocked NFKC fullwidth illegal OS characters (`：＜＞＂｜？＊`).
+- **HTML5 Foreign-Content & Rawtext Parsing (`AutoInjectDialogHostSubscriber`):** Replaced flat depth tracking with a full element mode stack covering `<svg>`, `<math>`, `<foreignObject>`, MathML `<annotation-xml encoding="text/html|application/xhtml+xml">`, nested `<template>`, and attribute-state `isTagSelfClosing()` scanning.
+- **Fail-Closed Cache Epochs, Cloud Reservations & Client Guards (`DirectoryCacheManager`, `ImageEditorController`, `ZipArchiveService`, `PresignedUploadService`, `dialog_runtime_module.js`, `dropzone_controller.js`):** Returned an unmatchable `__read_error__` sentinel on cache-pool exceptions; replaced silent `'ok'` fallthrough on already-reserved cloud overwrite targets with `'busy'` (while allowing self-held zip reservations); checked `$dirLeases` in presign `reject`/`rename` modes and validated random-suffix fallbacks; enforced fail-closed `AwsS3` driver checks and rawtext/URI attribute sanitization in dialog fragments.
+
+### Performance
+- **Targeted Per-Key Metadata `evict()` (`AssetEnrichmentService`, `DoctrineDbalMetadataStorage`, `JsonFileMetadataStorage`):** Added `evict(string $canonicalKey)` so AI enrichment no longer wipes up to 16,384 cached entries and `$tableVerified` on every item (while clearing `$memoryCache` in DBAL storage so `all()` + `evict()` never returns stale empty rows).
+- **Avoided Lock-Held S3 Probe Storms (`PresignedUploadService`, `FileOperationsService`, `TrashManager`):** Skipped redundant 500×2 sequential S3 fallback probes when `listContents()` is complete (capping unavailable/incomplete fallback at 16 probes), and switched rollback existence probes to batched `batchHeadS3Objects()`.
+- **Midnight-Pinning & Per-Volume Tree Token Isolation (`VolumeRegistry`, `StorageQuotaChecker`, `BrowserComponent`, `browser_controller.js`, `sidebar_async_module.js`):** Added `?DateTimeImmutable $fixedDate` and optional `?VolumeConfig` forwarding across quota/trash/editor/zip/presign paths, overflow-free quota arithmetic (`$safeIncoming > ($maxBytes - $usage['bytes'])`), keyed `BrowserComponent::$cachedFullListing` by volume, and replaced scalar `_bgTreeLoadToken` with per-volume `_bgTreeLoadTokens` `Map`.
+
+### Fixed
+- **Partial S3 Trash Delete & Batch Rollback Safety (`TrashManager`, `FileOperationsService`):** Probed source existence on `batchDeleteS3Objects()` errors instead of blindly deleting sole trash backups; moved batch delete inside the outer `try ... finally` so FIFO eviction still runs; removed duplicate rollback call; isolated `invalidateQuotaCache()` errors from SVG renames and `ItemRenamedEvent`.
+- **Frontend Stability & Bug Fixes (Sweeps 112–147):** Fixed `context_menu_module.js` undeclared `menuVolume` `ReferenceError`, `upload_engine_module.js` `resolvedJobProfile` `ReferenceError`, dead `data-fm-trash-back` button in `renderTrashError()`, warm dialog reopen `explicitPath` vs `rememberLastDirValue`, stale `pendingNativeColor` overwrites on color modal save, `openImageEditorModal` cross-volume cache matching, `loadMoreLibrary()` focus index, lightbox zoom resize & scrollbar oscillation, extension-based `upload_allow`/`upload_deny` rules with `'*'`/`'*/*'` wildcards, profile-scoped `_postUploadScopes` retention, and `Dropzone.html.twig` `data-model` / `aria-label` handling.
+- **UI, Accessibility & Theme Polish (`core.css`, `dropzone.css`, `picker.html.twig`, `keyboard_module.js`):** Added `forced-colors: active` outlines for dropzone active states, `.liveux-fm-focal-dot`, and active color swatches; isolated explicit dark DaisyUI from light-host `--color-primary`; tightened `trapFocusInOverlay()` (`:not(:disabled)`, `[inert]`, `[aria-hidden="true"]`, `fieldset[disabled]`); stripped `#hash` before `?path=` in `picker.html.twig`.
+- **Minor CLI & Thumbnail Safety (`DoctorCommand`, `ThumbnailManager`, `DirectoryLister`):** Removed the 16-level ancestor cap and unified `isLocalFilesystem()` in `DoctorCommand`; ordered `!$file->isLink()` before `$file->isFile()` in `collectCacheStats()` and wrapped iterator loops in `try/catch (Throwable)`; saturated `$quotaBytes` at `PHP_INT_MAX`.
+
+### Documentation & Playground
+- **Integrated Interactive Playground (`playground/`, `.github/workflows/pages.yml`, `.gitattributes`, `README.md`):** Moved the zero-backend IndexedDB playground into `/playground` (excluded from Packagist dist via `export-ignore`) with an automated GitHub Pages deployment workflow targeting `https://liveux.github.io/FileManagerBundle/`.
+
 ## [0.3.7] - 2026-12-19
 
 ### Performance

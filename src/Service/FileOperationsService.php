@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use DateTimeImmutable;
 use finfo;
 use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
@@ -74,7 +75,8 @@ final readonly class FileOperationsService
     ): string {
         $cleanParent = $this->pathNormalizer->normalize($parentPath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanParent, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanParent, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::CREATE_FOLDER, $cleanParent, $volume->name);
 
@@ -83,7 +85,7 @@ final readonly class FileOperationsService
         $this->fileSecurityGuard->assertAccessiblePath($newPath, $profile);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $newPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::CREATE_FOLDER, $cleanParent, $volume->name, $newPath);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
 
         if ($cleanParent !== '') {
             $this->assertParentFolderCreatable($filesystem, $profile, $cleanParent, $volume);
@@ -126,7 +128,8 @@ final readonly class FileOperationsService
         $cleanPath = $this->pathNormalizer->normalize($path);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
         $this->fileSecurityGuard->assertNotTrashAncestor($cleanPath, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::RENAME, $cleanPath, $volume->name);
 
@@ -134,7 +137,7 @@ final readonly class FileOperationsService
             throw new FileManagerException('Cannot rename root directory.', 'errors.cannot_rename_root');
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $probe = $this->probeFileOrDirectory($volume, $filesystem, $cleanPath);
 
         if (!$probe['exists']) {
@@ -238,18 +241,36 @@ final readonly class FileOperationsService
                                 $filesystem->delete($cleanPath);
                             }
                         }
-                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
                     } catch (Throwable $e) {
+                        $sourceState = 'present';
                         if ($wroteNewPath && !$isCaseOnlyRename) {
                             try {
-                                $filesystem->delete($newPath);
+                                $sourceState = $filesystem->fileExists($cleanPath) ? 'present' : 'gone';
                             } catch (Throwable) {
-                                // Best-effort rollback of newly written SVG on source-delete failure.
+                                $sourceState = 'unknown';
+                            }
+                            if ($sourceState === 'present') {
+                                try {
+                                    $filesystem->delete($newPath);
+                                } catch (Throwable) {
+                                    // Best-effort rollback of newly written SVG on source-delete failure.
+                                }
                             }
                         }
-                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+                        try {
+                            $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name, $volume);
+                        } catch (Throwable) {
+                            // Never mask filesystem errors or abort post-commit events on cache outage.
+                        }
 
-                        throw $e;
+                        if ($sourceState !== 'gone') {
+                            throw $e;
+                        }
+                    }
+                    try {
+                        $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name, $volume);
+                    } catch (Throwable) {
+                        // Best-effort post-commit cache invalidation.
                     }
                 } elseif ($isCaseOnlyRename && $volume->isLocalFilesystem()) {
                     $this->performCaseOnlyLocalRename($filesystem, $cleanPath, $newPath);
@@ -262,7 +283,7 @@ final readonly class FileOperationsService
         };
 
         if ($this->quotaChecker !== null) {
-            $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeRename, true, $parentDir);
+            $this->quotaChecker->withQuotaLock($profile, $volume->name, $executeRename, true, $parentDir, $volume);
         } else {
             $executeRename();
         }
@@ -278,7 +299,8 @@ final readonly class FileOperationsService
     {
         $cleanPath = $this->pathNormalizer->normalize($path);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::CLONE, $cleanPath, $volume->name);
 
@@ -286,7 +308,7 @@ final readonly class FileOperationsService
             throw new FileManagerException('Cannot clone root directory.', 'errors.cannot_clone_root');
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $probe = $this->probeFileOrDirectory($volume, $filesystem, $cleanPath);
 
         if (!$probe['exists']) {
@@ -617,7 +639,7 @@ final readonly class FileOperationsService
                 continue;
             }
 
-            $targetKey = $caseInsensitiveTarget ? mb_strtolower($candidate['targetPath'], 'UTF-8') : $candidate['targetPath'];
+            $targetKey = $caseInsensitiveTarget ? PathNormalizer::foldCaseInsensitivePath($candidate['targetPath']) : $candidate['targetPath'];
             if (isset($seenTargets[$targetKey])) {
                 $basename = PathNormalizer::basenameUtf8($candidate['targetPath']);
 
@@ -676,11 +698,14 @@ final readonly class FileOperationsService
                 }
 
                 if ($needsQuotaCheck) {
-                    $totalTransferBytes += $folderBytes ?? $item['size'] ?? $this->measureTransferBytes(
+                    $transferItemBytes = max(0, $folderBytes ?? $item['size'] ?? $this->measureTransferBytes(
                         $sourceFs,
                         $item['cleanSource'],
                         false,
-                    );
+                    ));
+                    $totalTransferBytes = ($transferItemBytes > PHP_INT_MAX - $totalTransferBytes)
+                        ? PHP_INT_MAX
+                        : ($totalTransferBytes + $transferItemBytes);
                 }
             }
 
@@ -901,24 +926,24 @@ final readonly class FileOperationsService
             return;
         }
 
-        $deletedMap = count($sourcesToBatchDelete) >= 2
-            ? $this->storageFactory->batchDeleteS3Objects($sourceVolume, $sourcesToBatchDelete, $sourceFs)
-            : [];
         $deletedSources = [];
-        // Record confirmed batch-deleted sources FIRST so a sequential fallback error never drops events.
-        foreach ($sourcesToBatchDelete as $src) {
-            if (isset($deletedMap[$src])) {
-                $deletedSources[$src] = true;
-                $it = $batchItemsBySource[$src];
-                $completedItems[] = [
-                    'cleanSource' => $src,
-                    'targetPath' => $it['targetPath'],
-                    'isFolder' => false,
-                    'childPaths' => $it['childPaths'],
-                ];
-            }
-        }
         try {
+            $deletedMap = count($sourcesToBatchDelete) >= 2
+                ? $this->storageFactory->batchDeleteS3Objects($sourceVolume, $sourcesToBatchDelete, $sourceFs)
+                : [];
+            // Record confirmed batch-deleted sources FIRST so a sequential fallback error never drops events.
+            foreach ($sourcesToBatchDelete as $src) {
+                if (isset($deletedMap[$src])) {
+                    $deletedSources[$src] = true;
+                    $it = $batchItemsBySource[$src];
+                    $completedItems[] = [
+                        'cleanSource' => $src,
+                        'targetPath' => $it['targetPath'],
+                        'isFolder' => false,
+                        'childPaths' => $it['childPaths'],
+                    ];
+                }
+            }
             foreach ($sourcesToBatchDelete as $src) {
                 if (isset($deletedMap[$src])) {
                     continue;
@@ -934,10 +959,40 @@ final readonly class FileOperationsService
                 ];
             }
         } catch (Throwable $e) {
-            $orphanTargets = [];
+            $remainingSources = [];
             foreach ($sourcesToBatchDelete as $src) {
                 if (!isset($deletedSources[$src]) && isset($batchItemsBySource[$src]['targetPath'])) {
-                    $orphanTargets[] = $batchItemsBySource[$src]['targetPath'];
+                    $remainingSources[] = $src;
+                }
+            }
+            $probeMap = [];
+            if (count($remainingSources) >= 2) {
+                try {
+                    $probeMap = $this->storageFactory->batchHeadS3Objects($sourceVolume, $remainingSources, $sourceFs);
+                } catch (Throwable) {
+                    $probeMap = [];
+                }
+            }
+            $orphanTargets = [];
+            foreach ($remainingSources as $src) {
+                try {
+                    $exists = isset($probeMap[$src]['exists'])
+                        ? $probeMap[$src]['exists']
+                        : $sourceFs->fileExists($src);
+                    if ($exists) {
+                        $orphanTargets[] = $batchItemsBySource[$src]['targetPath'];
+                    } else {
+                        $deletedSources[$src] = true;
+                        $it = $batchItemsBySource[$src];
+                        $completedItems[] = [
+                            'cleanSource' => $src,
+                            'targetPath' => $it['targetPath'],
+                            'isFolder' => false,
+                            'childPaths' => $it['childPaths'],
+                        ];
+                    }
+                } catch (Throwable) {
+                    // Ambiguous source probe: keep destination copy intact to prevent permanent data loss.
                 }
             }
             $this->rollbackOrphanedBatchTargets($sourceVolume, $sourceFs, $orphanTargets);
@@ -980,8 +1035,9 @@ final readonly class FileOperationsService
         bool $forcePermanent = false,
         ?string $deletedBy = null,
     ): bool {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $checkPurgeOnChildren = $forcePermanent && $this->trashManager->isEnabled($profile);
         $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren);
         $cleanPath = $validated['cleanPath'];
@@ -999,13 +1055,13 @@ final readonly class FileOperationsService
 
         $trashCanonical = null;
         if ($useTrash) {
-            $trashEntry = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes'], $isFolder, $validated['rawEntries']);
+            $trashEntry = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes'], $isFolder, $validated['rawEntries'], $volume, $filesystem);
             $trashCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '__trash_meta__/' . $trashEntry->id, $profile->basePath);
         } elseif ($isFolder) {
             try {
                 $filesystem->deleteDirectory($cleanPath);
             } catch (Throwable $e) {
-                $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+                $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name, $volume);
 
                 throw $e;
             }
@@ -1066,7 +1122,8 @@ final readonly class FileOperationsService
             return false;
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $caseInsensitive = $volume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin');
         $paths = $this->deduplicateAndPruneBatchPaths($paths, $caseInsensitive);
         if ($paths === []) {
@@ -1077,7 +1134,7 @@ final readonly class FileOperationsService
             return $this->delete($profile, $paths[0], $volumeName, $forcePermanent, $deletedBy);
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $useTrash = !$forcePermanent && $this->trashManager->isEnabled($profile);
         $checkPurgeOnChildren = $forcePermanent && $this->trashManager->isEnabled($profile);
 
@@ -1091,9 +1148,9 @@ final readonly class FileOperationsService
         foreach ($paths as $path) {
             $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads, true);
             if ($useTrash) {
-                $itemBytes = $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false);
+                $itemBytes = max(0, $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false));
                 $validated['totalBytes'] = $itemBytes;
-                $totalTrashBytes += $itemBytes;
+                $totalTrashBytes = ($itemBytes > PHP_INT_MAX - $totalTrashBytes) ? PHP_INT_MAX : ($totalTrashBytes + $itemBytes);
                 if ($itemBytes > $maxSingleItemBytes) {
                     $maxSingleItemBytes = $itemBytes;
                 }
@@ -1134,7 +1191,7 @@ final readonly class FileOperationsService
             // and dispatch Symfony events AFTER releasing the OS lock so listeners cannot deadlock.
             $primaryException = null;
             try {
-                return $this->trashManager->withLockedBulkTrashBatch($profile, $volume, function () use ($profile, $volume, $validatedItems, $totalTrashBytes, $maxSingleItemBytes, $deletedBy, &$completedEntries): bool {
+                return $this->trashManager->withLockedBulkTrashBatch($profile, $volume, function () use ($profile, $volume, $filesystem, $validatedItems, $totalTrashBytes, $maxSingleItemBytes, $deletedBy, &$completedEntries): bool {
                     $this->trashManager->assertBatchCanMoveToTrash($profile, $volume->name, $totalTrashBytes, $maxSingleItemBytes);
                     if (count($validatedItems) >= 2) {
                         $batchPayload = [];
@@ -1142,16 +1199,16 @@ final readonly class FileOperationsService
                             $batchPayload[] = [
                                 'cleanPath' => $validated['cleanPath'],
                                 'isFolder' => $validated['isFolder'],
-                                'totalBytes' => (int) ($validated['totalBytes'] ?? 0),
+                                'totalBytes' => $validated['totalBytes'] ?? 0,
                                 'preScannedEntries' => $validated['rawEntries'],
                             ];
                         }
-                        $this->trashManager->moveBatchToTrash($profile, $batchPayload, $volume->name, $deletedBy, $completedEntries);
+                        $this->trashManager->moveBatchToTrash($profile, $batchPayload, $volume->name, $deletedBy, $completedEntries, $volume, $filesystem);
                     }
                     foreach ($validatedItems as $validated) {
                         $cleanPath = $validated['cleanPath'];
                         if (!isset($completedEntries[$cleanPath])) {
-                            $completedEntries[$cleanPath] = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes'], $validated['isFolder'], $validated['rawEntries']);
+                            $completedEntries[$cleanPath] = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, $deletedBy, $validated['totalBytes'], $validated['isFolder'], $validated['rawEntries'], $volume, $filesystem);
                         }
                     }
 
@@ -1215,7 +1272,10 @@ final readonly class FileOperationsService
             if ($deletedBytes === null) {
                 $allBatchBytesKnown = false;
             } else {
-                $totalBatchDeletedBytes += $deletedBytes;
+                $safeDeletedBytes = max(0, $deletedBytes);
+                $totalBatchDeletedBytes = ($safeDeletedBytes > PHP_INT_MAX - $totalBatchDeletedBytes)
+                    ? PHP_INT_MAX
+                    : ($totalBatchDeletedBytes + $safeDeletedBytes);
                 $batchCanonicals[] = $canonical;
             }
 
@@ -1354,10 +1414,11 @@ final readonly class FileOperationsService
         $this->assertMetadataEnabled($profile);
         $cleanPath = $this->pathNormalizer->normalize($folderPath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::EDIT_METADATA, $cleanPath, $volume->name);
-        $this->assertFolderExists($profile, $volume->name, $cleanPath);
+        $this->assertFolderExists($profile, $volume->name, $cleanPath, $snapshotDate);
 
         $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
         $existing = $this->metadataStorage->get($canonical);
@@ -1385,10 +1446,11 @@ final readonly class FileOperationsService
         $this->assertMetadataEnabled($profile);
         $cleanPath = $this->pathNormalizer->normalize($folderPath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::EDIT_METADATA, $cleanPath, $volume->name);
-        $this->assertFolderExists($profile, $volume->name, $cleanPath);
+        $this->assertFolderExists($profile, $volume->name, $cleanPath, $snapshotDate);
 
         $canonical = $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath);
         $existing = $this->metadataStorage->get($canonical);
@@ -1424,11 +1486,12 @@ final readonly class FileOperationsService
         $this->assertMetadataEnabled($profile);
         $cleanPath = $this->pathNormalizer->normalize($filePath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertGranted($profile, FileManagerPermissions::VIEW, $cleanPath, $volume->name);
         $this->assertGranted($profile, FileManagerPermissions::EDIT_METADATA, $cleanPath, $volume->name);
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         if ($cleanPath === '' || !$filesystem->fileExists($cleanPath)) {
             throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
         }
@@ -1459,13 +1522,15 @@ final readonly class FileOperationsService
         }
     }
 
-    private function assertFolderExists(ProfileConfig $profile, string $volumeName, string $cleanPath): void
+    private function assertFolderExists(ProfileConfig $profile, string $volumeName, string $cleanPath, ?DateTimeImmutable $snapshotDate = null): void
     {
         if ($cleanPath === '') {
             return;
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
+        $filesystem = $snapshotDate !== null
+            ? $this->volumeRegistry->getFilesystemWithContext($profile, $volumeName, $snapshotDate)
+            : $this->volumeRegistry->getFilesystem($profile, $volumeName);
         if (!$filesystem->directoryExists($cleanPath)) {
             throw new FileManagerException(sprintf('Item "%s" does not exist.', $cleanPath), 'errors.item_not_found', ['%path%' => $cleanPath]);
         }
@@ -1629,7 +1694,7 @@ final readonly class FileOperationsService
         string $cleanPath,
         string $newPath,
     ): bool {
-        if (mb_strtolower($cleanPath, 'UTF-8') !== mb_strtolower($newPath, 'UTF-8')) {
+        if (PathNormalizer::foldCaseInsensitivePath($cleanPath) !== PathNormalizer::foldCaseInsensitivePath($newPath)) {
             return false;
         }
 
@@ -1704,7 +1769,8 @@ final readonly class FileOperationsService
             }
 
             if ($attr instanceof FileAttributes) {
-                $totalBytes += (int) ($attr->fileSize() ?? 0);
+                $itemBytes = max(0, (int) ($attr->fileSize() ?? 0));
+                $totalBytes = ($itemBytes > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $itemBytes);
                 $ext = PathNormalizer::extensionUtf8($cleanItem);
                 if (in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true)) {
                     $canonicals[] = PathNormalizer::joinCanonicalRoot($rootPrefix, $cleanItem);
@@ -1800,10 +1866,31 @@ final readonly class FileOperationsService
         }
 
         if (!$isCopy) {
-            if ($isFolder) {
-                $sourceFs->deleteDirectory($sourcePath);
-            } else {
-                $sourceFs->delete($sourcePath);
+            $sourceRemovalStarted = false;
+            try {
+                if ($isFolder) {
+                    $sourceRemovalStarted = true;
+                    $sourceFs->deleteDirectory($sourcePath);
+                } else {
+                    $sourceFs->delete($sourcePath);
+                }
+            } catch (Throwable $e) {
+                $safeToRollbackTarget = false;
+                if (!$sourceRemovalStarted) {
+                    try {
+                        $safeToRollbackTarget = $sourceFs->fileExists($sourcePath);
+                    } catch (Throwable) {
+                        $safeToRollbackTarget = false;
+                    }
+                }
+                if ($safeToRollbackTarget) {
+                    try {
+                        $targetFs->delete($targetPath);
+                    } catch (Throwable) {
+                    }
+                }
+
+                throw $e;
             }
         }
 
@@ -1848,6 +1935,9 @@ final readonly class FileOperationsService
             $destTarget = null;
             if ($targetDir !== '') {
                 $relative = ltrim(substr($cleanItem, strlen($sourceDir)), '/');
+                if ($relative === '') {
+                    continue;
+                }
                 $destTarget = $this->pathNormalizer->join($targetDir, $relative);
             }
             $sourceDenied = $sourceVolumeName !== '' && (
@@ -1868,7 +1958,8 @@ final readonly class FileOperationsService
             }
             if ($attr instanceof FileAttributes) {
                 $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanItem));
-                $totalBytes += (int) ($attr->fileSize() ?? 0);
+                $itemBytes = max(0, (int) ($attr->fileSize() ?? 0));
+                $totalBytes = ($itemBytes > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $itemBytes);
             } else {
                 $this->fileSecurityGuard->assertSafeFolderName(PathNormalizer::basenameUtf8($cleanItem));
             }
@@ -1943,13 +2034,17 @@ final readonly class FileOperationsService
                     }
                 }
             }
-            if (count($pairs) >= 2 && $this->storageFactory->canRunS3CommandPool($sourceVolume, $sourceFs)) {
-                $batchCopied = $this->storageFactory->batchCopyS3Objects($sourceVolume, $pairs, $sourceFs, 6);
-            }
+            $canPoolBatchCopy = count($pairs) >= 2 && $this->storageFactory->canRunS3CommandPool($sourceVolume, $sourceFs);
+        } else {
+            $pairs = [];
+            $canPoolBatchCopy = false;
         }
 
         $childPaths = [];
         try {
+            if ($canPoolBatchCopy) {
+                $batchCopied = $this->storageFactory->batchCopyS3Objects($sourceVolume, $pairs, $sourceFs, 6);
+            }
             if ($targetIsLocal || !isset($nonEmptyDestDirs[$targetDir])) {
                 $this->createDirectoryBestEffort($targetFs, $targetDir, $targetIsLocal);
             }
@@ -2091,7 +2186,7 @@ final readonly class FileOperationsService
                 continue;
             }
 
-            $targetKey = $caseInsensitiveTarget ? mb_strtolower($candidate['targetPath'], 'UTF-8') : $candidate['targetPath'];
+            $targetKey = $caseInsensitiveTarget ? PathNormalizer::foldCaseInsensitivePath($candidate['targetPath']) : $candidate['targetPath'];
             if (isset($seenTargets[$targetKey])) {
                 $basename = PathNormalizer::basenameUtf8($candidate['targetPath']);
 
@@ -2144,8 +2239,9 @@ final readonly class FileOperationsService
         ?AssetUsageGuardService $usageGuard = null,
         bool $checkTrashQuota = true,
     ): array {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $useTrash = $checkTrashQuota && !$forcePermanent && $this->trashManager->isEnabled($profile);
         $checkPurgeOnChildren = $forcePermanent && $this->trashManager->isEnabled($profile);
         $totalTrashBytes = 0;
@@ -2159,8 +2255,8 @@ final readonly class FileOperationsService
             $validated = $this->validateDeleteCandidate($profile, $volume, $filesystem, $path, $checkPurgeOnChildren, $usageGuard, $prefetchedHeads, true);
             $isFolderMap[$validated['cleanPath']] = $validated['isFolder'];
             if ($useTrash) {
-                $itemBytes = $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false);
-                $totalTrashBytes += $itemBytes;
+                $itemBytes = max(0, $validated['totalBytes'] ?? $this->measureTransferBytes($filesystem, $validated['cleanPath'], false));
+                $totalTrashBytes = ($itemBytes > PHP_INT_MAX - $totalTrashBytes) ? PHP_INT_MAX : ($totalTrashBytes + $itemBytes);
                 if ($itemBytes > $maxSingleItemBytes) {
                     $maxSingleItemBytes = $itemBytes;
                 }
@@ -2194,15 +2290,16 @@ final readonly class FileOperationsService
     ): array {
         $cleanTargetDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertAccessiblePath($cleanTargetDir, $profile);
-        $sourceVolume = $this->volumeRegistry->getVolumeForProfile($profile, $sourceVolumeName);
-        $targetVolume = $this->volumeRegistry->getVolumeForProfile($profile, $targetVolumeName ?? $sourceVolume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $sourceVolume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $sourceVolumeName, $snapshotDate);
+        $targetVolume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $targetVolumeName ?? $sourceVolume->name, $snapshotDate);
 
         return [
             'cleanTargetDir' => $cleanTargetDir,
             'sourceVolume' => $sourceVolume,
             'targetVolume' => $targetVolume,
-            'sourceFs' => $this->volumeRegistry->getFilesystem($profile, $sourceVolume->name),
-            'targetFs' => $this->volumeRegistry->getFilesystem($profile, $targetVolume->name),
+            'sourceFs' => $this->volumeRegistry->getFilesystemWithContext($profile, $sourceVolume->name, $snapshotDate),
+            'targetFs' => $this->volumeRegistry->getFilesystemWithContext($profile, $targetVolume->name, $snapshotDate),
             'permission' => $isCopy ? FileManagerPermissions::COPY : FileManagerPermissions::MOVE,
             'sameVolume' => $sourceVolume->name === $targetVolume->name,
         ];
@@ -2682,7 +2779,8 @@ final readonly class FileOperationsService
                 break;
             }
             if ($attr instanceof FileAttributes) {
-                $bytes += (int) ($attr->fileSize() ?? 0);
+                $itemBytes = max(0, (int) ($attr->fileSize() ?? 0));
+                $bytes = ($itemBytes > PHP_INT_MAX - $bytes) ? PHP_INT_MAX : ($bytes + $itemBytes);
             }
         }
 
@@ -2698,8 +2796,8 @@ final readonly class FileOperationsService
     ): void {
         $caseInsensitive = $sourceVolume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin');
         if ($sameVolume) {
-            $cmpSource = $caseInsensitive ? mb_strtolower($cleanSource, 'UTF-8') : $cleanSource;
-            $cmpTarget = $caseInsensitive ? mb_strtolower($targetPath, 'UTF-8') : $targetPath;
+            $cmpSource = $caseInsensitive ? PathNormalizer::foldCaseInsensitivePath($cleanSource) : $cleanSource;
+            $cmpTarget = $caseInsensitive ? PathNormalizer::foldCaseInsensitivePath($targetPath) : $targetPath;
             if ($cmpTarget === $cmpSource || str_starts_with($cmpTarget, $cmpSource . '/')) {
                 throw new FileManagerException('Cannot move or copy a folder into itself.', 'errors.cannot_move_into_self');
             }
@@ -2753,8 +2851,8 @@ final readonly class FileOperationsService
 
         $absSrc = str_replace('\\', '/', rtrim($srcRoot, '/\\')) . '/' . $cleanSource;
         $absDst = str_replace('\\', '/', rtrim($dstRoot, '/\\')) . '/' . $targetPath;
-        $cmpSrc = $caseInsensitive ? mb_strtolower($absSrc, 'UTF-8') : $absSrc;
-        $cmpDst = $caseInsensitive ? mb_strtolower($absDst, 'UTF-8') : $absDst;
+        $cmpSrc = $caseInsensitive ? PathNormalizer::foldCaseInsensitivePath($absSrc) : $absSrc;
+        $cmpDst = $caseInsensitive ? PathNormalizer::foldCaseInsensitivePath($absDst) : $absDst;
         if ($cmpDst === $cmpSrc || str_starts_with($cmpDst, $cmpSrc . '/')) {
             throw new FileManagerException('Cannot move or copy a folder into itself.', 'errors.cannot_move_into_self');
         }

@@ -19,17 +19,14 @@ function ensureLightboxChrome(ctrl) {
     const tZoomReset = ctrl.escapeAttr(ctrl.t('preview.zoom_reset'));
     const tZoomIn = ctrl.escapeAttr(ctrl.t('preview.zoom_in'));
     const tClose = ctrl.escapeAttr(ctrl.t('actions.close'));
-    const isRtl = typeof ctrl.isRtl === 'function' ? ctrl.isRtl() : false;
-    const prevGlyph = isRtl ? '›' : '‹';
-    const nextGlyph = isRtl ? '‹' : '›';
     ctrl.lightboxTarget.setAttribute?.('aria-label', ctrl.t('actions.preview'));
     ctrl.lightboxTarget.innerHTML = `<div class="liveux-fm-lightbox-inner" data-action="click->${CTRL}#stopPropagation">
 <div class="liveux-fm-lightbox-stage" data-${CTRL}-target="lightboxStage" data-action="click->${CTRL}#onLightboxStageClick"></div>
 <div class="liveux-fm-lightbox-bar">
 <div class="liveux-fm-row-sm liveux-fm-minw-0"><span class="liveux-fm-truncate" data-${CTRL}-target="lightboxCaption"></span><span class="liveux-fm-mono liveux-fm-muted liveux-fm-text-xs liveux-fm-shrink-0" data-${CTRL}-target="lightboxCounter"></span></div>
 <div class="liveux-fm-row-sm liveux-fm-shrink-0" data-${CTRL}-target="lightboxControls">
-<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="prev" data-action="${CTRL}#lightboxPrev" title="${tPrev}" aria-label="${tPrev}">${prevGlyph}</button>
-<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="next" data-action="${CTRL}#lightboxNext" title="${tNext}" aria-label="${tNext}">${nextGlyph}</button>
+<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="prev" data-action="${CTRL}#lightboxPrev" title="${tPrev}" aria-label="${tPrev}">‹</button>
+<button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-nav="next" data-action="${CTRL}#lightboxNext" title="${tNext}" aria-label="${tNext}">›</button>
 <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-zoom="out" data-action="${CTRL}#lightboxZoomOut" title="${tZoomOut}" aria-label="${tZoomOut}">−</button>
 <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-zoom="reset" data-action="${CTRL}#lightboxZoomReset" title="${tZoomReset}" aria-label="${tZoomReset}">100%</button>
 <button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-lb-zoom="in" data-action="${CTRL}#lightboxZoomIn" title="${tZoomIn}" aria-label="${tZoomIn}">+</button>
@@ -195,8 +192,6 @@ export async function renderLightboxCurrent(ctrl) {
         }
         ctrl.lightboxStageTarget.innerHTML = `<img src="${safeUrl}" alt="${safeNameAttr}" decoding="async" fetchpriority="high" class="liveux-fm-lightbox-img">`;
         if (ctrl.lightboxZoom !== 1) {
-            const renderedImg = ctrl.lightboxStageTarget.querySelector('.liveux-fm-lightbox-img');
-            renderedImg?.addEventListener?.('load', () => applyLightboxZoom(ctrl), { once: true });
             applyLightboxZoom(ctrl);
         }
         // Speculatively warm the next image slide at low priority when data-saver is off
@@ -226,10 +221,29 @@ export async function renderLightboxCurrent(ctrl) {
         // Never fall back to raw item.url in an unsandboxed <iframe>.
         let pdfRawUrl = '';
         if (item.downloadUrl && ctrl.isSafeHttpOrPathUrl(item.downloadUrl)) {
-            const hashIdx = item.downloadUrl.indexOf('#');
-            const base = hashIdx === -1 ? item.downloadUrl : item.downloadUrl.slice(0, hashIdx);
-            const hash = hashIdx === -1 ? '' : item.downloadUrl.slice(hashIdx);
-            pdfRawUrl = `${base}${base.includes('?') ? '&' : '?'}inline=1${hash}`;
+            let isSameOriginPdf = typeof ctrl.isSafeSameOriginPath === 'function'
+                ? ctrl.isSafeSameOriginPath(item.downloadUrl)
+                : (item.downloadUrl.startsWith('/') && !item.downloadUrl.startsWith('//'));
+            if (!isSameOriginPdf && typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+                try {
+                    isSameOriginPdf = new URL(item.downloadUrl, window.location.origin).origin === window.location.origin;
+                } catch (_) {
+                    isSameOriginPdf = false;
+                }
+            }
+            if (isSameOriginPdf) {
+                const hashIdx = item.downloadUrl.indexOf('#');
+                const base = hashIdx === -1 ? item.downloadUrl : item.downloadUrl.slice(0, hashIdx);
+                const hash = hashIdx === -1 ? '' : item.downloadUrl.slice(hashIdx);
+                const qIdx = base.indexOf('?');
+                if (qIdx === -1) {
+                    pdfRawUrl = `${base}?inline=1${hash}`;
+                } else {
+                    const p = new URLSearchParams(base.slice(qIdx + 1));
+                    p.set('inline', '1');
+                    pdfRawUrl = `${base.slice(0, qIdx)}?${p.toString()}${hash}`;
+                }
+            }
         }
         if (!pdfRawUrl) {
             ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.preview_unsupported'))}</div>`;
@@ -267,15 +281,17 @@ export async function renderLightboxCurrent(ctrl) {
         ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code" style="text-align:center;">${ctrl.escapeHtml(ctrl.t('preview.loading'))}</div>`;
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         ctrl.lightboxAbortController = controller;
+        const itemVolume = typeof item.volume === 'string' ? item.volume : (ctrl.volumeValue || '');
+        const expectedProfile = ctrl.profileValue || '';
         const params = new URLSearchParams({
-            profile: ctrl.profileValue,
-            volume: ctrl.volumeValue || '',
+            profile: expectedProfile,
+            volume: itemVolume,
             path: item.path || '',
             locale: ctrl.localeValue || '',
         });
         try {
             const previewTextUrl = ctrl._getApiUrl?.('previewTextUrlValue') ?? ctrl.previewTextUrlValue;
-            if (!previewTextUrl) {
+            if (!previewTextUrl || (typeof ctrl.isSafeHttpOrPathUrl === 'function' && !ctrl.isSafeHttpOrPathUrl(previewTextUrl))) {
                 ctrl.lightboxStageTarget.innerHTML = `<div class="liveux-fm-lightbox-code">${ctrl.escapeHtml(ctrl.t('errors.preview_unsupported'))}</div>`;
                 return;
             }
@@ -283,14 +299,18 @@ export async function renderLightboxCurrent(ctrl) {
                 signal: controller?.signal,
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
             });
-            const data = await res.json().catch(() => ({}));
+            const rawData = await res.json().catch(() => ({}));
+            const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
+            const activeLightboxItem = ctrl.lightboxItems[ctrl.lightboxIndex];
             if (
                 ctrl.isDisconnected
                 || !ctrl.hasLightboxStageTarget
                 || controller?.signal?.aborted
                 || ctrl.lightboxAbortController !== controller
                 || !ctrl.isLightboxOpen()
-                || ctrl.lightboxItems[ctrl.lightboxIndex]?.path !== item.path
+                || (ctrl.profileValue || '') !== expectedProfile
+                || activeLightboxItem?.path !== item.path
+                || (typeof activeLightboxItem?.volume === 'string' ? activeLightboxItem.volume : (ctrl.volumeValue || '')) !== itemVolume
             ) {
                 return;
             }
@@ -376,6 +396,8 @@ export function applyLightboxZoom(ctrl) {
         if (img.dataset) {
             delete img.dataset.baseWidth;
             delete img.dataset.baseHeight;
+            delete img.dataset.baseStageW;
+            delete img.dataset.baseStageH;
             delete img.dataset.fmZoomPending;
         }
         stage?.classList?.remove('is-zoomed');
@@ -390,11 +412,16 @@ export function applyLightboxZoom(ctrl) {
         if (img.dataset) {
             delete img.dataset.baseWidth;
             delete img.dataset.baseHeight;
+            delete img.dataset.baseStageW;
+            delete img.dataset.baseStageH;
             if (img.dataset.fmZoomPending !== '1') {
                 img.dataset.fmZoomPending = '1';
                 img.addEventListener?.('load', () => {
                     if (img.dataset) {
                         delete img.dataset.fmZoomPending;
+                    }
+                    if (ctrl.isDisconnected || img.isConnected === false) {
+                        return;
                     }
                     applyLightboxZoom(ctrl);
                 }, { once: true });
@@ -405,14 +432,30 @@ export function applyLightboxZoom(ctrl) {
         return;
     }
 
-    let baseW = Number(img.dataset?.baseWidth || 0);
-    let baseH = Number(img.dataset?.baseHeight || 0);
+    const stageW = stage.clientWidth || 0;
+    const stageH = stage.clientHeight || 0;
+    const hasBaseStage = Boolean(img.dataset && img.dataset.baseStageW && img.dataset.baseStageH);
+    const stageChanged = hasBaseStage && (
+        Math.abs(Number(img.dataset.baseStageW) - stageW) > 20
+        || Math.abs(Number(img.dataset.baseStageH) - stageH) > 20
+    );
+    let baseW = stageChanged ? 0 : Number(img.dataset?.baseWidth || 0);
+    let baseH = stageChanged ? 0 : Number(img.dataset?.baseHeight || 0);
     if (!baseW || !baseH) {
+        if (stageChanged) {
+            img.style.width = '';
+            img.style.height = '';
+            img.style.maxWidth = '';
+            img.style.maxHeight = '';
+            img.style.transform = '';
+        }
         baseW = img.clientWidth || img.naturalWidth || 0;
         baseH = img.clientHeight || img.naturalHeight || 0;
         if (baseW > 0 && baseH > 0 && img.dataset) {
             img.dataset.baseWidth = String(baseW);
             img.dataset.baseHeight = String(baseH);
+            img.dataset.baseStageW = String(stage.clientWidth || stageW);
+            img.dataset.baseStageH = String(stage.clientHeight || stageH);
         }
     }
 

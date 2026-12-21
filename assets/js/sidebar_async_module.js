@@ -4,11 +4,16 @@
  * or clicking Expand All / Collapse All.
  */
 
-export async function refreshFullTree(ctrl, force = false, serverRefresh = false, allowHidden = false, expectedVol = null, loadToken = null, allowOtherVolume = false) {
+export async function refreshFullTree(ctrl, force = false, serverRefresh = false, allowHidden = false, expectedVol = null, loadToken = null, allowOtherVolume = false, isBgToken = false) {
     const requestedVol = expectedVol ?? ctrl.volumeValue;
+    const tokenMatches = loadToken === null || (
+        isBgToken
+            ? ctrl._bgTreeLoadTokens?.get?.(requestedVol) === loadToken
+            : ctrl._treeLoadToken === loadToken
+    );
     if (
         ctrl.isDisconnected
-        || (loadToken !== null && ctrl._treeLoadToken !== loadToken)
+        || !tokenMatches
         || (!allowOtherVolume && ctrl.volumeValue !== requestedVol)
     ) {
         return;
@@ -29,14 +34,34 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
     if (!treeUrl) {
         return;
     }
-    if (ctrl.treeAbortController) {
-        ctrl.treeAbortController.abort();
-    }
+    const isBackgroundOtherVolume = isBgToken || (allowOtherVolume && requestedVol !== ctrl.volumeValue);
     const controller = new AbortController();
-    ctrl.treeAbortController = controller;
+    let bgCleanupKey = null;
+    if (isBackgroundOtherVolume) {
+        const bgControllers = ctrl._bgTreeAbortControllers instanceof Map
+            ? ctrl._bgTreeAbortControllers
+            : (ctrl._bgTreeAbortControllers = new Map());
+        const prevBg = bgControllers.get(requestedVol);
+        if (prevBg) {
+            try { prevBg.abort(); } catch (_) { }
+        }
+        bgControllers.set(requestedVol, controller);
+        const seq = (ctrl._bgTreeSeq = (ctrl._bgTreeSeq || 0) + 1);
+        bgCleanupKey = `bgTree:${requestedVol}:${seq}`;
+        ctrl._registerDisconnectCleanup?.(bgCleanupKey, () => {
+            try { controller.abort(); } catch (_) { }
+        });
+    } else {
+        if (ctrl.treeAbortController) {
+            ctrl.treeAbortController.abort();
+        }
+        ctrl.treeAbortController = controller;
+        ctrl._activeTreeVol = requestedVol;
+    }
+    const requestedProfile = ctrl.profileValue || '';
     try {
         const params = new URLSearchParams({
-            profile: ctrl.profileValue,
+            profile: requestedProfile,
             volume: requestedVol,
             locale: ctrl.localeValue || '',
             full: '1',
@@ -49,12 +74,16 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
         if (cachedTreeEtag) {
             treeHeaders['If-None-Match'] = cachedTreeEtag;
         }
-        const res = await fetch(`${treeUrl}?${params.toString()}`, {
+        const treeSep = treeUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${treeUrl}${treeSep}${params.toString()}`, {
             signal: controller.signal,
             headers: treeHeaders,
         });
+        const isCurrentTreeCtrl = isBackgroundOtherVolume
+            ? ctrl._bgTreeAbortControllers?.get?.(requestedVol) === controller
+            : ctrl.treeAbortController === controller;
         if (res.status === 304) {
-            if (ctrl.isDisconnected || controller.signal.aborted || ctrl.treeAbortController !== controller || (!allowOtherVolume && ctrl.volumeValue !== requestedVol)) {
+            if (ctrl.isDisconnected || controller.signal.aborted || !isCurrentTreeCtrl || (ctrl.profileValue || '') !== requestedProfile || (!allowOtherVolume && ctrl.volumeValue !== requestedVol)) {
                 return;
             }
             if (ctrl.treeCache.has(requestedVol)) {
@@ -64,20 +93,30 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
                 return;
             }
             ctrl.treeEtags?.delete?.(requestedVol);
-            ctrl.treeAbortController = null;
+            if (isBackgroundOtherVolume) {
+                if (ctrl._bgTreeAbortControllers?.get?.(requestedVol) === controller) {
+                    ctrl._bgTreeAbortControllers.delete(requestedVol);
+                }
+            } else {
+                ctrl.treeAbortController = null;
+                ctrl._activeTreeVol = null;
+            }
             if (!serverRefresh) {
-                return refreshFullTree(ctrl, true, true, allowHidden, requestedVol, loadToken, allowOtherVolume);
+                return refreshFullTree(ctrl, true, true, allowHidden, requestedVol, loadToken, allowOtherVolume, isBgToken);
             }
             return;
         }
-        const data = await res.json().catch(() => ({}));
-        if (ctrl.isDisconnected || controller.signal.aborted || ctrl.treeAbortController !== controller) {
+        const rawData = await res.json().catch(() => ({}));
+        const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
+        if (ctrl.isDisconnected || controller.signal.aborted || !isCurrentTreeCtrl || (ctrl.profileValue || '') !== requestedProfile || (!allowOtherVolume && ctrl.volumeValue !== requestedVol)) {
             return;
         }
         if (res.ok && data.ok) {
             const nextEtag = res.headers?.get?.('ETag');
             if (nextEtag && ctrl.treeEtags) {
                 ctrl.treeEtags.set(requestedVol, nextEtag);
+            } else {
+                ctrl.treeEtags?.delete?.(requestedVol);
             }
             ctrl.treeCache.set(requestedVol, ctrl.normalizeTreeFolders(data.folders));
             ctrl._invalidateHydratedSnapshot?.(requestedVol, null, true);
@@ -88,14 +127,30 @@ export async function refreshFullTree(ctrl, force = false, serverRefresh = false
         }
     } catch (_) {
     } finally {
-        if (ctrl.treeAbortController === controller) {
+        if (bgCleanupKey) {
+            ctrl._disconnectCleanups?.delete?.(bgCleanupKey);
+            if (ctrl._bgTreeAbortControllers?.get?.(requestedVol) === controller) {
+                ctrl._bgTreeAbortControllers.delete(requestedVol);
+                if (loadToken !== null && ctrl._bgTreeLoadTokens?.get?.(requestedVol) === loadToken) {
+                    ctrl._bgTreeLoadTokens.delete(requestedVol);
+                }
+            }
+        } else if (ctrl.treeAbortController === controller) {
             ctrl.treeAbortController = null;
+            ctrl._activeTreeVol = null;
         }
     }
 }
 
 export function persistSessionTree(ctrl, volume, folders, etag = '') {
-    if (!ctrl.profileValue || !volume || !Array.isArray(folders) || typeof sessionStorage === 'undefined') {
+    if (!ctrl.profileValue || !volume || !Array.isArray(folders)) {
+        return;
+    }
+    try {
+        if (typeof sessionStorage === 'undefined') {
+            return;
+        }
+    } catch (_) {
         return;
     }
     if (typeof ctrl.getAvailableVolumeNames === 'function' && ctrl.getAvailableVolumeNames().size <= 1) {
@@ -223,6 +278,11 @@ export function expandAllTree(ctrl) {
 }
 
 export function collapseAllTree(ctrl) {
-    ctrl.expandedFolders.clear();
+    const prefix = `${ctrl.volumeValue}::`;
+    for (const key of ctrl.expandedFolders) {
+        if (key.startsWith(prefix)) {
+            ctrl.expandedFolders.delete(key);
+        }
+    }
     ctrl.renderSidebarTree(false);
 }

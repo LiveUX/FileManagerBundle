@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use DateTimeImmutable;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Exception\AccessDeniedException;
 use LiveUX\FileManagerBundle\Exception\UploadValidationException;
@@ -57,14 +58,15 @@ final readonly class RemoteUrlImporter
             throw new AccessDeniedException('Remote URL import is disabled for this profile.', 'errors.remote_import_disabled');
         }
 
+        $requestDate = new DateTimeImmutable();
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertAccessiblePath($cleanDir, $profile);
         $resolvedVolume = $this->volumeRegistry !== null
-            ? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName)
+            ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $requestDate)
             : null;
         $resolvedVolName = $resolvedVolume !== null ? $resolvedVolume->name : $volumeName;
         $this->assertImportAuthorized($profile, $cleanDir, $resolvedVolName);
-        $this->uploadManager->assertCanImportInto($profile, $cleanDir, $resolvedVolName);
+        $this->uploadManager->assertCanImportInto($profile, $cleanDir, $resolvedVolName, $requestDate);
 
         $cleanUrl = trim($url);
         $resolved = $this->validateAndResolveUrl($cleanUrl);
@@ -82,7 +84,7 @@ final readonly class RemoteUrlImporter
             [$finalUrl, $responseHeaders] = $this->downloadWithSsrfGuard($resolved['url'], $resolved, $tempFile, $maxBytes > 0 ? $maxBytes : 10485760);
             $filename = $this->extractFilename($finalUrl, $responseHeaders, $tempFile);
 
-            return $this->uploadManager->handleImportedTempFile($profile, $tempFile, $filename, $cleanDir, $resolvedVolName);
+            return $this->uploadManager->handleImportedTempFile($profile, $tempFile, $filename, $cleanDir, $resolvedVolName, $requestDate);
         } finally {
             @unlink($tempFile);
         }
@@ -572,6 +574,12 @@ final readonly class RemoteUrlImporter
         }
 
         if (preg_match('#^https?://#i', $trimmed) === 1) {
+            $baseScheme = strtolower((string) parse_url($baseUrl, PHP_URL_SCHEME));
+            $targetScheme = strtolower((string) parse_url($trimmed, PHP_URL_SCHEME));
+            if ($baseScheme === 'https' && $targetScheme === 'http') {
+                throw new UploadValidationException('Unsafe HTTPS-to-HTTP redirect downgrade blocked.', 'errors.remote_redirects_invalid');
+            }
+
             return $trimmed;
         }
 

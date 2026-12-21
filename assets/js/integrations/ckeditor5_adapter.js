@@ -34,7 +34,7 @@ export async function openFileManagerForCKEditor5(editor, options = {}) {
 
     const canInsertImage = Boolean(editor.commands && editor.commands.get('insertImage'));
     effectiveFiles.forEach((file) => {
-        const rawUrl = file.url || file.path || '';
+        const rawUrl = file?.url || file?.path || '';
         if (!isSafeUrl(rawUrl)) {
             return;
         }

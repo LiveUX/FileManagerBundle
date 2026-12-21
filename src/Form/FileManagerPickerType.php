@@ -166,6 +166,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                 return;
             }
             $profileConfig = $this->tryGetProfileConfig($profileName);
+            $missingConfiguredProfile = $this->configProvider !== null && $profileConfig === null;
             $volumeUrlPrefixes = null;
             $seen = [];
             foreach (is_array($data) ? $data : [$data] as $value) {
@@ -174,7 +175,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                 }
                 $seen[$value] = true;
                 $volumeUrlPrefixes ??= $this->collectProfileUrlPrefixes($profileConfig);
-                if (self::isSafePickerValueForProfile($value, $returnType, $profileConfig, $volumeUrlPrefixes)) {
+                if (!$missingConfiguredProfile && self::isSafePickerValueForProfile($value, $returnType, $profileConfig, $volumeUrlPrefixes)) {
                     continue;
                 }
 
@@ -194,7 +195,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                     if (is_array($value)) {
                         $filtered = array_values(array_filter($value, static fn (mixed $v): bool => is_string($v) && $v !== ''));
 
-                        return json_encode($filtered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]';
+                        return json_encode($filtered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]';
                     }
 
                     if (is_string($value) && $value !== '') {
@@ -202,10 +203,10 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                         if (is_array($decoded)) {
                             $filtered = array_values(array_filter($decoded, static fn (mixed $v): bool => is_string($v) && $v !== ''));
 
-                            return json_encode($filtered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]';
+                            return json_encode($filtered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]';
                         }
 
-                        return json_encode([$value], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) ?: '[]';
+                        return json_encode([$value], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]';
                     }
 
                     return '[]';
@@ -237,7 +238,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                     }
 
                     foreach ($decoded as $item) {
-                        if (!is_scalar($item) && $item !== null) {
+                        if (!is_string($item) && $item !== null) {
                             throw new TransformationFailedException('Invalid item type inside multiple file picker payload.');
                         }
                     }
@@ -500,17 +501,30 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                 return false;
             }
             foreach ($qPaths as $qPath) {
-                $decodedQ = trim(rawurldecode(str_replace('+', ' ', $qPath)));
-                if ($decodedQ === '') {
-                    continue;
-                }
-                try {
-                    $cleanQ = $normalizer->normalize($decodedQ);
-                    if ($cleanQ !== '') {
-                        $guard->assertAccessiblePath($cleanQ, $profile);
-                    }
-                } catch (Throwable) {
+                $candidatesQ = self::decodeUrlCandidates(str_replace('+', ' ', $qPath));
+                if ($candidatesQ === null) {
                     return false;
+                }
+                foreach ($candidatesQ as $candidateQ) {
+                    $trimmedQ = trim($candidateQ);
+                    if ($trimmedQ === '') {
+                        continue;
+                    }
+                    try {
+                        $cleanQ = $normalizer->normalize($trimmedQ);
+                        if ($cleanQ !== '') {
+                            if (!self::areUrlPathSegmentsSafe($cleanQ)) {
+                                return false;
+                            }
+                            $guard->assertAccessiblePath($cleanQ, $profile);
+                            $leafQ = PathNormalizer::basenameUtf8($cleanQ);
+                            if ($leafQ !== '') {
+                                $guard->assertSafeFilename($leafQ);
+                            }
+                        }
+                    } catch (Throwable) {
+                        return false;
+                    }
                 }
             }
         }
@@ -525,14 +539,32 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             $urlPath = $rawBase;
         }
         if (is_string($urlPath) && $urlPath !== '') {
-            $decodedPath = trim(rawurldecode($urlPath), '/');
-            if ($decodedPath !== '') {
+            $candidatePrefixes = self::collectCandidatePrefixes($profile, $volumeUrlPrefixes);
+            $decodedPathCandidates = self::decodeUrlCandidates($urlPath);
+            if ($decodedPathCandidates === null) {
+                return false;
+            }
+            $hasSinglePrefix = true;
+            foreach ($candidatePrefixes as $outerPrefix) {
+                $outerSlash = $outerPrefix . '/';
+                foreach ($candidatePrefixes as $innerPrefix) {
+                    if ($innerPrefix !== $outerPrefix && str_starts_with($innerPrefix, $outerSlash)) {
+                        $hasSinglePrefix = false;
+                        break 2;
+                    }
+                }
+            }
+            foreach ($decodedPathCandidates as $candidatePath) {
+                $decodedPath = trim($candidatePath, '/');
+                if ($decodedPath === '') {
+                    continue;
+                }
                 try {
                     $cleanUrlPath = $normalizer->normalize($decodedPath);
                     if ($cleanUrlPath !== '') {
                         $guard->assertAccessiblePath($cleanUrlPath, $profile);
                         $matchedConfiguredPrefix = false;
-                        foreach (self::collectCandidatePrefixes($profile, $volumeUrlPrefixes) as $cleanPrefix) {
+                        foreach ($candidatePrefixes as $cleanPrefix) {
                             $stripped = self::stripKnownPrefixPath($cleanUrlPath, $cleanPrefix);
                             if ($stripped !== null) {
                                 $matchedConfiguredPrefix = true;
@@ -541,7 +573,7 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
                                 }
                             }
                         }
-                        self::assertNoNestedTrashInUrlPath($cleanUrlPath, $profile, $guard, $matchedConfiguredPrefix);
+                        self::assertNoNestedTrashInUrlPath($cleanUrlPath, $profile, $guard, $matchedConfiguredPrefix && $hasSinglePrefix);
                     }
                 } catch (Throwable) {
                     return false;
@@ -550,6 +582,34 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         }
 
         return true;
+    }
+
+    /**
+     * Produces unique percent-decoded candidates up to a bounded fixpoint (6 rounds).
+     * Returns null when the input still mutates after 6 rounds (deep nested encoding attack).
+     *
+     * @return list<string>|null
+     */
+    private static function decodeUrlCandidates(string $raw, int $maxRounds = 6): ?array
+    {
+        $seen = [$raw => true];
+        $current = $raw;
+        for ($round = 0; $round < $maxRounds; ++$round) {
+            if (!str_contains($current, '%')) {
+                break;
+            }
+            $next = rawurldecode($current);
+            if ($next === $current) {
+                break;
+            }
+            $seen[$next] = true;
+            $current = $next;
+        }
+        if (str_contains($current, '%') && rawurldecode($current) !== $current) {
+            return null;
+        }
+
+        return array_keys($seen);
     }
 
     /**
@@ -638,15 +698,17 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         }
 
         if (str_contains($value, '%')) {
-            $decodedOnce = rawurldecode($value);
-            $decodedTwice = str_contains($decodedOnce, '%') ? rawurldecode($decodedOnce) : $decodedOnce;
-            if (
-                (mb_check_encoding($decodedOnce, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedOnce))
-                || (mb_check_encoding($decodedTwice, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedTwice))
-                || preg_match('/[\x00-\x1F\x7F]/', $decodedOnce) === 1
-                || preg_match('/[\x00-\x1F\x7F]/', $decodedTwice) === 1
-            ) {
+            $decodedCandidates = self::decodeUrlCandidates($value);
+            if ($decodedCandidates === null) {
                 return false;
+            }
+            foreach ($decodedCandidates as $decodedCandidate) {
+                if (
+                    (mb_check_encoding($decodedCandidate, 'UTF-8') && UnicodeHelper::hasForbiddenControls($decodedCandidate))
+                    || preg_match('/[\x00-\x1F\x7F]/', $decodedCandidate) === 1
+                ) {
+                    return false;
+                }
             }
         }
 
@@ -729,9 +791,11 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
             return false;
         }
 
-        $decodedOncePath = str_contains($rawUrlPath, '%') ? rawurldecode($rawUrlPath) : $rawUrlPath;
-        $decodedTwicePath = str_contains($decodedOncePath, '%') ? rawurldecode($decodedOncePath) : $decodedOncePath;
-        $pathCandidates = $decodedTwicePath === $decodedOncePath ? [$decodedOncePath] : [$decodedOncePath, $decodedTwicePath];
+        $decodedPathAll = self::decodeUrlCandidates($rawUrlPath);
+        if ($decodedPathAll === null) {
+            return false;
+        }
+        $pathCandidates = count($decodedPathAll) > 1 ? array_slice($decodedPathAll, 1) : $decodedPathAll;
 
         foreach ($pathCandidates as $candidatePath) {
             // Allow encoded %23 ('#') in filenames, but reject encoded query delimiter '?' (%3F).
@@ -803,18 +867,21 @@ final class FileManagerPickerType extends AbstractType implements ResetInterface
         }
 
         foreach ($pathValues as $rawQPath) {
-            if (!self::areUrlPathSegmentsSafe($rawQPath)) {
+            $spaceNormalizedQPath = str_replace('+', ' ', $rawQPath);
+            if (!self::areUrlPathSegmentsSafe($rawQPath) || !self::areUrlPathSegmentsSafe($spaceNormalizedQPath)) {
                 return false;
             }
-            $qPath = rawurldecode(str_replace('+', ' ', $rawQPath));
+            $qPath = rawurldecode($spaceNormalizedQPath);
             if (trim($qPath) === '') {
                 continue;
             }
 
-            $qDec2 = str_contains($qPath, '%') ? rawurldecode($qPath) : $qPath;
-            $qDec3 = str_contains($qDec2, '%') ? rawurldecode($qDec2) : $qDec2;
+            $candidatesQ = self::decodeUrlCandidates($spaceNormalizedQPath);
+            if ($candidatesQ === null) {
+                return false;
+            }
             $seenQ = [];
-            foreach ([$qPath, $qDec2, $qDec3] as $candidateQPath) {
+            foreach ($candidatesQ as $candidateQPath) {
                 if (isset($seenQ[$candidateQPath])) {
                     continue;
                 }

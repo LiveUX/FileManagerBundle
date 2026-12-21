@@ -23,12 +23,12 @@ export function createTinyMceFilePicker(options = {}) {
             filetype: meta?.filetype || 'file',
         });
 
-        if (!Array.isArray(files) || files.length === 0) {
+        if (typeof callback !== 'function' || !Array.isArray(files) || files.length === 0) {
             return;
         }
 
         const picked = files[0];
-        const rawUrl = picked.url || picked.path || '';
+        const rawUrl = picked?.url || picked?.path || '';
         if (!isSafeUrl(rawUrl)) {
             return;
         }

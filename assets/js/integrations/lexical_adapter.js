@@ -50,6 +50,7 @@ export async function openFileManagerForLexical(editor, options = {}) {
         const TextKlass = editor._nodes instanceof Map ? editor._nodes.get('text')?.klass : null;
         editor.update(() => {
             const nodesToInsert = [];
+            const createdFiles = [];
             for (const entry of batch) {
                 const node = options.createNode(entry.payload);
                 if (node) {
@@ -59,13 +60,14 @@ export async function openFileManagerForLexical(editor, options = {}) {
                         } catch (_) { }
                     }
                     nodesToInsert.push(node);
-                    inserted.push(entry.file);
+                    createdFiles.push(entry.file);
                 }
             }
             if (nodesToInsert.length > 0 && typeof options.insertNodes === 'function') {
                 options.insertNodes(nodesToInsert);
+                inserted.push(...createdFiles);
             }
-        });
+        }, { discrete: true });
     };
 
     for (const file of effectiveFiles) {
@@ -111,6 +113,17 @@ export async function openFileManagerForLexical(editor, options = {}) {
                         editor.update(() => {
                             const activeSel = editor._pendingEditorState?._selection || editor.getEditorState?.()?._selection;
                             if (activeSel && typeof activeSel.insertNodes === 'function') {
+                                if (typeof activeSel.isCollapsed === 'function' && !activeSel.isCollapsed()) {
+                                    if (typeof activeSel.collapseToEnd === 'function') {
+                                        activeSel.collapseToEnd();
+                                    } else if (activeSel.focus && activeSel.anchor) {
+                                        if (activeSel.isBackward?.() && typeof activeSel.focus.set === 'function') {
+                                            activeSel.focus.set(activeSel.anchor.key, activeSel.anchor.offset, activeSel.anchor.type);
+                                        } else if (typeof activeSel.anchor.set === 'function') {
+                                            activeSel.anchor.set(activeSel.focus.key, activeSel.focus.offset, activeSel.focus.type);
+                                        }
+                                    }
+                                }
                                 const linkNode = new LinkKlass(url, { rel: 'noopener noreferrer', title });
                                 if (typeof linkNode.append === 'function') {
                                     linkNode.append(new TextKlass(title));
@@ -118,7 +131,7 @@ export async function openFileManagerForLexical(editor, options = {}) {
                                     insertedViaLinkNodes = true;
                                 }
                             }
-                        });
+                        }, { discrete: true });
                     } catch (_) {
                         insertedViaLinkNodes = false;
                     }
@@ -135,7 +148,7 @@ export async function openFileManagerForLexical(editor, options = {}) {
             continue;
         }
 
-        if (typeof editor.update === 'function' && typeof options.createNode === 'function') {
+        if (typeof editor.update === 'function' && typeof options.createNode === 'function' && typeof options.insertNodes === 'function') {
             pendingCustomItems.push({
                 file,
                 payload: { file, url, alt, title, isImage: isImg },

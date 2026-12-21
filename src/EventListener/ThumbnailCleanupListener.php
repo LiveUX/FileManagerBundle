@@ -506,8 +506,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
 
             if ($knownNewChildPaths !== []) {
                 foreach ($knownNewChildPaths as $childNewPath) {
-                    $ext = PathNormalizer::extensionUtf8($childNewPath);
-                    if (!in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true)) {
+                    if (!$this->isThumbnailCandidatePath($childNewPath)) {
                         continue;
                     }
                     if (++$rasterCount > self::MAX_FOLDER_SCAN) {
@@ -531,8 +530,7 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
                     } catch (\LiveUX\FileManagerBundle\Exception\InvalidPathException) {
                         continue;
                     }
-                    $ext = PathNormalizer::extensionUtf8($childNewPath);
-                    if (!in_array($ext, FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS, true)) {
+                    if (!$this->isThumbnailCandidatePath($childNewPath)) {
                         continue;
                     }
                     if (++$rasterCount > self::MAX_FOLDER_SCAN) {
@@ -564,8 +562,8 @@ final class ThumbnailCleanupListener implements EventSubscriberInterface, ResetI
         string $childNewPath,
         bool $deleteOld,
     ): void {
-        if ($deleteOld) {
-            $rel = ltrim(substr($childNewPath, strlen($cleanNewFolder)), '/');
+        if ($deleteOld && ($cleanNewFolder === '' || str_starts_with($childNewPath, $cleanNewFolder . '/'))) {
+            $rel = $cleanNewFolder === '' ? ltrim($childNewPath, '/') : substr($childNewPath, strlen($cleanNewFolder) + 1);
             $childOldPath = $this->pathNormalizer->join($cleanOldFolder, $rel);
             $oldCanonical = $this->pathNormalizer->buildCanonicalKey($oldVolume, $childOldPath, $profile->basePath);
             $this->deleteAcrossTargets($targets, $oldCanonical, $profile, $oldVolume, $childOldPath);

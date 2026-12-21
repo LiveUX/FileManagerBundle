@@ -99,7 +99,7 @@ final class ManagedLocalScanner
                     continue;
                 }
 
-                if ($stat['isDir']) {
+                if ($stat['isDir'] && $childDepth < 32) {
                     $queue[] = ['rel' => $itemPath, 'abs' => $childAbs, 'depth' => $childDepth];
                 }
 
@@ -189,7 +189,7 @@ final class ManagedLocalScanner
                     continue;
                 }
 
-                if ($stat['isDir']) {
+                if ($stat['isDir'] && $childDepth < 32) {
                     $queue[] = ['rel' => $itemPath, 'abs' => $childAbs, 'depth' => $childDepth];
                 }
 

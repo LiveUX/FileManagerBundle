@@ -18,10 +18,8 @@ const LTR_SCRIPTS = new Set([
 ]);
 const RTL_LANGS = new Set(['ar', 'arc', 'ckb', 'dv', 'fa', 'he', 'iw', 'khw', 'ks', 'ps', 'sd', 'syr', 'ug', 'ur', 'yi']);
 
-const REL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 const REL_FORBIDDEN_CHARS_RE = /[\uFF0F\u2215\u2044\uFF3C?#]/;
 const REL_ENCODED_DANGER_RE = /(?:%0[0-9a-f]|%1[0-9a-f]|%7f|%2f|%5c|%2e|%25(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c|2e))/i;
-const REL_DRIVE_PREFIX_RE = /^[a-z]:/i;
 const REL_TRAILING_VS_RE = /[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]+$/u;
 const REL_EDGE_ZW_RE = /^[\u200C\u200D]|[\u200C\u200D]$/;
 const REL_LEADING_VS_RE = /^[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
@@ -46,23 +44,29 @@ function decodeValidTriplets(str) {
 }
 
 function arePathSegmentsDangerous(inputPath) {
-    let passes;
+    const passes = [inputPath];
     if (inputPath.includes('%')) {
-        let once;
-        try {
-            once = decodeURIComponent(inputPath);
-        } catch (_) {
+        let cur = inputPath;
+        for (let pass = 0; pass < 5 && cur.includes('%'); pass += 1) {
+            let next;
+            if (pass === 0) {
+                try {
+                    next = decodeURIComponent(cur);
+                } catch (_) {
+                    return true;
+                }
+            } else {
+                next = decodeValidTriplets(cur);
+            }
+            if (next === cur) {
+                break;
+            }
+            passes.push(next);
+            cur = next;
+        }
+        if (cur.includes('%') && decodeValidTriplets(cur) !== cur) {
             return true;
         }
-        passes = once !== inputPath ? [inputPath, once] : [inputPath];
-        if (once.includes('%')) {
-            const twice = decodeValidTriplets(once);
-            if (twice !== once) {
-                passes.push(twice);
-            }
-        }
-    } else {
-        passes = [inputPath];
     }
     for (const cand of passes) {
         if (UNSAFE_URL_CONTROL_RE.test(cand) || /[\uFF0F\u2215\u2044\uFF3C]/.test(cand)) {
@@ -232,10 +236,9 @@ export function isSafeRelativePath(val) {
         !s
         || s.startsWith('/')
         || s.startsWith('\\')
+        || s.includes(':')
         || REL_FORBIDDEN_CHARS_RE.test(s)
         || REL_ENCODED_DANGER_RE.test(s)
-        || REL_DRIVE_PREFIX_RE.test(s)
-        || REL_SCHEME_RE.test(s)
     ) {
         return false;
     }
@@ -372,7 +375,16 @@ export function isRtlLocale(rawLocale) {
     return result;
 }
 
-const LAZY_THEME_RE = /^(?:tailwind|shadcn|flowbite|daisyui|tabler|preline|material|unstyled)$/;
+export const LAZY_BUILTIN_THEMES = new Set([
+    'tailwind',
+    'shadcn',
+    'flowbite',
+    'daisyui',
+    'tabler',
+    'preline',
+    'material',
+    'unstyled',
+]);
 
 export function waitForStylesheetLink(matchHref, timeoutMs = 180) {
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
@@ -402,12 +414,18 @@ export function isCoreCssLoaded() {
         return true;
     }
     if (typeof document.querySelector === 'function') {
-        if (document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/core"]')) {
+        const coreLink = document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/core"]');
+        if (coreLink?.sheet) {
             return true;
         }
-        // Standard split-CSS builds link browser.css / picker.css / dialog.css without core.css:
-        // return false immediately to avoid forcing a synchronous getComputedStyle() recalc on mount.
-        if (document.querySelector('link[href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[href*="file-manager-bundle/styles/picker"], link[href*="file-manager-bundle/styles/dialog"]')) {
+        // Check CSS sentinel before assuming split CSS means core.css is absent (supports inlined core.css builds).
+        const hasSplitLink = Boolean(document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"], link[rel="stylesheet"][href*="file-manager-bundle/styles/dialog"]'));
+        if (hasSplitLink) {
+            try {
+                if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && document.documentElement) {
+                    return window.getComputedStyle(document.documentElement).getPropertyValue('--liveux-fm-core-css').trim() === '1';
+                }
+            } catch (_) {}
             return false;
         }
     }
@@ -421,7 +439,7 @@ export function isCoreCssLoaded() {
 
 export function ensureLazyThemeCss(theme) {
     const clean = String(theme || '').trim();
-    if (typeof document === 'undefined' || !LAZY_THEME_RE.test(clean)) {
+    if (typeof document === 'undefined' || !LAZY_BUILTIN_THEMES.has(clean)) {
         return Promise.resolve();
     }
     const loaded = typeof window !== 'undefined'

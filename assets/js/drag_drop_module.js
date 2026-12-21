@@ -221,7 +221,7 @@ export function startMarqueeSelection(ctrl, startMeta) {
                     path: card.dataset.path,
                     name: card.dataset.name || card.dataset.path || '',
                     url: card.dataset.url || '',
-                    volume: card.dataset.volume || ctrl.volumeValue,
+                    volume: typeof card.dataset.volume === 'string' ? card.dataset.volume : ctrl.volumeValue,
                     isFolder: card.hasAttribute('data-fm-folder-card'),
                     left: cr.left - originX + curScrollLeft,
                     right: cr.right - originX + curScrollLeft,
@@ -237,7 +237,9 @@ export function startMarqueeSelection(ctrl, startMeta) {
             marqueeEl.className = 'liveux-fm-marquee';
             container.classList?.add('is-marquee-active');
             container.appendChild(marqueeEl);
-            document.body.style.userSelect = 'none';
+            if (document.body?.style) {
+                document.body.style.userSelect = 'none';
+            }
         }
 
         const isNegativeScrollRtl = curScrollLeft < 0 || (isRtlVal && curScrollLeft <= 0);
@@ -320,7 +322,7 @@ export function startMarqueeSelection(ctrl, startMeta) {
             prevSelectedPaths = nextPaths;
             ctrl._prevSelectedPaths = nextPaths;
             if (bulkBar && bulkCount) {
-                bulkCount.textContent = String(nextMap.size);
+                bulkCount.textContent = typeof ctrl.formatNumber === 'function' ? ctrl.formatNumber(nextMap.size) : String(nextMap.size);
                 const hideBulk = nextMap.size < 2;
                 bulkBar.hidden = hideBulk;
                 bulkBar.classList.toggle('liveux-fm-hidden', hideBulk);
@@ -371,7 +373,9 @@ export function startMarqueeSelection(ctrl, startMeta) {
         document.removeEventListener('mousemove', onMouseMove);
         document.removeEventListener('mouseup', onMouseUp);
         window.removeEventListener('blur', onMouseUp);
-        document.body.style.userSelect = '';
+        if (document.body?.style) {
+            document.body.style.userSelect = '';
+        }
         if (marqueeEl && marqueeEl.parentNode) {
             marqueeEl.parentNode.removeChild(marqueeEl);
         }
@@ -393,7 +397,19 @@ export function startMarqueeSelection(ctrl, startMeta) {
             }
             ctrl.renderInspector();
             ctrl.justMarqueeSelected = true;
-            setTimeout(() => { ctrl.justMarqueeSelected = false; }, 60);
+            if (ctrl._marqueeResetTimer) {
+                clearTimeout(ctrl._marqueeResetTimer);
+            }
+            const marqueeTimer = setTimeout(() => {
+                ctrl._marqueeResetTimer = null;
+                if (!ctrl.isDisconnected) {
+                    ctrl.justMarqueeSelected = false;
+                }
+            }, 60);
+            ctrl._marqueeResetTimer = marqueeTimer;
+            if (typeof marqueeTimer?.unref === 'function') {
+                marqueeTimer.unref();
+            }
         }
     };
 
@@ -420,7 +436,9 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
     if (!snapshot) {
         return;
     }
-    const resolvedVol = targetVolume || ctrl.volumeValue || '';
+    const resolvedVol = typeof targetVolume === 'string' ? targetVolume : (ctrl.volumeValue || '');
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const entries = Array.isArray(snapshot.entries) ? snapshot.entries : [];
     const files = Array.isArray(snapshot.files) ? snapshot.files : [];
 
@@ -445,7 +463,7 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
     const MAX_SCAN_DEPTH = 10;
     const dirsToCreate = new Set();
     const collectedFiles = [];
-    let scanTruncated = false;
+    let scanTruncReason = null;
 
     const readDirBatch = (reader) => new Promise((resolve) => {
         reader.readEntries((batch) => resolve(batch || []), () => resolve([]));
@@ -459,29 +477,29 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
     const cleanBaseDir = String(baseTargetDir || '').replace(/^\/+|\/+$/g, '');
 
     const walk = async (entry, relParent, depth) => {
-        if (ctrl.isDisconnected) {
+        if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
             return;
         }
         if (depth > MAX_SCAN_DEPTH) {
-            scanTruncated = true;
+            scanTruncReason = scanTruncReason || 'depth';
             return;
         }
         const cleanName = String(entry.name || '').trim();
-        if (!cleanName || cleanName.startsWith('.')) {
-            return;
-        }
-        if (collectedFiles.length >= MAX_SCAN_FILES) {
-            scanTruncated = true;
+        if (!cleanName || cleanName.startsWith('.') || cleanName.includes('/') || cleanName.includes('\\')) {
             return;
         }
         if (entry.isFile) {
+            if (collectedFiles.length >= MAX_SCAN_FILES) {
+                scanTruncReason = scanTruncReason || 'files';
+                return;
+            }
             const file = await readFileEntry(entry);
-            if (ctrl.isDisconnected) {
+            if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
                 return;
             }
             if (file) {
                 if (collectedFiles.length >= MAX_SCAN_FILES) {
-                    scanTruncated = true;
+                    scanTruncReason = scanTruncReason || 'files';
                     return;
                 }
                 collectedFiles.push({ file, relDir: relParent });
@@ -490,7 +508,7 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
         }
         if (entry.isDirectory) {
             if (dirsToCreate.size >= MAX_SCAN_DIRS) {
-                scanTruncated = true;
+                scanTruncReason = scanTruncReason || 'dirs';
                 return;
             }
             const nextRel = joinRel(relParent, cleanName);
@@ -500,16 +518,19 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
                 return;
             }
             const reader = entry.createReader();
-            while (!scanTruncated && !ctrl.isDisconnected) {
+            while (!ctrl.isDisconnected && (ctrl.profileValue || '') === sourceProfile) {
                 const batch = await readDirBatch(reader);
-                if (ctrl.isDisconnected || batch.length === 0) {
+                if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile || batch.length === 0) {
                     break;
                 }
                 for (const child of batch) {
                     await walk(child, nextRel, depth + 1);
-                    if (scanTruncated || ctrl.isDisconnected) {
+                    if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile || scanTruncReason === 'files' || scanTruncReason === 'dirs') {
                         break;
                     }
+                }
+                if (scanTruncReason === 'files' || scanTruncReason === 'dirs') {
+                    break;
                 }
             }
         }
@@ -517,11 +538,11 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
 
     for (const entry of entries) {
         await walk(entry, '', 0);
-        if (scanTruncated || ctrl.isDisconnected) {
+        if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile || scanTruncReason === 'files' || scanTruncReason === 'dirs') {
             break;
         }
     }
-    if (ctrl.isDisconnected) {
+    if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
         return;
     }
 
@@ -570,14 +591,14 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
         const DIR_CONCURRENCY = 4;
 
         for (const depth of sortedDepths) {
-            if (ctrl.isDisconnected) {
+            if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
                 return;
             }
             const levelDirs = byDepth.get(depth) || [];
             let cursor = 0;
             const runDirWorker = async () => {
                 while (cursor < levelDirs.length) {
-                    if (ctrl.isDisconnected) {
+                    if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
                         return;
                     }
                     const relDir = levelDirs[cursor];
@@ -592,10 +613,10 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
                     const resolvedParent = resolvedDirs.get(rawParentRel);
                     const res = await ctrl.callActionJson(
                         'createFolder',
-                        { volume: resolvedVol, parentPath: resolvedParent, name: leafSegment, ifNotExists: true },
+                        { profile: sourceProfile, locale: sourceLocale, volume: resolvedVol, parentPath: resolvedParent, name: leafSegment, ifNotExists: true },
                         { silent: true, returnError: true },
                     );
-                    if (ctrl.isDisconnected) {
+                    if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
                         return;
                     }
                     if (!res || res.ok === false || typeof res.path !== 'string' || res.path.trim() === '') {
@@ -625,7 +646,7 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
         }
     }
 
-    if (ctrl.isDisconnected) {
+    if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
         return;
     }
     const uploadableFiles = collectedFiles.filter(({ relDir }) => !isFailedRelDir(relDir) && resolvedDirs.has(relDir));
@@ -644,6 +665,9 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
         const groupEntries = Array.from(grouped.entries());
         const lastGroupIdx = groupEntries.length - 1;
         for (let i = 0; i < groupEntries.length; i += 1) {
+            if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             const [dir, groupFiles] = groupEntries[i];
             await ctrl.enqueueFiles(groupFiles, dir, resolvedVol, { deferRender: i < lastGroupIdx });
         }
@@ -652,13 +676,15 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
         const hasPendingUploads = Array.isArray(ctrl.uploadJobs)
             && ctrl.uploadJobs.some((j) => j.status === 'queued' || j.status === 'uploading');
         if (dirsToCreate.size > failedDirs.size && !hasPendingUploads && !ctrl.isDisconnected) {
-            ctrl._postUploadCreatedDirs = false;
-            ctrl.invalidateClientCaches();
-            if (ctrl.volumeValue === resolvedVol) {
-                if (ctrl.trashMode) {
-                    await ctrl.refreshFullTree(true);
-                } else {
-                    await ctrl.refreshDirectoryAndTree();
+            if ((ctrl.profileValue || '') === sourceProfile) {
+                ctrl._postUploadCreatedDirs = false;
+                ctrl.invalidateClientCaches();
+                if (ctrl.volumeValue === resolvedVol) {
+                    if (ctrl.trashMode) {
+                        await ctrl.refreshFullTree(true);
+                    } else {
+                        await ctrl.refreshDirectoryAndTree();
+                    }
                 }
             }
             if (ctrl.isDisconnected) {
@@ -666,13 +692,15 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
             }
         }
     } else if (dirsToCreate.size > failedDirs.size) {
-        ctrl._postUploadCreatedDirs = false;
-        ctrl.invalidateClientCaches();
-        if (!ctrl.isDisconnected && ctrl.volumeValue === resolvedVol) {
-            if (ctrl.trashMode) {
-                await ctrl.refreshFullTree(true);
-            } else {
-                await ctrl.refreshDirectoryAndTree();
+        if ((ctrl.profileValue || '') === sourceProfile) {
+            ctrl._postUploadCreatedDirs = false;
+            ctrl.invalidateClientCaches();
+            if (!ctrl.isDisconnected && ctrl.volumeValue === resolvedVol) {
+                if (ctrl.trashMode) {
+                    await ctrl.refreshFullTree(true);
+                } else {
+                    await ctrl.refreshDirectoryAndTree();
+                }
             }
         }
         if (ctrl.isDisconnected) {
@@ -682,11 +710,16 @@ export async function handleDataTransferSnapshot(ctrl, snapshot, baseTargetDir, 
 
     const i18nDone = ctrl.getI18n?.() || ctrl.i18nValue || {};
     const hasTruncKey = Object.prototype.hasOwnProperty.call(i18nDone, 'errors.folder_drop_truncated');
-    const truncMsg = scanTruncated
-        ? (hasTruncKey
+    let truncMsg = '';
+    if (scanTruncReason === 'depth') {
+        truncMsg = `Folder drop truncated at max depth ${MAX_SCAN_DEPTH}.`;
+    } else if (scanTruncReason === 'dirs') {
+        truncMsg = `Folder drop truncated at ${MAX_SCAN_DIRS} folders.`;
+    } else if (scanTruncReason === 'files') {
+        truncMsg = hasTruncKey
             ? ctrl.t('errors.folder_drop_truncated', { '%max%': MAX_SCAN_FILES })
-            : `Folder drop truncated at ${MAX_SCAN_FILES} files.`)
-        : '';
+            : `Folder drop truncated at ${MAX_SCAN_FILES} files.`;
+    }
     if (failedDirs.size > 0) {
         const baseErr = firstFolderError || ctrl.t('errors.action_failed');
         const errSummary = failedDirs.size > 1 ? `${baseErr} (${failedDirs.size})` : baseErr;
@@ -735,7 +768,7 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
     const hasExternalFiles = (snapshot?.files?.length || 0) > 0 || (snapshot?.types || []).includes('Files');
     if (hasExternalFiles && !dragItem) {
         if (folderDropCaps.upload && folderDropCaps.allowDropzoneUpload !== false) {
-            await handleDataTransferSnapshot(ctrl, snapshot, targetDir, targetVolume || ctrl.volumeValue);
+            await handleDataTransferSnapshot(ctrl, snapshot, targetDir, typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue);
         }
         return;
     }
@@ -754,8 +787,8 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
         ctrl.runActiveDragCleanup?.();
         return;
     }
-    const sourceVolume = dropCtx.sourceVolume || ctrl.volumeValue;
-    const sameVolume = !targetVolume || targetVolume === sourceVolume;
+    const sourceVolume = typeof dropCtx.sourceVolume === 'string' ? dropCtx.sourceVolume : ctrl.volumeValue;
+    const sameVolume = typeof targetVolume !== 'string' || targetVolume === sourceVolume;
     const rawPaths = Array.isArray(dragItem.paths) && dragItem.paths.length > 0
         ? dragItem.paths
         : [dragItem.path];
@@ -781,40 +814,52 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
         return;
     }
 
-    const activeMap = ctrl.getActiveItemsByPathMap?.();
+    const viewVolume = ctrl.volumeValue;
+    const sameViewVol = sourceVolume === viewVolume;
+    const activeMap = sameViewVol ? ctrl.getActiveItemsByPathMap?.() : null;
     const involvesFolder = typeof dragItem.hasFolder === 'boolean'
         ? dragItem.hasFolder
         : validPaths.some((p) => {
-            const item = activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p);
+            const item = sameViewVol ? (activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p)) : null;
             return !item || item.kind !== 'file';
         });
     const isBulk = validPaths.length > 1 || rawPaths.length > 1;
-    const viewVolume = ctrl.volumeValue;
+    const viewProfile = ctrl.profileValue || '';
+    const viewLocale = ctrl.localeValue || '';
+    const resolvedDestVolume = typeof targetVolume === 'string' ? targetVolume : sourceVolume;
     const executeMove = async () => {
         const ok = isBulk
             ? await ctrl.callAction('bulkMove', {
+                profile: viewProfile,
+                locale: viewLocale,
                 paths: validPaths,
                 targetDir,
                 isCopy,
-                targetVolume,
+                targetVolume: resolvedDestVolume,
                 volume: sourceVolume,
             })
             : await ctrl.callAction('move', {
+                profile: viewProfile,
+                locale: viewLocale,
                 sourcePath: validPaths[0],
                 targetDir,
                 isCopy,
-                targetVolume,
+                targetVolume: resolvedDestVolume,
                 volume: sourceVolume,
             });
         if (ok) {
             if (!isCopy) {
-                ctrl.pruneClipboardPaths(validPaths, sourceVolume);
+                ctrl.pruneClipboardPaths(validPaths, sourceVolume, viewProfile);
             }
-            if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === viewVolume) {
+            const sameViewProfile = (ctrl.profileValue || '') === viewProfile;
+            if (!ctrl.isDisconnected && !ctrl.trashMode && sameViewProfile && ctrl.volumeValue === viewVolume) {
                 ctrl.clearSelection();
             }
+            if (!sameViewProfile) {
+                return;
+            }
             const needsTree = involvesFolder || folderDropCaps.showFolderItemCount === true;
-            const resolvedVol = targetVolume || sourceVolume;
+            const resolvedVol = resolvedDestVolume;
             if (!involvesFolder && typeof ctrl.invalidateScope === 'function') {
                 const srcDirs = isCopy
                     ? []
@@ -843,7 +888,7 @@ export async function handleFolderDropSnapshot(ctrl, dropCtx) {
         return;
     }
 
-    const resolvedTargetVol = targetVolume || sourceVolume;
+    const resolvedTargetVol = resolvedDestVolume;
     const targetVolLabel = (resolvedTargetVol && resolvedTargetVol !== ctrl.volumeValue)
         ? (findVolumeLabel(ctrl, resolvedTargetVol) || resolvedTargetVol)
         : (ctrl.volumeLabelValue || resolvedTargetVol);

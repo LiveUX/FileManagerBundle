@@ -294,7 +294,7 @@ final class DuplicateDetector implements ResetInterface
 
     private function readLocalPrefixForS3Probe(VolumeConfig $volume, string $localTempPath, int $targetSize): ?string
     {
-        if ($volume->driver !== 'AwsS3' || $this->storageFactory === null || $targetSize <= self::S3_PREFIX_PROBE_BYTES) {
+        if (strtolower($volume->driver) !== 'awss3' || $this->storageFactory === null || $targetSize <= self::S3_PREFIX_PROBE_BYTES) {
             return null;
         }
 
@@ -309,7 +309,7 @@ final class DuplicateDetector implements ResetInterface
         string $candidatePath,
         string $localPrefix,
     ): bool {
-        if ($this->storageFactory === null || $volume->driver !== 'AwsS3') {
+        if ($this->storageFactory === null || strtolower($volume->driver) !== 'awss3') {
             return false;
         }
 
@@ -406,18 +406,26 @@ final class DuplicateDetector implements ResetInterface
     private function getVolumeSizeIndex(ProfileConfig $profile, string $volumeName): array
     {
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $maxScanFiles = max(100, (int) ($profile->duplicateDetection['max_scan_files'] ?? 5000));
         $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, '__sha256__', $profile->basePath);
         $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot($this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath));
 
         $cached = $this->cacheManager->remember(
             $profile,
             $canonicalKey,
-            fn (): array => ['sizes' => $this->scanVolumeBySize($profile, $volume->name)],
+            fn (): array => ['sizes' => $this->scanVolumeBySize($profile, $volume->name), 'maxScanFiles' => $maxScanFiles],
             $volume->cacheTtl,
             $volumeScope,
         );
+        if (!is_array($cached['data']['sizes'] ?? null) || ($cached['data']['maxScanFiles'] ?? null) !== $maxScanFiles) {
+            $writeToken = $this->cacheManager->captureWriteToken($profile, $volumeScope, $volume->cacheTtl);
+            $fresh = ['sizes' => $this->scanVolumeBySize($profile, $volume->name), 'maxScanFiles' => $maxScanFiles];
+            $this->cacheManager->put($profile, $canonicalKey, $fresh, $volume->cacheTtl, $volumeScope, null, $writeToken);
 
-        return is_array($cached['data']['sizes'] ?? null) ? $cached['data']['sizes'] : [];
+            return $fresh['sizes'];
+        }
+
+        return $cached['data']['sizes'];
     }
 
     /**
@@ -426,18 +434,26 @@ final class DuplicateDetector implements ResetInterface
     private function getVolumeHashIndex(ProfileConfig $profile, string $volumeName): array
     {
         $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $maxScanFiles = max(100, (int) ($profile->duplicateDetection['max_scan_files'] ?? 5000));
         $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, '__sha256_hashes__', $profile->basePath);
         $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot($this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath));
 
         $cached = $this->cacheManager->remember(
             $profile,
             $canonicalKey,
-            fn (): array => $this->buildVolumeHashIndex($profile, $volume->name),
+            fn (): array => ['index' => $this->buildVolumeHashIndex($profile, $volume->name), 'maxScanFiles' => $maxScanFiles],
             $volume->cacheTtl,
             $volumeScope,
         );
+        if (!is_array($cached['data']['index'] ?? null) || ($cached['data']['maxScanFiles'] ?? null) !== $maxScanFiles) {
+            $writeToken = $this->cacheManager->captureWriteToken($profile, $volumeScope, $volume->cacheTtl);
+            $fresh = ['index' => $this->buildVolumeHashIndex($profile, $volume->name), 'maxScanFiles' => $maxScanFiles];
+            $this->cacheManager->put($profile, $canonicalKey, $fresh, $volume->cacheTtl, $volumeScope, null, $writeToken);
 
-        return $cached['data'];
+            return $fresh['index'];
+        }
+
+        return $cached['data']['index'];
     }
 
     /**
@@ -624,12 +640,22 @@ final class DuplicateDetector implements ResetInterface
 
             $bucketCount = 0;
             $intSize = (int) $size;
+            $bucketCandidates = [];
             foreach ($paths as $relPath) {
                 if (++$bucketCount > $maxBucketCandidates || ($bytesHashed + $intSize) > $maxTotalBytesHashed) {
                     break;
                 }
                 $bytesHashed += $intSize;
-                $candidates[] = ['path' => $relPath, 'size' => $intSize];
+                $bucketCandidates[] = ['path' => $relPath, 'size' => $intSize];
+            }
+            if (count($bucketCandidates) >= 2) {
+                foreach ($bucketCandidates as $bc) {
+                    $candidates[] = $bc;
+                }
+            } else {
+                foreach ($bucketCandidates as $bc) {
+                    $bytesHashed = max(0, $bytesHashed - $bc['size']);
+                }
             }
             if ($bytesHashed >= $maxTotalBytesHashed) {
                 break;

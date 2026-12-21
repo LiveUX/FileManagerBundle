@@ -6,6 +6,7 @@ namespace LiveUX\FileManagerBundle\Util;
 
 use LiveUX\FileManagerBundle\Exception\UploadValidationException;
 use LiveUX\FileManagerBundle\Security\PathNormalizer;
+use RuntimeException;
 
 /**
  * Shared per-directory in-flight cloud path reservation store coordinating concurrent
@@ -236,7 +237,7 @@ final class CloudPathReservationStore
             $changed = false;
             foreach ([
                 $canonicalDirKey . self::KEY_SEPARATOR . self::normalizeEntryKey($relativePath),
-                $canonicalDirKey . self::KEY_SEPARATOR . mb_strtolower($relativePath, 'UTF-8'),
+                $canonicalDirKey . self::KEY_SEPARATOR . PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($relativePath)),
             ] as $compositeKey) {
                 if (isset($all[$compositeKey]) && !str_starts_with($compositeKey, $dirPrefix)) {
                     unset($all[$compositeKey]);
@@ -289,7 +290,7 @@ final class CloudPathReservationStore
             foreach ($relativePaths as $relativePath) {
                 foreach ([
                     $canonicalDirKey . self::KEY_SEPARATOR . self::normalizeEntryKey($relativePath),
-                    $canonicalDirKey . self::KEY_SEPARATOR . mb_strtolower($relativePath, 'UTF-8'),
+                    $canonicalDirKey . self::KEY_SEPARATOR . PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($relativePath)),
                 ] as $compositeKey) {
                     if (isset($all[$compositeKey]) && !str_starts_with($compositeKey, $dirPrefix)) {
                         unset($all[$compositeKey]);
@@ -364,7 +365,7 @@ final class CloudPathReservationStore
 
     public static function normalizeEntryKey(string $path): string
     {
-        return mb_strtolower(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8($path)), 'UTF-8');
+        return str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8($path))));
     }
 
     public static function isReserved(string $canonicalDirKey, string $targetPath): bool
@@ -516,13 +517,44 @@ final class CloudPathReservationStore
 
         $encoded = $reserved === [] ? '{}' : json_encode($reserved);
         if (!is_string($encoded)) {
-            return;
+            throw new RuntimeException('Unable to encode cloud path reservation shard.');
         }
 
-        ftruncate($fp, 0);
         rewind($fp);
-        fwrite($fp, $encoded);
-        fflush($fp);
+        $previousRaw = stream_get_contents($fp);
+        $restore = static function () use ($fp, $previousRaw): void {
+            if (!is_string($previousRaw)) {
+                return;
+            }
+            rewind($fp);
+            $prevLen = strlen($previousRaw);
+            $prevOff = 0;
+            while ($prevOff < $prevLen) {
+                $prevWritten = @fwrite($fp, substr($previousRaw, $prevOff));
+                if ($prevWritten === false || $prevWritten === 0) {
+                    break;
+                }
+                $prevOff += $prevWritten;
+            }
+            @ftruncate($fp, $prevOff);
+            @fflush($fp);
+        };
+
+        $totalLength = strlen($encoded);
+        $offset = 0;
+        rewind($fp);
+        while ($offset < $totalLength) {
+            $written = @fwrite($fp, substr($encoded, $offset));
+            if ($written === false || $written === 0) {
+                $restore();
+                throw new RuntimeException('Unable to persist cloud path reservation shard.');
+            }
+            $offset += $written;
+        }
+        if (@ftruncate($fp, $totalLength) === false || @fflush($fp) === false) {
+            $restore();
+            throw new RuntimeException('Unable to flush cloud path reservation shard.');
+        }
     }
 
     /**

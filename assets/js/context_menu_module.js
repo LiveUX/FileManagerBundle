@@ -25,6 +25,7 @@ function applySortOrLimitView(c) {
                 c.abortController.abort();
             } catch (_) { }
             c.abortController = null;
+            c._activeDirFetchKey = null;
             c.dirRequestToken = (c.dirRequestToken || 0) + 1;
             if (!c.isDisconnected) {
                 c.setLoading?.(false, 'dir');
@@ -210,12 +211,15 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
         ]);
         c.hideContextMenu(!modalActions.has(action));
         if (st.mode === 'empty') {
+            if (c.volumeValue !== st.viewVolume || c.profileValue !== st.viewProfile) {
+                return;
+            }
             if (action === 'newFolder') {
-                c.openNewFolderModal(c.pathValue);
+                c.openNewFolderModal(st.viewPath, st.viewVolume);
             } else if (action === 'uploadHere') {
-                c.openUploadModal(c.pathValue);
+                c.openUploadModal(st.viewPath, st.viewVolume);
             } else if (action === 'paste') {
-                await c.pasteClipboard();
+                await c.pasteClipboard(st.viewPath, st.viewVolume);
             } else if (action === 'selectAll') {
                 c.selectAllVisible();
             } else if (action === 'refresh') {
@@ -224,62 +228,126 @@ function ensureContextMenuDelegation(ctrl, menu, state) {
             return;
         }
         const {
-            elVolume, path, name, url, downloadUrl, color, icon, isFolder,
+            viewVolume, viewProfile, elVolume, path, name, url, downloadUrl, color, icon, isFolder,
             isMultiSelected, selectedPaths, selectedCount,
         } = st;
-        const targetVol = !isMultiSelected && elVolume ? elVolume : c.volumeValue;
+        const explicitElVol = typeof elVolume === 'string' ? elVolume : null;
+        const targetVol = !isMultiSelected && explicitElVol !== null ? explicitElVol : viewVolume;
+        const sameViewScope = c.volumeValue === viewVolume && c.profileValue === viewProfile;
         if (action === 'open') {
-            c.navigateTo(path, elVolume || c.volumeValue);
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
+            c.navigateTo(path, explicitElVol !== null ? explicitElVol : viewVolume);
         } else if (action === 'pasteIntoFolder') {
-            await c.pasteClipboard(path, elVolume || c.volumeValue);
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
+            await c.pasteClipboard(path, explicitElVol !== null ? explicitElVol : viewVolume);
         } else if (action === 'newSubfolder') {
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
             c.openNewFolderModal(path, targetVol);
         } else if (action === 'uploadToFolder') {
-            c.openUploadModal(path, elVolume || c.volumeValue);
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
+            c.openUploadModal(path, explicitElVol !== null ? explicitElVol : viewVolume);
         } else if (action === 'togglePin') {
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
             c.toggleFolderPin(path, targetVol);
         } else if (action === 'cut') {
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
             const targets = isMultiSelected ? selectedPaths : [path];
             c.copyToClipboard('move', targets, targetVol);
         } else if (action === 'copy') {
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
             const targets = isMultiSelected ? selectedPaths : [path];
             c.copyToClipboard('copy', targets, targetVol);
         } else if (action === 'move') {
             if (isMultiSelected) {
+                if (!sameViewScope) {
+                    return;
+                }
                 c.bulkMove();
             } else {
+                if (c.profileValue !== viewProfile) {
+                    return;
+                }
                 c.openMoveModal(path, name, isFolder, targetVol);
             }
         } else if (action === 'downloadZip') {
+            if (!sameViewScope) {
+                return;
+            }
             await c.downloadZip();
         } else if (action === 'preview') {
+            if (!sameViewScope) {
+                return;
+            }
             c.openPreview(path);
         } else if (action === 'editImage') {
-            c.openImageEditorModal(path, name, url, downloadUrl);
+            if (!sameViewScope) {
+                return;
+            }
+            c.openImageEditorModal(path, name, url, downloadUrl, targetVol);
         } else if (action === 'editMeta') {
+            if (!sameViewScope) {
+                return;
+            }
             const found = c.getActiveItemsByPathMap?.().get(path) || c.getActiveItemList().find((i) => i.path === path);
             if (found) {
                 c.openFileMetadataModal(found);
+            } else {
+                c.restoreRootFocus?.();
             }
         } else if (action === 'extractZip') {
-            c.extractZipArchive(path);
+            if (!sameViewScope) {
+                return;
+            }
+            c.extractZipArchive(path, { sourceVolume: targetVol, sourceProfile: viewProfile });
         } else if (action === 'copyUrl') {
             if (url && c.isSafeUrl(url) && await c.copyTextToClipboard(url) && !c.isDisconnected) {
                 c.showStatus(c.t('actions.copied'), 'success');
             }
         } else if (action === 'shareLink') {
+            if (!sameViewScope) {
+                return;
+            }
             const found = c.getActiveItemsByPathMap?.().get(path) || c.getActiveItemList().find((i) => i.path === path) || { path, name };
             c.openShareLinkModal(found);
         } else if (action === 'rename') {
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
             c.openRenameModal(path, name, targetVol);
         } else if (action === 'clone') {
-            c.openCloneModal(path, name);
+            if (!sameViewScope) {
+                return;
+            }
+            c.openCloneModal(path, name, targetVol);
         } else if (action === 'color') {
+            if (c.profileValue !== viewProfile) {
+                return;
+            }
             c.openFolderColorModal(path, name, color, icon, targetVol);
         } else if (action === 'delete') {
             if (isMultiSelected) {
-                c.openDeleteModal(selectedPaths, `${selectedCount}`);
+                if (!sameViewScope) {
+                    return;
+                }
+                c.openDeleteModal(selectedPaths, `${selectedCount}`, targetVol);
             } else {
+                if (c.profileValue !== viewProfile) {
+                    return;
+                }
                 c.openDeleteModal([path], name, targetVol);
             }
         }
@@ -386,8 +454,9 @@ export function showEmptyAreaContextMenu(ctrl, clientX, clientY) {
         items.push(`<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="uploadHere">${ctrl.ctxIcon('upload')}<span>${ctrl.escapeHtml(ctrl.t('actions.upload_here'))}</span></button>`);
     }
     const currentDir = ctrl.pathValue || '';
-    const sameClipboardVol = Boolean(ctrl.clipboard && ctrl.clipboard.volume === ctrl.volumeValue);
-    const validPastePaths = (!ctrl.isPasting && ctrl.clipboard && Array.isArray(ctrl.clipboard.paths))
+    const sameClipboardProfile = Boolean(ctrl.clipboard && (typeof ctrl.clipboard.profile !== 'string' || ctrl.clipboard.profile === (ctrl.profileValue || '')));
+    const sameClipboardVol = Boolean(sameClipboardProfile && ctrl.clipboard.volume === ctrl.volumeValue);
+    const validPastePaths = (!ctrl.isPasting && sameClipboardProfile && Array.isArray(ctrl.clipboard.paths))
         ? ctrl.clipboard.paths.filter((p) => {
             if (!p) {
                 return false;
@@ -467,7 +536,12 @@ export function showEmptyAreaContextMenu(ctrl, clientX, clientY) {
     const menu = ctrl.contextMenuTarget;
     menu.innerHTML = items.join('');
     openPositionedMenu(ctrl, menu, clientX, clientY);
-    ensureContextMenuDelegation(ctrl, menu, { mode: 'empty' });
+    ensureContextMenuDelegation(ctrl, menu, {
+        mode: 'empty',
+        viewVolume: ctrl.volumeValue,
+        viewProfile: ctrl.profileValue,
+        viewPath: ctrl.pathValue,
+    });
 }
 
 export function showContextMenuForElement(ctrl, el, clientX, clientY) {
@@ -538,9 +612,10 @@ export function showContextMenuForElement(ctrl, el, clientX, clientY) {
             const primaryRows = [
                 `<button type="button" class="liveux-fm-ctx-item" role="menuitem" data-ctx="open">${ctrl.ctxIcon('open')}<span>${ctrl.escapeHtml(ctrl.t('actions.open'))}</span></button>`,
             ];
-            const folderVol = el.dataset.volume || ctrl.volumeValue;
-            const sameClipboardVol = Boolean(ctrl.clipboard && ctrl.clipboard.volume === folderVol);
-            const validClipboardPaths = (ctrl.clipboard && Array.isArray(ctrl.clipboard.paths))
+            const folderVol = typeof el?.dataset?.volume === 'string' ? el.dataset.volume : ctrl.volumeValue;
+            const sameClipboardProfile = Boolean(ctrl.clipboard && (typeof ctrl.clipboard.profile !== 'string' || ctrl.clipboard.profile === (ctrl.profileValue || '')));
+            const sameClipboardVol = Boolean(sameClipboardProfile && ctrl.clipboard.volume === folderVol);
+            const validClipboardPaths = (!ctrl.isPasting && sameClipboardProfile && Array.isArray(ctrl.clipboard.paths))
                 ? ctrl.clipboard.paths.filter((p) => {
                     if (!p) {
                         return false;
@@ -618,7 +693,7 @@ export function showContextMenuForElement(ctrl, el, clientX, clientY) {
         }
     }
 
-    if (!items.some((row) => row.includes('data-ctx=') || row.includes('data-ctx-download'))) {
+    if (!items.some((row, idx) => idx > 0 && (row.includes('data-ctx=') || row.includes('data-ctx-download')))) {
         return;
     }
     const menu = ctrl.contextMenuTarget;
@@ -626,7 +701,10 @@ export function showContextMenuForElement(ctrl, el, clientX, clientY) {
     openPositionedMenu(ctrl, menu, clientX, clientY);
     ensureContextMenuDelegation(ctrl, menu, {
         mode: 'item',
-        elVolume: el?.dataset?.volume || '',
+        viewVolume: ctrl.volumeValue,
+        viewProfile: ctrl.profileValue,
+        viewPath: ctrl.pathValue,
+        elVolume: typeof el?.dataset?.volume === 'string' ? el.dataset.volume : null,
         path,
         name,
         url,

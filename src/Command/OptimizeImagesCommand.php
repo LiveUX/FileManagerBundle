@@ -92,12 +92,14 @@ final class OptimizeImagesCommand extends Command
         $limit = 0;
         if ($limitOpt !== null) {
             $rawLimit = is_string($limitOpt) ? trim($limitOpt) : '';
-            if (!ctype_digit($rawLimit) || (int) $rawLimit < 1) {
+            $limitDigits = ltrim($rawLimit, '0');
+            $parsedLimit = $limitDigits !== '' ? filter_var($limitDigits, FILTER_VALIDATE_INT) : false;
+            if (!ctype_digit($rawLimit) || $parsedLimit === false || $parsedLimit < 1) {
                 $io->error(sprintf('Invalid --limit value "%s". Expected a positive integer.', (string) $limitOpt));
 
                 return Command::FAILURE;
             }
-            $limit = (int) $rawLimit;
+            $limit = $parsedLimit;
         }
 
         try {
@@ -144,6 +146,9 @@ final class OptimizeImagesCommand extends Command
                     $io->note(sprintf('Skipping volume "%s" on profile "%s" (uses runtime {user_id} token).', $volume->name, $profile->name));
                     continue;
                 }
+                if ($this->scanner->volumeUsesDateTokens($profile, $volume->name)) {
+                    $io->warning(sprintf('Volume "%s" on profile "%s" uses dynamic date tokens; only the current date path is optimized.', $volume->name, $profile->name));
+                }
                 $physKey = $this->buildPhysicalVolumeDedupKey($volume);
                 if ($profileName === null && isset($seenPhysicalVolumes[$physKey])) {
                     continue;
@@ -155,7 +160,7 @@ final class OptimizeImagesCommand extends Command
                         $io,
                         $profile,
                         $effectiveProfile,
-                        $volume->name,
+                        $volume,
                         $subPath,
                         $dryRun,
                         $limit,
@@ -226,15 +231,14 @@ final class OptimizeImagesCommand extends Command
         SymfonyStyle $io,
         ProfileConfig $originalProfile,
         ProfileConfig $effectiveProfile,
-        string $volumeName,
+        VolumeConfig $volume,
         string $subPath,
         bool $dryRun,
         int $limit,
         int &$processedGlobal,
         int &$volumeOptimizedCount = 0,
     ): array {
-        $volume = $this->volumeRegistry->getVolumeForProfile($originalProfile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($originalProfile, $volume->name);
+        $filesystem = $this->volumeRegistry->getStorageFactory()->create($volume);
         $stats = ['optimized' => 0, 'skipped' => 0, 'savedBytes' => 0];
         $bar = $io->createProgressBar();
         $bar->start();
@@ -580,14 +584,18 @@ final class OptimizeImagesCommand extends Command
         foreach ($persisted as $entry) {
             $img = $entry['img'];
             if ($entry['renamed'] && $entry['targetPath'] !== $img['path']) {
-                if (!isset($deletedMap[$img['path']])) {
+                $oldDeleted = isset($deletedMap[$img['path']]);
+                if (!$oldDeleted) {
                     try {
                         $filesystem->delete($img['path']);
+                        $oldDeleted = true;
                     } catch (Throwable) {
                     }
                 }
                 $newCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $entry['targetPath'], $originalProfile->basePath);
-                $this->appendMetadataRelocationsAcrossProfiles($relocations, $originalProfile, $volume, $img['path'], $img['canonical'], $entry['targetPath'], $newCanonical, $allTargetProfiles);
+                if ($oldDeleted) {
+                    $this->appendMetadataRelocationsAcrossProfiles($relocations, $originalProfile, $volume, $img['path'], $img['canonical'], $entry['targetPath'], $newCanonical, $allTargetProfiles);
+                }
                 $this->deleteThumbnailAcrossProfiles($originalProfile, $newCanonical, $volume, $entry['targetPath'], $allTargetProfiles);
             }
             $this->deleteThumbnailAcrossProfiles($originalProfile, $img['canonical'], $volume, $img['path'], $allTargetProfiles);
@@ -770,7 +778,17 @@ final class OptimizeImagesCommand extends Command
                 }
 
                 if ($prepared['renamed'] && $prepared['targetPath'] !== $img['path']) {
-                    $filesystem->delete($img['path']);
+                    try {
+                        $filesystem->delete($img['path']);
+                    } catch (Throwable) {
+                        try {
+                            $filesystem->delete($prepared['targetPath']);
+                        } catch (Throwable) {
+                        }
+                        unset($writtenPaths[$prepared['targetPath']]);
+
+                        return null;
+                    }
                     $newCanonical = $this->pathNormalizer->buildCanonicalKey($volume, $prepared['targetPath'], $originalProfile->basePath);
                     if ($this->metadataStorage !== null) {
                         $this->appendMetadataRelocationsAcrossProfiles(

@@ -600,6 +600,7 @@ final class PathNormalizer implements ResetInterface
         $nfkc = UnicodeHelper::toNfkc($segment);
         if (
             preg_match('/[:<>"|?*]/', $segment) === 1
+            || preg_match('/[:<>"|?*]/', $nfkc) === 1
             || preg_match('/[\x{FF0F}\x{2215}\x{2044}\x{FF3C}]/u', $segment) === 1
             || str_contains($nfkc, '/')
             || str_contains($nfkc, '\\')

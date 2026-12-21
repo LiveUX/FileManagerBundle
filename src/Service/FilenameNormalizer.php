@@ -140,9 +140,11 @@ final class FilenameNormalizer
             return [$clean, ''];
         }
 
+        $extRaw = substr($clean, $dotPos + 1);
+
         return [
             substr($clean, 0, $dotPos),
-            mb_strtolower(substr($clean, $dotPos + 1), 'UTF-8'),
+            UnicodeHelper::isPrintableAscii($extRaw) ? strtolower($extRaw) : mb_strtolower($extRaw, 'UTF-8'),
         ];
     }
 

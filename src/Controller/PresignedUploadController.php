@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Controller;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
@@ -46,14 +48,15 @@ final readonly class PresignedUploadController
         $volume = null;
         try {
             $payload = $this->decodeJsonBody($request);
-            $profileName = $this->requireString($payload, 'profile', 'default');
+            $rawProfile = $this->requireString($payload, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $profile = $this->resolveProfileWithCsrf($request, $profileName);
             SessionLockReleaser::release($request, $this->tokenStorage);
 
-            $volume = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
+            $volume = $this->optionalNonEmptyString($payload, 'volume');
             $directory = $this->requireString($payload, 'path', '');
             $filename = $this->requireString($payload, 'filename', '');
-            $mime = is_string($payload['mime'] ?? null) && $payload['mime'] !== '' ? $payload['mime'] : null;
+            $mime = $this->optionalNonEmptyString($payload, 'mime');
             $rawSize = $payload['size'] ?? null;
             $fileSize = 0;
             if ($rawSize === null) {
@@ -87,7 +90,11 @@ final readonly class PresignedUploadController
         } catch (AccessDeniedException $e) {
             return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
-            return $this->errorResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+            $status = $e->getCode() === Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                ? Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                : Response::HTTP_UNPROCESSABLE_ENTITY;
+
+            return $this->errorResponse($e, $status, $request, $profile);
         } catch (FilesystemException|RuntimeException $e) {
             return $this->cloudUploadError($e, 'presign_initiate', $request, $profile, $volume);
         }
@@ -99,11 +106,12 @@ final readonly class PresignedUploadController
         $volume = null;
         try {
             $payload = $this->decodeJsonBody($request);
-            $profileName = $this->requireString($payload, 'profile', 'default');
+            $rawProfile = $this->requireString($payload, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $profile = $this->resolveProfileWithCsrf($request, $profileName);
             SessionLockReleaser::release($request, $this->tokenStorage);
 
-            $volume = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
+            $volume = $this->optionalNonEmptyString($payload, 'volume');
             $completionToken = $this->requireString($payload, 'completionToken', '');
             $rawParts = $payload['parts'] ?? null;
             $parts = null;
@@ -124,6 +132,8 @@ final readonly class PresignedUploadController
                 parts: $parts,
             );
 
+            $issuedAt = is_int($result['issuedAt'] ?? null) ? $result['issuedAt'] : null;
+            unset($result['issuedAt']);
             $responsePayload = ['ok' => true, ...$result];
             if (
                 $this->rollbackService !== null
@@ -134,8 +144,13 @@ final readonly class PresignedUploadController
             ) {
                 try {
                     $resolvedVolName = is_string($result['volume'] ?? null) && $result['volume'] !== '' ? $result['volume'] : $volume;
-                    $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $resolvedVolName);
-                    $responsePayload['rollbackToken'] = $this->rollbackService->issueToken($profile, $resolvedVol, $result['path']);
+                    $issuedAtDate = $issuedAt !== null
+                        ? (new DateTimeImmutable('@' . $issuedAt))->setTimezone(new DateTimeZone(date_default_timezone_get()))
+                        : null;
+                    $resolvedVol = $issuedAtDate !== null
+                        ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $resolvedVolName, $issuedAtDate)
+                        : $this->volumeRegistry->getVolumeForProfile($profile, $resolvedVolName);
+                    $responsePayload['rollbackToken'] = $this->rollbackService->issueToken($profile, $resolvedVol, $result['path'], null, $issuedAtDate);
                 } catch (Throwable) {
                     // Never fail a completed direct upload if signing secret is unconfigured in minimal tests.
                 }
@@ -145,7 +160,11 @@ final readonly class PresignedUploadController
         } catch (AccessDeniedException $e) {
             return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
-            return $this->errorResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+            $status = $e->getCode() === Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                ? Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                : Response::HTTP_UNPROCESSABLE_ENTITY;
+
+            return $this->errorResponse($e, $status, $request, $profile);
         } catch (FilesystemException|RuntimeException $e) {
             return $this->cloudUploadError($e, 'presign_complete', $request, $profile, $volume);
         }
@@ -157,11 +176,12 @@ final readonly class PresignedUploadController
         $volume = null;
         try {
             $payload = $this->decodeJsonBody($request);
-            $profileName = $this->requireString($payload, 'profile', 'default');
+            $rawProfile = $this->requireString($payload, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $profile = $this->resolveProfileWithCsrf($request, $profileName);
             SessionLockReleaser::release($request, $this->tokenStorage);
 
-            $volume = is_string($payload['volume'] ?? null) && $payload['volume'] !== '' ? $payload['volume'] : null;
+            $volume = $this->optionalNonEmptyString($payload, 'volume');
             $completionToken = $this->requireString($payload, 'completionToken', '');
 
             $this->presignedUploadService->abort(
@@ -174,7 +194,11 @@ final readonly class PresignedUploadController
         } catch (AccessDeniedException $e) {
             return $this->errorResponse($e, Response::HTTP_FORBIDDEN, $request, $profile);
         } catch (FileManagerException $e) {
-            return $this->errorResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY, $request, $profile);
+            $status = $e->getCode() === Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                ? Response::HTTP_REQUEST_ENTITY_TOO_LARGE
+                : Response::HTTP_UNPROCESSABLE_ENTITY;
+
+            return $this->errorResponse($e, $status, $request, $profile);
         } catch (FilesystemException|RuntimeException $e) {
             return $this->cloudUploadError($e, 'presign_abort', $request, $profile, $volume);
         }
@@ -186,13 +210,23 @@ final readonly class PresignedUploadController
     private function decodeJsonBody(Request $request): array
     {
         $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
-        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_JSON_BODY_BYTES)) {
-            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        if ($declaredLength !== '' && ctype_digit($declaredLength)) {
+            $lengthDigits = ltrim($declaredLength, '0');
+            if ($lengthDigits !== '' && (strlen($lengthDigits) > 18 || (int) $lengthDigits > self::MAX_JSON_BODY_BYTES)) {
+                throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json', [], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
+            }
         }
 
-        $rawBody = $request->getContent();
-        if (strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
-            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json');
+        $stream = $request->getContent(true);
+        try {
+            $rawBody = stream_get_contents($stream, self::MAX_JSON_BODY_BYTES + 1);
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+        if ($rawBody === false || strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
+            throw new FileManagerException('JSON request payload exceeds maximum allowed size.', 'errors.invalid_json', [], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
         $decoded = json_decode($rawBody, true, 16);
@@ -201,6 +235,21 @@ final readonly class PresignedUploadController
         }
 
         return $decoded;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function optionalNonEmptyString(array $payload, string $key): ?string
+    {
+        if (!array_key_exists($key, $payload) || $payload[$key] === null) {
+            return null;
+        }
+        if (!is_string($payload[$key])) {
+            throw new FileManagerException(sprintf('Parameter "%s" must be a string.', $key), 'errors.invalid_json');
+        }
+
+        return $payload[$key] !== '' ? $payload[$key] : null;
     }
 
     private function resolveProfileWithCsrf(Request $request, string $profileName): ProfileConfig

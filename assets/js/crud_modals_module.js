@@ -40,7 +40,9 @@ function resolveVolumeLabel(ctrl, volumeName) {
 
 export function openNewFolderModal(ctrl, parentOverride = null, targetVolume = null) {
     const targetParent = typeof parentOverride === 'string' ? parentOverride : ctrl.pathValue;
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const sourceVolLabel = resolveVolumeLabel(ctrl, sourceVolume);
     const targetLabel = targetParent
         ? (sourceVolume !== ctrl.volumeValue ? `${sourceVolLabel}: /${targetParent}` : `/${targetParent}`)
@@ -66,7 +68,10 @@ export function openNewFolderModal(ctrl, parentOverride = null, targetVolume = n
     `);
     bindModalForm(ctrl, async (fd) => {
         const name = String(fd.get('name') || '').trim();
-        if (name && await ctrl.callAction('createFolder', { parentPath: targetParent, name, volume: sourceVolume })) {
+        if (name && await ctrl.callAction('createFolder', { profile: sourceProfile, locale: sourceLocale, parentPath: targetParent, name, volume: sourceVolume })) {
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             if (typeof ctrl.invalidateScope === 'function') {
                 ctrl.invalidateScope(sourceVolume, [targetParent || ''], { tree: true });
             } else {
@@ -84,7 +89,9 @@ export function openNewFolderModal(ctrl, parentOverride = null, targetVolume = n
 }
 
 export function openRenameModal(ctrl, path, currentName, targetVolume = null) {
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const activeItem = sourceVolume === ctrl.volumeValue
         ? (ctrl.getActiveItemsByPathMap?.().get(path) || ctrl.selectedMap?.get?.(path) || null)
         : null;
@@ -104,8 +111,11 @@ export function openRenameModal(ctrl, path, currentName, targetVolume = null) {
     `);
     bindModalForm(ctrl, async (fd) => {
         const newName = String(fd.get('newName') || '').trim();
-        if (newName && newName !== currentName && await ctrl.callAction('rename', { path, newName, volume: sourceVolume })) {
-            ctrl.pruneClipboardPaths([path], sourceVolume);
+        if (newName && newName !== currentName && await ctrl.callAction('rename', { profile: sourceProfile, locale: sourceLocale, path, newName, volume: sourceVolume })) {
+            ctrl.pruneClipboardPaths([path], sourceVolume, sourceProfile);
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             const caps = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
             const needsTree = !isFile || caps.showFolderItemCount === true;
             const parentDir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
@@ -123,8 +133,10 @@ export function openRenameModal(ctrl, path, currentName, targetVolume = null) {
     });
 }
 
-export function openCloneModal(ctrl, path, currentName) {
-    const sourceVolume = ctrl.volumeValue;
+export function openCloneModal(ctrl, path, currentName, targetVolume = null) {
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const i18n = ctrl.getI18n?.() || ctrl.i18nValue || {};
     const hasCloneTpl = Object.prototype.hasOwnProperty.call(i18n, 'modals.clone_default_name');
     const defaultCloneName = hasCloneTpl
@@ -145,9 +157,12 @@ export function openCloneModal(ctrl, path, currentName) {
     `);
     bindModalForm(ctrl, async (fd) => {
         const newName = String(fd.get('newName') || '').trim();
-        if (newName && await ctrl.callAction('clone', { path, newName, volume: sourceVolume })) {
+        if (newName && await ctrl.callAction('clone', { profile: sourceProfile, locale: sourceLocale, path, newName, volume: sourceVolume })) {
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             const parentDir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
-            const activeItem = ctrl.getActiveItemsByPathMap?.().get(path);
+            const activeItem = sourceVolume === ctrl.volumeValue ? ctrl.getActiveItemsByPathMap?.().get(path) : null;
             const caps = ctrl.getCapabilities?.() || ctrl.capabilitiesValue || {};
             const needsTree = activeItem?.kind !== 'file' || caps.showFolderItemCount === true;
             if (typeof ctrl.invalidateScope === 'function') {
@@ -225,7 +240,7 @@ export function renderUsageGuardHtml(ctrl, report, isMulti, isBlocked) {
 
 export function applyUsageGuardReport(ctrl, usageSlot, confirmBtn, report, isMulti) {
     if (!report) {
-        usageSlot.innerHTML = `<div class="liveux-fm-usage-alert is-warn">
+        usageSlot.innerHTML = `<div class="liveux-fm-usage-alert is-warn" role="alert">
             <div class="liveux-fm-usage-head">${ctrl.escapeHtml(ctrl.t('modals.usage_check_failed'))}</div>
         </div>`;
         if (confirmBtn) {
@@ -236,7 +251,7 @@ export function applyUsageGuardReport(ctrl, usageSlot, confirmBtn, report, isMul
 
     const total = Number(report.totalUsages || 0);
     if (total <= 0) {
-        usageSlot.innerHTML = `<div class="liveux-fm-usage-clean">✓ ${ctrl.escapeHtml(ctrl.t('modals.usage_none'))}</div>`;
+        usageSlot.innerHTML = `<div class="liveux-fm-usage-clean" role="status">✓ ${ctrl.escapeHtml(ctrl.t('modals.usage_none'))}</div>`;
         if (confirmBtn) {
             confirmBtn.disabled = false;
         }
@@ -263,15 +278,20 @@ export function applyUsageGuardReport(ctrl, usageSlot, confirmBtn, report, isMul
 }
 
 export async function openDeleteModal(ctrl, paths, label, targetVolume = null) {
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const activeMap = sourceVolume === ctrl.volumeValue ? ctrl.getActiveItemsByPathMap?.() : null;
     const involvesFolder = paths.some((p) => {
         const item = sourceVolume === ctrl.volumeValue ? (activeMap?.get?.(p) || ctrl.selectedMap?.get?.(p)) : null;
         return !item || item.kind !== 'file';
     });
     const executeDelete = async () => {
-        if (await ctrl.callAction('delete', { paths, volume: sourceVolume })) {
-            ctrl.pruneClipboardPaths(paths, sourceVolume);
+        if (await ctrl.callAction('delete', { profile: sourceProfile, locale: sourceLocale, paths, volume: sourceVolume })) {
+            ctrl.pruneClipboardPaths(paths, sourceVolume, sourceProfile);
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 ctrl.clearSelection();
             }
@@ -311,13 +331,24 @@ export async function openDeleteModal(ctrl, paths, label, targetVolume = null) {
     if (caps.confirmDelete === false && usageGuardEnabled) {
         const modalToken = ctrl._modalOpenToken;
         const startNav = ctrl.navToken;
-        const precheckSignal = ctrl.createModalActionSignal?.();
-        preloadedUsage = await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true, signal: precheckSignal });
+        const precheckCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const precheckCleanupKey = `deleteUsagePrecheck:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        const precheckCleanup = () => {
+            try { precheckCtrl?.abort(); } catch (_) { }
+        };
+        ctrl._registerDisconnectCleanup?.(precheckCleanupKey, precheckCleanup);
+        ctrl._registerModalCloseCleanup?.(precheckCleanupKey, precheckCleanup);
+        try {
+            preloadedUsage = await ctrl.callActionJson('checkUsage', { profile: sourceProfile, locale: sourceLocale, paths, volume: sourceVolume }, { silent: true, signal: precheckCtrl?.signal });
+        } finally {
+            ctrl._disconnectCleanups?.delete?.(precheckCleanupKey);
+            ctrl._modalCloseCleanups?.delete?.(precheckCleanupKey);
+        }
         usagePreloaded = true;
-        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav || precheckSignal?.aborted) {
+        if (ctrl.isDisconnected || ctrl._modalOpenToken !== modalToken || ctrl.navToken !== startNav || precheckCtrl?.signal?.aborted) {
             return;
         }
-        if (preloadedUsage && (preloadedUsage.totalUsages || 0) === 0 && !preloadedUsage.blocked) {
+        if (preloadedUsage && (preloadedUsage.totalUsages || 0) === 0 && !preloadedUsage.blocked && preloadedUsage.policy !== 'block') {
             await executeDelete();
             return;
         }
@@ -368,7 +399,7 @@ export async function openDeleteModal(ctrl, paths, label, targetVolume = null) {
     }
 
     const usageSignal = usagePreloaded ? undefined : ctrl.createModalActionSignal();
-    const report = usagePreloaded ? preloadedUsage : await ctrl.callActionJson('checkUsage', { paths, volume: sourceVolume }, { silent: true, signal: usageSignal });
+    const report = usagePreloaded ? preloadedUsage : await ctrl.callActionJson('checkUsage', { profile: sourceProfile, locale: sourceLocale, paths, volume: sourceVolume }, { silent: true, signal: usageSignal });
     if (ctrl.isDisconnected || usageSignal?.aborted || ctrl.hasModalBodyTarget === false || !ctrl.modalBodyTarget?.contains(usageSlot)) {
         return;
     }
@@ -443,7 +474,7 @@ function buildShortcutsHtml(ctrl) {
 
 function buildAboutHtml(ctrl) {
     const esc = (v) => ctrl.escapeHtml(v);
-    const version = esc(ctrl.bundleVersionValue || '0.3.7');
+    const version = esc(ctrl.bundleVersionValue || '0.3.8');
     return `<div class="liveux-fm-about-hero">
         <div class="liveux-fm-about-hero-row">
             <span class="liveux-fm-about-logo" role="img" aria-label="LiveUX for Symfony"></span>
@@ -647,10 +678,11 @@ export function onItemSizeInput(ctrl, val) {
         ctrl.syncItemSizeUi();
     }
     clearTimeout(ctrl._itemSizeSaveTimer);
+    const sizeProfileKey = ctrl.profileValue || 'default';
     ctrl._itemSizeSaveTimer = setTimeout(() => {
         ctrl._itemSizeSaveTimer = null;
         try {
-            localStorage.setItem(`liveux_fm_item_size:${ctrl.profileValue || 'default'}`, String(ctrl.activeItemSize));
+            localStorage.setItem(`liveux_fm_item_size:${sizeProfileKey}`, String(ctrl.activeItemSize));
         } catch (_) { }
     }, 200);
 }

@@ -360,7 +360,7 @@ final class SecurityAuditHardeningTest extends TestCase
             csrfValidator: new CsrfRequestValidator(),
         );
 
-        // 1. Invalid UploadedFile (UPLOAD_ERR_INI_SIZE) returns clean 422 JSON instead of crashing with 500
+        // 1. Invalid UploadedFile (UPLOAD_ERR_INI_SIZE) returns clean 413 JSON instead of crashing with 500
         $dummy = $this->tempDir . DIRECTORY_SEPARATOR . 'oversize.bin';
         file_put_contents($dummy, 'x');
         $invalidUpload = new UploadedFile($dummy, 'oversize.mp4', 'video/mp4', UPLOAD_ERR_INI_SIZE, true);
@@ -371,7 +371,7 @@ final class SecurityAuditHardeningTest extends TestCase
             files: ['file' => $invalidUpload],
             server: ['HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest'],
         ));
-        self::assertSame(Response::HTTP_UNPROCESSABLE_ENTITY, $errResp->getStatusCode());
+        self::assertSame(Response::HTTP_REQUEST_ENTITY_TOO_LARGE, $errResp->getStatusCode());
         $errBody = json_decode((string) $errResp->getContent(), true);
         self::assertFalse($errBody['ok']);
         self::assertStringContainsString('upload_max_filesize', (string) $errBody['error']);

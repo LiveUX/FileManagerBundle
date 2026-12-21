@@ -336,7 +336,7 @@ test('4. Multi-instance remember_last_dir isolation, onDialogOpened reset, race 
     };
     bDrop.enqueueFiles = (_files, dir) => { uploadedTargets.push(dir); };
     await bDrop.handleDataTransferDrop(makeFakeDirDataTransfer(), 'base');
-    assert.deepEqual(createdCalls, [{ volume: 'local', parentPath: 'base', name: 'My Folder', ifNotExists: true }]);
+    assert.deepEqual(createdCalls, [{ profile: '', locale: '', volume: 'local', parentPath: 'base', name: 'My Folder', ifNotExists: true }]);
     assert.deepEqual(uploadedTargets, ['base/my-folder'], 'Files must upload into server-slugged path');
 
     // Failed createFolder (e.g. 403/422) must NOT fall back to un-slugified raw folder name or upload child files
@@ -1533,7 +1533,7 @@ test('12. Pass-8 regressions: hasUnsafeSvgCss escape/comment smuggling, sanitize
         const expectedDims = `${bInsp.formatNumber(1920)} × ${bInsp.formatNumber(1080)} px`;
         assert.equal(imageConstructCount, 1, 'First selection probes image dimensions once');
         assert.equal(dimsEl.textContent, expectedDims);
-        assert.equal(bInsp.imageDimsCache.get('local::hero.webp::1732000000::4096'), expectedDims);
+        assert.equal(bInsp.imageDimsCache.get('::local::hero.webp::1732000000::4096'), expectedDims);
 
         dimsEl.textContent = '…';
         await bInsp.renderInspector();
@@ -3040,7 +3040,7 @@ test('20. Mobile-first modal & offcanvas UX: mobile_dialog_mode API/Dialog/Picke
     dlg.dialogTarget = createFakeEl('dialog');
     dlg.bodyTarget = createFakeEl('div');
     dlg.frameUrlValue = '/_liveux-file-manager/dialog';
-    dlg.loadedKey = 'default|||modal|0||||all';
+    dlg.loadedKey = JSON.stringify(['default', '', '', 'modal', 0, '', '', '', 'all']);
     const fakeInner = createFakeEl('div');
     fakeInner.setAttribute('data-mobile-dialog-mode', 'sheet');
     dlg.bodyTarget.querySelector = () => fakeInner;
@@ -3556,7 +3556,7 @@ test('22. Pass-17 hardening: percent-encoded BiDi/C1 URL guards across all 6 JS 
     assert.match(coreCss, /\[data-position="top"\]\s*:is\(\.liveux-fm-shell,\s*\.liveux-fm-dialog-loading,\s*\.liveux-fm-dialog-error\)/);
     assert.match(coreCss, /\[data-url-import-form\]\s*input\[type="url"\]/);
     assert.match(coreCss, /@media\s*\(max-width:\s*575\.98px\)[\s\S]*\.liveux-fm-picker-single\s*\{[\s\S]*flex-wrap:\s*wrap/);
-    assert.match(pickerTwig, /value is not empty \? 'dir="ltr"' : ''/);
+    assert.match(pickerTwig, /\(hasValue and attr\.dir is not defined\) \? 'dir="ltr"' : ''/);
     assert.match(mainTwig, /liveux-fm-row-sm liveux-fm-row-wrap/);
     assert.match(dialogTwig, /data-liveux--file-manager-bundle--dialog-loading-label-value=/);
 });
@@ -3825,7 +3825,7 @@ test('24. Sweep-33 regressions: Trash recursive-search quick clear restores dire
     // Sweep 37: upload_engine_module captures presignAbortUrl synchronously before await fetch() for post-disconnect abort
     const ueSrc = fs.readFileSync(path.join(assetsDir, 'js/upload_engine_module.js'), 'utf8');
     assert.match(ueSrc, /const presignAbortUrl = ctrl\._getApiUrl\?\.\('presignAbortUrlValue'\)/);
-    assert.match(ueSrc, /abortPresignedMultipartUpload\(ctrl, presignData\.completionToken, jobVolume, ctrl\.isDisconnected, presignAbortUrl\)/);
+    assert.match(ueSrc, /abortPresignedMultipartUpload\(ctrl, presignData\.completionToken, jobVolume, ctrl\.isDisconnected, presignAbortUrl, jobProfile\)/);
 
     // Sweep 41: Lightbox layout-box zoom, touch context-submenu sticky-hover gate & WAI-ARIA submenu containment
     const coreCss41 = fs.readFileSync(path.join(assetsDir, 'styles/core.css'), 'utf8');
@@ -4460,26 +4460,32 @@ test('27. Sweep-45 regressions: toggleTrash closes modal/lightbox, onFolderDrop 
     assert.equal(bCache45.settingsPopoverTarget.dataset.thumbFormat, 'webp', 'onTurboBeforeCache must preserve outer data-* config attributes');
     assert.equal(bCache45.contentAreaTarget.innerHTML, '', 'onTurboBeforeCache must clear uncached Trash DOM when exiting trashMode');
 
-    // 5. openDeleteModal() passes precheck signal from createModalActionSignal and bails if aborted
-    const precheckSignal = { aborted: false };
+    // 5. openDeleteModal() uses an isolated local AbortController (never clobbers an unrelated modal signal) and bails if aborted on disconnect
+    let unrelatedModalSignalCalled = false;
     let receivedSignal = null;
     let deleteExecuted = false;
+    const cleanups45 = new Map();
     await crudMod45.openDeleteModal({
         getCapabilities: () => ({ delete: true, confirmDelete: false, usageGuard: true }),
         _modalOpenToken: 1,
         navToken: 1,
         volumeValue: 'local',
-        createModalActionSignal: () => precheckSignal,
+        _disconnectCleanups: cleanups45,
+        _registerDisconnectCleanup: (k, fn) => cleanups45.set(k, fn),
+        createModalActionSignal: () => { unrelatedModalSignalCalled = true; return { aborted: false }; },
         callActionJson: async (_action, _payload, opts) => {
             receivedSignal = opts?.signal ?? null;
-            precheckSignal.aborted = true;
+            for (const fn of cleanups45.values()) {
+                fn();
+            }
             return { totalUsages: 0, blocked: false };
         },
+        callAction: async () => { deleteExecuted = true; },
         openModal: () => { deleteExecuted = true; },
-        postJson: async () => { deleteExecuted = true; },
     }, ['a.txt'], { skipUsageGuard: false });
-    assert.equal(receivedSignal, precheckSignal, 'openDeleteModal pre-check must pass createModalActionSignal signal');
-    assert.equal(deleteExecuted, false, 'openDeleteModal must abort when precheckSignal is aborted');
+    assert.equal(unrelatedModalSignalCalled, false, 'openDeleteModal pre-check must not abort an unrelated open modal via createModalActionSignal');
+    assert.equal(receivedSignal?.aborted, true, 'openDeleteModal pre-check must abort its isolated signal on disconnect cleanup');
+    assert.equal(deleteExecuted, false, 'openDeleteModal must abort when isolated precheck signal is aborted');
 });
 
 test('28. Sweep-46 regressions: presign 5xx fallback vs 4xx stop, toggleTrash lock settle, paste/drop selection preservation, editor loading UI & dark WCAG tokens', async () => {
@@ -10686,6 +10692,7 @@ test('124. DropzoneController: validation, direct S3 + fallback upload progress,
         };
         dz.directUploadValue = {
             enabled: true,
+            driver: 'AwsS3',
             minSize: 100,
             maxSize: 10_000_000,
             fallbackToServer: true,
@@ -10991,12 +10998,14 @@ test('Production Stability: Dropzone filesOnly/recursive library, single-pass t(
     assert.match(coreCss, /color-scheme:\s*light;/);
 
     const lightboxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
-    assert.match(lightboxSrc, /isRtl \? '›' : '‹'/);
-    assert.match(lightboxSrc, /isRtl \? '‹' : '›'/);
+    assert.match(lightboxSrc, /data-lb-nav="prev"[^>]*>‹<\/button>/);
+    assert.match(lightboxSrc, /data-lb-nav="next"[^>]*>›<\/button>/);
+    assert.match(coreCss, /\[data-lb-nav\][\s\S]*?transform:\s*scaleX\(-1\);/);
 
     const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
-    assert.match(dzTwig, /data-fm-theme/);
-    assert.match(dzTwig, /starts with 'data-model'/);
+    assert.match(dzTwig, /data-fm-color-scheme/);
+    assert.match(dzTwig, /role="tablist" aria-label=/);
+    assert.match(dzTwig, /_attrLower matches '\/\^data-model/);
     assert.match(dzTwig, /dropzone_widget\.readonly_notice/);
 });
 
@@ -11506,7 +11515,7 @@ test('Sweep 110: PDF inline before hash, rollback abort, dialog stale guard, ima
 
     // 5. Dropzone.html.twig escapes dynamic attribute keys and restricts data-model* key characters
     const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
-    assert.match(dzTwig, /data-model\[a-zA-Z0-9_\.:-\]\*\$/);
+    assert.match(dzTwig, /data-model\(\?::\[a-z0-9_\.:\(\)-\]\+\|-\[a-z0-9_\.:-\]\+\)\?\$/);
     assert.doesNotMatch(dzTwig, /\{\{\s*_k\s*\}\}="/);
     assert.match(dzTwig, /\{\{\s*_k\|e\('html_attr'\)\s*\}\}="/);
 
@@ -11527,6 +11536,1069 @@ test('Sweep 111: Turbo before-cache aborts zipAbortController, cleans up drags &
     const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
     assert.match(clipSrc, /const revokeTimer = setTimeout\(/);
     assert.match(clipSrc, /revokeTimer\?\.unref === 'function'/);
+});
+
+test('Sweep 112: upload_engine guards, inspector video hash, tree volume guard & modal sourceVolume capture', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    // 1. upload_engine_module.js deduplicates DEFAULT_UPLOAD_DENY, uses ctrl.isSafePresignedUploadUrl & guards getEffectiveMaxUploadForVolume
+    const uploadEngineSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.equal((uploadEngineSrc.match(/'text\/x-tcl'/g) || []).length, 1, 'Duplicate text/x-tcl must be removed');
+    assert.match(uploadEngineSrc, /ctrl\.isSafePresignedUploadUrl\(part\.uploadUrl\)/);
+    assert.match(uploadEngineSrc, /typeof ctrl\.getEffectiveMaxUploadForVolume === 'function'\s*\?\s*\(ctrl\.getEffectiveMaxUploadForVolume\(jobVolume, false\)\?\.bytes \?\? 0\)/);
+
+    // 2. inspector_module.js avoids double #fragment when appending #t=0.5
+    const inspectorSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/inspector_module.js'), 'utf8');
+    assert.match(inspectorSrc, /activeItem\.url\.includes\('#'\) \? safeVideoUrl : `\$\{safeVideoUrl\}#t=0\.5`/);
+
+    // 3. sidebar_async_module.js checks volumeValue drift on non-304 tree responses
+    const sidebarSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    const non304Matches = sidebarSrc.match(/!isCurrentTreeCtrl \|\| \(ctrl\.profileValue \|\| ''\) !== requestedProfile \|\| \(!allowOtherVolume && ctrl\.volumeValue !== requestedVol\)/g) || [];
+    assert.ok(non304Matches.length >= 2, 'Both 304 and non-304 branches must guard volume drift');
+
+    // 4. secondary_modals_module.js captures sourceVolume at open time in metadata & share modals
+    const secModalSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secModalSrc, /callActionJson\('suggestFileMetadata', \{ profile: sourceProfile, locale: sourceLocale, volume: sourceVolume, path: item\.path \}/);
+    assert.match(secModalSrc, /callActionJson\('createShareLink', \{ profile: sourceProfile, locale: sourceLocale, volume: sourceVolume, path: item\.path, ttl, inline \}/);
+});
+
+test('Sweep 113: badge null guard, image editor strict volume guard, dialog CSS prewarm race & marquee timer cleanup', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    // 1. folder_badges_module.js guards !ctrl before registerFolderBadgeFallbacks & checks extraFolderBadgePaths
+    const badgesSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/folder_badges_module.js'), 'utf8');
+    const guardPos = badgesSrc.indexOf('if (!ctrl || ctrl.isDisconnected)');
+    const regPos = badgesSrc.indexOf('ctrl.registerFolderBadgeFallbacks?.');
+    assert.ok(guardPos > 0 && regPos > guardPos, '!ctrl guard must precede registerFolderBadgeFallbacks');
+    assert.match(badgesSrc, /key && extraFolderBadgePaths && Object\.prototype\.hasOwnProperty\.call/);
+
+    // 2. image_editor_module.js compares strictly against captured sourceVolume
+    const imgEditorSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(imgEditorSrc, /this\.volumeValue === sourceVolume/);
+    assert.doesNotMatch(imgEditorSrc, /this\.volumeValue === \(sourceVolume \|\| this\.volumeValue\)/);
+
+    // 3. dialog_controller.js does not treat in-flight prewarm CSS as already loaded
+    const dialogCtrlSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dialog_controller.js'), 'utf8');
+    assert.match(dialogCtrlSrc, /this\._browserCssPrewarmed && !this\._browserCssPromise/);
+
+    // 4. drag_drop_module.js tracks and unrefs marquee reset timer
+    const dragSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/drag_drop_module.js'), 'utf8');
+    assert.match(dragSrc, /ctrl\._marqueeResetTimer = marqueeTimer;/);
+    assert.match(dragSrc, /marqueeTimer\?\.unref === 'function'/);
+});
+
+test('Sweep 114: action_runtime URL guard, dropzone endpoint guards & dialog byte budget', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    // 1. action_runtime_module.js validates actionUrl before fetch
+    const actSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/action_runtime_module.js'), 'utf8');
+    assert.match(actSrc, /!ctrl\.isSafeHttpOrPathUrl\(actionUrl\)/);
+
+    // 3. dropzone_controller.js validates mutating endpoints with isSafeUrl()
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(!presignUrl \|\| !isSafeUrl\(presignUrl\)\)/);
+    assert.match(dzSrc, /if \(!presignCompleteUrl \|\| !isSafeUrl\(presignCompleteUrl\)\)/);
+    assert.match(dzSrc, /if \(!url \|\| !isSafeUrl\(url\)\)/);
+    assert.match(dzSrc, /if \(!actionUrl \|\| !isSafeUrl\(actionUrl\) \|\| !chunkMeta\?\.uploadId\) return;/);
+    assert.match(dzSrc, /if \(!abortUrl \|\| !isSafeUrl\(abortUrl\) \|\| !token\) return;/);
+
+    // 4. dialog_controller.js minified dist byte size strictly < 15000 bytes
+    const dialogDistStat = fs.statSync(path.join(bundleRoot, 'assets/dist/controllers/dialog_controller.js'));
+    assert.ok(dialogDistStat.size < 15000, `dialog_controller.js dist must be < 15000 bytes (got ${dialogDistStat.size})`);
+});
+
+test('Sweep 115: lexical_adapter uses discrete synchronous update for link insertion', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const lexSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/lexical_adapter.js'), 'utf8');
+    assert.match(lexSrc, /insertedViaLinkNodes = true;[\s\S]{0,120}\}, \{ discrete: true \}\);/);
+});
+
+test('Sweep 116: css_sanitizer removes redundant data: alternations & file_manager_api deduplicates promotePassiveHost', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const cssSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/css_sanitizer_module.js'), 'utf8');
+    assert.doesNotMatch(cssSrc, /data:text\\\/html\|data:image\\\/svg\|/);
+    assert.match(cssSrc, /\|data:\/i;/);
+
+    const apiSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/file_manager_api.js'), 'utf8');
+    assert.match(apiSrc, /function promotePassiveHost\(el\)/);
+});
+
+test('Sweep 117: volume-scoped collapseAllTree, picker path= delimiter, recursiveItems sync & single lightbox load listener', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const sidebarSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sidebarSrc, /export function collapseAllTree\(ctrl\)[\s\S]{0,180}key\.startsWith\(prefix\)/);
+
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.match(pickerTwig, /'\?path=' in dropzoneNoHash or '&path=' in dropzoneNoHash/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /const recCopy = ctrl\.recursiveItems\.find/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.doesNotMatch(lbSrc, /renderedImg\?\.addEventListener\?\.\('load', \(\) => applyLightboxZoom/);
+});
+
+test('Sweep 118: navigation_async_module keeps getServerPageMetaDriftTarget internal', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.doesNotMatch(navSrc, /export function getServerPageMetaDriftTarget/);
+    assert.match(navSrc, /\bfunction getServerPageMetaDriftTarget\(/);
+});
+
+test('Sweep 119: browser_controller protects sessionStorage.length, aborts searchAbortController & clears _marqueeResetTimer', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const browserSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(browserSrc, /_marqueeResetTimer'\.split\(' '\)/);
+    assert.match(browserSrc, /clearSessionTrees\(\)[\s\S]{0,360}try \{\s*if \(typeof sessionStorage === 'undefined' \|\| sessionStorage\.length === 0\)/);
+    const cacheStart = browserSrc.indexOf('onTurboBeforeCache()');
+    const cacheSlice = browserSrc.slice(cacheStart, cacheStart + 600);
+    assert.match(cacheSlice, /'searchAbortController'/);
+});
+
+test('Sweep 120: all typeof sessionStorage checks are wrapped in try/catch', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const browserSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(browserSrc, /_getSessionStorage\(\) \{\s*try \{\s*return typeof sessionStorage !== 'undefined' \? sessionStorage : null;/);
+    const sidebarSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sidebarSrc, /try \{\s*if \(typeof sessionStorage === 'undefined'\) \{\s*return;\s*\}\s*\} catch \(_\)/);
+});
+
+test('Sweep 121: dropzone checks presign URL safety before eligibility & action_runtime honors returnError', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(!presignUrl \|\| !presignCompleteUrl \|\| !isSafeUrl\(presignUrl\) \|\| !isSafeUrl\(presignCompleteUrl\)\) return false;/);
+    const actSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/action_runtime_module.js'), 'utf8');
+    assert.match(actSrc, /return options\.returnError \? \{ ok: false, error: msg \} : null;/);
+});
+
+test('Sweep 124: dropzone O(L+S) library selection, sibling Set dedup, shared fetch error/abort cleanup, CSS.escape & share URL guard', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /const selPaths = new Set\(\);/);
+    assert.match(dzSrc, /const isItemSelected = \(item\) =>/);
+    assert.match(dzSrc, /const prepended = new Map\(\);/);
+    assert.match(dzSrc, /throw new Error\('library_http_error'\);/);
+    assert.match(dzSrc, /this\._libraryAbort === localAbortCtrl/);
+    assert.match(dzSrc, /CSS\.escape\(rawId\)/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /const shareUrl = String\(data\.url\);\s*if \(typeof ctrl\.isSafeHttpOrPathUrl === 'function' && !ctrl\.isSafeHttpOrPathUrl\(shareUrl\)\)/);
+});
+
+test('Sweep 125: rollbackSessionUploads fallback & finally reconciliation, O(N) _renderSelected & single-pass _prependToLibrary', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(chunkResults\.length === 0 && res\.ok && jsonValid && isObj && data\.ok === true\)/);
+    assert.doesNotMatch(dzSrc, /matchedInChunk === 0/);
+    assert.match(dzSrc, /finally \{\s*if \(this\._rollbackAbort === rollbackAbort\) \{[\s\S]{0,180}this\._rollingBack = false;\s*\}\s*const skipUiReconcile = this\._disconnected \|\| Boolean\(rollbackAbort\?\.signal\?\.aborted\) \|\| this\._rollbackSeq !== rollbackSeq;/);
+    assert.match(dzSrc, /const sessionPaths = new Set\(\);/);
+    assert.match(dzSrc, /const next = \[item\];\s*let existed = false;/);
+});
+
+test('Sweep 126: dropzone clearSelection lock guard, keydown event forwarding & rollback finally abort guard', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /clearSelection\(\) \{\s*if \(this\._isLocked\(\)\) return;/);
+    assert.match(dzSrc, /this\.openFileDialog\(event\);/);
+    assert.match(dzSrc, /const skipUiReconcile = this\._disconnected \|\| Boolean\(rollbackAbort\?\.signal\?\.aborted\) \|\| this\._rollbackSeq !== rollbackSeq;/);
+});
+
+test('Sweep 127: upload queue priority ordering, all-error no-thrash guard, JPEG SOF segEnd bound & folder context menu isPasting guard', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const upSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(upSrc, /const active = \[\];\s*const errored = \[\];\s*const queued = \[\];/);
+    assert.match(upSrc, /if \(j\.error\) \{\s*errored\.push\(j\);\s*\} else if \(j\.status === 'uploading' \|\| j\.paused \|\| j\.retrying\) \{\s*active\.push\(j\);\s*\} else \{\s*queued\.push\(j\);\s*\}/);
+    assert.match(upSrc, /const priority = active\.concat\(errored, queued\);/);
+    assert.match(upSrc, /if \(state\.rowCache\.size > 0 \|\| \(visibleJobs\.length > 0 && visibleJobs\.every\(\(j\) => Boolean\(j\.error\)\)\)\)/);
+    assert.match(upSrc, /if \(isSof && segLen >= 7 && offset \+ 7 <= segEnd\)/);
+
+    const ctxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/context_menu_module.js'), 'utf8');
+    assert.match(ctxSrc, /const validClipboardPaths = \(!ctrl\.isPasting && sameClipboardProfile && Array\.isArray\(ctrl\.clipboard\.paths\)\)/);
+});
+
+test('Sweep 128: editor crop drag cleanup, dropzone upload snapshots, cross-volume text preview, inspector disconnect guard, lexical insertNodes, delete precheck isolation, pin sync & pre-drag onEnd', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const edSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(edSrc, /let activeCropCleanup = null;/);
+    assert.match(edSrc, /if \(activeCropCleanup\) \{\s*const fn = activeCropCleanup;\s*activeCropCleanup = null;\s*fn\(\);/);
+    assert.match(edSrc, /if \(this\.activeDragCleanup === cleanupCropDrag\) \{\s*this\.activeDragCleanup = null;\s*\}/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /const uploadProfile = uploadScope\.profile;\s*const uploadVolume = uploadScope\.volume;\s*const uploadPath = uploadScope\.path;/);
+    assert.match(dzSrc, /this\._activePresignMeta = presignMeta;/);
+    assert.match(dzSrc, /formData\.append\('profile', chunkMeta\.profile\);/);
+    assert.match(dzSrc, /profile: typeof chunkMeta\.profile === 'string' \? chunkMeta\.profile : this\.profileValue,/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /const itemVolume = typeof item\.volume === 'string' \? item\.volume : \(ctrl\.volumeValue \|\| ''\);/);
+    assert.match(lbSrc, /\(typeof activeLightboxItem\?\.volume === 'string' \? activeLightboxItem\.volume : \(ctrl\.volumeValue \|\| ''\)\) !== itemVolume/);
+    assert.match(lbSrc, /if \(ctrl\.isDisconnected \|\| img\.isConnected === false\) \{\s*return;\s*\}/);
+
+    const inspSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/inspector_module.js'), 'utf8');
+    assert.match(inspSrc, /const applyMeasuredDims = \(w, h\) => \{\s*if \(ctrl\.isDisconnected\) \{\s*return;\s*\}/);
+
+    const lexSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/lexical_adapter.js'), 'utf8');
+    assert.match(lexSrc, /typeof options\.createNode === 'function' && typeof options\.insertNodes === 'function'/);
+    assert.match(lexSrc, /options\.insertNodes\(nodesToInsert\);\s*inserted\.push\(\.\.\.createdFiles\);/);
+
+    const crudSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/crud_modals_module.js'), 'utf8');
+    assert.match(crudSrc, /const precheckCtrl = typeof AbortController === 'function' \? new AbortController\(\) : null;/);
+    assert.doesNotMatch(crudSrc, /const precheckSignal = ctrl\.createModalActionSignal\?\.\(\);/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /const pinResult = await ctrl\.callActionJson\('togglePin'/);
+    assert.match(clipSrc, /typeof pinResult\.pinned === 'boolean' \? pinResult\.pinned : null/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /\(\) => \{\s*if \(document\.body\?\.style\?\.userSelect === 'none' && !this\.activeDragCleanup\) \{\s*document\.body\.style\.userSelect = '';\s*\}\s*\}/);
+});
+
+test('Sweep 129: upload_engine job profile/locale/empty-volume snapshots, dropzone caller scope, dropzone.css WCAG/reduced-motion/focus/fallbacks & core.css z-index/:has()/focus-visible', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const ueSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(ueSrc, /const jobVolume = typeof targetVolume === 'string' \? targetVolume : \(ctrl\.volumeValue \|\| ''\);/);
+    assert.match(ueSrc, /const jobProfile = ctrl\.profileValue \|\| '';\s*const jobLocale = ctrl\.localeValue \|\| '';/);
+    assert.match(ueSrc, /volume: typeof job\.volume === 'string' \? job\.volume : \(ctrl\.volumeValue \|\| ''\),/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /_captureUploadScope\(\)/);
+    assert.match(dzSrc, /if \(this\._matchesUploadScope\(uploadScope\)\) \{\s*this\._prependToLibrary\(uploaded\);\s*if \(this\._applySelection\(uploaded, 'upload'\) === false\)/);
+    assert.match(dzSrc, /return this\._uploadChunked\(file, chunkSize, runId, uploadScope\);/);
+
+    const dzCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/dropzone.css'), 'utf8');
+    assert.match(dzCss, /--dz-muted-fg: var\(--liveux-fm-dz-muted-fg, #63636b\);/);
+    assert.match(dzCss, /\.liveux-fm-dz-lib-more:focus-visible/);
+    assert.match(dzCss, /@media \(prefers-reduced-motion: reduce\)/);
+    assert.match(dzCss, /background: rgba\(22, 163, 74, 0\.15\);/);
+    assert.match(dzCss, /color: #991b1b;/);
+    assert.match(dzCss, /color: #f87171;/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /\.liveux-fm-sidebar-resizer \{[\s\S]{0,160}z-index: 5;/);
+    assert.match(coreCss, /\.liveux-fm-topbar-right \[data-liveux--file-manager-bundle--browser-target="newFolderBtn"\] \{\s*margin-inline-start: auto;\s*\}/);
+    assert.match(coreCss, /\.liveux-fm-page-btn:focus-visible,/);
+    assert.match(coreCss, /\.liveux-fm-picker-remove:focus-visible,/);
+});
+
+test('Sweep 130: upload_engine jobProfile aborts & direct resume, browser _abortDisconnectedUploadJobs scope, dropzone rollback grouping & profileValueChanged', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const ueSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(ueSrc, /abortPresignedMultipartUpload\(ctrl, state\.completionToken, jobVolume, false, '', jobProfile\);/);
+    assert.match(ueSrc, /abortPresignedMultipartUpload\(ctrl, presignData\.completionToken, jobVolume, ctrl\.isDisconnected, presignAbortUrl, jobProfile\);/);
+    assert.match(ueSrc, /abortPresignedMultipartUpload\(ctrl, job\.directSingle\.completionToken, jobVolume, ctrl\.isDisconnected, presignAbortUrl, jobProfile\);/);
+    assert.match(ueSrc, /if \(job\.directMultipart \|\| job\.directSingle\?\.completedPut \|\| \(!job\.directUploadFallback && ctrl\.shouldUseDirectUpload\(job\.file, resolvedJobVolume\)\)\)/);
+    assert.match(ueSrc, /const vol = typeof volumeName === 'string' \? volumeName : \(ctrl\.volumeValue \|\| ''\);/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /profile: typeof job\.profile === 'string' \? job\.profile : \(this\.profileValue \|\| ''\),\s*volume: typeof job\.volume === 'string' \? job\.volume : \(this\.volumeValue \|\| ''\),\s*completionToken: directToken,/);
+    assert.match(brSrc, /action: 'abortUpload',\s*profile: typeof job\.profile === 'string' \? job\.profile : \(this\.profileValue \|\| ''\),\s*volume: typeof job\.volume === 'string' \? job\.volume : \(this\.volumeValue \|\| ''\),\s*uploadId: job\.id,/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /profileValueChanged\(\) \{\s*if \(!this\._connected \|\| this\._disconnected\) return;\s*this\._resetLibraryOnScopeChange\(\);\s*\}/);
+    assert.match(dzSrc, /publicUrlPrefix: this\.publicUrlPrefixValue \|\| '',/);
+    assert.match(dzSrc, /const groupsByProfile = new Map\(\);/);
+    assert.match(dzSrc, /const matchesVisibleScope = \(entry\) => \{/);
+    assert.match(dzSrc, /return this\._extractUploadedItem\(compData, file, uploadScope\);/);
+    assert.match(dzSrc, /return this\._extractUploadedItem\(lastData \|\| \{\}, file, uploadScope\);/);
+    assert.match(dzSrc, /_buildThumbUrl\(path, version = null, scope = null\)/);
+    assert.match(dzSrc, /_buildDownloadUrl\(path, scope = null\)/);
+});
+
+test('Sweep 131: callActionJson pre-import snapshot, trash/quota/zip/clearCache/clone/editor/sidebar scope isolation, dropzone selection & record scope guards', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /const scope = \{ profile: this\.profileValue, volume: this\.volumeValue, locale: this\.localeValue \|\| '' \};/);
+    assert.match(brSrc, /return mod\.callActionJson\(this, action, \{ \.\.\.scope, \.\.\.extra \}, options\);/);
+    assert.match(brSrc, /sourceVolume: this\.volumeValue \|\| '', sourceProfile: this\.profileValue \|\| '', sourcePath: this\.pathValue \|\| ''/);
+
+    const actSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/action_runtime_module.js'), 'utf8');
+    assert.match(actSrc, /const stillSameScope = \(String\(ctrl\.localeValue \?\? ''\)\.trim\(\) \|\| 'en'\) === localeKey/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /ctrl\._fullI18nHydrated = false;\s*ctrl\._fullI18nFailedAt = 0;/);
+
+    const trSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trSrc, /callAction\('emptyTrash', \{ profile: sourceProfile, volume: sourceVolume \}\)/);
+    assert.match(trSrc, /if \(prefetched && typeof prefetched\.volume === 'string' && prefetched\.volume !== ctrl\.volumeValue\)/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /callActionJson\('quotaDetails', \{ profile: sourceProfile, volume: sourceVolume \}/);
+    assert.match(secSrc, /ctrl\.navigateTo\(targetPath, sourceVolume\);/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /export async function extractZipArchive\(ctrl, path, eventOrScope = null\)/);
+    assert.match(clipSrc, /callAction\('extractZip', \{ path, profile: sourceProfile, volume: sourceVolume \}\)/);
+    assert.match(clipSrc, /callAction\('clearCache', \{ scope, path: sourcePath, profile: sourceProfile, volume: sourceVolume \}\)/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(this\._matchesUploadScope\(uploadScope\)\) \{\s*this\._prependToLibrary\(uploaded\);\s*if \(this\._applySelection\(uploaded, 'upload'\) === false\)/);
+    assert.match(dzSrc, /\(entry\.scope\?\.profile \?\? ''\) === nextScope\.profile/);
+    assert.match(dzSrc, /if \(entry\.scope && \(entry\.scope\.profile !== this\.profileValue \|\| entry\.scope\.volume !== \(this\.volumeValue \|\| ''\)\)\)/);
+
+    const ueSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(ueSrc, /profile: typeof job\.profile === 'string' \? job\.profile : \(ctrl\.profileValue \|\| ''\),/);
+
+    const edSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(edSrc, /fd\.append\('profile', sourceProfile\);/);
+    assert.match(edSrc, /fd\.append\('locale', sourceLocale\);/);
+
+    const crudSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/crud_modals_module.js'), 'utf8');
+    assert.match(crudSrc, /const activeItem = sourceVolume === ctrl\.volumeValue \? ctrl\.getActiveItemsByPathMap\?\.\(\)\.get\(path\) : null;/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /const requestedProfile = ctrl\.profileValue \|\| '';/);
+
+    const upSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(upSrc, /function formatImageConstraintsHint\(ctrl\) \{\s*const c = ctrl\.getImageConstraints\?\.\(\)/);
+    assert.match(upSrc, /const c = ic;/);
+});
+
+test('Sweep 132: strict empty-string scope guards across upload, dropzone, lightbox, clipboard, context menu, dnd, modals, nav, inspector & browser', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const ueSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.equal((ueSrc.match(/job\.profile \|\| ctrl\.profileValue/g) || []).length, 0);
+    assert.match(ueSrc, /if \(ctrl\.isDisconnected \|\| job\.cancelled \|\| job\.paused \|\| job\.runToken !== runToken\)/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.equal((dzSrc.match(/scope\?\.profile \|\| this\.profileValue/g) || []).length, 0);
+    assert.match(dzSrc, /const entryProfile = \(entry\.scope && typeof entry\.scope\.profile === 'string'\) \? entry\.scope\.profile : this\.profileValue;/);
+    assert.match(dzSrc, /typeof tokenOrMeta\.profile === 'string'/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /\(ctrl\.profileValue \|\| ''\) !== expectedProfile/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /ctrl\.clipboard = \{ mode, profile: sourceProfile, volume: sourceVolume, paths, kinds \};/);
+    assert.match(clipSrc, /if \(clipProfile !== targetProfile \|\| ctrl\.clipboard\.volume !== targetVol\)/);
+
+    const ctxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/context_menu_module.js'), 'utf8');
+    assert.match(ctxSrc, /viewVolume: ctrl\.volumeValue,\s*viewProfile: ctrl\.profileValue,\s*viewPath: ctrl\.pathValue,/);
+    assert.match(ctxSrc, /elVolume: typeof el\?\.dataset\?\.volume === 'string' \? el\.dataset\.volume : null,/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /const recCacheKey = `\$\{requestedProfile\}\|\$\{requestedVolume \|\| ''\}\|/);
+    assert.match(navSrc, /const resolvedVol = typeof data\.volume === 'string' \? data\.volume : requestedVolume;/);
+
+    const edSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(edSrc, /if \(\(this\.profileValue \|\| ''\) === sourceProfile\) \{\s*if \(typeof this\.invalidateScope === 'function'\)/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /const hasExplicitTargetVol = typeof targetVolume === 'string';/);
+    assert.match(brSrc, /targetVolume: typeof event\.currentTarget\.dataset\.volume === 'string' \? event\.currentTarget\.dataset\.volume : null,/);
+    assert.match(brSrc, /uploadId: job\.id,\s*locale: typeof job\.locale === 'string' \? job\.locale : \(this\.localeValue \|\| ''\),/);
+});
+
+test('Sweep 133: imageDimsCache profile prefix eviction, inlineDlUrl hash safety, dnd drift & sameViewVol guards, clipboard profile default, rec data.volume, 75vh fallback & query separators', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const edSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(edSrc, /const cacheProfile = sourceProfile \?\? this\.profileValue \?\? '';/);
+    assert.match(edSrc, /const prefixes = \[`\$\{cacheProfile\}::\$\{cacheVol\}::\$\{path\}::`\];/);
+    assert.match(edSrc, /const hashIdx = rawDl\.indexOf\('#'\);/);
+
+    const dndSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/drag_drop_module.js'), 'utf8');
+    assert.match(dndSrc, /if \(ctrl\.isDisconnected \|\| \(ctrl\.profileValue \|\| ''\) !== sourceProfile\) \{\s*return;\s*\}/);
+    assert.match(dndSrc, /const sameViewVol = sourceVolume === viewVolume;\s*const activeMap = sameViewVol \? ctrl\.getActiveItemsByPathMap\?\.\(\) : null;/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /const clipProfile = typeof ctrl\.clipboard\.profile === 'string' \? ctrl\.clipboard\.profile : \(ctrl\.profileValue \|\| ''\);/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /const resolvedVol = typeof data\.volume === 'string' \? data\.volume : requestedVolume;\s*const resolved = ctrl\.expandCompactItems/);
+    assert.match(navSrc, /const listSep = ctrl\.listUrlValue\.includes\('\?'\) \? '&' : '\?';/);
+    assert.match(navSrc, /const recSep = ctrl\.listUrlValue\.includes\('\?'\) \? '&' : '\?';/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /const treeSep = treeUrl\.includes\('\?'\) \? '&' : '\?';/);
+
+    const trSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trSrc, /const trashSep = trashUrl\.includes\('\?'\) \? '&' : '\?';/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /downloadBase\.includes\('\?'\) \? '&' : '\?'/);
+    assert.match(brSrc, /thumbBase\.includes\('\?'\) \? '&' : '\?'/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /max-height: 75vh;\s*max-height: 75dvh;/);
+});
+
+test('Sweep 134: dropzone localAbortCtrl hoist, strict rollback ok:true, _handleBeforeCache form bind, maxFiles return, browser ETag/RAF cleanup, picker RTL & self-drop, action_runtime null JSON, CSS', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /let localAbortCtrl = null;\s*try \{/);
+    assert.doesNotMatch(dzSrc, /typeof localAbortCtrl !== 'undefined'/);
+    assert.match(dzSrc, /if \(!res\.ok \|\| !jsonValid \|\| !isObj \|\| data\.ok !== true\)/);
+    assert.match(dzSrc, /if \(this\._applySelection\(uploaded, 'upload'\) === false\)/);
+    assert.match(dzSrc, /if \(this\._uploading\) return;\s*this\._clearAlert\(\);/);
+    assert.match(dzSrc, /if \(!Number\.isInteger\(partNum\) \|\| partNum < 1 \|\| start >= file\.size\)/);
+    assert.match(dzSrc, /canSubmit: !this\._uploading && totalCount > 0 && \(pendingCount === 0 \|\| \(this\.canUploadValue && !this\._isLocked\(\)\)\),/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /this\.dirEtags\?\.delete\?\.\(resolvedKey\);/);
+    assert.match(brSrc, /this\._lastTrashEntries = null;/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /ctrl\._serverPageEtags\?\.delete\?\.\(pageCacheKey\);/);
+
+    const pgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/picker_gallery_module.js'), 'utf8');
+    assert.match(pgSrc, /while \(cur && typeof cur\.getAttribute === 'function'\)/);
+    assert.match(pgSrc, /if \(ctrl\._dragFromIndex === toIndex\) \{\s*ctrl\._dragFromIndex = null;/);
+
+    const actSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/action_runtime_module.js'), 'utf8');
+    assert.match(actSrc, /const data = rawData && typeof rawData === 'object' && !Array\.isArray\(rawData\) \? rawData : \{\};/);
+
+    const dzCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/dropzone.css'), 'utf8');
+    assert.match(dzCss, /overflow-wrap: anywhere;/);
+    assert.match(dzCss, /unicode-bidi: plaintext;/);
+    assert.match(dzCss, /\.liveux-fm-dz--avatar \.liveux-fm-dz-sel-item\.is-error \{/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /max-height: 78vh;\s*max-height: 78dvh;/);
+    assert.match(coreCss, /bottom: max\(8px, env\(safe-area-inset-bottom, 0px\)\);/);
+});
+
+test('Sweep 135: dropzone maxFiles/form detach/JSON string/compJsonValid/abort flag, browser prefetchMeta/cancelRecursiveSearch/serverPaginated cache, nav locale URL & fallback select, action_runtime array guard', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(!result\.ok \|\| this\._disconnected \|\| !form \|\| form\.isConnected === false\)/);
+    assert.match(dzSrc, /if \(Array\.isArray\(parsed\) \|\| typeof parsed === 'string' \|\| \(parsed && typeof parsed === 'object'\)\)/);
+    assert.equal((dzSrc.match(/if \(this\._applySelection\(uploaded, 'upload'\) === false\)/g) || []).length, 2);
+    assert.match(dzSrc, /const aborted = Boolean\(rollbackAbort\?\.signal\?\.aborted \|\| err\?\.name === 'AbortError'\);/);
+    assert.match(dzSrc, /if \(!compRes\.ok \|\| !compJsonValid \|\| !isCompObj \|\| compData\.ok !== true\)/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /this\.cancelSearchTimers\(\);\s*this\.cancelRecursiveSearch\(\);\s*clearTimeout\(this\._treeSearchTimer\);/);
+    assert.match(brSrc, /this\._prefetchInFlight\?\.clear\?\.\(\);\s*this\._prefetchMeta\?\.clear\?\.\(\);/);
+    assert.match(brSrc, /if \(this\.isServerPaginatedDirectory\?\.\(\)\) \{\s*if \(curKey\) \{\s*this\.dirCache\?\.delete\?\.\(curKey\);/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /parsed\.searchParams\.set\('locale', detail\.locale\.trim\(\)\);/);
+    assert.match(navSrc, /ctrl\.volumeSelectTarget\.value = ctrl\.volumeValue;/);
+});
+
+test('Sweep 136: dropzone compJsonValid/XHR/initData object guards, DOM clobbering, rollback aborted flag, sibling normalize, upload_engine direct complete JSON, browser wasTrash+search cleanup, opaque URL base, PDF same-origin & hasOwnProperty', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /Element\.prototype\.hasAttribute\.call\(el, 'data-fm-manual-submit'\)/);
+    assert.match(dzSrc, /HTMLFormElement\.prototype\.requestSubmit/);
+    assert.match(dzSrc, /Object\.prototype\.hasOwnProperty\.call\(this\.i18nValue, key\)/);
+    assert.match(dzSrc, /const normalized = this\._normalizeApiItem\(detail\.item, this\.publicUrlPrefixValue \|\| ''\);/);
+    assert.match(dzSrc, /if \(wasAborted\) \{\s*out\.aborted = true;\s*\}/);
+    assert.match(dzSrc, /if \(!initRes\.ok \|\| !isInitObj \|\| initData\.ok !== true\)/);
+    assert.match(dzSrc, /if \(!compRes\.ok \|\| !compJsonValid \|\| !isCompObj \|\| compData\.ok !== true\)/);
+    assert.match(dzSrc, /if \(xhr\.status >= 200 && xhr\.status < 300 && isObj && data\.ok !== false\)/);
+
+    const ueSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.equal((ueSrc.match(/if \(completeRes\.ok && jsonValid && isCompObj && completeData\.ok === true\)/g) || []).length, 2);
+    assert.match(ueSrc, /if \(!Object\.prototype\.hasOwnProperty\.call\(drivers, vol\) \|\| drivers\[vol\] !== 'AwsS3'\)/);
+
+    const umSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(umSrc, /Object\.prototype\.hasOwnProperty\.call\(directCfg\.volumeDrivers, sourceVolume \|\| ''\)/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /if \(hadActiveSearch && this\.isServerPaginatedDirectory\?\.\(\)\) \{\s*invalidateServerFilteredView\(\);\s*\}/);
+    assert.match(brSrc, /this\.cancelPendingImages\?\.\(this\.contentAreaTarget\);/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /window\.location\.origin !== 'null'/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /if \(isSameOriginPdf\)/);
+});
+
+test('Sweep 137: null-JSON plain-object guards, _colorPreviewRaf cancel race, Twig "0" path/value checks, numeric JSON string hydration, volumeMaxSizes hasOwnProperty, dialog JSON cache keys & marquee body guard', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+    const plainObjGuardRe = /const data = rawData && typeof rawData === 'object' && !Array\.isArray\(rawData\) \? rawData : \{\};/;
+
+    for (const rel of [
+        'assets/js/upload_engine_module.js',
+        'assets/js/image_editor_module.js',
+        'assets/js/trash_module.js',
+        'assets/js/preview_lightbox_module.js',
+        'assets/js/sidebar_async_module.js',
+    ]) {
+        const src = fs.readFileSync(path.join(bundleRoot, rel), 'utf8');
+        assert.match(src, plainObjGuardRe, rel);
+    }
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.equal((navSrc.match(/const data = rawData && typeof rawData === 'object' && !Array\.isArray\(rawData\) \? rawData : \{\};/g) || []).length, 2);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /const errData = rawErrData && typeof rawErrData === 'object' && !Array\.isArray\(rawErrData\) \? rawErrData : \{\};/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /const parsedEntry = JSON\.parse\(entry\);/);
+    assert.match(dzSrc, /res\.json\(\)\.then\(\(raw\) => \(raw && typeof raw === 'object' && !Array\.isArray\(raw\) \? raw : \{\}\)\)/);
+    assert.match(dzSrc, /const safeData = data && typeof data === 'object' && !Array\.isArray\(data\) \? data : \{\};/);
+
+    const secModalSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.equal((secModalSrc.match(/ctrl\.cancelScheduledRender\?\.\('_colorPreviewRaf'\);/g) || []).length, 6);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /this\.cancelScheduledRender\?\.\('_colorPreviewRaf'\);/);
+    assert.match(brSrc, /Object\.prototype\.hasOwnProperty\.call\(directCfg\.volumeMaxSizes, volKey\)/);
+
+    const dlgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dialog_controller.js'), 'utf8');
+    assert.match(dlgSrc, /const path = String\(detail\.path \?\? ''\);/);
+    assert.match(dlgSrc, /const shellKey = JSON\.stringify\(\[profile, iconSet, locale, theme\]\);/);
+    assert.match(dlgSrc, /const cacheKey = JSON\.stringify\(\[profile, volume, path, mode, multiple \? 1 : 0, iconSet, locale, theme, type\]\);/);
+
+    const ddSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/drag_drop_module.js'), 'utf8');
+    assert.equal((ddSrc.match(/if \(document\.body\?\.style\)/g) || []).length, 4);
+
+    const browserTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Browser.html.twig'), 'utf8');
+    assert.match(browserTwig, /this\.path is not same as\(''\)/);
+
+    const eaTwig = fs.readFileSync(path.join(bundleRoot, 'templates/easyadmin/field.html.twig'), 'utf8');
+    assert.match(eaTwig, /eaProfileRaw is not same as\(null\) and eaProfileRaw is not same as\(''\)/);
+    assert.match(eaTwig, /item is not same as\(null\) and item is not same as\(''\)/);
+
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.match(pickerTwig, /set hasValue = value is not same as\(null\) and value is not same as\(''\)/);
+});
+
+test('Sweep 138: lightbox RTL single flip, onTurboBeforeCache statusToken/sessionTrees/probe cleanup, share copyBtn detach guard, forced-colors CSS, focus trap tabindex=-1, dropzone library lock/observer/safeData/scalar 0, picker attr.dir & overlay aria-label', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /data-lb-nav="prev"[^>]*>‹<\/button>/);
+    assert.match(lbSrc, /data-lb-nav="next"[^>]*>›<\/button>/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /this\._flushPendingSessionTrees\?\.\(\);\s*this\._cancelSessionTreePersistTimer\?\.\(\);\s*this\._statusBannerToken = \(this\._statusBannerToken \|\| 0\) \+ 1;/);
+    assert.match(brSrc, /clearTimeout\(this\._itemSizeSaveTimer\);/);
+    assert.match(brSrc, /volume: ds\.volume \|\| this\.volumeValue \|\| ''/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /if \(ctrl\.isDisconnected \|\| !copyBtn\.isConnected\) \{/);
+
+    const kbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/keyboard_module.js'), 'utf8');
+    assert.match(kbSrc, /el\.getAttribute\?\.\('tabindex'\) === '-1'/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(this\._syncingInput \|\| this\._disconnected \|\| !this\.hasInputTarget\) return;/);
+    assert.match(dzSrc, /if \(Array\.isArray\(parsed\) \|\| typeof parsed === 'string' \|\| \(parsed && typeof parsed === 'object'\)\)/);
+    assert.match(dzSrc, /const reportedTotal = Number\(safeData\.total\);/);
+    assert.match(dzSrc, /this\._libraryRenderedLocked = this\._isLocked\(\) \|\| this\._uploading;/);
+    assert.equal((dzSrc.match(/this\._renderLibrary\(\);/g) || []).length >= 5, true);
+
+    const dlgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dialog_controller.js'), 'utf8');
+    assert.match(dlgSrc, /const volume = String\(detail\.volume \?\? ''\);/);
+
+    const apiSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/file_manager_api.js'), 'utf8');
+    assert.match(apiSrc, /volume: opts\.volume \?\? null,\s*path: opts\.path \?\? '',/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /@media \(forced-colors: active\)/);
+
+    const dzCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/dropzone.css'), 'utf8');
+    assert.match(dzCss, /@media \(forced-colors: active\)/);
+
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.equal((pickerTwig.match(/\(hasValue and attr\.dir is not defined\) \? 'dir="ltr"' : ''/g) || []).length, 2);
+
+    const overlaysTwig = fs.readFileSync(path.join(bundleRoot, 'templates/base/parts/_overlays.html.twig'), 'utf8');
+    assert.match(overlaysTwig, /role="dialog" aria-modal="true" aria-label="\{\{ t\['actions\.preview'\] \}\}"/);
+});
+
+test('Sweep 139: RTL explicit dir=ltr isolation, 8-theme dark scoping, usage guard ARIA/abort, trash_module cache scope & Array.isArray, move_modal roving tabindex, upload progressbar ARIA, picker gallery a11y/focus/bounds, forced-colors cards, dialog staleness order, bg tree abort isolation, context menu editMeta focus & inspector single probe', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.doesNotMatch(coreCss, /^\[dir="rtl"\] \.liveux-fm-progress-bar/m);
+    assert.match(coreCss, /:is\(\[dir="rtl"\]\.liveux-fm-root, \[dir="rtl"\] \.liveux-fm-root:not\(\[dir="ltr"\]\)\) \.liveux-fm-progress-bar/);
+    assert.doesNotMatch(coreCss, /^\[data-fm-color-scheme="dark"\] \[data-liveux-theme=/m);
+    assert.equal((coreCss.match(/\.liveux-fm-root\[data-fm-color-scheme="dark"\] \[data-liveux-theme=/g) || []).length, 8);
+    assert.match(coreCss, /\.liveux-fm-picker-card:focus-visible,/);
+    assert.match(coreCss, /:is\(\.liveux-fm-card, \.liveux-fm-folder-tile, \.liveux-fm-list-row\)\.is-selected,/);
+
+    const crudSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/crud_modals_module.js'), 'utf8');
+    assert.match(crudSrc, /liveux-fm-usage-alert is-warn" role="alert"/);
+    assert.match(crudSrc, /liveux-fm-usage-clean" role="status"/);
+    assert.match(crudSrc, /ctrl\._registerModalCloseCleanup\?\.\(precheckCleanupKey, precheckCleanup\);/);
+
+    const trashSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trashSrc, /renderTrash\(ctrl, Array\.isArray\(data\.entries\) \? data\.entries : \[\]\);/);
+    assert.match(trashSrc, /if \(ctrl\.isDisconnected \|\| \(ctrl\.profileValue \|\| ''\) !== sourceProfile\) \{\s*return;\s*\}\s*ctrl\.invalidateClientCaches\(\);/);
+
+    const moveSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/move_modal_module.js'), 'utf8');
+    assert.match(moveSrc, /const setTabFocusRow = \(row\) =>/);
+    assert.match(moveSrc, /tabindex="\$\{active \? '0' : '-1'\}"/);
+    assert.match(moveSrc, /tabindex="\$\{rootActive \? '0' : '-1'\}"/);
+
+    const uploadModalSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(uploadModalSrc, /role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="\$\{pct\}"/);
+    assert.match(uploadModalSrc, /entry\.bar\.setAttribute\?\.\('aria-valuenow', String\(pct\)\);/);
+
+    const pgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/picker_gallery_module.js'), 'utf8');
+    assert.match(pgSrc, /fromIndex < 0 \|\| toIndex < 0 \|\| fromIndex >= nodes\.length/);
+    assert.equal((pgSrc.match(/aria-label="\$\{ctrl\.escapeAttr\(filename\)\}"/g) || []).length, 3);
+
+    const dlgRtSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/dialog_runtime_module.js'), 'utf8');
+    assert.match(dlgRtSrc, /const rawHtml = await res\.text\(\);\s*if \(ctrl\.isDisconnected \|\| controller\.signal\.aborted/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /const isBackgroundOtherVolume = isBgToken \|\| \(allowOtherVolume && requestedVol !== ctrl\.volumeValue\);/);
+
+    const ctxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/context_menu_module.js'), 'utf8');
+    assert.match(ctxSrc, /c\.openFileMetadataModal\(found\);\s*\} else \{\s*c\.restoreRootFocus\?\.\(\);/);
+
+    const inspSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/inspector_module.js'), 'utf8');
+    assert.match(inspSrc, /if \(showDimsRow && thumbsEnabled\) \{\s*scheduleImageDimensionProbe\(ctrl, activeItem, dimKey, probeSrc, cachedDimText !== null\);/);
+});
+
+test('Sweep 140: crud _registerModalCloseCleanup key+fn, bgTree per-volume abort map & token split, move_modal roving tabindex collapse/expand/click, picker non-nested dropzone buttons & navigation_async debounce/drift/cache guards', () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const crudSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/crud_modals_module.js'), 'utf8');
+    assert.match(crudSrc, /ctrl\._registerModalCloseCleanup\?\.\(precheckCleanupKey, precheckCleanup\);/);
+    assert.match(crudSrc, /ctrl\._modalCloseCleanups\?\.delete\?\.\(precheckCleanupKey\);/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /ctrl\._bgTreeAbortControllers instanceof Map/);
+    assert.match(sbSrc, /const seq = \(ctrl\._bgTreeSeq = \(ctrl\._bgTreeSeq \|\| 0\) \+ 1\);/);
+    assert.match(sbSrc, /ctrl\._bgTreeAbortControllers\?\.get\?\.\(requestedVol\) === controller/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /this\._bgTreeLoadTokens instanceof Map/);
+
+    const moveSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/move_modal_module.js'), 'utf8');
+    assert.match(moveSrc, /if \(existingTab0\.length > 1\) \{\s*newActive\.setAttribute\?\.\('tabindex', '-1'\);/);
+    assert.match(moveSrc, /existingUl\.remove\(\);\s*if \(!treeBox\.querySelector\?\.\('\[role="treeitem"\]\[tabindex="0"\]'\)\) \{\s*row\.setAttribute\?\.\('tabindex', '0'\);/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /!ctrl\.serverSearchTimer && !ctrl\.recursiveTimer/);
+    assert.match(navSrc, /\} else if \(wantsTree && ok\) \{/);
+    assert.equal((navSrc.match(/&& !ctrl\.recursiveTimer/g) || []).length >= 5, true);
+    assert.equal((navSrc.match(/\|\| hasServerPageDrift\(\)\)/g) || []).length, 2);
+
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.match(pickerTwig, /data-liveux--file-manager-bundle--picker|data-\{\{ ctrl \}\}-target="fileLabel">\{\{ hasValue \? value : emptyPlaceholder \}\}<\/div><\/div><div class="liveux-fm-row-sm liveux-fm-picker-dz-actions">/);
+});
+
+test('Sweep 141: bgTree isBgToken forwarding, _abortTreeFetches lifecycle cleanup, nav profile/timer guards, lexical discrete update, ARIA group roles, editor save scope & controls, clipboard profile guard & dz spacing', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /mod\.refreshFullTree\(this, force, serverRefresh, allowHidden, requestedVol, loadToken, hasExplicitTargetVol, isBackgroundVol\);/);
+    assert.match(brSrc, /_abortTreeFetches\(\) \{/);
+    assert.match(brSrc, /this\._bgTreeAbortControllers = new Map\(\);/);
+    assert.equal((brSrc.match(/this\._abortTreeFetches\(\);/g) || []).length, 5);
+
+    const sbMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/sidebar_async_module.js')).href);
+    const prevFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    try {
+        globalThis.fetch = async () => {
+            fetchCalls += 1;
+            return {
+                status: 200,
+                ok: true,
+                headers: { get: () => null },
+                json: async () => ({ ok: true, tree: [] }),
+            };
+        };
+        const fakeCtrl = {
+            isDisconnected: false,
+            volumeValue: 'local',
+            profileValue: 'default',
+            localeValue: 'en',
+            showTreeValue: true,
+            hasSidebarTarget: true,
+            treeUrlValue: '/_fm/tree',
+            treeCache: new Map(),
+            treeEtags: new Map(),
+            _treeLoadToken: 99,
+            _bgTreeLoadTokens: new Map([['s3', 7]]),
+            _bgTreeAbortControllers: new Map(),
+            _bgTreeSeq: 0,
+            _getApiUrl: () => '/_fm/tree',
+            renderSidebarTree: () => { },
+            persistSessionTree: () => { },
+        };
+        await sbMod.refreshFullTree(fakeCtrl, true, false, true, 's3', 7, true, true);
+        assert.equal(fetchCalls, 1, 'Background tree fetch must check per-volume _bgTreeLoadTokens rather than _treeLoadToken');
+    } finally {
+        globalThis.fetch = prevFetch;
+    }
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.equal((navSrc.match(/\(ctrl\.profileValue \|\| ''\) === requestedProfile && \(ctrl\.volumeValue \|\| ''\) === requestedVolume/g) || []).length, 2);
+    assert.match(navSrc, /if \(driftTargetPage !== null && typeof ctrl\.fetchServerPage === 'function' && !ctrl\.serverSearchTimer && !ctrl\.recursiveTimer\)/);
+
+    const lexSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/lexical_adapter.js'), 'utf8');
+    assert.match(lexSrc, /inserted\.push\(\.\.\.createdFiles\);\s*\}\s*\}, \{ discrete: true \}\);/);
+
+    const pgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/picker_gallery_module.js'), 'utf8');
+    assert.equal((pgSrc.match(/role="group" tabindex="/g) || []).length, 3);
+    assert.match(pgSrc, /if \(e\.altKey \|\| e\.ctrlKey \|\| e\.metaKey \|\| e\.isComposing\)/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /<div class="liveux-fm-quota-stacked" role="group" aria-label=/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /\.liveux-fm-picker-dz-actions \{ justify-content: center; margin-top: 8px; \}/);
+
+    const edSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(edSrc, /const saveLoadingScope = `editor:\$\{this\._editorSaveSeq = \(this\._editorSaveSeq \|\| 0\) \+ 1\}`;/);
+    assert.match(edSrc, /if \(maxWInput\) \{\s*maxWInput\.disabled = isSaving;/);
+    assert.match(edSrc, /if \(maxHInput\) \{\s*maxHInput\.disabled = isSaving;/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /if \(!ctrl\.isDisconnected && \(ctrl\.profileValue \|\| ''\) === sourceProfile\) \{\s*ctrl\.invalidateClientCaches\(\);/);
+    assert.match(clipSrc, /typeof ctrl\.formatNumber === 'function' \? ctrl\.formatNumber\(count\) : String\(count\)/);
+
+    const dndSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/drag_drop_module.js'), 'utf8');
+    assert.doesNotMatch(dndSrc, /if \(document\.body\?\.style\) \{\s*if \(document\.body\?\.style\)/);
+});
+
+test('Sweep 142: multipart signed headers & part validation, CSS linear url-comment scan, invalidateScope tree abort, ETag deletion, dropzone rollback seq & inherited RTL, progress clamp, IME guard, adapter hardening, context menu idx>0 & triple-encoding/ADS guards', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const engSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(engSrc, /blob,\s*part\.headers \|\| \{\},/);
+    assert.match(engSrc, /!Number\.isInteger\(partNum\) \|\| partNum < 1 \|\| !Number\.isFinite\(state\.partSize\) \|\| state\.partSize <= 0 \|\| !Number\.isFinite\(partSize\) \|\| partSize <= 0/);
+    assert.match(engSrc, /if \(!presignData\.completionToken\) \{/);
+    assert.match(engSrc, /job\.directSingle = null;\s*job\.directMultipart = null;/);
+
+    const cssMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/css_sanitizer_module.js')).href);
+    assert.equal(cssMod.hasUnsafeCssValue('url(/*x*/#a)'), true);
+    assert.equal(cssMod.hasUnsafeCssValue('url('.repeat(5000)), true);
+
+    const urlMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/url_guard_module.js')).href);
+    assert.equal(urlMod.isSafeUrl('/uploads/%25252e%25252e/secret.txt'), false);
+    assert.equal(urlMod.isSafeRelativePath('dir/file.txt:stream'), false);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /const bgCtrl = this\._bgTreeAbortControllers\?\.get\?\.\(targetVol\);/);
+    assert.match(brSrc, /fill="currentColor" aria-hidden="true"/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /\} else \{\s*ctrl\.treeEtags\?\.delete\?\.\(requestedVol\);/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.doesNotMatch(dzSrc, /_isSessionUploaded\(/);
+    assert.match(dzSrc, /const rollbackSeq = \(this\._rollbackSeq = \(this\._rollbackSeq \|\| 0\) \+ 1\);/);
+    assert.match(dzSrc, /if \(this\._rollbackSeq === rollbackSeq\) \{\s*this\._rollingBack = false;/);
+    assert.match(dzSrc, /if \(d === 'rtl' \|\| d === 'ltr'\) \{\s*dirVal = d;/);
+
+    const umSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(umSrc, /const pct = Number\.isFinite\(rawPct\) \? Math\.max\(0, Math\.min\(100, rawPct\)\) : 0;/);
+
+    const kbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/keyboard_module.js'), 'utf8');
+    assert.match(kbSrc, /event\.isComposing \|\| event\.keyCode === 229/);
+    assert.match(kbSrc, /summary:not\(\[hidden\]\)/);
+
+    const ctxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/context_menu_module.js'), 'utf8');
+    assert.match(ctxSrc, /items\.some\(\(row, idx\) => idx > 0 &&/);
+
+    const adGuard = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/integrations/_url_guard.js')).href);
+    assert.equal(adGuard.isImageUrl('/dl?path=a.png&path=b.exe'), false);
+
+    const lexSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/lexical_adapter.js'), 'utf8');
+    assert.match(lexSrc, /activeSel\.collapseToEnd\(\);/);
+    const tipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/tiptap_adapter.js'), 'utf8');
+    assert.match(tipSrc, /editor\.view\?\.dom\?\.isConnected === false/);
+    assert.match(tipSrc, /rel: 'noopener noreferrer'/);
+    const sumSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/summernote_adapter.js'), 'utf8');
+    assert.match(sumSrc, /isNewWindow: false, rel: 'noopener noreferrer'/);
+    const tinySrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/tinymce_adapter.js'), 'utf8');
+    assert.match(tinySrc, /typeof callback !== 'function'/);
+
+    const crudSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/crud_modals_module.js'), 'utf8');
+    assert.match(crudSrc, /preloadedUsage\.policy !== 'block'/);
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.doesNotMatch(secSrc, /Object\.hasOwn\(/);
+
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.match(pickerTwig, /button_label is not same as\(null\) and button_label is not same as\(''\)/);
+    const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
+    assert.match(dzTwig, /this\.label is not same as\(null\) and this\.label is not same as\(''\)/);
+    const sbTwig = fs.readFileSync(path.join(bundleRoot, 'templates/base/parts/_sidebar.html.twig'), 'utf8');
+    assert.match(sbTwig, /role="separator" aria-orientation="vertical" aria-label=/);
+});
+
+test('Sweep 143: adapter null-entry guards, dialog_runtime rawtext/ping/is/cite, lexical backward collapse, nav dirRequestToken drift reset, keyboard volumes, color hex validation, move focus restore, invalidateScope tree abort, dropzone driver check & +N aria-labels', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    for (const adapter of ['ckeditor5_adapter.js', 'editorjs_adapter.js', 'quill_adapter.js', 'summernote_adapter.js', 'tiptap_adapter.js', 'trix_adapter.js']) {
+        const src = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations', adapter), 'utf8');
+        assert.match(src, /const rawUrl = file\?\.url \|\| file\?\.path \|\| '';/, `${adapter} must guard null entries`);
+    }
+
+    const dlgRtSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/dialog_runtime_module.js'), 'utf8');
+    assert.match(dlgRtSrc, /'noscript', 'noembed', 'noframes', 'xmp', 'plaintext', 'portal', 'fencedframe', 'param'/);
+    assert.match(dlgRtSrc, /'cite', 'longdesc', 'manifest', 'usemap'/);
+    assert.match(dlgRtSrc, /name === 'ping'/);
+    assert.match(dlgRtSrc, /name === 'is'/);
+    assert.match(dlgRtSrc, /if \(tagLower === 'template' && el\.content\)/);
+
+    const lexSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/integrations/lexical_adapter.js'), 'utf8');
+    assert.match(lexSrc, /activeSel\.isBackward\?\.\(\) && typeof activeSel\.focus\.set === 'function'/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.equal((navSrc.match(/requestToken: undefined, dirRequestToken: undefined/g) || []).length, 2);
+
+    const kbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/keyboard_module.js'), 'utf8');
+    assert.match(kbSrc, /openMoveModal\(first\.path, first\.name, first\.kind === 'folder', typeof first\.volume === 'string'/);
+    assert.match(kbSrc, /openCloneModal\(item\.path, item\.name, typeof item\.volume === 'string'/);
+    assert.match(kbSrc, /openFolderColorModal\(item\.path, item\.name, item\.color \|\| '', item\.icon \|\| '', typeof item\.volume === 'string'/);
+    assert.match(kbSrc, /openRenameModal\(first\.path, first\.name, typeof first\.volume === 'string'/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /const vol = typeof item\.volume === 'string' \? item\.volume : this\.volumeValue;/);
+    assert.match(brSrc, /directToken && presignAbortUrl && this\.isSafeHttpOrPathUrl\(presignAbortUrl\)/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /const normalizeHexInput = \(raw\) =>/);
+    assert.match(secSrc, /hexInput\.setAttribute\('aria-invalid', 'true'\);/);
+
+    const moveSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/move_modal_module.js'), 'utf8');
+    assert.match(moveSrc, /const hadFocusInTree = Boolean/);
+    assert.match(moveSrc, /role="note" aria-label=/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /\} else if \(cfg\.driver !== 'AwsS3'\)/);
+    assert.match(dzSrc, /this\._rollbackSeq !== rollbackSeq/);
+    assert.match(dzSrc, /class="liveux-fm-dz-lib-more" aria-label="/);
+
+    const adGuard = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/integrations/_url_guard.js')).href);
+    assert.equal(adGuard.isImageUrl('/dl?path=%ZZ&path=photo.jpg'), false);
+    assert.equal(adGuard.isImageUrl('/dl?path=evil.html%23.png'), false);
+
+    const engSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(engSrc, /state\.completedParts\.has\(Number\(p\.partNumber\)\)/);
+    assert.match(engSrc, /if \(!presignData\.completionToken\) \{/);
+    assert.match(engSrc, /Boolean\(ctrl\.isDisconnected\)/);
+
+    const trashSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trashSrc, /moreBtn\.setAttribute\?\.\('aria-label'/);
+    const umSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(umSrc, /role="note" aria-label=/);
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /contentType\.includes\('text\/html'\)/);
+    const eaTwig = fs.readFileSync(path.join(bundleRoot, 'templates/easyadmin/field.html.twig'), 'utf8');
+    assert.match(eaTwig, /aria-label="\+\{\{ items\|length - 4 \}\}"/);
+});
+
+test('Sweep 144: dropzone fail-closed driver/shortcuts/focus/rollbackSeq/forced-colors, invalidateScope bg token, color modal rAF/aria-invalid, drag_drop profile guard, lightbox resize/inline dedup, picker dir=auto, theme dedup & upload_engine MIME dedup', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /if \(Array\.isArray\(cfg\.volumeDrivers\)\) \{\s*return false;\s*\}/);
+    assert.match(dzSrc, /\} else if \(cfg\.driver !== 'AwsS3'\) \{/);
+    assert.match(dzSrc, /event\.isComposing \|\| event\.keyCode === 229 \|\| event\.altKey \|\| event\.ctrlKey \|\| event\.metaKey/);
+    assert.match(dzSrc, /this\._rollbackSeq = \(this\._rollbackSeq \|\| 0\) \+ 1;\s*this\._clearQueuedFiles\(\);/);
+    assert.match(dzSrc, /const hadFocusInMore = isAppend/);
+
+    const dzCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/dropzone.css'), 'utf8');
+    assert.match(dzCss, /\.liveux-fm-dz-tab\.is-active,\s*\.liveux-fm-dz-lib-card\.is-selected/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /this\._bgTreeLoadTokens\.set\(targetVol, \(this\._bgTreeLoadTokens\.get\(targetVol\) \|\| 0\) \+ 1\);/);
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.match(secSrc, /let pendingNativeColor = null;/);
+    assert.match(secSrc, /const isFocalCoord = \(v\) => \(typeof v === 'number'/);
+
+    const ddSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/drag_drop_module.js'), 'utf8');
+    assert.equal((ddSrc.match(/if \(ctrl\.isDisconnected \|\| \(ctrl\.profileValue \|\| ''\) !== sourceProfile\)/g) || []).length >= 4, true);
+    assert.match(ddSrc, /cleanName\.includes\('\/'\) \|\| cleanName\.includes\('\\\\'\)/);
+    assert.match(ddSrc, /bulkCount\.textContent = typeof ctrl\.formatNumber === 'function'/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /const stageChanged = hasBaseStage && \(/);
+    assert.match(lbSrc, /p\.set\('inline', '1'\);/);
+
+    const pgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/picker_gallery_module.js'), 'utf8');
+    assert.match(pgSrc, /cur = cur\.parentElement;/);
+    assert.equal((pgSrc.match(/dir="auto"/g) || []).length, 2);
+
+    const trashSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trashSrc, /ctrl\._treeLoadToken = \(ctrl\._treeLoadToken \|\| 0\) \+ 1;\s*ctrl\._activeTreeVol = null;\s*if \(ctrl\.treeAbortController\)/);
+
+    const dlgRtSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/dialog_runtime_module.js'), 'utf8');
+    assert.match(dlgRtSrc, /&& SCHEME_DENY_ATTRS\.has\(localName\)/);
+
+    const inspSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/inspector_module.js'), 'utf8');
+    assert.match(inspSrc, /const isFocalCoord = \(v\) => \(typeof v === 'number'/);
+
+    const umSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(umSrc, /const rawAllow = typeof ctrl\._memoJsonValue === 'function'/);
+
+    const engSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.equal((engSrc.match(/'application\/x-perl'/g) || []).length, 1);
+    assert.equal((engSrc.match(/'text\/x-perl'/g) || []).length, 1);
+    assert.equal((engSrc.match(/'application\/x-ruby'/g) || []).length, 1);
+    assert.equal((engSrc.match(/'text\/x-ruby'/g) || []).length, 1);
+
+    const urlMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/url_guard_module.js')).href);
+    const themeMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/theme_css_module.js')).href);
+    assert.equal(urlMod.LAZY_BUILTIN_THEMES, themeMod.LAZY_BUILTIN_THEMES);
+
+    const eaTwig = fs.readFileSync(path.join(bundleRoot, 'templates/easyadmin/field.html.twig'), 'utf8');
+    assert.match(eaTwig, /role="note" aria-label="\+\{\{ items\|length - 4 \}\}"/);
+});
+
+test('Sweep 145: pendingNativeColor clear, dropzone firstNewIdx & tif/tiff, lightbox resize reset, per-volume bgTree tokens, trash error clear, drag_drop truncReason & profile walk, daisyui @supports order, Dropzone twig cleanup & cross-volume editor', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const secSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/secondary_modals_module.js'), 'utf8');
+    assert.equal((secSrc.match(/pendingNativeColor = null;/g) || []).length >= 7, true);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /'tif', 'tiff'/);
+    assert.match(dzSrc, /const priorPaths = isAppend \? new Set\(this\._libraryItems\.map/);
+    assert.match(dzSrc, /const firstNewIdx = isAppend/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /if \(stageChanged\) \{\s*img\.style\.width = '';\s*img\.style\.height = '';\s*img\.style\.maxWidth = '';\s*img\.style\.maxHeight = '';\s*img\.style\.transform = '';/);
+
+    const trashSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trashSrc, /function renderTrashError\(ctrl, message\)/);
+    assert.equal((trashSrc.match(/renderTrashError\(ctrl, msg\);/g) || []).length, 3);
+
+    const ddSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/drag_drop_module.js'), 'utf8');
+    assert.match(ddSrc, /let scanTruncReason = null;/);
+    assert.match(ddSrc, /scanTruncReason === 'depth'/);
+    assert.match(ddSrc, /scanTruncReason === 'dirs'/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    const darkFallbackIdx = coreCss.indexOf('--liveux-fm-accent-hover: #b0b8ff;');
+    const darkColorMixIdx = coreCss.indexOf('--liveux-fm-accent-hover: color-mix(in srgb, var(--color-primary, #949eff)');
+    assert.equal(darkFallbackIdx > 0 && darkColorMixIdx > darkFallbackIdx, true);
+
+    const inspSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/inspector_module.js'), 'utf8');
+    assert.match(inspSrc, /curCtrl\.openImageEditorModal\(item\.path, item\.name, item\.url, item\.downloadUrl, itemVol\);/);
+    const imgEdSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(imgEdSrc, /const targetVol = typeof volume === 'string' && volume !== ''/);
+
+    const urlSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/url_guard_module.js'), 'utf8');
+    assert.match(urlSrc, /link\[rel="stylesheet"\]\[href\*="file-manager-bundle\/styles\/browser"\]/);
+
+    const themeSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/theme_css_module.js'), 'utf8');
+    assert.doesNotMatch(themeSrc, /clean === 'bootstrap5'/);
+
+    const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
+    assert.doesNotMatch(dzTwig, /data-fm-theme/);
+    assert.match(dzTwig, /this\.name is not same as\(''\)/);
+    assert.match(dzTwig, /_maxLabel is not same as\(''\)/);
+    assert.match(dzTwig, /role="tablist" aria-label="/);
+});
+
+test('Sweep 146: trash error back action, cross-volume editor arg forwarding, unified bg/active tree tokens, upload ext rules & profile scopes, lightbox scrollbar guard, explicit root path, daisyui explicit dark isolation, picker hash order, Dropzone data-model, forced-colors overlays & pinBtn guard', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const trashSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.doesNotMatch(trashSrc, /data-fm-trash-back/);
+    assert.match(trashSrc, /function renderTrashError[\s\S]*?data-action="\$\{CTRL\}#toggleTrash"/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /openImageEditorModal\(path, name, url, downloadUrl = null, volume = null\)/);
+    assert.match(brSrc, /this\._activeTreeVol = requestedVol;/);
+    assert.match(brSrc, /this\._bgTreeLoadTokens\.clear\(\);/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /ctrl\._bgTreeLoadTokens\.delete\(requestedVol\);/);
+
+    const ctxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/context_menu_module.js'), 'utf8');
+    assert.match(ctxSrc, /c\.openImageEditorModal\(path, name, url, downloadUrl, targetVol\);/);
+    const kbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/keyboard_module.js'), 'utf8');
+    assert.match(kbSrc, /ctrl\.openImageEditorModal\(item\.path, item\.name, item\.url, item\.downloadUrl, typeof item\.volume === 'string'/);
+
+    const engMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/upload_engine_module.js')).href);
+    assert.equal(engMod.matchesMimePatternList('image/jpeg', ['jpg', 'png'], 'photo.jpg'), true);
+    assert.equal(engMod.matchesMimePatternList('text/plain', ['jpg', 'png'], 'notes.txt'), false);
+    assert.equal(engMod.matchesMimePatternList('', ['.php'], 'shell.php'), true);
+
+    const engSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(engSrc, /const scopeKey = `\$\{prof\}\\0\$\{vol\}`;/);
+
+    const navSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/navigation_async_module.js'), 'utf8');
+    assert.match(navSrc, /if \(explicitDetailPath && typeof detail\.path === 'string'\) \{/);
+
+    const lbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/preview_lightbox_module.js'), 'utf8');
+    assert.match(lbSrc, /const hasBaseStage = Boolean\(img\.dataset && img\.dataset\.baseStageW && img\.dataset\.baseStageH\);/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    const darkMixBlock = coreCss.slice(coreCss.indexOf('/* Dark explicit') === -1 ? coreCss.indexOf('--liveux-fm-accent-hover: #b0b8ff;') : 0, coreCss.indexOf('.liveux-fm-picker[data-fm-color-scheme="light"][data-liveux-theme="daisyui"]'));
+    assert.doesNotMatch(darkMixBlock.slice(darkMixBlock.indexOf('@supports')), /\[data-fm-color-scheme="dark"\]/);
+    assert.match(coreCss, /\.liveux-fm-focal-dot \{\s*forced-color-adjust: none;/);
+    assert.match(coreCss, /\.liveux-fm-swatches button\[aria-pressed="true"\] \{\s*outline: 2px solid Highlight;/);
+
+    const pickerTwig = fs.readFileSync(path.join(bundleRoot, 'templates/form/picker.html.twig'), 'utf8');
+    assert.match(pickerTwig, /dropzoneNoHash = hasValue \? value\|split\('#'\)\|first : ''/);
+
+    const dzTwig = fs.readFileSync(path.join(bundleRoot, 'templates/components/Dropzone.html.twig'), 'utf8');
+    assert.match(dzTwig, /_isExactModel \? '' : _attrKey/);
+    assert.match(dzTwig, /role="tablist" aria-label="\{\{ _i18n\['dropzone_widget\.tab_upload'\]/);
+
+    const clipSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/clipboard_bulk_module.js'), 'utf8');
+    assert.match(clipSrc, /if \(!key \|\| \(ctrl\.togglingPinPaths && ctrl\.togglingPinPaths\.has\(pinKey\)\)\)/);
+    assert.match(clipSrc, /pinBtn === activeBtn && \(ctrl\.profileValue \|\| ''\) === sourceProfile/);
+});
+
+test('Sweep 147: context_menu targetVol fix, dialog explicitPath & sheet check, editor cached volume guard, bgTree early-return cleanup, upload wildcard & foreign-profile retain, SVG-only modal direct, move_modal error, cutSet profile, keyboard trap/trash, url_guard sheet check, dotfile ext & focal ::after', async () => {
+    const bundleRoot = path.resolve(__dirname, '../..');
+
+    const ctxSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/context_menu_module.js'), 'utf8');
+    assert.doesNotMatch(ctxSrc, /\bmenuVolume\b/);
+    assert.match(ctxSrc, /c\._activeDirFetchKey = null;/);
+
+    const dlgSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dialog_controller.js'), 'utf8');
+    assert.match(dlgSrc, /explicitPath: detail\.path !== undefined && detail\.path !== null/);
+    assert.match(dlgSrc, /if \(link\.sheet\) \{\s*return true;\s*\}/);
+
+    const brSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/browser_controller.js'), 'utf8');
+    assert.match(brSrc, /const matchesTargetVol = \(it\) => Boolean\(it\)/);
+    assert.match(brSrc, /this\.clipboard\.profile === \(this\.profileValue \|\| ''\)/);
+
+    const imgEdSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/image_editor_module.js'), 'utf8');
+    assert.match(imgEdSrc, /const matchesTargetVol = \(it\) => Boolean\(it\)/);
+
+    const engMod = await import(pathToFileURL(path.join(bundleRoot, 'assets/js/upload_engine_module.js')).href);
+    assert.equal(engMod.matchesMimePatternList('', ['*/*'], 'README'), true);
+    assert.equal(engMod.matchesMimePatternList('', ['*'], 'foo.'), true);
+
+    const engSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_engine_module.js'), 'utf8');
+    assert.match(engSrc, /deferredForeignScopes\.set\(scopeKey, dirs\);/);
+
+    const umSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/upload_modal_module.js'), 'utf8');
+    assert.match(umSrc, /const svgOnlyAllow = allowList\.length > 0/);
+    assert.match(umSrc, /&& !svgOnlyAllow/);
+
+    const moveSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/move_modal_module.js'), 'utf8');
+    assert.match(moveSrc, /if \(!ctrl\.treeCache\.has\(sourceVolume\)/);
+
+    const kbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/keyboard_module.js'), 'utf8');
+    assert.match(kbSrc, /\[inert\], \[aria-hidden="true"\], fieldset\[disabled\]/);
+    assert.match(kbSrc, /resolveVerticalArrowIndex\(ctrl, cards, paths, idx, arrowKey, activeViewMode\);/);
+
+    const sbSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/sidebar_async_module.js'), 'utf8');
+    assert.match(sbSrc, /ctrl\.treeAbortController = null;\s*ctrl\._activeTreeVol = null;/);
+
+    const urlSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/url_guard_module.js'), 'utf8');
+    assert.match(urlSrc, /if \(coreLink\?\.sheet\) \{/);
+
+    const trashSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/trash_module.js'), 'utf8');
+    assert.match(trashSrc, /ctrl\._activeTreeVol = null;/);
+
+    const dzSrc = fs.readFileSync(path.join(bundleRoot, 'assets/controllers/dropzone_controller.js'), 'utf8');
+    assert.match(dzSrc, /return dot >= 0 && dot < clean\.length - 1/);
+
+    const coreCss = fs.readFileSync(path.join(bundleRoot, 'assets/styles/core.css'), 'utf8');
+    assert.match(coreCss, /\.liveux-fm-focal-dot::after \{\s*background: HighlightText;\s*\}/);
+
+    const dlgRtSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/dialog_runtime_module.js'), 'utf8');
+    assert.doesNotMatch(dlgRtSrc, /name === 'ping' \|\| localName === 'ping'/);
+
+    const actSrc = fs.readFileSync(path.join(bundleRoot, 'assets/js/action_runtime_module.js'), 'utf8');
+    assert.match(actSrc, /const localeKey = String\(ctrl\.localeValue \?\? ''\)\.trim\(\) \|\| 'en';/);
 });
 
 

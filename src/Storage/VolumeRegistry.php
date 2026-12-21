@@ -63,7 +63,13 @@ final class VolumeRegistry implements ResetInterface
             return $base . '|bypass:' . $profile->name;
         }
 
-        return $base . '|scope:' . $profile->name;
+        try {
+            $tenantKey = $this->pathResolver->getCurrentUserKeyForProfile($profile) ?? 'bypass';
+        } catch (AccessDeniedException) {
+            $tenantKey = 'anon_denied';
+        }
+
+        return $base . '|scope:' . $profile->name . ':' . $tenantKey;
     }
 
     /**
@@ -71,9 +77,9 @@ final class VolumeRegistry implements ResetInterface
      * raw volume (from `getRawVolumeForProfile()`) so callers needing both raw and resolved
      * definitions avoid a second profile/config lookup.
      */
-    public function resolveRawVolume(VolumeConfig $rawVolume, ?ProfileConfig $profile = null): VolumeConfig
+    public function resolveRawVolume(VolumeConfig $rawVolume, ?ProfileConfig $profile = null, ?DateTimeImmutable $fixedDate = null): VolumeConfig
     {
-        return $this->resolveDynamicVolume($rawVolume, null, null, $profile);
+        return $this->resolveDynamicVolume($rawVolume, $fixedDate, null, $profile);
     }
 
     public function getStorageFactory(): StorageFactoryInterface
@@ -190,17 +196,27 @@ final class VolumeRegistry implements ResetInterface
      *
      * @return list<VolumeConfig>
      */
-    public function getAllResolvedVolumes(): array
+    public function getAllResolvedVolumes(?DateTimeImmutable $fixedDate = null): array
     {
+        $snapshotDate = $fixedDate ?? new DateTimeImmutable();
         $configuredVolumes = $this->configProvider->getVolumes();
         $profileNames = $this->configProvider->getProfileNames();
-        $memoKey = $this->pathResolver->getCurrentUserId() . '|' . date('Y-m-d');
+        $memoKey = $this->pathResolver->getCurrentUserId() . '|' . $snapshotDate->format('Y-m-d');
         $profiles = [];
         foreach ($profileNames as $profileName) {
             $profile = $this->configProvider->getProfile($profileName);
             $profiles[] = $profile;
             if ($profile->isUserScopeEnabled()) {
-                $memoKey .= '|' . $profile->name . ':' . ($this->pathResolver->canBypassUserScope($profile) ? '1' : '0');
+                if ($this->pathResolver->canBypassUserScope($profile)) {
+                    $memoKey .= '|' . $profile->name . ':bypass';
+                } else {
+                    try {
+                        $tenantKey = $this->pathResolver->getCurrentUserKeyForProfile($profile) ?? 'bypass';
+                    } catch (AccessDeniedException) {
+                        $tenantKey = 'anon_denied';
+                    }
+                    $memoKey .= '|' . $profile->name . ':' . $tenantKey;
+                }
             }
         }
         if (isset($this->allResolvedVolumesMemo[$memoKey])) {
@@ -213,7 +229,8 @@ final class VolumeRegistry implements ResetInterface
             $prefix = is_string($resolved->driverOptions['prefix'] ?? null) ? $resolved->driverOptions['prefix'] : '';
             $bucket = is_string($resolved->driverOptions['bucket'] ?? null) ? $resolved->driverOptions['bucket'] : '';
             $service = is_string($resolved->driverOptions['service'] ?? null) ? $resolved->driverOptions['service'] : '';
-            $key = $resolved->name . "\0" . $resolved->driver . "\0" . ($resolved->path ?? '') . "\0" . $prefix . "\0" . $bucket . "\0" . $service;
+            $endpoint = PathNormalizer::normalizeS3Endpoint((string) (is_string($resolved->driverOptions['endpoint'] ?? null) ? $resolved->driverOptions['endpoint'] : ''));
+            $key = $resolved->name . "\0" . $resolved->driver . "\0" . ($resolved->path ?? '') . "\0" . $prefix . "\0" . $bucket . "\0" . $service . "\0" . $endpoint;
             if (!isset($seen[$key])) {
                 $seen[$key] = true;
                 $volumes[] = $resolved;
@@ -221,7 +238,7 @@ final class VolumeRegistry implements ResetInterface
         };
 
         foreach ($configuredVolumes as $raw) {
-            $addVolume($this->resolveDynamicVolume($raw));
+            $addVolume($this->resolveDynamicVolume($raw, $snapshotDate));
         }
 
         foreach ($profiles as $profile) {
@@ -229,12 +246,12 @@ final class VolumeRegistry implements ResetInterface
                 $implicit = $this->createImplicitVolume($profile);
                 if ($profile->isUserScopeEnabled()) {
                     try {
-                        $addVolume($this->resolveDynamicVolume($implicit, null, null, $profile));
+                        $addVolume($this->resolveDynamicVolume($implicit, $snapshotDate, null, $profile));
                     } catch (AccessDeniedException) {
-                        $addVolume($this->resolveDynamicVolume($implicit));
+                        $addVolume($this->resolveDynamicVolume($implicit, $snapshotDate));
                     }
                 } else {
-                    $addVolume($this->resolveDynamicVolume($implicit));
+                    $addVolume($this->resolveDynamicVolume($implicit, $snapshotDate));
                 }
                 continue;
             }
@@ -242,7 +259,7 @@ final class VolumeRegistry implements ResetInterface
                 foreach ($profile->volumes as $volName) {
                     if (isset($configuredVolumes[$volName])) {
                         try {
-                            $addVolume($this->resolveDynamicVolume($configuredVolumes[$volName], null, null, $profile));
+                            $addVolume($this->resolveDynamicVolume($configuredVolumes[$volName], $snapshotDate, null, $profile));
                         } catch (AccessDeniedException) {
                             // Unscoped base volume is already included above when unauthenticated.
                         }
@@ -380,15 +397,16 @@ final class VolumeRegistry implements ResetInterface
             return $scopeSubpath !== null ? $this->applyUserScopeToVolume($resolved, $scopeSubpath) : $resolved;
         }
 
+        $snapshotDate = new DateTimeImmutable();
         $memoKey = $this->pathResolver->getCurrentUserId()
-            . '|' . date('Y-m-d')
+            . '|' . $snapshotDate->format('Y-m-d')
             . ($scopeSubpath !== null ? '|scope:' . $scopeSubpath : '');
         $perVolume = $this->dynamicVolumeMemo[$volume] ?? [];
         if (isset($perVolume[$memoKey])) {
             return $perVolume[$memoKey];
         }
 
-        $resolved = $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, null, null);
+        $resolved = $this->buildResolvedVolume($volume, $hasDynamicPath, $hasDynamicUrl, $hasDynamicPrefix, $snapshotDate, null);
         if ($scopeSubpath !== null) {
             $resolved = $this->applyUserScopeToVolume($resolved, $scopeSubpath);
         }

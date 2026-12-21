@@ -39,7 +39,7 @@ export async function insertFromFileManager(editor, options = {}) {
         return [];
     }
     const files = await openFromAdapter(options);
-    if (editor.isDestroyed || !Array.isArray(files) || files.length === 0) {
+    if (editor.isDestroyed || editor.view?.dom?.isConnected === false || !Array.isArray(files) || files.length === 0) {
         return [];
     }
 
@@ -52,7 +52,7 @@ export async function insertFromFileManager(editor, options = {}) {
     let insertedImageCount = 0;
 
     effectiveFiles.forEach((file) => {
-        const rawUrl = file.url || file.path || '';
+        const rawUrl = file?.url || file?.path || '';
         if (!isSafeUrl(rawUrl)) {
             return;
         }
@@ -79,7 +79,7 @@ export async function insertFromFileManager(editor, options = {}) {
                 advancePastSelectedNode(chain);
             }
             const textNode = hasLinkMark
-                ? { type: 'text', text: name, marks: [{ type: 'link', attrs: { href: url } }] }
+                ? { type: 'text', text: name, marks: [{ type: 'link', attrs: { href: url, rel: 'noopener noreferrer' } }] }
                 : { type: 'text', text: name };
             chain.insertContent(textNode);
             chain.insertContent(' ');

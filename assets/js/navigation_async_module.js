@@ -9,7 +9,8 @@ async function fetchListJson(url, signal, headers = { 'X-Requested-With': 'XMLHt
     if (res.status === 304) {
         return { res, data: null };
     }
-    const data = await res.json().catch(() => ({}));
+    const rawData = await res.json().catch(() => ({}));
+    const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
     return { res, data };
 }
 
@@ -46,16 +47,18 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
     ctrl.cancelSearchTimers?.();
     const requestedVolume = ctrl.volumeValue || '';
     const requestedPath = ctrl.pathValue || '';
+    const requestedProfile = ctrl.profileValue || '';
+    const requestedLocale = ctrl.localeValue || '';
     const requestedPerPage = Math.max(1, ctrl.perPageValue || 24);
     const requestedSortBy = ctrl.sortByValue || 'name';
     const requestedSortDir = ctrl.sortDirValue || 'asc';
     const requestedType = ctrl.typeFilterValue || 'all';
     const requestedSearch = ctrl.rawSearchQuery || ctrl.searchQuery || '';
     const params = new URLSearchParams({
-        profile: ctrl.profileValue,
+        profile: requestedProfile,
         volume: requestedVolume,
         path: requestedPath,
-        locale: ctrl.localeValue || '',
+        locale: requestedLocale,
         page: String(Math.max(1, targetPage)),
         perPage: String(requestedPerPage),
         sortBy: requestedSortBy,
@@ -66,7 +69,9 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
     });
 
     const hasServerPageDrift = () => (
-        (ctrl.volumeValue || '') !== requestedVolume
+        (ctrl.profileValue || '') !== requestedProfile
+        || (ctrl.localeValue || '') !== requestedLocale
+        || (ctrl.volumeValue || '') !== requestedVolume
         || (ctrl.pathValue || '') !== requestedPath
         || Math.max(1, ctrl.perPageValue || 24) !== requestedPerPage
         || (ctrl.sortByValue || 'name') !== requestedSortBy
@@ -112,9 +117,10 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
         if (cachedPageEtag) {
             reqHeaders['If-None-Match'] = cachedPageEtag;
         }
-        const { res, data } = await fetchListJson(`${ctrl.listUrlValue}?${queryStr}`, controller.signal, reqHeaders);
+        const listSep = ctrl.listUrlValue.includes('?') ? '&' : '?';
+        const { res, data } = await fetchListJson(`${ctrl.listUrlValue}${listSep}${queryStr}`, controller.signal, reqHeaders);
         if (res.status === 304) {
-            if (ctrl.isDisconnected || ctrl.trashMode || requestToken !== ctrl.dirRequestToken || (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.())) {
+            if (ctrl.isDisconnected || ctrl.trashMode || requestToken !== ctrl.dirRequestToken || (ctrl.profileValue || '') !== requestedProfile || (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.())) {
                 return null;
             }
             if (ctrl._serverPageCache?.has(pageCacheKey)) {
@@ -125,8 +131,8 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
                     if (ctrl.serverSearchTimer || ctrl.recursiveTimer) {
                         return null;
                     }
-                    if ((ctrl.volumeValue || '') === requestedVolume && (ctrl.pathValue || '') === requestedPath) {
-                        return fetchServerPage(ctrl, 1, false, { ...guard, requestToken: undefined, volume: requestedVolume, path: requestedPath });
+                    if ((ctrl.profileValue || '') === requestedProfile && (ctrl.volumeValue || '') === requestedVolume && (ctrl.pathValue || '') === requestedPath) {
+                        return fetchServerPage(ctrl, 1, false, { ...guard, requestToken: undefined, dirRequestToken: undefined, volume: requestedVolume, path: requestedPath });
                     }
                     return null;
                 }
@@ -147,17 +153,17 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
             ctrl.showStatus(ctrl.t('errors.load_dir'), 'danger');
             return false;
         }
-        if (ctrl.isDisconnected || ctrl.trashMode || requestToken !== ctrl.dirRequestToken) {
+        if (ctrl.isDisconnected || ctrl.trashMode || requestToken !== ctrl.dirRequestToken || (ctrl.profileValue || '') !== requestedProfile) {
             return null;
         }
         if (!res.ok || !data?.ok) {
-            if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.()) {
+            if ((ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.()) || hasServerPageDrift()) {
                 return null;
             }
             ctrl.showStatus(data?.error || ctrl.t('errors.load_dir'), 'danger');
             return false;
         }
-        const resolvedVol = data.volume || requestedVolume;
+        const resolvedVol = typeof data.volume === 'string' ? data.volume : requestedVolume;
         const resolvedPath = data.path ?? requestedPath;
         const resolvedItems = ctrl.expandCompactItems(data.items || [], data.urlBases || null, resolvedVol);
         const activeKey = ctrl.cacheKey(resolvedVol, resolvedPath);
@@ -183,6 +189,8 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
             const nextPageEtag = res.headers?.get?.('ETag');
             if (nextPageEtag && ctrl._serverPageEtags) {
                 ctrl._serverPageEtags.set(pageCacheKey, nextPageEtag);
+            } else {
+                ctrl._serverPageEtags?.delete?.(pageCacheKey);
             }
         }
         ctrl._invalidateHydratedSnapshot?.(resolvedVol, [resolvedPath], false);
@@ -193,8 +201,8 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
             if (ctrl.serverSearchTimer || ctrl.recursiveTimer) {
                 return null;
             }
-            if ((ctrl.volumeValue || '') === requestedVolume && (ctrl.pathValue || '') === requestedPath) {
-                return fetchServerPage(ctrl, 1, false, { ...guard, requestToken: undefined, volume: requestedVolume, path: requestedPath });
+            if ((ctrl.profileValue || '') === requestedProfile && (ctrl.volumeValue || '') === requestedVolume && (ctrl.pathValue || '') === requestedPath) {
+                return fetchServerPage(ctrl, 1, false, { ...guard, requestToken: undefined, dirRequestToken: undefined, volume: requestedVolume, path: requestedPath });
             }
             return null;
         }
@@ -209,7 +217,7 @@ export async function fetchServerPage(ctrl, targetPage = 1, force = false, guard
         ctrl.applyClientView();
         return true;
     } catch (err) {
-        if (ctrl.isDisconnected || err.name === 'AbortError' || requestToken !== ctrl.dirRequestToken || (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.())) {
+        if (ctrl.isDisconnected || err.name === 'AbortError' || requestToken !== ctrl.dirRequestToken || (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.()) || hasServerPageDrift()) {
             return null;
         }
         ctrl.showStatus(ctrl.t('errors.network'), 'danger');
@@ -238,11 +246,12 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
     }
     const startedRecursive = Boolean(ctrl.recursiveSearch || requireRecursive);
     ctrl.ensureOverlayCssLoaded?.();
+    const requestedProfile = ctrl.profileValue || '';
     const requestedVolume = ctrl.volumeValue;
     const requestedPath = ctrl.pathValue;
     const typeFilter = ctrl.typeFilterValue || 'all';
     const locale = ctrl.localeValue || '';
-    const recCacheKey = `${requestedVolume || ''}|${requestedPath || ''}|${typeFilter}|${locale}|${effectiveQuery}`;
+    const recCacheKey = `${requestedProfile}|${requestedVolume || ''}|${requestedPath || ''}|${typeFilter}|${locale}|${effectiveQuery}`;
     if (ctrl._recursiveSearchCache?.has(recCacheKey)) {
         if (ctrl.searchAbortController) {
             ctrl.searchAbortController.abort();
@@ -268,7 +277,7 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
     ctrl.setLoading(true, 'search');
 
     const params = new URLSearchParams({
-        profile: ctrl.profileValue,
+        profile: requestedProfile,
         volume: requestedVolume || '',
         path: requestedPath || '',
         locale,
@@ -279,11 +288,14 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
     });
 
     try {
-        const { res, data } = await fetchListJson(`${ctrl.listUrlValue}?${params.toString()}`, controller.signal);
+        const recSep = ctrl.listUrlValue.includes('?') ? '&' : '?';
+        const { res, data } = await fetchListJson(`${ctrl.listUrlValue}${recSep}${params.toString()}`, controller.signal);
         if (
             ctrl.isDisconnected
             || controller.signal.aborted
             || searchToken !== ctrl.searchRequestToken
+            || requestedProfile !== (ctrl.profileValue || '')
+            || locale !== (ctrl.localeValue || '')
             || requestedVolume !== ctrl.volumeValue
             || requestedPath !== ctrl.pathValue
             || ctrl.trashMode
@@ -294,7 +306,8 @@ export async function fetchRecursiveSearch(ctrl, expectedToken = undefined, requ
             ctrl.showStatus(data?.error || ctrl.t('errors.load_dir'), 'danger');
             return;
         }
-        const resolved = ctrl.expandCompactItems(Array.isArray(data.items) ? data.items : [], data.urlBases || null, requestedVolume);
+        const resolvedVol = typeof data.volume === 'string' ? data.volume : requestedVolume;
+        const resolved = ctrl.expandCompactItems(Array.isArray(data.items) ? data.items : [], data.urlBases || null, resolvedVol);
         if (!ctrl._recursiveSearchCache) {
             ctrl._recursiveSearchCache = new Map();
         }
@@ -417,8 +430,32 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
         ctrl.modeValue = detail.mode;
     }
     ctrl.syncSelectionUi(true, true);
-    if (typeof detail.locale === 'string' && detail.locale.trim() !== '' && detail.locale !== ctrl.localeValue) {
-        ctrl.localeValue = detail.locale;
+    const trimmedDetailLocale = typeof detail.locale === 'string' ? detail.locale.trim() : '';
+    if (trimmedDetailLocale !== '' && trimmedDetailLocale !== ctrl.localeValue) {
+        ctrl.localeValue = trimmedDetailLocale;
+        ctrl._fullI18nHydrated = false;
+        ctrl._fullI18nFailedAt = 0;
+        if (ctrl._jsonValueOverrides && typeof ctrl._jsonValueOverrides === 'object') {
+            delete ctrl._jsonValueOverrides.i18nValue;
+        }
+        if (ctrl._jsonValueCache && typeof ctrl._jsonValueCache === 'object') {
+            delete ctrl._jsonValueCache.i18nValue;
+        }
+        if (typeof ctrl.i18nUrlValue === 'string' && ctrl.i18nUrlValue !== '') {
+            try {
+                const origin = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+                    ? window.location.origin
+                    : 'https://local.invalid';
+                const base = (!ctrl.i18nUrlValue.startsWith('/') && origin !== 'https://local.invalid' && window.location?.href)
+                    ? window.location.href
+                    : origin;
+                const parsed = new URL(ctrl.i18nUrlValue, base);
+                parsed.searchParams.set('locale', detail.locale.trim());
+                ctrl.i18nUrlValue = /^[a-z][a-z0-9+.-]*:/i.test(ctrl.i18nUrlValue)
+                    ? parsed.toString()
+                    : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+            } catch (_) { }
+        }
         ctrl._collator = null;
         ctrl._collatorLocale = null;
         ctrl._intlCache?.clear?.();
@@ -441,7 +478,8 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
     } else if (ds && typeof detail.explicitVolume === 'boolean') {
         ds.explicitVolume = detail.explicitVolume ? '1' : '0';
     }
-    if (typeof detail.path === 'string') {
+    const explicitDetailPath = detail.explicitPath === true || (detail.explicitPath === undefined && typeof detail.path === 'string');
+    if (explicitDetailPath && typeof detail.path === 'string') {
         ctrl.initialPath = detail.path;
         if (ds) {
             ds.requestedPath = detail.path;
@@ -502,7 +540,7 @@ export async function onDialogOpened(ctrl, event, openToken = undefined) {
 
     let expectedPath = ctrl.pathValue;
     let hasExplicitDetailPath = false;
-    if (typeof detail.path === 'string' && detail.path !== '') {
+    if (explicitDetailPath && typeof detail.path === 'string') {
         expectedPath = detail.path;
         hasExplicitDetailPath = true;
     } else if (ctrl.initialPath) {
@@ -1359,7 +1397,7 @@ export function renderMultiPagePager(ctrl, page, totalPages) {
         `;
 }
 
-export function getServerPageMetaDriftTarget(ctrl, cacheKey) {
+function getServerPageMetaDriftTarget(ctrl, cacheKey) {
     const meta = cacheKey ? ctrl.dirMeta?.get?.(cacheKey) : null;
     if (!meta?.serverPaginated || (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.())) {
         return null;
@@ -1501,7 +1539,7 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
     let effectiveVol = targetVolume;
     let effectivePath = targetPath;
     if (prefMeta && prefMeta.fallbackApplied && options.allowFallback) {
-        effectiveVol = prefMeta.volume || targetVolume;
+        effectiveVol = typeof prefMeta.volume === 'string' ? prefMeta.volume : targetVolume;
         effectivePath = prefMeta.resolvedPath || '';
         resolvedKey = ctrl.cacheKey(effectiveVol, effectivePath);
     }
@@ -1549,7 +1587,7 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
         ctrl.renderBreadcrumbs(prefMeta?.breadcrumbs || ctrl.buildBreadcrumbs(effectivePath));
         ctrl.updatePerfBadge(prefMeta ? prefMeta.fromCache : true, prefMeta ? prefMeta.durationMs : 0.1);
         ctrl.applyClientView();
-        if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.() && ctrl.recursiveItems === null && !ctrl.searchAbortController) {
+        if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.() && ctrl.recursiveItems === null && !ctrl.searchAbortController && !ctrl.recursiveTimer) {
             ctrl.fetchRecursiveSearch?.();
         }
         if ((volumeChanged || appliedPrefetchFallback) && !ctrl.lastFetchIncludedTree && (!ctrl.treeCache?.has?.(effectiveVol) || appliedPrefetchFallback)) {
@@ -1624,7 +1662,7 @@ export async function navigateTo(ctrl, targetPath, targetVolume, forceReload, op
             } else if (prevKey && ctrl.dirCache?.has?.(prevKey)) {
                 ctrl.applyClientView?.();
             }
-            if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.() && ctrl.recursiveItems === null && !ctrl.searchAbortController) {
+            if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady?.() && ctrl.recursiveItems === null && !ctrl.searchAbortController && !ctrl.recursiveTimer) {
                 ctrl.fetchRecursiveSearch?.();
             }
         }
@@ -1684,7 +1722,7 @@ export async function refreshDirectoryAndTree(ctrl, { serverRefresh = false, all
         } else if (ok) {
             await ctrl.refreshFullTree(true, serverRefresh);
         }
-    } else if (wantsTree) {
+    } else if (wantsTree && ok) {
         ctrl.treeCache.delete(ctrl.volumeValue);
     }
     if (syncActive && ok && !ctrl.lastFetchIncludedTree) {
@@ -1704,12 +1742,12 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
             }
             if (ctrl.dirCache.has(expectedCacheKey)) {
                 ctrl.navRollbackBase = null;
-                ctrl.volumeValue = volume || ctrl.volumeValue;
+                ctrl.volumeValue = typeof volume === 'string' ? volume : ctrl.volumeValue;
                 ctrl.pathValue = path || '';
                 ctrl.renderBreadcrumbs(ctrl.buildBreadcrumbs(ctrl.pathValue));
                 ctrl.updatePerfBadge(true, 0.1);
                 const driftTargetPage = getServerPageMetaDriftTarget(ctrl, expectedCacheKey);
-                if (driftTargetPage !== null && typeof ctrl.fetchServerPage === 'function') {
+                if (driftTargetPage !== null && typeof ctrl.fetchServerPage === 'function' && !ctrl.serverSearchTimer && !ctrl.recursiveTimer) {
                     ctrl.pageValue = driftTargetPage;
                     const pageOk = await ctrl.fetchServerPage(driftTargetPage);
                     if (ctrl.isDisconnected || ctrl.trashMode || ctrl.navToken !== startNavToken) {
@@ -1727,7 +1765,7 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
                     ctrl.persistLastLocation(ctrl.volumeValue, ctrl.pathValue);
                 }
                 if (ctrl.recursiveSearch && ctrl.isRecursiveQueryReady() && ctrl.recursiveItems === null) {
-                    if (!ctrl.searchAbortController) {
+                    if (!ctrl.searchAbortController && !ctrl.recursiveTimer) {
                         await ctrl.fetchRecursiveSearch();
                         if (
                             !ctrl.isDisconnected
@@ -1753,7 +1791,8 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
             }
             return false;
         }
-        const data = await res.json().catch(() => ({}));
+        const rawData = await res.json().catch(() => ({}));
+        const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
         if (ctrl.isDisconnected || ctrl.trashMode || requestToken !== ctrl.dirRequestToken) {
             return null;
         }
@@ -1778,6 +1817,9 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
 
         if (ctrl.lastFetchFallbackApplied) {
             reconcileFallbackNavigationState(ctrl, ctrl.volumeValue, requestedPathBeforeFallback, ctrl.pathValue);
+            if (ctrl.hasVolumeSelectTarget && ctrl.volumeSelectTarget.value !== ctrl.volumeValue) {
+                ctrl.volumeSelectTarget.value = ctrl.volumeValue;
+            }
         }
 
         if (data.quota) {
@@ -1796,7 +1838,7 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
                 || Number(ctrl.perPageValue || 24) !== Number(perPage || 24)
                 || currentType !== fetchedType
                 || currentSearch !== fetchedSearch);
-        if (data.serverPaginated && (sortOrPageDrift || (!data.filterApplied && hasActiveFilter)) && !(ctrl.recursiveSearch && ctrl.isRecursiveQueryReady())) {
+        if (data.serverPaginated && (sortOrPageDrift || (!data.filterApplied && hasActiveFilter)) && !(ctrl.recursiveSearch && ctrl.isRecursiveQueryReady()) && !ctrl.serverSearchTimer && !ctrl.recursiveTimer) {
             const pageOk = await ctrl.fetchServerPage(1);
             if (ctrl.isDisconnected || ctrl.trashMode || ctrl.navToken !== startNavToken) {
                 return null;
@@ -1819,7 +1861,7 @@ export async function completeFetchDirectory(ctrl, fetchPromise, controller, ctx
             if (ctrl.lastFetchFallbackApplied) {
                 ctrl.syncActiveTreeNode(false);
             }
-            if (!ctrl.searchAbortController) {
+            if (!ctrl.searchAbortController && !ctrl.recursiveTimer) {
                 await ctrl.fetchRecursiveSearch();
                 if (
                     !ctrl.isDisconnected

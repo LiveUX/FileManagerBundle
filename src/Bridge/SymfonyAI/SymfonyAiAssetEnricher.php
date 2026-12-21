@@ -92,7 +92,8 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
         $model = is_string($context['model'] ?? null) && trim($context['model']) !== ''
             ? trim($context['model'])
             : $this->defaultModel;
-        $maxTags = max(1, min(20, (int) ($context['max_tags'] ?? 6)));
+        $rawMaxTags = $context['max_tags'] ?? 6;
+        $maxTags = max(1, min(20, is_int($rawMaxTags) ? $rawMaxTags : (is_string($rawMaxTags) && ctype_digit(trim($rawMaxTags)) ? (int) trim($rawMaxTags) : 6)));
         $filename = is_string($context['filename'] ?? null) ? $context['filename'] : '';
 
         try {
@@ -183,10 +184,8 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
                 );
             }
 
-            $cleanFallback = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::fromArray(['alt' => $trimmed]);
-
             return new AssetEnrichmentResult(
-                alt: $cleanFallback->alt,
+                alt: $trimmed,
                 provider: $provider,
                 model: $model,
             );
@@ -194,7 +193,7 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
 
         $rawTags = $decoded['tags'] ?? [];
         if (is_string($rawTags)) {
-            $rawTags = preg_split('/[,،、，]+/u', $rawTags) ?: [];
+            $rawTags = preg_split('/[,،、，]+/u', $rawTags, 51) ?: [];
         }
         $sanitizedTags = is_array($rawTags)
             ? \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($rawTags)
@@ -240,6 +239,10 @@ final class SymfonyAiAssetEnricher implements AssetEnricherInterface
         $hint = $safeFilename !== '' ? sprintf('Original filename hint: "%s". ', $safeFilename) : '';
 
         if (in_array($mimeType, self::VISION_MIMES, true)) {
+            $imageBytes = @filesize($localFilePath);
+            if (!is_int($imageBytes) || $imageBytes <= 0 || $imageBytes > 20_971_520) {
+                throw new FileManagerException('Image file exceeds maximum size allowed for AI enrichment.', 'errors.ai_failed');
+            }
             $userPrompt = $hint . 'Analyze this image and return the JSON metadata object.';
 
             return new MessageBag(

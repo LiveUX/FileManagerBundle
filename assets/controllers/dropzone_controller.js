@@ -1,7 +1,7 @@
 import { Controller } from '@hotwired/stimulus';
 import { escapeHtml as escapeHtmlText, isSafeRelativePath, isSafeUrl } from '../js/url_guard_module.js';
 
-const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg']);
+const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg', 'tif', 'tiff']);
 const FORBIDDEN_PUT_HEADERS = new Set(['host', 'content-length']);
 const inFlightLibraryFetches = new Map();
 
@@ -15,7 +15,7 @@ function generateUploadId() {
 function getExtension(name) {
     const clean = String(name || '').split('?')[0].split('#')[0];
     const dot = clean.lastIndexOf('.');
-    return dot > 0 && dot < clean.length - 1 ? clean.slice(dot + 1).toLowerCase() : '';
+    return dot >= 0 && dot < clean.length - 1 ? clean.slice(dot + 1).toLowerCase() : '';
 }
 
 function basenameOf(path, decodePercent = false) {
@@ -178,6 +178,7 @@ export default class extends Controller {
         this._activeXhr = null;
         this._activeAbortController = null;
         this._activePresignToken = null;
+        this._activePresignMeta = null;
         this._activeChunkUpload = null;
         this._syncingInput = false;
         this._lastProgressKey = '';
@@ -216,11 +217,18 @@ export default class extends Controller {
         this._connected = true;
     }
 
+    profileValueChanged() {
+        if (!this._connected || this._disconnected) return;
+        this._resetLibraryOnScopeChange();
+    }
+
     pathValueChanged() {
+        if (!this._connected || this._disconnected) return;
         this._resetLibraryOnScopeChange();
     }
 
     volumeValueChanged() {
+        if (!this._connected || this._disconnected) return;
         this._resetLibraryOnScopeChange();
     }
 
@@ -304,9 +312,15 @@ export default class extends Controller {
             this.cancelUpload();
         }
         queueMicrotask(() => {
-            if (this._disconnected || !this.hasInputTarget) return;
-            const restored = String(this._initialInputValue ?? '');
+            if (this._disconnected) return;
             this._clearQueuedFiles();
+            if (!this.hasInputTarget) {
+                this._clearAlert();
+                this._renderSelected();
+                this._emitQueueChange();
+                return;
+            }
+            const restored = String(this._initialInputValue ?? '');
             this._syncingInput = true;
             this.inputTarget.value = restored;
             this.inputTarget.setAttribute('value', restored);
@@ -328,10 +342,10 @@ export default class extends Controller {
         if (this._isLocked() || !this.canUploadValue) return;
         if (event?.defaultPrevented) return;
         const form = this._boundForm || event?.currentTarget || event?.target;
-        if (
-            this.element?.hasAttribute?.('data-fm-manual-submit')
-            || form?.hasAttribute?.('data-fm-manual-submit')
-        ) {
+        const hasManualAttr = (el) => (typeof Element !== 'undefined' && el instanceof Element)
+            ? Element.prototype.hasAttribute.call(el, 'data-fm-manual-submit')
+            : (typeof el?.hasAttribute === 'function' && el.hasAttribute('data-fm-manual-submit'));
+        if (hasManualAttr(this.element) || hasManualAttr(form)) {
             return;
         }
         event?.preventDefault?.();
@@ -342,12 +356,29 @@ export default class extends Controller {
         this._submittingForm = true;
         try {
             const result = await this.uploadPending();
-            if (!result.ok || this._disconnected || !form) {
+            if (!result.ok || this._disconnected || !form || form.isConnected === false) {
                 return;
             }
             this._bypassSubmitIntercept = true;
             try {
-                if (typeof form.requestSubmit === 'function') {
+                const isNativeForm = typeof HTMLFormElement !== 'undefined' && form instanceof HTMLFormElement;
+                const nativeRequestSubmit = isNativeForm && typeof HTMLFormElement.prototype.requestSubmit === 'function'
+                    ? HTMLFormElement.prototype.requestSubmit
+                    : null;
+                const nativeSubmit = isNativeForm && typeof HTMLFormElement.prototype.submit === 'function'
+                    ? HTMLFormElement.prototype.submit
+                    : null;
+                if (nativeRequestSubmit) {
+                    if (submitter && submitter.form === form) {
+                        try {
+                            nativeRequestSubmit.call(form, submitter);
+                        } catch (_) {
+                            nativeRequestSubmit.call(form);
+                        }
+                    } else {
+                        nativeRequestSubmit.call(form);
+                    }
+                } else if (typeof form.requestSubmit === 'function') {
                     if (submitter && submitter.form === form) {
                         try {
                             form.requestSubmit(submitter);
@@ -357,6 +388,8 @@ export default class extends Controller {
                     } else {
                         form.requestSubmit();
                     }
+                } else if (nativeSubmit) {
+                    nativeSubmit.call(form);
                 } else if (typeof form.submit === 'function') {
                     form.submit();
                 }
@@ -402,7 +435,7 @@ export default class extends Controller {
                 pendingCount,
                 uploadedCount,
                 totalCount,
-                canSubmit: !this._uploading && totalCount > 0,
+                canSubmit: !this._uploading && totalCount > 0 && (pendingCount === 0 || (this.canUploadValue && !this._isLocked())),
                 profile: this.profileValue,
                 volume: this.volumeValue || '',
                 name: this.nameValue || '',
@@ -417,12 +450,8 @@ export default class extends Controller {
             .filter((tok) => typeof tok === 'string' && tok !== '');
     }
 
-    _isSessionUploaded(item) {
-        if (!item || !Array.isArray(this._sessionUploadedItems)) return false;
-        return this._sessionUploadedItems.some((entry) => entry?.item && this._itemsMatch(entry.item, item));
-    }
-
     clearSelection() {
+        if (this._isLocked()) return;
         if (this._uploading) {
             this.cancelUpload();
         }
@@ -433,6 +462,7 @@ export default class extends Controller {
     }
 
     _resetLibraryOnScopeChange() {
+        this._pendingSiblingItems = [];
         if (!this._libraryLoaded && !this._libraryLoading && !this._libraryError) return;
         this._librarySeq += 1;
         this._libraryLoading = false;
@@ -498,7 +528,7 @@ export default class extends Controller {
         this._uploadRunId += 1;
         this._dragDepth = 0;
         this._librarySeq += 1;
-        this._bindFormReset(null);
+        this._rollbackSeq = (this._rollbackSeq || 0) + 1;
         this._clearQueuedFiles();
         this._sessionUploadedItems = [];
         this._submittingForm = false;
@@ -516,6 +546,7 @@ export default class extends Controller {
         this._setProgressVisible(false);
         this._clearAlert();
         this._renderSelected();
+        this._emitQueueChange();
         if (this.hasDropAreaTarget) {
             this.dropAreaTarget.classList.remove('is-dragover');
         }
@@ -553,7 +584,9 @@ export default class extends Controller {
     }
 
     t(key, params = {}) {
-        const text = (this.i18nValue && typeof this.i18nValue[key] === 'string') ? this.i18nValue[key] : key;
+        const text = (this.i18nValue && Object.prototype.hasOwnProperty.call(this.i18nValue, key) && typeof this.i18nValue[key] === 'string')
+            ? this.i18nValue[key]
+            : key;
         const entries = Object.entries(params);
         if (entries.length === 0) return text;
         const map = Object.create(null);
@@ -607,7 +640,7 @@ export default class extends Controller {
     _observeInput() {
         if (!this.hasInputTarget || typeof MutationObserver === 'undefined') return;
         this._inputObserver = new MutationObserver(() => {
-            if (this._syncingInput || this._disconnected) return;
+            if (this._syncingInput || this._disconnected || !this.hasInputTarget) return;
             this._bindFormReset(this.inputTarget);
             this._syncLockState();
             this._hydrateFromInput();
@@ -633,22 +666,29 @@ export default class extends Controller {
         if (mode === 'json') {
             try {
                 const parsed = JSON.parse(raw);
-                const list = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : []);
-                const effectiveList = this.multipleValue ? list : list.slice(0, 1);
-                const publicPrefix = this.publicUrlPrefixValue || '';
-                this._selectedItems = effectiveList
-                    .map((entry) => {
-                        if (typeof entry === 'string') {
-                            try {
-                                return this._normalizeApiItem(JSON.parse(entry), publicPrefix);
-                            } catch (_) {
-                                return this._hydrateScalarValue(entry);
+                if (Array.isArray(parsed) || typeof parsed === 'string' || (parsed && typeof parsed === 'object')) {
+                    const list = Array.isArray(parsed)
+                        ? parsed
+                        : [parsed];
+                    const effectiveList = this.multipleValue ? list : list.slice(0, 1);
+                    const publicPrefix = this.publicUrlPrefixValue || '';
+                    this._selectedItems = effectiveList
+                        .map((entry) => {
+                            if (typeof entry === 'string') {
+                                try {
+                                    const parsedEntry = JSON.parse(entry);
+                                    return (parsedEntry && typeof parsedEntry === 'object')
+                                        ? this._normalizeApiItem(parsedEntry, publicPrefix)
+                                        : this._hydrateScalarValue(entry);
+                                } catch (_) {
+                                    return this._hydrateScalarValue(entry);
+                                }
                             }
-                        }
-                        return this._normalizeApiItem(entry, publicPrefix);
-                    })
-                    .filter(Boolean);
-                return;
+                            return this._normalizeApiItem(entry, publicPrefix);
+                        })
+                        .filter(Boolean);
+                    return;
+                }
             } catch (_) {
                 // Fall through to scalar hydration if raw is a plain path
             }
@@ -736,14 +776,16 @@ export default class extends Controller {
         return this._formatItemScalar(a) === this._formatItemScalar(b);
     }
 
-    _buildThumbUrl(path, version = null) {
+    _buildThumbUrl(path, version = null, scope = null) {
         const base = this.endpointsValue?.thumbUrl;
         if (!base || !path || !isSafeRelativePath(path)) return '';
+        const profile = (scope && typeof scope.profile === 'string') ? scope.profile : this.profileValue;
+        const volume = (scope && typeof scope.volume === 'string') ? scope.volume : (this.volumeValue || '');
         const params = new URLSearchParams({
-            profile: this.profileValue,
+            profile,
             path,
         });
-        if (this.volumeValue) params.set('volume', this.volumeValue);
+        if (volume) params.set('volume', volume);
         const ver = Number(version || 0);
         if (Number.isFinite(ver) && ver > 0) {
             params.set('v', String(ver));
@@ -752,15 +794,17 @@ export default class extends Controller {
         return `${base}${sep}${params.toString()}`;
     }
 
-    _buildDownloadUrl(path) {
+    _buildDownloadUrl(path, scope = null) {
         const base = this.endpointsValue?.downloadUrl;
         if (!base || !path || !isSafeRelativePath(path)) return '';
+        const profile = (scope && typeof scope.profile === 'string') ? scope.profile : this.profileValue;
+        const volume = (scope && typeof scope.volume === 'string') ? scope.volume : (this.volumeValue || '');
         const params = new URLSearchParams({
-            profile: this.profileValue,
+            profile,
             path,
             inline: '1',
         });
-        if (this.volumeValue) params.set('volume', this.volumeValue);
+        if (volume) params.set('volume', volume);
         const sep = base.includes('?') ? '&' : '?';
         return `${base}${sep}${params.toString()}`;
     }
@@ -772,7 +816,26 @@ export default class extends Controller {
     }
 
     onTabKeydown(event) {
-        const isRtl = this.element.getAttribute('dir') === 'rtl';
+        if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) {
+            return;
+        }
+        let dirVal = '';
+        let cur = this.element;
+        while (cur && typeof cur.getAttribute === 'function') {
+            const d = String(cur.getAttribute('dir') || '').trim().toLowerCase();
+            if (d === 'rtl' || d === 'ltr') {
+                dirVal = d;
+                break;
+            }
+            cur = cur.parentElement;
+        }
+        if (!dirVal && typeof document !== 'undefined') {
+            const docDir = String(document.documentElement?.getAttribute?.('dir') || '').trim().toLowerCase();
+            if (docDir === 'rtl' || docDir === 'ltr') {
+                dirVal = docDir;
+            }
+        }
+        const isRtl = dirVal === 'rtl';
         let targetTab = null;
         if (event.key === 'ArrowRight') {
             targetTab = isRtl ? 'upload' : 'library';
@@ -834,10 +897,12 @@ export default class extends Controller {
             && (detail.volume || '') === (this.volumeValue || '')
             && (detail.path || '') === (this.pathValue || '')
         ) {
+            const normalized = this._normalizeApiItem(detail.item, this.publicUrlPrefixValue || '');
+            if (!normalized || normalized.path === '') return;
             if (this._libraryLoaded) {
-                this._prependToLibrary(detail.item);
+                this._prependToLibrary(normalized);
             } else {
-                this._pendingSiblingItems.push(detail.item);
+                this._pendingSiblingItems.push(normalized);
             }
         }
     }
@@ -866,6 +931,7 @@ export default class extends Controller {
             this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty">${escapeHtmlText(this.t('dropzone_widget.library_loading'))}</div>`;
         }
 
+        let localAbortCtrl = null;
         try {
             const params = new URLSearchParams({
                 profile: this.profileValue,
@@ -890,7 +956,10 @@ export default class extends Controller {
                 data = await inFlightLibraryFetches.get(requestUrl);
             } else {
                 const ctrl = ((!force && !isAppend) || typeof AbortController === 'undefined') ? null : new AbortController();
-                if (ctrl) this._libraryAbort = ctrl;
+                if (ctrl) {
+                    localAbortCtrl = ctrl;
+                    this._libraryAbort = ctrl;
+                }
                 const fetchPromise = fetch(requestUrl, {
                     method: 'GET',
                     credentials: 'same-origin',
@@ -898,9 +967,9 @@ export default class extends Controller {
                     signal: ctrl?.signal,
                 }).then(async (res) => {
                     if (!res.ok) {
-                        throw new Error(this.t('dropzone_widget.library_error'));
+                        throw new Error('library_http_error');
                     }
-                    return res.json();
+                    return res.json().then((raw) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}));
                 });
                 if (!force && !isAppend) {
                     inFlightLibraryFetches.set(requestUrl, fetchPromise);
@@ -914,16 +983,18 @@ export default class extends Controller {
             }
             if (seq !== this._librarySeq || this._disconnected) return;
 
-            const rawItems = Array.isArray(data.items)
-                ? data.items
-                : (Array.isArray(data.files) ? data.files : []);
+            const safeData = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+            const rawItems = Array.isArray(safeData.items)
+                ? safeData.items
+                : (Array.isArray(safeData.files) ? safeData.files : []);
             const publicPrefix = this.publicUrlPrefixValue || '';
             const normalizedPage = rawItems
                 .filter((entry) => entry && typeof entry === 'object' && entry.kind !== 'folder')
                 .map((entry) => this._normalizeApiItem(entry, publicPrefix))
                 .filter((item) => item && item.path !== '');
+            const priorPaths = isAppend ? new Set(this._libraryItems.map((it) => it.path)) : new Set();
             if (isAppend) {
-                const seen = new Set(this._libraryItems.map((it) => it.path));
+                const seen = new Set(priorPaths);
                 for (const item of normalizedPage) {
                     if (!seen.has(item.path)) {
                         seen.add(item.path);
@@ -933,31 +1004,55 @@ export default class extends Controller {
             } else {
                 this._libraryItems = normalizedPage;
             }
-            const reportedTotal = Number(data.total);
+            const reportedTotal = Number(safeData.total);
             this._libraryTotal = Number.isFinite(reportedTotal) && reportedTotal >= this._libraryItems.length
                 ? reportedTotal
                 : this._libraryItems.length;
-            this._libraryPage = Number.isFinite(Number(data.page)) && Number(data.page) >= 1 ? Number(data.page) : targetPage;
-            this._libraryTotalPages = Number.isFinite(Number(data.totalPages)) && Number(data.totalPages) >= 1 ? Number(data.totalPages) : 1;
+            this._libraryPage = Number.isFinite(Number(safeData.page)) && Number(safeData.page) >= 1 ? Number(safeData.page) : targetPage;
+            this._libraryTotalPages = Number.isFinite(Number(safeData.totalPages)) && Number(safeData.totalPages) >= 1 ? Number(safeData.totalPages) : 1;
             this._libraryLoaded = true;
+            const prependedPaths = new Set();
             if (this._pendingSiblingItems.length > 0) {
                 const queued = this._pendingSiblingItems.splice(0);
+                const existingPaths = new Set(this._libraryItems.map((it) => it.path));
+                const prepended = new Map();
                 for (const pendingItem of queued) {
                     const norm = this._normalizeApiItem(pendingItem, publicPrefix);
                     if (norm && norm.path !== '') {
-                        const existed = this._libraryItems.some((it) => it.path === norm.path);
-                        this._libraryItems = [norm, ...this._libraryItems.filter((it) => it.path !== norm.path)];
-                        if (!existed) {
+                        if (!existingPaths.has(norm.path) && !prepended.has(norm.path)) {
                             this._libraryTotal += 1;
                         }
+                        prepended.delete(norm.path);
+                        prepended.set(norm.path, norm);
+                        prependedPaths.add(norm.path);
                     }
                 }
+                if (prepended.size > 0) {
+                    const head = Array.from(prepended.values()).reverse();
+                    this._libraryItems = [...head, ...this._libraryItems.filter((it) => !prepended.has(it.path))];
+                }
             }
+            const firstNewIdx = isAppend
+                ? this._libraryItems.findIndex((it) => !priorPaths.has(it.path) && !prependedPaths.has(it.path))
+                : 0;
+            const hadFocusInMore = isAppend
+                && typeof document !== 'undefined'
+                && Boolean(document.activeElement?.classList?.contains?.('liveux-fm-dz-lib-more'))
+                && Boolean(this.libraryGridTarget?.contains?.(document.activeElement));
             this._libraryItemsVersion += 1;
             this._libraryLoading = false;
             this._libraryError = false;
             this._updateLibraryBadge();
             this._renderLibrary();
+            if (hadFocusInMore && this.hasLibraryGridTarget) {
+                const cards = this.libraryGridTarget.querySelectorAll?.('.liveux-fm-dz-lib-card') || [];
+                const target = (firstNewIdx >= 0 ? cards[firstNewIdx] : null)
+                    || this.libraryGridTarget.querySelector?.('.liveux-fm-dz-lib-more')
+                    || (cards.length > 0 ? cards[cards.length - 1] : null)
+                    || (this.hasRefreshBtnTarget ? this.refreshBtnTarget : null)
+                    || (this.hasTabLibraryTarget ? this.tabLibraryTarget : null);
+                target?.focus?.({ preventScroll: true });
+            }
         } catch (err) {
             if (err && err.name === 'AbortError') return;
             if (seq !== this._librarySeq || this._disconnected) return;
@@ -968,13 +1063,16 @@ export default class extends Controller {
                 this._showAlert(this.t('dropzone_widget.library_error'));
             }
         } finally {
+            if (localAbortCtrl && this._libraryAbort === localAbortCtrl) {
+                this._libraryAbort = null;
+            }
             if (seq === this._librarySeq && !this._disconnected) {
                 this._libraryLoading = false;
             }
         }
     }
 
-    _normalizeApiItem(raw, publicPrefix = '') {
+    _normalizeApiItem(raw, publicPrefix = '', scope = null) {
         if (!raw || typeof raw !== 'object') return null;
         const path = String(raw.path || '').trim();
         if (!path || !isSafeRelativePath(path)) return null;
@@ -992,9 +1090,9 @@ export default class extends Controller {
             const encodedPath = path.split('/').map((seg) => encodeURIComponent(seg)).join('/');
             rawUrl = `${publicPrefix.replace(/\/+$/, '')}/${encodedPath}`;
         }
-        const url = isSafeUrl(rawUrl) ? rawUrl : this._buildDownloadUrl(path);
+        const url = isSafeUrl(rawUrl) ? rawUrl : this._buildDownloadUrl(path, scope);
         const rawThumb = String(raw.thumbUrl || '');
-        const thumbUrl = isSafeUrl(rawThumb) ? rawThumb : (isImage ? this._buildThumbUrl(path, lastModified) : '');
+        const thumbUrl = isSafeUrl(rawThumb) ? rawThumb : (isImage ? this._buildThumbUrl(path, lastModified, scope) : '');
 
         return {
             path,
@@ -1020,12 +1118,27 @@ export default class extends Controller {
         if (!this.hasLibraryGridTarget || !this._libraryLoaded || this._libraryLoading || this._libraryError || this._disconnected) return;
         if (this._libraryItems.length === 0) {
             this._libraryRenderedVersion = this._libraryItemsVersion;
-            this._libraryRenderedLocked = this._isLocked();
+            this._libraryRenderedLocked = this._isLocked() || this._uploading;
             this.libraryGridTarget.innerHTML = `<div class="liveux-fm-dz-empty">${escapeHtmlText(this.t('dropzone_widget.library_empty'))}</div>`;
             return;
         }
 
         const locked = this._isLocked() || this._uploading;
+        const selPaths = new Set();
+        const selUrls = new Set();
+        const selScalars = new Set();
+        for (const sel of this._selectedItems) {
+            if (!sel) continue;
+            if (sel.path) selPaths.add(sel.path);
+            if (sel.url) selUrls.add(sel.url);
+            selScalars.add(this._formatItemScalar(sel));
+        }
+        const isItemSelected = (item) => {
+            if (!item) return false;
+            if (item.path && selPaths.has(item.path)) return true;
+            if (item.url && selUrls.has(item.url)) return true;
+            return selScalars.has(this._formatItemScalar(item));
+        };
         if (
             this._libraryRenderedVersion === this._libraryItemsVersion
             && this._libraryRenderedLocked === locked
@@ -1036,7 +1149,7 @@ export default class extends Controller {
                 for (let idx = 0; idx < this._libraryItems.length; idx += 1) {
                     const card = cards[idx];
                     const item = this._libraryItems[idx];
-                    const isSelected = this._selectedItems.some((sel) => this._itemsMatch(sel, item));
+                    const isSelected = isItemSelected(item);
                     card.classList.toggle('is-selected', isSelected);
                     card.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
                     const thumbEl = typeof card.querySelector === 'function' ? card.querySelector('.liveux-fm-dz-lib-thumb') : null;
@@ -1058,7 +1171,7 @@ export default class extends Controller {
         }
 
         const html = this._libraryItems.map((item, idx) => {
-            const isSelected = this._selectedItems.some((sel) => this._itemsMatch(sel, item));
+            const isSelected = isItemSelected(item);
             const thumb = item.isImage && item.thumbUrl && isSafeUrl(item.thumbUrl)
                 ? `<img src="${escapeHtmlText(item.thumbUrl)}" alt="${escapeHtmlText(item.name)}" loading="lazy" class="liveux-fm-dz-lib-img">`
                 : `<span class="liveux-fm-dz-lib-ext">${escapeHtmlText((item.extension || 'FILE').toUpperCase().slice(0, 5))}</span>`;
@@ -1069,8 +1182,10 @@ export default class extends Controller {
             </button>`;
         }).join('');
 
+        const remainingLib = Math.max(0, this._libraryTotal - this._libraryItems.length);
+        const moreLabel = remainingLib > 0 ? `+ ${remainingLib}` : '…';
         const moreBtn = this._libraryPage < this._libraryTotalPages
-            ? `<button type="button" class="liveux-fm-dz-lib-more" data-action="click->liveux--file-manager-bundle--dropzone#loadMoreLibrary">+ ${escapeHtmlText(String(Math.max(0, this._libraryTotal - this._libraryItems.length)))}</button>`
+            ? `<button type="button" class="liveux-fm-dz-lib-more" aria-label="${escapeHtmlText(`${this.t('dropzone_widget.tab_library')} (${moreLabel})`)}" data-action="click->liveux--file-manager-bundle--dropzone#loadMoreLibrary">${escapeHtmlText(moreLabel)}</button>`
             : '';
 
         this.libraryGridTarget.innerHTML = html + moreBtn;
@@ -1099,8 +1214,10 @@ export default class extends Controller {
 
     onDropAreaKeydown(event) {
         if (event.key === 'Enter' || event.key === ' ') {
+            if (this.hasFileInputTarget && event.target === this.fileInputTarget) return;
+            if (event.target && typeof event.target.closest === 'function' && event.target.closest('button')) return;
             event.preventDefault();
-            this.openFileDialog();
+            this.openFileDialog(event);
         }
     }
 
@@ -1172,6 +1289,7 @@ export default class extends Controller {
     }
 
     async _handleFiles(files) {
+        if (this._uploading) return;
         this._clearAlert();
         const queue = this.multipleValue ? files : files.slice(0, 1);
         const currentTotal = this._selectedItems.length + (Array.isArray(this._queuedFiles) ? this._queuedFiles.length : 0);
@@ -1217,22 +1335,28 @@ export default class extends Controller {
         this._uploadAborted = false;
         this._setProgressVisible(true);
         this._renderSelected();
+        this._renderLibrary();
         this._emitQueueChange();
 
+        const uploadScope = this._captureUploadScope();
         try {
             for (const file of validFiles) {
                 if (this._isRunCancelled(runId)) break;
                 this._updateProgress(file.name, 0);
                 try {
-                    const uploaded = await this._uploadSingleFile(file, runId);
+                    const uploaded = await this._uploadSingleFile(file, runId, uploadScope);
                     if (this._isRunCancelled(runId)) break;
                     if (!uploaded) {
                         throw new Error(this.t('errors.upload_failed'));
                     }
-                    this._recordSessionUpload(uploaded);
-                    this._prependToLibrary(uploaded);
-                    this._applySelection(uploaded, 'upload');
-                    this._dispatchUploadedEvent(uploaded);
+                    this._recordSessionUpload(uploaded, uploadScope);
+                    if (this._matchesUploadScope(uploadScope)) {
+                        this._prependToLibrary(uploaded);
+                        if (this._applySelection(uploaded, 'upload') === false) {
+                            errors.push(this.t('dropzone_widget.max_files_reached', { '%max%': this.maxFilesValue }));
+                        }
+                    }
+                    this._dispatchUploadedEvent(uploaded, uploadScope);
                 } catch (err) {
                     if (this._isRunCancelled(runId)) break;
                     const msg = (err && err.message) ? err.message : this.t('errors.upload_failed');
@@ -1249,10 +1373,12 @@ export default class extends Controller {
                 this._activeXhr = null;
                 this._activeAbortController = null;
                 this._activePresignToken = null;
+                this._activePresignMeta = null;
                 this._activeChunkUpload = null;
                 if (!this._disconnected) {
                     this._setProgressVisible(false);
                     this._renderSelected();
+                    this._renderLibrary();
                 }
                 this._emitQueueChange();
             }
@@ -1311,14 +1437,20 @@ export default class extends Controller {
         }
     }
 
-    _recordSessionUpload(uploaded) {
+    _recordSessionUpload(uploaded, scope = null) {
         if (!uploaded) return;
         if (!Array.isArray(this._sessionUploadedItems)) {
             this._sessionUploadedItems = [];
         }
         const token = typeof uploaded._rollbackToken === 'string' ? uploaded._rollbackToken : '';
-        const existingIdx = this._sessionUploadedItems.findIndex((entry) => entry?.item && this._itemsMatch(entry.item, uploaded));
-        const record = { item: uploaded, rollbackToken: token };
+        const nextScope = scope || this._captureUploadScope();
+        const existingIdx = this._sessionUploadedItems.findIndex(
+            (entry) => entry?.item
+                && (entry.scope?.profile ?? '') === nextScope.profile
+                && (entry.scope?.volume ?? '') === nextScope.volume
+                && this._itemsMatch(entry.item, uploaded),
+        );
+        const record = { item: uploaded, rollbackToken: token, scope: nextScope };
         if (existingIdx >= 0) {
             this._sessionUploadedItems[existingIdx] = record;
         } else {
@@ -1326,13 +1458,30 @@ export default class extends Controller {
         }
     }
 
-    _dispatchUploadedEvent(uploaded) {
+    _captureUploadScope() {
+        return {
+            profile: this.profileValue,
+            volume: this.volumeValue || '',
+            path: this.pathValue || '',
+            publicUrlPrefix: this.publicUrlPrefixValue || '',
+        };
+    }
+
+    _matchesUploadScope(scope) {
+        if (!scope) return true;
+        return scope.profile === this.profileValue
+            && scope.volume === (this.volumeValue || '')
+            && scope.path === (this.pathValue || '');
+    }
+
+    _dispatchUploadedEvent(uploaded, scope = null) {
+        const effectiveScope = scope || this._captureUploadScope();
         if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
             document.dispatchEvent(new CustomEvent('liveux-fm:dropzone-uploaded', {
                 detail: {
-                    profile: this.profileValue,
-                    volume: this.volumeValue || '',
-                    path: this.pathValue || '',
+                    profile: effectiveScope.profile,
+                    volume: effectiveScope.volume,
+                    path: effectiveScope.path,
                     item: uploaded,
                     sourceElement: this.element,
                 },
@@ -1379,8 +1528,10 @@ export default class extends Controller {
         this._uploadAborted = false;
         this._setProgressVisible(true);
         this._renderSelected();
+        this._renderLibrary();
         this._emitQueueChange();
 
+        const uploadScope = this._captureUploadScope();
         try {
             for (const entry of snapshot) {
                 if (this._isRunCancelled(runId)) break;
@@ -1390,7 +1541,7 @@ export default class extends Controller {
                 entry.error = '';
                 this._updateProgress(entry.name, 0);
                 try {
-                    const uploaded = await this._uploadSingleFile(entry.file, runId);
+                    const uploaded = await this._uploadSingleFile(entry.file, runId, uploadScope);
                     if (this._isRunCancelled(runId)) break;
                     if (!uploaded) {
                         throw new Error(this.t('errors.upload_failed'));
@@ -1400,11 +1551,15 @@ export default class extends Controller {
                         const [doneEntry] = this._queuedFiles.splice(removeIdx, 1);
                         this._revokeQueuedPreview(doneEntry);
                     }
-                    this._recordSessionUpload(uploaded);
+                    this._recordSessionUpload(uploaded, uploadScope);
                     newlyUploaded.push(uploaded);
-                    this._prependToLibrary(uploaded);
-                    this._applySelection(uploaded, 'upload');
-                    this._dispatchUploadedEvent(uploaded);
+                    if (this._matchesUploadScope(uploadScope)) {
+                        this._prependToLibrary(uploaded);
+                        if (this._applySelection(uploaded, 'upload') === false) {
+                            errors.push(this.t('dropzone_widget.max_files_reached', { '%max%': this.maxFilesValue }));
+                        }
+                    }
+                    this._dispatchUploadedEvent(uploaded, uploadScope);
                 } catch (err) {
                     if (this._isRunCancelled(runId)) break;
                     const msg = (err && err.message) ? err.message : this.t('errors.upload_failed');
@@ -1420,10 +1575,12 @@ export default class extends Controller {
                 this._activeXhr = null;
                 this._activeAbortController = null;
                 this._activePresignToken = null;
+                this._activePresignMeta = null;
                 this._activeChunkUpload = null;
                 if (!this._disconnected) {
                     this._setProgressVisible(false);
                     this._renderSelected();
+                    this._renderLibrary();
                 }
                 this._emitQueueChange();
             }
@@ -1488,6 +1645,7 @@ export default class extends Controller {
         }
 
         this._rollingBack = true;
+        const rollbackSeq = (this._rollbackSeq = (this._rollbackSeq || 0) + 1);
         const rollbackAbort = typeof AbortController === 'function' ? new AbortController() : null;
         this._rollbackAbort = rollbackAbort;
         const BATCH_SIZE = 50;
@@ -1496,55 +1654,118 @@ export default class extends Controller {
         const rolledBackPaths = new Set();
         let totalDeleted = 0;
         let allOk = true;
+        let wasAborted = false;
         let lastError = '';
 
         try {
-            for (let offset = 0; offset < withTokens.length; offset += BATCH_SIZE) {
-                if (this._disconnected || rollbackAbort?.signal?.aborted) {
-                    allOk = false;
-                    break;
+            const groupsByProfile = new Map();
+            for (const entry of withTokens) {
+                const entryProfile = (entry.scope && typeof entry.scope.profile === 'string') ? entry.scope.profile : this.profileValue;
+                if (!groupsByProfile.has(entryProfile)) {
+                    groupsByProfile.set(entryProfile, []);
                 }
-                const chunk = withTokens.slice(offset, offset + BATCH_SIZE);
-                const res = await fetch(rollbackUrl, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    signal: rollbackAbort?.signal,
-                    headers,
-                    body: JSON.stringify({
-                        profile: this.profileValue,
-                        rollbackTokens: chunk.map((e) => e.rollbackToken),
-                    }),
-                });
-                const data = await res.json().catch(() => ({}));
-                const chunkResults = Array.isArray(data.results) ? data.results : [];
-                allResults.push(...chunkResults);
-                totalDeleted += Number(data.deleted || 0);
-                if (!res.ok || data.ok === false) {
-                    allOk = false;
-                    if (typeof data.error === 'string' && data.error !== '') {
-                        lastError = data.error;
-                    }
-                }
+                groupsByProfile.get(entryProfile).push(entry);
+            }
 
-                let matchedInChunk = 0;
-                for (let i = 0; i < chunk.length; i += 1) {
-                    const r = chunkResults[i];
-                    if (r && r.ok !== false) {
-                        matchedInChunk += 1;
-                        rolledBackTokens.add(chunk[i].rollbackToken);
-                        const p = r.path || chunk[i].item?.path || '';
-                        if (p) rolledBackPaths.add(p);
+            const matchesVisibleScope = (entry) => {
+                if (!entry?.scope) return true;
+                return entry.scope.profile === this.profileValue
+                    && entry.scope.volume === (this.volumeValue || '');
+            };
+
+            for (const [groupProfile, groupEntries] of groupsByProfile.entries()) {
+                for (let offset = 0; offset < groupEntries.length; offset += BATCH_SIZE) {
+                    if (this._disconnected || rollbackAbort?.signal?.aborted) {
+                        allOk = false;
+                        wasAborted = true;
+                        break;
+                    }
+                    const chunk = groupEntries.slice(offset, offset + BATCH_SIZE);
+                    const res = await fetch(rollbackUrl, {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        signal: rollbackAbort?.signal,
+                        headers,
+                        body: JSON.stringify({
+                            profile: groupProfile,
+                            rollbackTokens: chunk.map((e) => e.rollbackToken),
+                        }),
+                    });
+                    let jsonValid = true;
+                    const data = await res.json().catch(() => {
+                        jsonValid = false;
+                        return null;
+                    });
+                    if (this._disconnected || rollbackAbort?.signal?.aborted) {
+                        allOk = false;
+                        wasAborted = true;
+                        break;
+                    }
+                    const isObj = Boolean(data && typeof data === 'object' && !Array.isArray(data));
+                    const chunkResults = isObj && Array.isArray(data.results) ? data.results : [];
+                    allResults.push(...chunkResults);
+                    totalDeleted += isObj ? Number(data.deleted || 0) : 0;
+                    if (!res.ok || !jsonValid || !isObj || data.ok !== true) {
+                        allOk = false;
+                        if (isObj && typeof data.error === 'string' && data.error !== '') {
+                            lastError = data.error;
+                        }
+                    }
+
+                    for (let i = 0; i < chunk.length; i += 1) {
+                        const r = chunkResults[i];
+                        if (r && r.ok !== false) {
+                            rolledBackTokens.add(chunk[i].rollbackToken);
+                            if (matchesVisibleScope(chunk[i])) {
+                                const p = r.path || chunk[i].item?.path || '';
+                                if (p) rolledBackPaths.add(p);
+                            }
+                        }
+                    }
+                    if (chunkResults.length === 0 && res.ok && jsonValid && isObj && data.ok === true) {
+                        for (const entry of chunk) {
+                            rolledBackTokens.add(entry.rollbackToken);
+                            if (matchesVisibleScope(entry) && entry.item?.path) {
+                                rolledBackPaths.add(entry.item.path);
+                            }
+                        }
                     }
                 }
-                if (matchedInChunk === 0 && res.ok && data.ok !== false) {
-                    for (const entry of chunk) {
-                        rolledBackTokens.add(entry.rollbackToken);
-                        if (entry.item?.path) rolledBackPaths.add(entry.item.path);
-                    }
+                if (this._disconnected || rollbackAbort?.signal?.aborted) {
+                    break;
                 }
             }
 
-            if (rolledBackTokens.size > 0 || rolledBackPaths.size > 0) {
+            const out = {
+                ok: allOk,
+                deleted: totalDeleted,
+                results: allResults,
+            };
+            if (wasAborted) {
+                out.aborted = true;
+            }
+            if (!allOk && lastError) {
+                out.error = lastError;
+            }
+            return out;
+        } catch (err) {
+            const aborted = Boolean(rollbackAbort?.signal?.aborted || err?.name === 'AbortError');
+            return {
+                ok: false,
+                aborted,
+                deleted: totalDeleted,
+                results: allResults,
+                error: aborted ? '' : ((err && err.message) ? err.message : this.t('errors.upload_network')),
+            };
+        } finally {
+            if (this._rollbackAbort === rollbackAbort) {
+                this._rollbackAbort = null;
+            }
+            if (this._rollbackSeq === rollbackSeq) {
+                this._rollingBack = false;
+            }
+            const skipUiReconcile = this._disconnected || Boolean(rollbackAbort?.signal?.aborted) || this._rollbackSeq !== rollbackSeq;
+            if (!skipUiReconcile && (rolledBackTokens.size > 0 || rolledBackPaths.size > 0)) {
                 this._sessionUploadedItems = this._sessionUploadedItems.filter(
                     (e) => !e?.rollbackToken || !rolledBackTokens.has(e.rollbackToken),
                 );
@@ -1560,46 +1781,35 @@ export default class extends Controller {
                         this._updateLibraryBadge();
                     }
                 }
-                if (!this._disconnected) {
-                    if (prevSelectedLen !== this._selectedItems.length) {
-                        this._commitValue('rollback');
-                    } else {
-                        this._renderSelected();
-                        this._renderLibrary();
-                        this._emitQueueChange();
-                    }
+                if (prevSelectedLen !== this._selectedItems.length) {
+                    this._commitValue('rollback');
+                } else {
+                    this._renderSelected();
+                    this._renderLibrary();
+                    this._emitQueueChange();
                 }
             }
-
-            const out = {
-                ok: allOk,
-                deleted: totalDeleted,
-                results: allResults,
-            };
-            if (!allOk && lastError) {
-                out.error = lastError;
-            }
-            return out;
-        } catch (err) {
-            return {
-                ok: false,
-                deleted: totalDeleted,
-                results: allResults,
-                error: (err && err.message) ? err.message : this.t('errors.upload_network'),
-            };
-        } finally {
-            if (this._rollbackAbort === rollbackAbort) {
-                this._rollbackAbort = null;
-            }
-            this._rollingBack = false;
         }
     }
 
     _isDirectUploadEligible(file, checkMaxSize = true) {
         const cfg = this.directUploadValue || {};
         if (!cfg.enabled) return false;
+        if (cfg.volumeDrivers && typeof cfg.volumeDrivers === 'object') {
+            if (Array.isArray(cfg.volumeDrivers)) {
+                return false;
+            }
+            const vol = this.volumeValue || '';
+            if (!Object.prototype.hasOwnProperty.call(cfg.volumeDrivers, vol) || cfg.volumeDrivers[vol] !== 'AwsS3') {
+                return false;
+            }
+        } else if (cfg.driver !== 'AwsS3') {
+            return false;
+        }
         if (!file || typeof file.size !== 'number' || file.size <= 0) return false;
-        if (!this.endpointsValue?.presignUrl || !this.endpointsValue?.presignCompleteUrl) return false;
+        const presignUrl = this.endpointsValue?.presignUrl;
+        const presignCompleteUrl = this.endpointsValue?.presignCompleteUrl;
+        if (!presignUrl || !presignCompleteUrl || !isSafeUrl(presignUrl) || !isSafeUrl(presignCompleteUrl)) return false;
         const ext = getExtension(file.name);
         const mime = String(file.type || '').toLowerCase();
         if (ext === 'svg' || mime.includes('svg')) return false;
@@ -1663,10 +1873,11 @@ export default class extends Controller {
         return this._disconnected || this._uploadAborted || (runId !== undefined && this._uploadRunId !== runId);
     }
 
-    async _uploadSingleFile(file, runId) {
+    async _uploadSingleFile(file, runId, scope = null) {
+        const uploadScope = scope || this._captureUploadScope();
         if (this._isDirectUploadEligible(file, true)) {
             try {
-                return await this._uploadDirectS3(file, runId);
+                return await this._uploadDirectS3(file, runId, uploadScope);
             } catch (err) {
                 if (this._isRunCancelled(runId)) throw err;
                 const fallback = this.directUploadValue?.fallbackToServer !== false;
@@ -1688,14 +1899,18 @@ export default class extends Controller {
         const chunkCfg = this.chunkConfigValue || {};
         const chunkSize = Math.max(262144, Number(chunkCfg.size) || 2097152);
         if (chunkCfg.enabled && file.size > chunkSize) {
-            return this._uploadChunked(file, chunkSize, runId);
+            return this._uploadChunked(file, chunkSize, runId, uploadScope);
         }
 
-        return this._uploadServerSingle(file, runId);
+        return this._uploadServerSingle(file, runId, uploadScope);
     }
 
-    async _uploadDirectS3(file, runId) {
+    async _uploadDirectS3(file, runId, scope = null) {
         if (this._isRunCancelled(runId)) throw new Error('aborted');
+        const uploadScope = scope || this._captureUploadScope();
+        const uploadProfile = uploadScope.profile;
+        const uploadVolume = uploadScope.volume;
+        const uploadPath = uploadScope.path;
         const headers = {
             'Content-Type': 'application/json',
             Accept: 'application/json',
@@ -1703,19 +1918,23 @@ export default class extends Controller {
         };
         if (this.csrfTokenValue) headers['X-LiveUX-FM-CSRF'] = this.csrfTokenValue;
 
+        const presignUrl = this.endpointsValue?.presignUrl;
+        if (!presignUrl || !isSafeUrl(presignUrl)) {
+            throw new Error(this.t('errors.upload_failed'));
+        }
         const initCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         this._activeAbortController = initCtrl;
         let initRes;
         try {
-            initRes = await fetch(this.endpointsValue.presignUrl, {
+            initRes = await fetch(presignUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers,
                 signal: initCtrl?.signal,
                 body: JSON.stringify({
-                    profile: this.profileValue,
-                    volume: this.volumeValue || '',
-                    path: this.pathValue || '',
+                    profile: uploadProfile,
+                    volume: uploadVolume,
+                    path: uploadPath,
                     filename: file.name,
                     size: file.size,
                     mime: file.type || '',
@@ -1724,20 +1943,24 @@ export default class extends Controller {
         } finally {
             if (this._activeAbortController === initCtrl) this._activeAbortController = null;
         }
-        const initData = await initRes.json().catch(() => ({}));
-        if (!initRes.ok || !initData.ok) {
+        const rawInitData = await initRes.json().catch(() => null);
+        const isInitObj = Boolean(rawInitData && typeof rawInitData === 'object' && !Array.isArray(rawInitData));
+        const initData = isInitObj ? rawInitData : {};
+        if (!initRes.ok || !isInitObj || initData.ok !== true) {
             const err = new Error(initData.error || this.t('errors.upload_failed'));
-            const canFallback = initData?.code === 'errors.direct_upload_unsupported' || initRes.status >= 500 || initRes.status === 404;
+            const canFallback = initData.code === 'errors.direct_upload_unsupported' || initRes.status >= 500 || initRes.status === 404;
             if (!canFallback) err.noFallback = true;
             throw err;
         }
 
         const token = String(initData.completionToken || '');
+        const presignMeta = { token, profile: uploadProfile, volume: uploadVolume };
         if (this._isRunCancelled(runId)) {
-            if (token) this._sendPresignAbort(token, this._disconnected);
+            if (token) this._sendPresignAbort(presignMeta, this._disconnected);
             throw new Error('aborted');
         }
         this._activePresignToken = token;
+        this._activePresignMeta = presignMeta;
         const completedParts = [];
 
         try {
@@ -1748,6 +1971,9 @@ export default class extends Controller {
                     if (this._isRunCancelled(runId)) throw new Error('aborted');
                     const partNum = Number(part.partNumber);
                     const start = (partNum - 1) * partSize;
+                    if (!Number.isInteger(partNum) || partNum < 1 || start >= file.size) {
+                        throw new Error(this.t('errors.upload_failed'));
+                    }
                     const end = Math.min(file.size, start + partSize);
                     const blob = file.slice(start, end);
                     const partUrl = part.uploadUrl || part.url || '';
@@ -1785,18 +2011,22 @@ export default class extends Controller {
             }
 
             if (this._isRunCancelled(runId)) throw new Error('aborted');
+            const presignCompleteUrl = this.endpointsValue?.presignCompleteUrl;
+            if (!presignCompleteUrl || !isSafeUrl(presignCompleteUrl)) {
+                throw new Error(this.t('errors.upload_failed'));
+            }
             const compCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
             this._activeAbortController = compCtrl;
             let compRes;
             try {
-                compRes = await fetch(this.endpointsValue.presignCompleteUrl, {
+                compRes = await fetch(presignCompleteUrl, {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers,
                     signal: compCtrl?.signal,
                     body: JSON.stringify({
-                        profile: this.profileValue,
-                        volume: this.volumeValue || '',
+                        profile: uploadProfile,
+                        volume: uploadVolume,
                         completionToken: token,
                         parts: completedParts.length > 0 ? completedParts : undefined,
                     }),
@@ -1804,31 +2034,45 @@ export default class extends Controller {
             } catch (fetchErr) {
                 if (this._isRunCancelled(runId)) throw fetchErr;
                 // Completion may have succeeded on the server before the network drop: never duplicate via server fallback or prematurely abort.
-                if (this._activePresignToken === token) this._activePresignToken = null;
+                if (this._activePresignToken === token) {
+                    this._activePresignToken = null;
+                    this._activePresignMeta = null;
+                }
                 const netErr = new Error(this.t('errors.upload_network'));
                 netErr.noFallback = true;
                 throw netErr;
             } finally {
                 if (this._activeAbortController === compCtrl) this._activeAbortController = null;
             }
-            const compData = await compRes.json().catch(() => ({}));
-            if (!compRes.ok || !compData.ok) {
-                if (compRes.status >= 500 && this._activePresignToken === token) {
+            let compJsonValid = true;
+            const rawCompData = await compRes.json().catch(() => {
+                compJsonValid = false;
+                return null;
+            });
+            const isCompObj = Boolean(rawCompData && typeof rawCompData === 'object' && !Array.isArray(rawCompData));
+            const compData = isCompObj ? rawCompData : {};
+            if (!compRes.ok || !compJsonValid || !isCompObj || compData.ok !== true) {
+                if ((compRes.status >= 500 || (compRes.ok && (!compJsonValid || !isCompObj))) && this._activePresignToken === token) {
                     this._activePresignToken = null;
+                    this._activePresignMeta = null;
                 }
                 const err = new Error(compData.error || this.t('errors.upload_failed'));
                 err.noFallback = true;
                 throw err;
             }
-            if (this._activePresignToken === token) this._activePresignToken = null;
+            if (this._activePresignToken === token) {
+                this._activePresignToken = null;
+                this._activePresignMeta = null;
+            }
             if (!this._isRunCancelled(runId)) {
                 this._updateProgress(file.name, 100);
             }
-            return this._extractUploadedItem(compData, file);
+            return this._extractUploadedItem(compData, file, uploadScope);
         } catch (err) {
             if (token && this._activePresignToken === token) {
-                this._sendPresignAbort(token, this._disconnected);
+                this._sendPresignAbort(presignMeta, this._disconnected);
                 this._activePresignToken = null;
+                this._activePresignMeta = null;
             }
             throw err;
         }
@@ -1877,11 +2121,12 @@ export default class extends Controller {
         });
     }
 
-    _uploadServerSingle(file, runId) {
+    _uploadServerSingle(file, runId, scope = null) {
+        const uploadScope = scope || this._captureUploadScope();
         const formData = new FormData();
-        formData.append('profile', this.profileValue);
-        if (this.volumeValue) formData.append('volume', this.volumeValue);
-        formData.append('path', this.pathValue || '');
+        formData.append('profile', uploadScope.profile);
+        if (uploadScope.volume) formData.append('volume', uploadScope.volume);
+        formData.append('path', uploadScope.path);
         formData.append('file', file, file.name);
 
         return this._sendServerFormData(formData, (loaded, total) => {
@@ -1892,20 +2137,23 @@ export default class extends Controller {
             if (!this._isRunCancelled(runId)) {
                 this._updateProgress(file.name, 100);
             }
-            return this._extractUploadedItem(data, file);
+            return this._extractUploadedItem(data, file, uploadScope);
         });
     }
 
-    async _uploadChunked(file, chunkSize, runId) {
+    async _uploadChunked(file, chunkSize, runId, scope = null) {
         if (this._isRunCancelled(runId)) throw new Error('aborted');
+        const uploadScope = scope || this._captureUploadScope();
         const totalChunks = Math.ceil(file.size / chunkSize);
         const uploadId = generateUploadId();
         let lastData = null;
-        this._activeChunkUpload = {
+        const chunkMeta = {
             uploadId,
-            volume: this.volumeValue || '',
-            path: this.pathValue || '',
+            profile: uploadScope.profile,
+            volume: uploadScope.volume,
+            path: uploadScope.path,
         };
+        this._activeChunkUpload = chunkMeta;
 
         try {
             for (let idx = 0; idx < totalChunks; idx += 1) {
@@ -1914,9 +2162,9 @@ export default class extends Controller {
                 const end = Math.min(file.size, start + chunkSize);
                 const slice = file.slice(start, end);
                 const formData = new FormData();
-                formData.append('profile', this.profileValue);
-                if (this.volumeValue) formData.append('volume', this.volumeValue);
-                formData.append('path', this.pathValue || '');
+                formData.append('profile', chunkMeta.profile);
+                if (chunkMeta.volume) formData.append('volume', chunkMeta.volume);
+                formData.append('path', chunkMeta.path);
                 formData.append('uploadId', uploadId);
                 formData.append('chunkIndex', String(idx));
                 formData.append('totalChunks', String(totalChunks));
@@ -1939,7 +2187,7 @@ export default class extends Controller {
             if (!this._isRunCancelled(runId)) {
                 this._updateProgress(file.name, 100);
             }
-            return this._extractUploadedItem(lastData || {}, file);
+            return this._extractUploadedItem(lastData || {}, file, uploadScope);
         } catch (err) {
             if (this._activeChunkUpload && this._activeChunkUpload.uploadId === uploadId) {
                 this._sendChunkAbort(this._activeChunkUpload, this._disconnected);
@@ -1956,7 +2204,7 @@ export default class extends Controller {
                 return;
             }
             const url = this.endpointsValue?.uploadUrl;
-            if (!url) {
+            if (!url || !isSafeUrl(url)) {
                 reject(new Error(this.t('errors.upload_failed')));
                 return;
             }
@@ -1976,9 +2224,11 @@ export default class extends Controller {
             };
             xhr.onload = () => {
                 if (this._activeXhr === xhr) this._activeXhr = null;
-                let data = {};
-                try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
-                if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) {
+                let parsed = {};
+                try { parsed = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+                const isObj = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+                const data = isObj ? parsed : {};
+                if (xhr.status >= 200 && xhr.status < 300 && isObj && data.ok !== false) {
                     resolve(data);
                 } else {
                     reject(new Error(data.error || this.t('errors.upload_failed')));
@@ -1996,7 +2246,8 @@ export default class extends Controller {
         });
     }
 
-    _extractUploadedItem(data, file) {
+    _extractUploadedItem(data, file, scope = null) {
+        const effectiveScope = scope || this._captureUploadScope();
         const candidate = (data && typeof data.item === 'object' && data.item !== null) ? data.item : data;
         const normalized = this._normalizeApiItem({
             path: candidate?.path || data?.path || '',
@@ -2008,7 +2259,7 @@ export default class extends Controller {
             size: candidate?.size || file?.size || 0,
             sizeFormatted: candidate?.sizeFormatted || '',
             lastModified: candidate?.lastModified || Math.floor(Date.now() / 1000),
-        }, this.publicUrlPrefixValue || '');
+        }, typeof effectiveScope.publicUrlPrefix === 'string' ? effectiveScope.publicUrlPrefix : (this.publicUrlPrefixValue || ''), effectiveScope);
         if (normalized && typeof data?.rollbackToken === 'string' && data.rollbackToken !== '') {
             normalized._rollbackToken = data.rollbackToken;
         }
@@ -2037,8 +2288,9 @@ export default class extends Controller {
             this._activeAbortController = null;
         }
         if (this._activePresignToken) {
-            this._sendPresignAbort(this._activePresignToken, useKeepalive);
+            this._sendPresignAbort(this._activePresignMeta || this._activePresignToken, useKeepalive);
             this._activePresignToken = null;
+            this._activePresignMeta = null;
         }
         if (this._activeChunkUpload) {
             this._sendChunkAbort(this._activeChunkUpload, useKeepalive);
@@ -2048,7 +2300,7 @@ export default class extends Controller {
 
     _sendChunkAbort(chunkMeta, keepalive) {
         const actionUrl = this.endpointsValue?.actionUrl;
-        if (!actionUrl || !chunkMeta?.uploadId) return;
+        if (!actionUrl || !isSafeUrl(actionUrl) || !chunkMeta?.uploadId) return;
         const headers = {
             'Content-Type': 'application/json',
             Accept: 'application/json',
@@ -2063,7 +2315,7 @@ export default class extends Controller {
                 headers,
                 body: JSON.stringify({
                     action: 'abortUpload',
-                    profile: this.profileValue,
+                    profile: typeof chunkMeta.profile === 'string' ? chunkMeta.profile : this.profileValue,
                     volume: chunkMeta.volume || '',
                     path: chunkMeta.path || '',
                     uploadId: chunkMeta.uploadId,
@@ -2072,9 +2324,12 @@ export default class extends Controller {
         } catch (_) {}
     }
 
-    _sendPresignAbort(token, keepalive) {
+    _sendPresignAbort(tokenOrMeta, keepalive) {
         const abortUrl = this.endpointsValue?.presignAbortUrl;
-        if (!abortUrl || !token) return;
+        const token = typeof tokenOrMeta === 'string' ? tokenOrMeta : String(tokenOrMeta?.token || '');
+        if (!abortUrl || !isSafeUrl(abortUrl) || !token) return;
+        const profile = (tokenOrMeta && typeof tokenOrMeta === 'object' && typeof tokenOrMeta.profile === 'string') ? tokenOrMeta.profile : this.profileValue;
+        const volume = (tokenOrMeta && typeof tokenOrMeta === 'object' && typeof tokenOrMeta.volume === 'string') ? tokenOrMeta.volume : (this.volumeValue || '');
         const headers = {
             'Content-Type': 'application/json',
             Accept: 'application/json',
@@ -2088,8 +2343,8 @@ export default class extends Controller {
                 keepalive: Boolean(keepalive),
                 headers,
                 body: JSON.stringify({
-                    profile: this.profileValue,
-                    volume: this.volumeValue || '',
+                    profile,
+                    volume,
                     completionToken: token,
                 }),
             }).catch(() => {});
@@ -2104,8 +2359,16 @@ export default class extends Controller {
             }
             return;
         }
-        const existed = this._libraryItems.some((x) => this._itemsMatch(x, item));
-        this._libraryItems = [item, ...this._libraryItems.filter((x) => !this._itemsMatch(x, item))];
+        const next = [item];
+        let existed = false;
+        for (const x of this._libraryItems) {
+            if (this._itemsMatch(x, item)) {
+                existed = true;
+            } else {
+                next.push(x);
+            }
+        }
+        this._libraryItems = next;
         if (!existed) {
             this._libraryTotal = Math.max(Number(this._libraryTotal || 0) + 1, this._libraryItems.length);
         }
@@ -2115,7 +2378,7 @@ export default class extends Controller {
     }
 
     _applySelection(item, source) {
-        if (!item) return;
+        if (!item) return false;
         if (this.multipleValue) {
             const existingIdx = this._selectedItems.findIndex((x) => this._itemsMatch(x, item));
             if (existingIdx >= 0 && source === 'library') {
@@ -2126,7 +2389,7 @@ export default class extends Controller {
                 const queuedCount = Array.isArray(this._queuedFiles) ? this._queuedFiles.length : 0;
                 if (this.maxFilesValue > 0 && (this._selectedItems.length + queuedCount) >= this.maxFilesValue) {
                     this._showAlert(this.t('dropzone_widget.max_files_reached', { '%max%': this.maxFilesValue }));
-                    return;
+                    return false;
                 }
                 this._selectedItems.push(item);
             }
@@ -2136,6 +2399,7 @@ export default class extends Controller {
         }
 
         this._commitValue(source);
+        return true;
     }
 
     removeSelected(event) {
@@ -2260,12 +2524,35 @@ export default class extends Controller {
         const uploadedLabel = escapeHtmlText(this.t('dropzone_widget.uploaded_pending_submit'));
         this.selectedListTarget.hidden = false;
 
+        let isSessionUploadedFast = null;
+        if (this.autoUploadValue === false && Array.isArray(this._sessionUploadedItems) && this._sessionUploadedItems.length > 0) {
+            const sessionPaths = new Set();
+            const sessionUrls = new Set();
+            const sessionScalars = new Set();
+            for (const entry of this._sessionUploadedItems) {
+                const s = entry?.item;
+                if (!s) continue;
+                if (entry.scope && (entry.scope.profile !== this.profileValue || entry.scope.volume !== (this.volumeValue || ''))) {
+                    continue;
+                }
+                if (s.path) sessionPaths.add(s.path);
+                if (s.url) sessionUrls.add(s.url);
+                sessionScalars.add(this._formatItemScalar(s));
+            }
+            isSessionUploadedFast = (it) => {
+                if (!it) return false;
+                if (it.path && sessionPaths.has(it.path)) return true;
+                if (it.url && sessionUrls.has(it.url)) return true;
+                return sessionScalars.has(this._formatItemScalar(it));
+            };
+        }
+
         const selectedHtml = this._selectedItems.map((item, idx) => {
             const thumb = item.isImage && item.thumbUrl && isSafeUrl(item.thumbUrl)
                 ? `<img src="${escapeHtmlText(item.thumbUrl)}" alt="${escapeHtmlText(item.name)}" class="liveux-fm-dz-sel-img">`
                 : `<span class="liveux-fm-dz-sel-ext">${escapeHtmlText((item.extension || 'FILE').toUpperCase().slice(0, 5))}</span>`;
 
-            const statusBadge = (this.autoUploadValue === false && this._isSessionUploaded(item))
+            const statusBadge = (isSessionUploadedFast && isSessionUploadedFast(item))
                 ? `<span class="liveux-fm-dz-sel-status is-uploaded">&#10003; ${uploadedLabel}</span>`
                 : '';
 
@@ -2315,7 +2602,10 @@ export default class extends Controller {
             this._renderSelected();
             return;
         }
-        const safeId = String(queueId || '').replace(/"/g, '');
+        const rawId = String(queueId || '');
+        const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(rawId)
+            : rawId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
         const row = this.selectedListTarget.querySelector(`[data-queue-id="${safeId}"]`);
         if (!row) {
             this._renderSelected();

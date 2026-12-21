@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Service;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
@@ -60,6 +61,7 @@ final readonly class UploadRollbackService
         VolumeConfig $volume,
         string $relativePath,
         ?int $ttlSeconds = null,
+        ?DateTimeImmutable $issuedAtDate = null,
     ): string {
         $cleanPath = $this->pathNormalizer->normalize($relativePath);
         if ($cleanPath === '') {
@@ -72,6 +74,7 @@ final readonly class UploadRollbackService
             ? max(self::MIN_TTL_SECONDS, min(self::MAX_TTL_SECONDS, $ttlSeconds))
             : self::DEFAULT_TTL_SECONDS;
         $now = time();
+        $effectiveIat = $issuedAtDate !== null ? $issuedAtDate->getTimestamp() : $now;
 
         $claims = [
             'p' => $profile->name,
@@ -79,12 +82,19 @@ final readonly class UploadRollbackService
             'path' => $cleanPath,
             'c' => $this->pathNormalizer->buildCanonicalKey($volume, $cleanPath, $profile->basePath),
             'u' => $this->resolveCurrentUserScope($profile),
-            'iat' => $now,
+            'iat' => $effectiveIat,
             'exp' => $now + $ttl,
             'jti' => bin2hex(random_bytes(16)),
         ];
 
-        $fingerprint = $this->probeObjectFingerprint($profile, $volume, $cleanPath);
+        $fingerprint = $this->probeObjectFingerprint($volume, $cleanPath);
+        if (
+            $fingerprint['size'] === null
+            && ($fingerprint['etag'] === null || $fingerprint['etag'] === '')
+            && $fingerprint['lastModified'] === null
+        ) {
+            throw new FileManagerException('Unable to fingerprint uploaded object for rollback token.', 'errors.upload_failed');
+        }
         if ($fingerprint['size'] !== null) {
             $claims['sz'] = $fingerprint['size'];
         }
@@ -107,7 +117,8 @@ final readonly class UploadRollbackService
     {
         $claims = $this->verifyToken($token, $expectedProfile);
         $profile = $this->configProvider->getProfile($claims['p']);
-        $issuedAtDate = new DateTimeImmutable('@' . $claims['iat']);
+        $issuedAtDate = (new DateTimeImmutable('@' . $claims['iat']))
+            ->setTimezone(new DateTimeZone(date_default_timezone_get()));
         $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $claims['v'], $issuedAtDate);
         $cleanPath = $this->pathNormalizer->normalize($claims['path']);
         if ($cleanPath === '') {
@@ -171,8 +182,9 @@ final readonly class UploadRollbackService
         ?string $volumeName = null,
         bool $forcePermanent = true,
     ): bool {
+        $snapshotDate = new DateTimeImmutable();
         $profile = $this->configProvider->getProfile($profileName);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $cleanPath = $this->pathNormalizer->normalize($relativePath);
         if ($cleanPath === '') {
             throw new FileManagerException('Cannot delete root directory.', 'errors.cannot_delete_root');
@@ -181,7 +193,7 @@ final readonly class UploadRollbackService
         $this->securityGuard->assertAccessiblePath($cleanPath, $profile);
         $this->securityGuard->assertNotTrashAncestor($cleanPath, $profile);
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $irreversible = false;
 
         return $this->executePhysicalDelete($profile, $volume, $filesystem, $cleanPath, $forcePermanent, null, $irreversible);
@@ -209,7 +221,7 @@ final readonly class UploadRollbackService
                 return false;
             }
             $this->assertFingerprintMatches($expectedFingerprint, $probe);
-            $trashEntry = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, null, $probe['size'], false);
+            $trashEntry = $this->trashManager->moveToTrash($profile, $cleanPath, $volume->name, null, $probe['size'], false, null, $volume, $filesystem);
             $irreversible = true;
             $trashCanonical = $this->pathNormalizer->buildCanonicalKey($volume, '__trash_meta__/' . $trashEntry->id, $profile->basePath);
             $this->quotaChecker?->markQuotaAdjusted($canonical, $profile);
@@ -239,15 +251,15 @@ final readonly class UploadRollbackService
             $filesystem->delete($cleanPath);
             $irreversible = true;
             if ($probe['size'] !== null) {
-                $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, -$probe['size'], $canonical);
+                $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, -$probe['size'], $canonical, $volume);
             } else {
-                $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name);
+                $this->quotaChecker?->invalidateQuotaCache($profile, $volume->name, $volume);
             }
             $deleted = true;
         };
 
         if ($this->quotaChecker !== null) {
-            $this->quotaChecker->withQuotaLock($profile, $volume->name, $performDelete, true, $parentDir);
+            $this->quotaChecker->withQuotaLock($profile, $volume->name, $performDelete, true, $parentDir, $volume);
         } else {
             $performDelete();
         }
@@ -303,10 +315,12 @@ final readonly class UploadRollbackService
     /**
      * @return array{size: ?int, etag: ?string, lastModified: ?int}
      */
-    private function probeObjectFingerprint(ProfileConfig $profile, VolumeConfig $volume, string $cleanPath): array
-    {
+    private function probeObjectFingerprint(
+        VolumeConfig $volume,
+        string $cleanPath,
+    ): array {
         try {
-            $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+            $filesystem = $this->volumeRegistry->getStorageFactory()->create($volume);
             $probe = $this->probeLiveObject($volume, $filesystem, $cleanPath);
             if ($probe['exists']) {
                 return [
@@ -331,13 +345,13 @@ final readonly class UploadRollbackService
         if ($expected === null) {
             return;
         }
-        if ($expected['size'] !== null && $actual['size'] !== null && $expected['size'] !== $actual['size']) {
+        if ($expected['size'] !== null && ($actual['size'] === null || $expected['size'] !== $actual['size'])) {
             throw new AccessDeniedException('Rollback target file has been modified since upload.', 'errors.access_denied');
         }
-        if ($expected['etag'] !== null && $expected['etag'] !== '' && $actual['etag'] !== null && $actual['etag'] !== '' && !hash_equals($expected['etag'], $actual['etag'])) {
+        if ($expected['etag'] !== null && $expected['etag'] !== '' && ($actual['etag'] === null || $actual['etag'] === '' || !hash_equals($expected['etag'], $actual['etag']))) {
             throw new AccessDeniedException('Rollback target file has been replaced since upload.', 'errors.access_denied');
         }
-        if ($expected['lastModified'] !== null && $actual['lastModified'] !== null && $expected['lastModified'] !== $actual['lastModified']) {
+        if ($expected['lastModified'] !== null && ($actual['lastModified'] === null || $expected['lastModified'] !== $actual['lastModified'])) {
             throw new AccessDeniedException('Rollback target file timestamp changed since upload.', 'errors.access_denied');
         }
     }
@@ -366,7 +380,7 @@ final readonly class UploadRollbackService
      */
     private function signClaims(array $claims): string
     {
-        $payload = rtrim(strtr(base64_encode((string) json_encode($claims, JSON_THROW_ON_ERROR)), '+/', '-_'), '=');
+        $payload = rtrim(strtr(base64_encode((string) json_encode($claims, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)), '+/', '-_'), '=');
         $sig = hash_hmac('sha256', $payload, $this->resolveSigningKey());
 
         return $payload . '.' . $sig;
@@ -402,7 +416,7 @@ final readonly class UploadRollbackService
     private function decodeSignedToken(string $token): mixed
     {
         $parts = explode('.', trim($token));
-        if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '') {
+        if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '' || preg_match('/^[A-Za-z0-9_-]+$/D', $parts[0]) !== 1) {
             throw new AccessDeniedException('Invalid upload rollback token.', 'errors.access_denied');
         }
 
@@ -433,6 +447,9 @@ final readonly class UploadRollbackService
             && is_string($claims['u'] ?? null)
             && is_int($claims['iat'] ?? null)
             && is_int($claims['exp'] ?? null)
+            && $claims['iat'] > 0
+            && $claims['iat'] <= $claims['exp']
+            && ($claims['exp'] - $claims['iat']) <= (self::MAX_TTL_SECONDS + 3720)
             && is_string($claims['jti'] ?? null)
             && preg_match('/^[a-f0-9]{32}$/', $claims['jti']) === 1
             && (!array_key_exists('sz', $claims) || (is_int($claims['sz']) && $claims['sz'] >= 0))
@@ -468,9 +485,6 @@ final readonly class UploadRollbackService
 
         $scopedKey = $jti . ':' . $nonce;
         $this->mutateConsumedTokenFile($jti, static function (array $consumed, string $tokenId, int $now) use ($ttl, $scopedKey): array {
-            if (isset($consumed[$tokenId])) {
-                throw new AccessDeniedException('Upload rollback token has already been used.', 'errors.access_denied');
-            }
             $prefix = $tokenId . ':';
             foreach ($consumed as $existingKey => $_exp) {
                 if (str_starts_with($existingKey, $prefix)) {
@@ -562,8 +576,8 @@ final readonly class UploadRollbackService
             $now = time();
             $consumed = $mutator(CloudPathReservationStore::readFromHandle($fp, $now), $jti, $now);
             CloudPathReservationStore::writeToHandle($fp, $consumed, self::MAX_CONSUMED_IDS_PER_SHARD, $protectedKeys);
-            @flock($fp, LOCK_UN);
         } finally {
+            @flock($fp, LOCK_UN);
             fclose($fp);
         }
     }

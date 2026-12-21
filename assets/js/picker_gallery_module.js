@@ -39,14 +39,18 @@ export function formatCount(ctrl, num) {
 }
 
 function isPickerRtl(ctrl) {
-    const dirAttr = (ctrl.element?.getAttribute?.('dir') || ctrl.element?.dir || '').toLowerCase();
-    if (dirAttr === 'rtl') {
-        return true;
+    let cur = ctrl.element;
+    while (cur && typeof cur.getAttribute === 'function') {
+        const d = String(cur.getAttribute('dir') || cur.dir || '').trim().toLowerCase();
+        if (d === 'rtl') {
+            return true;
+        }
+        if (d === 'ltr') {
+            return false;
+        }
+        cur = cur.parentElement;
     }
-    if (dirAttr === 'ltr') {
-        return false;
-    }
-    const docDir = (typeof document !== 'undefined' ? (document.documentElement?.getAttribute?.('dir') || document.documentElement?.dir || '') : '').toLowerCase();
+    const docDir = (typeof document !== 'undefined' ? (document.documentElement?.getAttribute?.('dir') || document.documentElement?.dir || '') : '').trim().toLowerCase();
     return docDir === 'rtl';
 }
 
@@ -99,9 +103,9 @@ export function renderGallery(ctrl, preDisabled = null) {
             const removeBtn = disabled
                 ? ''
                 : `<button type="button" data-index="${idx}" data-picker-action="remove" title="${safeRemoveLabel}" aria-label="${safeRemoveLabel}">✕</button>`;
-            return `<span class="liveux-fm-picker-chip" tabindex="${disabled ? '-1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-reorder-index="${idx}" title="${ctrl.escapeAttr(val)}">
+            return `<span class="liveux-fm-picker-chip" role="group" tabindex="${disabled ? '-1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-reorder-index="${idx}" title="${ctrl.escapeAttr(val)}" aria-label="${ctrl.escapeAttr(filename)}">
                     ${buildReorderControls(idx)}
-                    <span class="liveux-fm-truncate">${ctrl.escapeHtml(filename)}</span>
+                    <span class="liveux-fm-truncate" dir="auto">${ctrl.escapeHtml(filename)}</span>
                     ${removeBtn}
                 </span>`;
         }).join('');
@@ -123,7 +127,7 @@ export function renderGallery(ctrl, preDisabled = null) {
             const removeBtn = disabled
                 ? ''
                 : `<button type="button" class="liveux-fm-picker-remove liveux-fm-picker-remove-round" data-index="${idx}" data-picker-action="remove" title="${safeRemoveLabel}" aria-label="${safeRemoveLabel}">✕</button>`;
-            return `<div class="liveux-fm-picker-avatar-chip" tabindex="${disabled ? '-1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-reorder-index="${idx}" title="${ctrl.escapeAttr(filename)}">
+            return `<div class="liveux-fm-picker-avatar-chip" role="group" tabindex="${disabled ? '-1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-reorder-index="${idx}" title="${ctrl.escapeAttr(filename)}" aria-label="${ctrl.escapeAttr(filename)}">
                     <div class="liveux-fm-picker-avatar">${media}</div>
                     ${buildReorderControls(idx)}
                     ${removeBtn}
@@ -152,11 +156,11 @@ export function renderGallery(ctrl, preDisabled = null) {
                         data-index="${idx}"
                         data-picker-action="remove">✕</button>`;
 
-        return `<div class="liveux-fm-picker-card" tabindex="${disabled ? '-1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-reorder-index="${idx}">
+        return `<div class="liveux-fm-picker-card" role="group" tabindex="${disabled ? '-1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" data-reorder-index="${idx}" aria-label="${ctrl.escapeAttr(filename)}">
                 ${buildReorderControls(idx)}
                 ${removeBtn}
                 <div class="liveux-fm-stage is-checker">${media}</div>
-                <div class="liveux-fm-truncate liveux-fm-picker-card-name" title="${ctrl.escapeAttr(filename)}">${ctrl.escapeHtml(filename)}</div>
+                <div class="liveux-fm-truncate liveux-fm-picker-card-name" dir="auto" title="${ctrl.escapeAttr(filename)}">${ctrl.escapeHtml(filename)}</div>
             </div>`;
     }).join('');
 
@@ -221,7 +225,7 @@ export function tryMoveGalleryDomInPlace(ctrl, fromIndex, toIndex, totalCount) {
     }
     const grid = ctrl.galleryGridTarget;
     const nodes = Array.from(grid.querySelectorAll('[data-reorder-index]'));
-    if (nodes.length !== totalCount || fromIndex >= nodes.length || toIndex >= nodes.length) {
+    if (nodes.length !== totalCount || fromIndex < 0 || toIndex < 0 || fromIndex >= nodes.length || toIndex >= nodes.length) {
         return false;
     }
     const movedEl = nodes[fromIndex];
@@ -414,6 +418,9 @@ export function bindGalleryReorder(ctrl, enableDrag = true) {
             if (Number.isNaN(curIdx)) {
                 return;
             }
+            if (e.altKey || e.ctrlKey || e.metaKey || e.isComposing) {
+                return;
+            }
             const rtl = isPickerRtl(ctrl);
             let delta = 0;
             if (e.key === 'ArrowLeft') {
@@ -473,7 +480,14 @@ export function bindGalleryReorder(ctrl, enableDrag = true) {
             e.preventDefault();
             node.classList.remove('is-drag-over');
             const toIndex = parseInt(node.dataset.reorderIndex, 10);
-            if (ctrl._dragFromIndex === null || Number.isNaN(ctrl._dragFromIndex) || Number.isNaN(toIndex) || ctrl._dragFromIndex === toIndex) {
+            if (ctrl._dragFromIndex === null || Number.isNaN(ctrl._dragFromIndex) || Number.isNaN(toIndex)) {
+                return;
+            }
+            if (ctrl._dragFromIndex === toIndex) {
+                ctrl._dragFromIndex = null;
+                if (node.style) {
+                    node.style.opacity = '';
+                }
                 return;
             }
             const from = ctrl._dragFromIndex;

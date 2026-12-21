@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Controller;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
@@ -324,7 +325,8 @@ final class ApiController implements ResetInterface
         $profile = null;
         try {
             $q = $request->query->all();
-            $profileName = $this->scalarString($q, 'profile', 'default');
+            $rawProfile = $this->scalarString($q, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $rawVol = $this->scalarString($q, 'volume', '');
             $volStr = $rawVol !== '' ? $rawVol : null;
             $rawPath = $this->scalarString($q, 'path', '');
@@ -398,6 +400,8 @@ final class ApiController implements ResetInterface
         $response->headers->set('Content-Type', 'text/html; charset=UTF-8');
         $response->headers->set('X-LiveUX-FM-Dialog', '1');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
+        $response->headers->set('Referrer-Policy', 'no-referrer');
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
 
         return $response;
@@ -414,7 +418,7 @@ final class ApiController implements ResetInterface
         $rawLocaleParam = $q['locale'] ?? '';
         $rawVersionParam = $q['v'] ?? '';
         if (is_array($rawLocaleParam) || is_array($rawVersionParam)) {
-            return $this->privateJsonResponse(['error' => 'Invalid query parameter.'], Response::HTTP_BAD_REQUEST);
+            return $this->privateJsonResponse(['error' => 'Invalid query parameter.', 'code' => 'errors.invalid_json'], Response::HTTP_BAD_REQUEST);
         }
 
         $rawLocale = is_scalar($rawLocaleParam) ? trim((string) $rawLocaleParam) : '';
@@ -428,10 +432,17 @@ final class ApiController implements ResetInterface
             $cachedEntry = $this->readI18nPayloadFromPool($cacheKey);
             if ($cachedEntry === null) {
                 $messages = $this->messageTranslator->transMany(BrowserComponent::ALL_JS_I18N_KEYS, $locale);
-                $json = (string) json_encode($messages, JsonResponse::DEFAULT_ENCODING_OPTIONS | JSON_UNESCAPED_UNICODE);
+                $encoded = json_encode($messages, JsonResponse::DEFAULT_ENCODING_OPTIONS | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+                if (!is_string($encoded)) {
+                    return $this->privateJsonResponse([
+                        'ok' => false,
+                        'error' => 'Unable to encode translation catalog.',
+                        'code' => 'errors.action_failed',
+                    ], Response::HTTP_INTERNAL_SERVER_ERROR);
+                }
                 $cachedEntry = [
-                    'json' => $json,
-                    'etag' => sha1($cacheKey . ':' . $json),
+                    'json' => $encoded,
+                    'etag' => sha1($cacheKey . ':' . $encoded),
                 ];
                 $this->writeI18nPayloadToPool($cacheKey, $cachedEntry);
             }
@@ -501,7 +512,8 @@ final class ApiController implements ResetInterface
         $profile = null;
         try {
             $q = $request->query->all();
-            $profileName = $this->scalarString($q, 'profile', 'default');
+            $rawProfile = $this->scalarString($q, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $volumeName = $this->scalarString($q, 'volume', '');
             $path = $this->scalarString($q, 'path', '');
             $all = $this->scalarBool($q, 'all', false);
@@ -510,7 +522,7 @@ final class ApiController implements ResetInterface
             $forceRefresh = $this->scalarBool($q, 'refresh', false);
             $allowFallback = $this->scalarBool($q, 'fallback', false);
             $includeTree = $this->scalarBool($q, 'includeTree', false);
-            $page = $all ? 1 : ($this->parseBoundedIntQuery($q['page'] ?? null, 1, PHP_INT_MAX) ?? 1);
+            $page = $all ? 1 : ($this->parseStrictBoundedIntQuery($q['page'] ?? null, 1, PHP_INT_MAX, 'page') ?? 1);
             $rawPerPage = $q['perPage'] ?? null;
             if (is_array($rawPerPage)) {
                 throw new FileManagerException('Parameter "perPage" must be a scalar integer.', 'errors.invalid_json');
@@ -719,7 +731,8 @@ final class ApiController implements ResetInterface
         $profile = null;
         try {
             $q = $request->query->all();
-            $profileName = $this->scalarString($q, 'profile', 'default');
+            $rawProfile = $this->scalarString($q, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $volumeName = $this->scalarString($q, 'volume', '');
             $rawPath = $this->scalarString($q, 'path', '');
             $full = $this->scalarBool($q, 'full', false);
@@ -774,7 +787,8 @@ final class ApiController implements ResetInterface
         $profile = null;
         try {
             $q = $request->query->all();
-            $profileName = $this->scalarString($q, 'profile', 'default');
+            $rawProfile = $this->scalarString($q, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $volumeName = $this->scalarString($q, 'volume', '');
             $profile = $this->configProvider->getProfile($profileName);
             $vol = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName !== '' ? $volumeName : null);
@@ -832,12 +846,14 @@ final class ApiController implements ResetInterface
         $profile = null;
         try {
             $q = $request->query->all();
-            $profileName = $this->scalarString($q, 'profile', 'default');
+            $rawProfile = $this->scalarString($q, 'profile', 'default');
+            $profileName = $rawProfile !== '' ? $rawProfile : 'default';
             $volumeName = $this->scalarString($q, 'volume', '');
             $rawPath = $this->scalarString($q, 'path', '');
 
+            $requestDate = new DateTimeImmutable();
             $profile = $this->configProvider->getProfile($profileName);
-            $vol = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName !== '' ? $volumeName : null);
+            $vol = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName !== '' ? $volumeName : null, $requestDate);
             $cleanPath = $this->pathNormalizer->normalize($rawPath);
             $this->fileSecurityGuard->assertAccessiblePath($cleanPath, $profile);
             $this->fileSecurityGuard->assertSafeFilename(PathNormalizer::basenameUtf8($cleanPath));
@@ -849,7 +865,7 @@ final class ApiController implements ResetInterface
             }
 
             SessionLockReleaser::release($request, $this->tokenStorage);
-            [$size, $rawContent] = $this->readPreviewTextWithFastPath($profile, $vol, $cleanPath);
+            [$size, $rawContent] = $this->readPreviewTextWithFastPath($profile, $vol, $cleanPath, $requestDate);
 
             $decodedProbe = \LiveUX\FileManagerBundle\Util\UnicodeHelper::decodeTextPreview($rawContent, self::MAX_TEXT_PREVIEW_BYTES + 1);
             if ($decodedProbe === null) {
@@ -879,23 +895,14 @@ final class ApiController implements ResetInterface
 
     public function action(Request $request): JsonResponse
     {
-        $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
-        if ($declaredLength !== '' && ctype_digit($declaredLength) && (strlen($declaredLength) > 18 || (int) $declaredLength > self::MAX_JSON_BODY_BYTES)) {
+        $rawBody = $this->readBoundedRequestBody($request, self::MAX_JSON_BODY_BYTES);
+        if ($rawBody === null) {
             $locale = $this->messageTranslator->resolveLocale($request);
 
             return $this->privateJsonResponse([
                 'ok' => false,
                 'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
-            ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
-        }
-
-        $rawBody = $request->getContent();
-        if (strlen($rawBody) > self::MAX_JSON_BODY_BYTES) {
-            $locale = $this->messageTranslator->resolveLocale($request);
-
-            return $this->privateJsonResponse([
-                'ok' => false,
-                'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+                'code' => 'errors.invalid_json',
             ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
@@ -906,6 +913,7 @@ final class ApiController implements ResetInterface
             return $this->privateJsonResponse([
                 'ok' => false,
                 'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+                'code' => 'errors.invalid_json',
             ], Response::HTTP_BAD_REQUEST);
         }
 
@@ -919,6 +927,7 @@ final class ApiController implements ResetInterface
             return $this->privateJsonResponse([
                 'ok' => false,
                 'error' => $this->messageTranslator->trans('errors.invalid_json', [], $locale, 'Invalid JSON payload.'),
+                'code' => 'errors.invalid_json',
             ], Response::HTTP_BAD_REQUEST);
         }
 
@@ -993,7 +1002,7 @@ final class ApiController implements ResetInterface
      */
     private function handleCreateFolder(ProfileConfig $profile, ?string $vol, array $p, string $locale): array
     {
-        $ifNotExists = filter_var($p['ifNotExists'] ?? false, FILTER_VALIDATE_BOOL);
+        $ifNotExists = $this->strictBool($p, 'ifNotExists', false);
         $created = $this->getOperations()->createFolder(
             $profile,
             $this->requireString($p, 'parentPath', ''),
@@ -1032,14 +1041,152 @@ final class ApiController implements ResetInterface
      */
     private function scalarBool(array $bag, string $key, bool $default = false): bool
     {
+        if (!array_key_exists($key, $bag) || $bag[$key] === null || $bag[$key] === '') {
+            return $default;
+        }
+
+        return $this->parseStrictBoolValue($bag[$key], $key);
+    }
+
+    /**
+     * @param array<string, mixed> $bag
+     */
+    private function strictBool(array $bag, string $key, bool $default = false): bool
+    {
         if (!array_key_exists($key, $bag) || $bag[$key] === null) {
             return $default;
         }
-        if (is_array($bag[$key])) {
+
+        return $this->parseStrictBoolValue($bag[$key], $key);
+    }
+
+    private function parseStrictBoolValue(mixed $value, string $key): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if (is_array($value) || is_object($value)) {
+            throw new FileManagerException(sprintf('Parameter "%s" must be a boolean.', $key), 'errors.invalid_json');
+        }
+        $parsed = filter_var($value, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE);
+        if ($parsed === null) {
             throw new FileManagerException(sprintf('Parameter "%s" must be a boolean.', $key), 'errors.invalid_json');
         }
 
-        return filter_var($bag[$key], FILTER_VALIDATE_BOOL);
+        return $parsed;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function requireOptionalString(array $payload, string $key): ?string
+    {
+        if (!array_key_exists($key, $payload) || $payload[$key] === null) {
+            return null;
+        }
+        if (!is_string($payload[$key])) {
+            throw new FileManagerException(sprintf('Parameter "%s" must be a string.', $key), 'errors.invalid_json');
+        }
+
+        return $payload[$key];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function parseOptionalPatternString(array $payload, string $key, string $pattern): ?string
+    {
+        $raw = $this->requireOptionalString($payload, $key);
+        if ($raw === null) {
+            return null;
+        }
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return null;
+        }
+        if (preg_match($pattern, $trimmed) !== 1) {
+            throw new FileManagerException(sprintf('Parameter "%s" has an invalid format.', $key), 'errors.invalid_json');
+        }
+
+        return $trimmed;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return list<string>
+     */
+    private function parseMetadataTags(array $payload): array
+    {
+        if (!array_key_exists('tags', $payload) || $payload['tags'] === null) {
+            return [];
+        }
+        $raw = $payload['tags'];
+        if (is_string($raw)) {
+            return \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($raw);
+        }
+        if (!is_array($raw)) {
+            throw new FileManagerException('Parameter "tags" must be a string or array of strings.', 'errors.invalid_json');
+        }
+        foreach ($raw as $item) {
+            if (!is_string($item)) {
+                throw new FileManagerException('Parameter "tags" must contain only strings.', 'errors.invalid_json');
+            }
+        }
+
+        return \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($raw);
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     *
+     * @return array{x: float, y: float}|null
+     */
+    private function parseMetadataFocalPoint(array $payload): ?array
+    {
+        if (!array_key_exists('focalPoint', $payload) || $payload['focalPoint'] === null) {
+            return null;
+        }
+        $focalPoint = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeFocalPoint($payload['focalPoint']);
+        if ($focalPoint === null) {
+            throw new FileManagerException('Parameter "focalPoint" must contain finite numeric x and y coordinates.', 'errors.invalid_json');
+        }
+
+        return $focalPoint;
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function parseOptionalTtl(array $payload): ?int
+    {
+        if (!array_key_exists('ttl', $payload) || $payload['ttl'] === null) {
+            return null;
+        }
+        $rawTtl = $payload['ttl'];
+        if (is_int($rawTtl)) {
+            if ($rawTtl < 0) {
+                throw new FileManagerException('Parameter "ttl" must be a non-negative integer.', 'errors.invalid_json');
+            }
+
+            return $rawTtl;
+        }
+        if (!is_string($rawTtl)) {
+            throw new FileManagerException('Parameter "ttl" must be a non-negative integer.', 'errors.invalid_json');
+        }
+        $trimmedTtl = trim($rawTtl);
+        if ($trimmedTtl === '') {
+            return null;
+        }
+        if (!ctype_digit($trimmedTtl)) {
+            throw new FileManagerException('Parameter "ttl" must be a non-negative integer.', 'errors.invalid_json');
+        }
+        $digits = ltrim($trimmedTtl, '0');
+        if ($digits === '') {
+            return 0;
+        }
+
+        return strlen($digits) > 18 ? PHP_INT_MAX : (int) $digits;
     }
 
     /** @param array<string, mixed> $p */
@@ -1061,8 +1208,9 @@ final class ApiController implements ResetInterface
     /** @param array<string, mixed> $p */
     private function handleMove(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $isCopy = filter_var($p['isCopy'] ?? false, FILTER_VALIDATE_BOOL);
-        $targetVol = is_string($p['targetVolume'] ?? null) && $p['targetVolume'] !== '' ? $p['targetVolume'] : null;
+        $isCopy = $this->strictBool($p, 'isCopy', false);
+        $rawTargetVol = $this->requireString($p, 'targetVolume', '');
+        $targetVol = $rawTargetVol !== '' ? $rawTargetVol : null;
         $this->getOperations()->moveOrCopy($profile, $this->requireString($p, 'sourcePath', ''), $this->requireString($p, 'targetDir', ''), $isCopy, $vol, $targetVol);
 
         return $isCopy
@@ -1088,9 +1236,10 @@ final class ApiController implements ResetInterface
             $rawPaths[] = $item;
         }
 
-        $isCopy = filter_var($p['isCopy'] ?? false, FILTER_VALIDATE_BOOL);
+        $isCopy = $this->strictBool($p, 'isCopy', false);
         $targetDir = $this->requireString($p, 'targetDir', '');
-        $targetVol = is_string($p['targetVolume'] ?? null) && $p['targetVolume'] !== '' ? $p['targetVolume'] : null;
+        $rawTargetVol = $this->requireString($p, 'targetVolume', '');
+        $targetVol = $rawTargetVol !== '' ? $rawTargetVol : null;
 
         $sourceVolume = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $paths = $this->pruneNestedPaths($rawPaths, $sourceVolume->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin'));
@@ -1185,7 +1334,7 @@ final class ApiController implements ResetInterface
         }
 
         $user = $this->getSecurity()?->getUser()?->getUserIdentifier();
-        $forcePermanent = filter_var($p['force'] ?? false, FILTER_VALIDATE_BOOL);
+        $forcePermanent = $this->strictBool($p, 'force', false);
 
         $resolvedVol = $this->volumeRegistry->getVolumeForProfile($profile, $vol);
         $paths = $this->pruneNestedPaths($rawPaths, $resolvedVol->isLocalFilesystem() && (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin'));
@@ -1393,12 +1542,10 @@ final class ApiController implements ResetInterface
     /** @param array<string, mixed> $p */
     private function handleSaveMetadata(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $rawColor = is_string($p['color'] ?? null) ? trim($p['color']) : '';
-        $safeColor = $rawColor !== '' && preg_match('/^#[0-9a-fA-F]{6}$/', $rawColor) === 1 ? $rawColor : null;
-        $rawIcon = is_string($p['icon'] ?? null) ? trim($p['icon']) : '';
-        $safeIcon = $rawIcon !== '' && preg_match('/^[a-zA-Z0-9:_-]{1,40}$/', $rawIcon) === 1 ? $rawIcon : null;
+        $safeColor = $this->parseOptionalPatternString($p, 'color', '/^#[0-9a-fA-F]{6}$/');
         $iconExplicit = array_key_exists('icon', $p);
-        $pinned = (array_key_exists('pinned', $p) && $p['pinned'] !== null) ? filter_var($p['pinned'], FILTER_VALIDATE_BOOL) : null;
+        $safeIcon = $this->parseOptionalPatternString($p, 'icon', '/^[a-zA-Z0-9:_-]{1,40}$/');
+        $pinned = (array_key_exists('pinned', $p) && $p['pinned'] !== null) ? $this->parseStrictBoolValue($p['pinned'], 'pinned') : null;
 
         $this->getOperations()->updateFolderAppearance(
             $profile,
@@ -1416,11 +1563,11 @@ final class ApiController implements ResetInterface
     /** @param array<string, mixed> $p */
     private function handleSaveFileMetadata(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
     {
-        $alt = is_string($p['alt'] ?? null) ? $p['alt'] : null;
-        $title = is_string($p['title'] ?? null) ? $p['title'] : null;
-        $caption = is_string($p['caption'] ?? null) ? $p['caption'] : null;
-        $tags = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeTags($p['tags'] ?? []);
-        $focalPoint = \LiveUX\FileManagerBundle\Metadata\FolderMetadata::sanitizeFocalPoint($p['focalPoint'] ?? null);
+        $alt = $this->requireOptionalString($p, 'alt');
+        $title = $this->requireOptionalString($p, 'title');
+        $caption = $this->requireOptionalString($p, 'caption');
+        $tags = $this->parseMetadataTags($p);
+        $focalPoint = $this->parseMetadataFocalPoint($p);
 
         $this->getOperations()->updateFileMetadata(
             $profile,
@@ -1444,7 +1591,8 @@ final class ApiController implements ResetInterface
             throw new FileManagerException('ZIP extraction service is unavailable.', 'errors.zip_extract_disabled');
         }
 
-        $targetDir = is_string($p['targetDir'] ?? null) && trim($p['targetDir']) !== '' ? $p['targetDir'] : null;
+        $rawTargetDir = $this->requireString($p, 'targetDir', '');
+        $targetDir = trim($rawTargetDir) !== '' ? $rawTargetDir : null;
         $archivePath = $this->requireString($p, 'path', '');
         $extract = fn (): array => $zipArchiveService->extractArchive($profile, $archivePath, $targetDir, $vol);
         $cacheInvalidator = $this->getCacheInvalidationListener();
@@ -1472,17 +1620,8 @@ final class ApiController implements ResetInterface
             throw new FileManagerException('Signed share links are disabled or unavailable.', 'errors.share_disabled');
         }
 
-        $rawTtl = $p['ttl'] ?? null;
-        $ttl = null;
-        if (is_int($rawTtl)) {
-            $ttl = $rawTtl;
-        } elseif (is_string($rawTtl)) {
-            $trimmedTtl = trim($rawTtl);
-            if ($trimmedTtl !== '' && ctype_digit($trimmedTtl)) {
-                $ttl = strlen($trimmedTtl) > 18 ? PHP_INT_MAX : (int) $trimmedTtl;
-            }
-        }
-        $inline = filter_var($p['inline'] ?? false, FILTER_VALIDATE_BOOL);
+        $ttl = $this->parseOptionalTtl($p);
+        $inline = $this->strictBool($p, 'inline', false);
         $signed = $shareLinkService->createSignedUrl(
             $profile,
             $this->requireString($p, 'path', ''),
@@ -1512,9 +1651,8 @@ final class ApiController implements ResetInterface
         }
 
         // Respect profile-configured `ai.locale` unless an explicit `aiLocale` override was sent.
-        $explicitAiLocale = is_string($p['aiLocale'] ?? null) && trim($p['aiLocale']) !== ''
-            ? trim($p['aiLocale'])
-            : null;
+        $rawAiLocale = $this->requireOptionalString($p, 'aiLocale');
+        $explicitAiLocale = ($rawAiLocale !== null && trim($rawAiLocale) !== '') ? trim($rawAiLocale) : null;
         $hasProfileAiLocale = is_string($profile->ai['locale'] ?? null) && trim($profile->ai['locale']) !== '';
         $aiLocaleOverride = $explicitAiLocale ?? ($hasProfileAiLocale ? null : $locale);
 
@@ -1531,14 +1669,21 @@ final class ApiController implements ResetInterface
         ];
     }
 
-    /** @param array<string, mixed> $p */
-    private function handleTogglePin(ProfileConfig $profile, ?string $vol, array $p, string $locale): string
+    /**
+     * @param array<string, mixed> $p
+     *
+     * @return array{pinned: bool, message: string}
+     */
+    private function handleTogglePin(ProfileConfig $profile, ?string $vol, array $p, string $locale): array
     {
         $pinned = $this->getOperations()->toggleFolderPin($profile, $this->requireString($p, 'path', ''), $vol);
 
-        return $pinned
-            ? $this->messageTranslator->trans('messages.folder_pinned', [], $locale, 'Folder pinned to Quick Access.')
-            : $this->messageTranslator->trans('messages.folder_unpinned', [], $locale, 'Folder removed from Quick Access.');
+        return [
+            'pinned' => $pinned,
+            'message' => $pinned
+                ? $this->messageTranslator->trans('messages.folder_pinned', [], $locale, 'Folder pinned to Quick Access.')
+                : $this->messageTranslator->trans('messages.folder_unpinned', [], $locale, 'Folder removed from Quick Access.'),
+        ];
     }
 
     /**
@@ -1686,7 +1831,10 @@ final class ApiController implements ResetInterface
         }
 
         $real = realpath($cacheDir);
-        $targetKey = mb_strtolower(str_replace('\\', '/', rtrim($real !== false ? $real : $cacheDir, '/\\')), 'UTF-8');
+        $rawTarget = str_replace('\\', '/', rtrim($real !== false ? $real : $cacheDir, '/\\'));
+        $targetKey = (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')
+            ? PathNormalizer::foldCaseInsensitivePath($rawTarget)
+            : $rawTarget;
 
         foreach ($this->configProvider->getProfileNames() as $name) {
             if ($name === $profile->name) {
@@ -1697,7 +1845,10 @@ final class ApiController implements ResetInterface
                 continue;
             }
             $otherReal = realpath($dir);
-            $otherKey = mb_strtolower(str_replace('\\', '/', rtrim($otherReal !== false ? $otherReal : $dir, '/\\')), 'UTF-8');
+            $rawOther = str_replace('\\', '/', rtrim($otherReal !== false ? $otherReal : $dir, '/\\'));
+            $otherKey = (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin')
+                ? PathNormalizer::foldCaseInsensitivePath($rawOther)
+                : $rawOther;
             if ($otherKey === $targetKey || $this->cacheDirsOverlap($targetKey, $otherKey)) {
                 return true;
             }
@@ -1758,9 +1909,6 @@ final class ApiController implements ResetInterface
         $val = $payload[$key];
         if (is_string($val)) {
             return $val;
-        }
-        if (is_int($val) || is_float($val)) {
-            return (string) $val;
         }
 
         throw new FileManagerException(sprintf('Expected string parameter for "%s".', $key), 'errors.invalid_json');
@@ -1836,7 +1984,54 @@ final class ApiController implements ResetInterface
             return null;
         }
 
-        return $this->parseBoundedIntQuery($query['hybridLimit'], self::MIN_HYBRID_CLIENT_LIMIT, self::MAX_HYBRID_CLIENT_LIMIT);
+        return $this->parseStrictBoundedIntQuery($query['hybridLimit'], self::MIN_HYBRID_CLIENT_LIMIT, self::MAX_HYBRID_CLIENT_LIMIT, 'hybridLimit');
+    }
+
+    private function parseStrictBoundedIntQuery(mixed $raw, int $min, int $max, string $key): ?int
+    {
+        if ($raw === null || $raw === '') {
+            return null;
+        }
+        if (is_array($raw) || is_bool($raw) || is_object($raw) || is_float($raw)) {
+            throw new FileManagerException(sprintf('Parameter "%s" must be an integer.', $key), 'errors.invalid_json');
+        }
+        if (is_string($raw)) {
+            $trimmed = trim($raw);
+            if ($trimmed === '') {
+                return null;
+            }
+            if (preg_match('/^-?\d+$/D', $trimmed) !== 1) {
+                throw new FileManagerException(sprintf('Parameter "%s" must be an integer.', $key), 'errors.invalid_json');
+            }
+        }
+
+        return $this->parseBoundedIntQuery($raw, $min, $max);
+    }
+
+    private function readBoundedRequestBody(Request $request, int $maxBytes): ?string
+    {
+        $declaredLength = trim((string) ($request->headers->get('Content-Length') ?? ''));
+        if ($declaredLength !== '' && ctype_digit($declaredLength)) {
+            $lengthDigits = ltrim($declaredLength, '0');
+            if ($lengthDigits !== '' && (strlen($lengthDigits) > 18 || (int) $lengthDigits > $maxBytes)) {
+                return null;
+            }
+        }
+
+        $stream = $request->getContent(true);
+        try {
+            $rawBody = stream_get_contents($stream, $maxBytes + 1);
+        } finally {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
+        }
+
+        if ($rawBody === false || strlen($rawBody) > $maxBytes) {
+            return null;
+        }
+
+        return $rawBody;
     }
 
     private function parseBoundedIntQuery(mixed $raw, int $min, int $max): ?int
@@ -2075,6 +2270,7 @@ final class ApiController implements ResetInterface
         $response->headers->set('Content-Type', 'text/plain; charset=UTF-8');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
         $response->headers->set('Content-Security-Policy', "default-src 'none'");
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
 
         return $response;
@@ -2092,6 +2288,7 @@ final class ApiController implements ResetInterface
         ProfileConfig $profile,
         VolumeConfig $vol,
         string $cleanPath,
+        ?DateTimeImmutable $requestDate = null,
     ): array {
         $limit = self::MAX_TEXT_PREVIEW_BYTES + 4;
         if ($this->volumeRegistry->isManagedLocalVolume($vol)) {
@@ -2108,7 +2305,9 @@ final class ApiController implements ResetInterface
             throw new FileManagerException('File not found.', 'errors.file_not_found');
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $vol->name);
+        $filesystem = $requestDate !== null
+            ? $this->volumeRegistry->getFilesystemWithContext($profile, $vol->name, $requestDate)
+            : $this->volumeRegistry->getFilesystem($profile, $vol->name);
         $targetReal = $this->volumeRegistry->resolveManagedLocalFile($vol, $filesystem, $cleanPath);
         if ($targetReal !== null) {
             $localSize = @filesize($targetReal);
@@ -2211,6 +2410,7 @@ final class ApiController implements ResetInterface
         return $this->privateJsonResponse([
             'ok' => false,
             'error' => $this->messageTranslator->translateException($exception, $locale),
+            'code' => $exception->getTranslationKey(),
         ], $statusCode);
     }
 
@@ -2292,6 +2492,7 @@ final class ApiController implements ResetInterface
     private function privateJsonResponse(array $data, int $statusCode = Response::HTTP_OK): JsonResponse
     {
         $response = new JsonResponse($data, $statusCode);
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
 

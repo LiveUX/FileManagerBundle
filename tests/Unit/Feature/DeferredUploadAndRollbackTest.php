@@ -223,6 +223,7 @@ final class DeferredUploadAndRollbackTest extends TestCase
         $expiredClaims = $tamperedClaims;
         $expiredClaims['path'] = 'dekont-1.pdf';
         $expiredClaims['exp'] = time() - 10;
+        $expiredClaims['iat'] = $expiredClaims['exp'] - 60;
         $expiredPayload = rtrim(strtr(base64_encode((string) json_encode($expiredClaims)), '+/', '-_'), '=');
         $expiredSig = hash_hmac('sha256', $expiredPayload, 'liveux_fm_rollback::' . $secret);
         try {
@@ -251,6 +252,7 @@ final class DeferredUploadAndRollbackTest extends TestCase
         // 7. Profile with upload permission disabled MUST deny rollback
         $readonlyProfile = $provider->getProfile('readonly_profile');
         $volRo = $registry42->getVolumeForProfile($readonlyProfile);
+        $registry42->getFilesystem($readonlyProfile)->write('x.pdf', 'ro-content');
         $roToken = $service42->issueToken($readonlyProfile, $volRo, 'x.pdf', 300);
         try {
             $service42->rollbackByToken($roToken, 'readonly_profile');

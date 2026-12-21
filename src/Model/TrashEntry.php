@@ -46,9 +46,9 @@ final readonly class TrashEntry
             name: is_string($data['name'] ?? null) ? $data['name'] : '',
             originalPath: is_string($data['original_path'] ?? null) ? $data['original_path'] : '',
             volume: is_string($data['volume'] ?? null) ? $data['volume'] : '',
-            isFolder: (bool) ($data['is_folder'] ?? false),
-            size: is_int($data['size'] ?? null) ? $data['size'] : 0,
-            deletedAt: is_int($data['deleted_at'] ?? null) ? $data['deleted_at'] : 0,
+            isFolder: filter_var($data['is_folder'] ?? false, FILTER_VALIDATE_BOOL),
+            size: is_int($data['size'] ?? null) ? max(0, $data['size']) : 0,
+            deletedAt: is_int($data['deleted_at'] ?? null) ? max(0, $data['deleted_at']) : 0,
             deletedBy: is_string($data['deleted_by'] ?? null) ? $data['deleted_by'] : null,
         );
     }

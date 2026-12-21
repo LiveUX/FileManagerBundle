@@ -22,26 +22,37 @@ function detectWebpExportSupport() {
     return supported;
 }
 
-export function openImageEditorModal(ctrl, path, name, url, downloadUrl = null) {
-    return openImageEditorModalImpl.call(ctrl, path, name, url, downloadUrl);
+export function openImageEditorModal(ctrl, path, name, url, downloadUrl = null, volume = null) {
+    return openImageEditorModalImpl.call(ctrl, path, name, url, downloadUrl, volume);
 }
 
-function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
-                        const foundItem = this._activeItemsByPath?.get?.(path)
+function openImageEditorModalImpl(path, name, url, downloadUrl = null, volume = null) {
+                        const targetVol = typeof volume === 'string' && volume !== '' ? volume : this.volumeValue;
+                        const cachedByPath = this._activeItemsByPath?.get?.(path) || null;
+                        const matchesTargetVol = (it) => Boolean(it) && ((typeof it.volume === 'string' && it.volume !== '' ? it.volume : this.volumeValue) === targetVol);
+                        const foundItem = (matchesTargetVol(cachedByPath) ? cachedByPath : null)
                             || ((this.dirCache && typeof this.getActiveItemList === 'function')
-                                ? this.getActiveItemList().find((i) => i.path === path) || null
+                                ? this.getActiveItemList().find((i) => i.path === path && matchesTargetVol(i)) || null
                                 : null);
                         const ext = String(foundItem?.extension || (name || path || '').split('.').pop() || '').toLowerCase();
                         if (!this.isEditableRasterExtension(ext)) {
                             return;
                         }
-                        const sourceVolume = this.volumeValue;
+                        const sourceVolume = targetVol;
+                        const sourceProfile = this.profileValue;
+                        const sourceLocale = this.localeValue || '';
                         const origMime = (ext === 'jpg' || ext === 'jpeg')
                             ? 'image/jpeg'
                             : (ext === 'png' ? 'image/png' : (ext === 'webp' ? 'image/webp' : null));
                         const rawDl = downloadUrl || foundItem?.downloadUrl || '';
                         const editorVersion = Number(foundItem?.lastModified) > 0 ? foundItem.lastModified : Date.now();
-                        const inlineDlUrl = rawDl ? `${rawDl}${rawDl.includes('?') ? '&' : '?'}inline=1&proxy=1&v=${encodeURIComponent(String(editorVersion))}` : '';
+                        let inlineDlUrl = '';
+                        if (rawDl) {
+                            const hashIdx = rawDl.indexOf('#');
+                            const dlBase = hashIdx === -1 ? rawDl : rawDl.slice(0, hashIdx);
+                            const dlHash = hashIdx === -1 ? '' : rawDl.slice(hashIdx);
+                            inlineDlUrl = `${dlBase}${dlBase.includes('?') ? '&' : '?'}inline=1&proxy=1&v=${encodeURIComponent(String(editorVersion))}${dlHash}`;
+                        }
                         const fallbackUrl = this.isSafeUrl(url)
                             ? (typeof this._appendVersionParam === 'function' ? this._appendVersionParam(url, editorVersion) : url)
                             : '';
@@ -153,12 +164,21 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                         let isSaving = false;
                         let disposed = false;
                         let saveAbortController = null;
+                        let activeCropCleanup = null;
                         const img = new Image();
                         img.crossOrigin = 'anonymous';
                         this._editorImage = img;
 
                         const releaseEditorResources = () => {
                             disposed = true;
+                            if (activeCropCleanup) {
+                                const fn = activeCropCleanup;
+                                activeCropCleanup = null;
+                                fn();
+                                if (this.activeDragCleanup === fn) {
+                                    this.activeDragCleanup = null;
+                                }
+                            }
                             if (saveAbortController) {
                                 try { saveAbortController.abort(); } catch (_) { }
                                 saveAbortController = null;
@@ -248,6 +268,12 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             }
                             if (formatSelect) {
                                 formatSelect.disabled = isSaving;
+                            }
+                            if (maxWInput) {
+                                maxWInput.disabled = isSaving;
+                            }
+                            if (maxHInput) {
+                                maxHInput.disabled = isSaving;
                             }
                             const canTransform = Boolean(imageLoaded && !isSaving);
                             this.modalBodyTarget.querySelectorAll('[data-ed-op], [data-ed-ratio], [data-ed-crop-reset]').forEach((actionBtn) => {
@@ -384,6 +410,10 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                         };
 
                         const onCropMove = (e) => {
+                            if (disposed) {
+                                cleanupCropDrag();
+                                return;
+                            }
                             if (!dragStart || !rotW || !rotH) {
                                 return;
                             }
@@ -435,13 +465,19 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                         };
 
                         const onCropEnd = (e) => {
+                            if (disposed) {
+                                cleanupCropDrag();
+                                return;
+                            }
                             if (!dragStart) {
                                 return;
                             }
                             if (e && e.type !== 'blur' && activePointerId !== null && typeof e.pointerId === 'number' && e.pointerId !== activePointerId) {
                                 return;
                             }
-                            this.activeDragCleanup = null;
+                            if (this.activeDragCleanup === cleanupCropDrag) {
+                                this.activeDragCleanup = null;
+                            }
                             cleanupCropDrag();
                             if (cropRect && (cropRect.w < 0.02 || cropRect.h < 0.02)) {
                                 if (cropRatio && cropRatio !== 'free') {
@@ -453,8 +489,10 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                             renderCropOverlay();
                         };
 
+                        activeCropCleanup = cleanupCropDrag;
+
                         canvas?.addEventListener('pointerdown', (e) => {
-                            if (!imageLoaded || !img.naturalWidth || isSaving) {
+                            if (disposed || !imageLoaded || !img.naturalWidth || isSaving) {
                                 return;
                             }
                             if (e.pointerType === 'mouse' && typeof e.button === 'number' && e.button !== 0) {
@@ -647,11 +685,12 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                             syncFormatUi();
                                             return;
                                         }
-                                        this.setLoading(true, 'editor');
+                                        const saveLoadingScope = `editor:${this._editorSaveSeq = (this._editorSaveSeq || 0) + 1}`;
+                                        this.setLoading(true, saveLoadingScope);
                                         const fd = new FormData();
-                                        fd.append('profile', this.profileValue);
+                                        fd.append('profile', sourceProfile);
                                         fd.append('volume', sourceVolume || '');
-                                        fd.append('locale', this.localeValue || '');
+                                        fd.append('locale', sourceLocale);
                                         fd.append('path', path);
                                         fd.append('saveMode', saveMode);
                                         fd.append('file', blob, name);
@@ -667,7 +706,8 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                             if (disposed || this.isDisconnected || abortCtrl?.signal?.aborted) {
                                                 return;
                                             }
-                                            const data = await res.json().catch(() => ({}));
+                                            const rawData = await res.json().catch(() => ({}));
+                                            const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
                                             if (disposed || this.isDisconnected || abortCtrl?.signal?.aborted) {
                                                 return;
                                             }
@@ -690,10 +730,11 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                             }
                                             this.showStatus(data.message || this.t('messages.saved'), 'success');
                                             if (this.imageDimsCache && typeof this.imageDimsCache.delete === 'function') {
-                                                const cacheVol = sourceVolume || this.volumeValue || '';
-                                                const prefixes = [`${cacheVol}::${path}::`];
+                                                const cacheProfile = sourceProfile ?? this.profileValue ?? '';
+                                                const cacheVol = sourceVolume ?? this.volumeValue ?? '';
+                                                const prefixes = [`${cacheProfile}::${cacheVol}::${path}::`];
                                                 if (typeof data.path === 'string' && data.path !== '' && data.path !== path) {
-                                                    prefixes.push(`${cacheVol}::${data.path}::`);
+                                                    prefixes.push(`${cacheProfile}::${cacheVol}::${data.path}::`);
                                                 }
                                                 for (const cacheKey of Array.from(this.imageDimsCache.keys())) {
                                                     if (prefixes.some((p) => String(cacheKey).startsWith(p))) {
@@ -715,13 +756,15 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                                 : (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
                                             const caps = this.getCapabilities?.() || this.capabilitiesValue || {};
                                             const needsTree = caps.showFolderItemCount === true;
-                                            if (typeof this.invalidateScope === 'function') {
-                                                this.invalidateScope(sourceVolume || this.volumeValue, [editedDir], { tree: needsTree });
-                                            } else {
-                                                this.invalidateClientCaches();
-                                            }
-                                            if (!this.isDisconnected && !this.trashMode && this.volumeValue === (sourceVolume || this.volumeValue)) {
-                                                await this.refreshDirectoryAndTree({ includeTree: needsTree });
+                                            if ((this.profileValue || '') === sourceProfile) {
+                                                if (typeof this.invalidateScope === 'function') {
+                                                    this.invalidateScope(sourceVolume, [editedDir], { tree: needsTree });
+                                                } else {
+                                                    this.invalidateClientCaches();
+                                                }
+                                                if (!this.isDisconnected && !this.trashMode && this.volumeValue === sourceVolume) {
+                                                    await this.refreshDirectoryAndTree({ includeTree: needsTree });
+                                                }
                                             }
                                         } catch (err) {
                                             isSaving = false;
@@ -735,7 +778,7 @@ function openImageEditorModalImpl(path, name, url, downloadUrl = null) {
                                             }
                                             isSaving = false;
                                             if (!this.isDisconnected) {
-                                                this.setLoading(false, 'editor');
+                                                this.setLoading(false, saveLoadingScope);
                                             }
                                         }
                                     }, outputMime, quality / 100);

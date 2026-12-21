@@ -25,6 +25,7 @@ use LiveUX\FileManagerBundle\Storage\VolumeRegistry;
 use LiveUX\FileManagerBundle\Util\PrivateTempDirectory;
 use Symfony\Component\Mime\MimeTypes;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Contracts\Service\ResetInterface;
 use Throwable;
 
 /**
@@ -104,9 +105,7 @@ final readonly class AssetEnrichmentService
         ?string $localTempPath = null,
         ?VolumeConfig $resolvedVolume = null,
     ): AssetEnrichmentResult {
-        $filesystem = $resolvedVolume !== null
-            ? $this->volumeRegistry->getStorageFactory()->create($resolvedVolume)
-            : $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getStorageFactory()->create($resolvedVolume ?? $volume);
         $knownSize = null;
         if ($localTempPath !== null && is_file($localTempPath) && is_readable($localTempPath)) {
             $localSize = @filesize($localTempPath);
@@ -174,18 +173,24 @@ final readonly class AssetEnrichmentService
             return $suggestion;
         }
 
+        if (method_exists($this->metadataStorage, 'evict')) {
+            $this->metadataStorage->evict($canonical);
+        } elseif ($this->metadataStorage instanceof ResetInterface) {
+            $this->metadataStorage->reset();
+        }
+        $latest = $this->metadataStorage->get($canonical);
         $merged = FolderMetadata::fromArray([
-            'color' => $existing->color,
-            'icon' => $existing->icon,
-            'pinned' => $existing->pinned,
-            'alt' => ($onlyMissing && $existing->alt !== null) ? $existing->alt : ($suggestion->alt ?? $existing->alt),
-            'title' => ($onlyMissing && $existing->title !== null) ? $existing->title : ($suggestion->title ?? $existing->title),
-            'caption' => ($onlyMissing && $existing->caption !== null) ? $existing->caption : ($suggestion->caption ?? $existing->caption),
-            'tags' => ($onlyMissing && $existing->tags !== []) ? $existing->tags : ($suggestion->tags !== [] ? $suggestion->tags : $existing->tags),
-            'focalPoint' => $existing->focalPoint,
+            'color' => $latest->color,
+            'icon' => $latest->icon,
+            'pinned' => $latest->pinned,
+            'alt' => ($onlyMissing && $latest->alt !== null) ? $latest->alt : ($suggestion->alt ?? $latest->alt),
+            'title' => ($onlyMissing && $latest->title !== null) ? $latest->title : ($suggestion->title ?? $latest->title),
+            'caption' => ($onlyMissing && $latest->caption !== null) ? $latest->caption : ($suggestion->caption ?? $latest->caption),
+            'tags' => ($onlyMissing && $latest->tags !== []) ? $latest->tags : ($suggestion->tags !== [] ? $suggestion->tags : $latest->tags),
+            'focalPoint' => $latest->focalPoint,
         ]);
 
-        if ($merged->toArray() !== $existing->toArray()) {
+        if ($merged->toArray() !== $latest->toArray()) {
             $this->metadataStorage->save($canonical, $merged);
         }
 

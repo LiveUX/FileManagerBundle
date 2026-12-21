@@ -317,7 +317,7 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
     private function isPrefixSafeFromIgnoredContainers(string $prefix): bool
     {
         $count = preg_match_all(
-            '/(?:<!--|<!\[CDATA\[|<(?:script|style|textarea|title|iframe|xmp|noembed|noframes|template)(?:$|[\t\n\f\r \/>]))/i',
+            '/(?:<!--|<!\[CDATA\[|<(?:script|style|textarea|title|iframe|xmp|noembed|noframes|noscript|template)(?:$|[\t\n\f\r \/>]))/i',
             $prefix,
             $matches,
             PREG_OFFSET_CAPTURE,
@@ -731,6 +731,7 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         'xmp' => true,
         'noembed' => true,
         'noframes' => true,
+        'noscript' => true,
     ];
 
     private function maskIgnoredHtmlRegions(string $html, bool $maskAttributeValues = false): string
@@ -755,6 +756,8 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         $chunks = [];
         $copyFrom = 0;
         $cursor = 0;
+        /** @var list<string> $modeStack */
+        $modeStack = [];
         $nextBodyHit = $maskAttributeValues ? stripos($html, 'body', 0) : false;
 
         while ($cursor < $len) {
@@ -765,6 +768,17 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
 
             $nextCh = $html[$lt + 1] ?? '';
             if ($nextCh === '/') {
+                if ($modeStack !== []) {
+                    $closeTag = $this->readOpeningTagName($html, $lt + 2, $len);
+                    if ($closeTag !== null) {
+                        $closeEnd = $this->findOpeningTagClose($html, $lt + 2 + strlen($closeTag), $len);
+                        if ($closeEnd !== null) {
+                            $this->popModeStack($modeStack, strtolower($closeTag));
+                            $cursor = $closeEnd + 1;
+                            continue;
+                        }
+                    }
+                }
                 $cursor = $lt + 2;
                 continue;
             }
@@ -820,19 +834,20 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
             }
 
             $lowerTag = strtolower($tagName);
-            $isSelfClosing = $tagEnd > $lt + 1 && $html[$tagEnd - 1] === '/';
-            if (!$isSelfClosing && isset(self::RAW_TEXT_AND_RCDATA_TAGS[$lowerTag])) {
-                $blockEnd = $this->findRawTextElementEnd($html, $tagEnd + 1, $len, $lowerTag);
-                if ($lt > $copyFrom) {
-                    $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+            $isSelfClosing = $this->isTagSelfClosing($html, $lt + 1 + strlen($tagName), $tagEnd);
+            $inForeign = $this->isForeignMode($modeStack);
+            if ($lowerTag === 'script' || $lowerTag === 'style' || isset(self::RAW_TEXT_AND_RCDATA_TAGS[$lowerTag])) {
+                if (!($inForeign && $isSelfClosing)) {
+                    $blockEnd = $this->findRawTextElementEnd($html, $tagEnd + 1, $len, $lowerTag);
+                    if ($lt > $copyFrom) {
+                        $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
+                    }
+                    $chunks[] = str_repeat(' ', $blockEnd - $lt);
+                    $cursor = $blockEnd;
+                    $copyFrom = $blockEnd;
+                    continue;
                 }
-                $chunks[] = str_repeat(' ', $blockEnd - $lt);
-                $cursor = $blockEnd;
-                $copyFrom = $blockEnd;
-                continue;
-            }
-
-            if (!$isSelfClosing && $lowerTag === 'template') {
+            } elseif ($lowerTag === 'template' && !($inForeign && $isSelfClosing)) {
                 $blockEnd = $this->findNestedTemplateEnd($html, $tagEnd + 1, $len);
                 if ($lt > $copyFrom) {
                     $chunks[] = substr($html, $copyFrom, $lt - $copyFrom);
@@ -841,6 +856,8 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
                 $cursor = $blockEnd;
                 $copyFrom = $blockEnd;
                 continue;
+            } else {
+                $this->pushModeStack($modeStack, $lowerTag, $isSelfClosing, $html, $lt + 1 + strlen($tagName), $tagEnd);
             }
 
             if ($maskAttributeValues && $nextBodyHit !== false) {
@@ -989,6 +1006,8 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         $depth = 1;
         $pos = $start;
 
+        /** @var list<string> $modeStack */
+        $modeStack = [];
         while ($pos < $len && $depth > 0) {
             $lt = strpos($html, '<', $pos);
             if ($lt === false) {
@@ -1007,16 +1026,24 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
                 continue;
             }
 
-            if (substr_compare($html, '</template', $lt, 10, true) === 0) {
-                $after = $lt + 10;
-                while ($after < $len && in_array($html[$after], [' ', "\t", "\n", "\r", "\f"], true)) {
-                    ++$after;
+            if (($html[$lt + 1] ?? '') === '/') {
+                $closeTag = $this->readOpeningTagName($html, $lt + 2, $len);
+                if ($closeTag !== null) {
+                    $closeEnd = $this->findOpeningTagClose($html, $lt + 2 + strlen($closeTag), $len);
+                    if ($closeEnd !== null) {
+                        $lowerClose = strtolower($closeTag);
+                        if ($lowerClose === 'template' && !$this->isForeignMode($modeStack)) {
+                            --$depth;
+                            $pos = $closeEnd + 1;
+                            continue;
+                        }
+                        $this->popModeStack($modeStack, $lowerClose);
+                        $pos = $closeEnd + 1;
+                        continue;
+                    }
                 }
-                if ($after < $len && $html[$after] === '>') {
-                    --$depth;
-                    $pos = $after + 1;
-                    continue;
-                }
+                $pos = $lt + 2;
+                continue;
             }
 
             $tagName = $this->readOpeningTagName($html, $lt + 1, $len);
@@ -1026,16 +1053,22 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
                     return $len;
                 }
                 $lowerTag = strtolower($tagName);
-                $isSelfClosing = $tagEnd > $lt + 1 && $html[$tagEnd - 1] === '/';
-                if (!$isSelfClosing && $lowerTag === 'template') {
-                    ++$depth;
+                $isSelfClosing = $this->isTagSelfClosing($html, $lt + 1 + strlen($tagName), $tagEnd);
+                $inForeign = $this->isForeignMode($modeStack);
+                if ($lowerTag === 'template' && !($inForeign && $isSelfClosing)) {
+                    if ($inForeign) {
+                        $modeStack[] = 'foreign:template';
+                    } else {
+                        ++$depth;
+                    }
                     $pos = $tagEnd + 1;
                     continue;
                 }
-                if (!$isSelfClosing && isset(self::RAW_TEXT_AND_RCDATA_TAGS[$lowerTag])) {
+                if (($lowerTag === 'script' || $lowerTag === 'style' || isset(self::RAW_TEXT_AND_RCDATA_TAGS[$lowerTag])) && !($inForeign && $isSelfClosing)) {
                     $pos = $this->findRawTextElementEnd($html, $tagEnd + 1, $len, $lowerTag);
                     continue;
                 }
+                $this->pushModeStack($modeStack, $lowerTag, $isSelfClosing, $html, $lt + 1 + strlen($tagName), $tagEnd);
                 $pos = $tagEnd + 1;
                 continue;
             }
@@ -1044,6 +1077,134 @@ final class AutoInjectDialogHostSubscriber implements EventSubscriberInterface, 
         }
 
         return $pos;
+    }
+
+    /**
+     * @param list<string> $modeStack
+     */
+    private function isForeignMode(array $modeStack): bool
+    {
+        if ($modeStack === []) {
+            return false;
+        }
+
+        return str_starts_with($modeStack[array_key_last($modeStack)], 'foreign:');
+    }
+
+    /**
+     * @param list<string> $modeStack
+     */
+    private function pushModeStack(array &$modeStack, string $lowerTag, bool $isSelfClosing, string $html = '', int $attrsStart = 0, int $tagEnd = 0): void
+    {
+        if ($isSelfClosing) {
+            return;
+        }
+        if ($lowerTag === 'svg' || $lowerTag === 'math') {
+            $modeStack[] = 'foreign:' . $lowerTag;
+
+            return;
+        }
+        if ($modeStack === []) {
+            return;
+        }
+        $top = $modeStack[array_key_last($modeStack)];
+        if ($top === 'foreign:svg' && ($lowerTag === 'foreignobject' || $lowerTag === 'desc' || $lowerTag === 'title')) {
+            $modeStack[] = 'html:' . $lowerTag;
+
+            return;
+        }
+        if ($top === 'foreign:math') {
+            if (in_array($lowerTag, ['mi', 'mo', 'mn', 'ms', 'mtext'], true)) {
+                $modeStack[] = 'html:' . $lowerTag;
+            } elseif ($lowerTag === 'annotation-xml' && $tagEnd > $attrsStart) {
+                $rawAttrs = substr($html, $attrsStart, $tagEnd - $attrsStart);
+                if (preg_match('/\bencoding\s*=\s*(?:"\s*(?:text\/html|application\/xhtml\+xml)\s*"|\'\s*(?:text\/html|application\/xhtml\+xml)\s*\'|(?:text\/html|application\/xhtml\+xml)(?=[\s\/>]|$))/i', $rawAttrs) === 1) {
+                    $modeStack[] = 'html:annotation-xml';
+                }
+            }
+        }
+    }
+
+    /**
+     * @param list<string> $modeStack
+     */
+    private function popModeStack(array &$modeStack, string $lowerCloseTag): void
+    {
+        for ($i = count($modeStack) - 1; $i >= 0; --$i) {
+            $entry = $modeStack[$i];
+            $colonPos = strpos($entry, ':');
+            $name = $colonPos !== false ? substr($entry, $colonPos + 1) : $entry;
+            if ($name === $lowerCloseTag) {
+                $modeStack = array_slice($modeStack, 0, $i);
+
+                return;
+            }
+        }
+    }
+
+    private function isTagSelfClosing(string $html, int $attrsStart, int $tagEnd): bool
+    {
+        if ($tagEnd <= $attrsStart || $html[$tagEnd - 1] !== '/') {
+            return false;
+        }
+        $slashPos = $tagEnd - 1;
+        $state = 'before_attr';
+        $quote = '';
+        for ($i = $attrsStart; $i < $slashPos; ++$i) {
+            $ch = $html[$i];
+            $isWs = $ch === ' ' || $ch === "\t" || $ch === "\n" || $ch === "\r" || $ch === "\f";
+            if ($state === 'quoted') {
+                if ($ch === $quote) {
+                    $state = 'after_quoted';
+                }
+                continue;
+            }
+            if ($state === 'after_quoted' || $state === 'before_attr') {
+                if ($isWs || $ch === '/') {
+                    $state = 'before_attr';
+                } elseif ($ch !== '=') {
+                    $state = 'attr_name';
+                }
+                continue;
+            }
+            if ($state === 'attr_name') {
+                if ($isWs) {
+                    $state = 'after_attr_name';
+                } elseif ($ch === '=') {
+                    $state = 'before_attr_val';
+                } elseif ($ch === '/') {
+                    $state = 'before_attr';
+                }
+                continue;
+            }
+            if ($state === 'after_attr_name') {
+                if ($ch === '=') {
+                    $state = 'before_attr_val';
+                } elseif ($isWs || $ch === '/') {
+                    $state = 'before_attr';
+                } else {
+                    $state = 'attr_name';
+                }
+                continue;
+            }
+            if ($state === 'before_attr_val') {
+                if ($isWs) {
+                    continue;
+                }
+                if ($ch === '"' || $ch === "'") {
+                    $quote = $ch;
+                    $state = 'quoted';
+                } else {
+                    $state = 'unquoted_val';
+                }
+                continue;
+            }
+            if ($isWs) {
+                $state = 'before_attr';
+            }
+        }
+
+        return $state !== 'quoted' && $state !== 'unquoted_val' && $state !== 'before_attr_val';
     }
 
     private function resolveProfileName(): ?string

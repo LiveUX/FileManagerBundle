@@ -15,7 +15,9 @@ use League\Flysystem\StorageAttributes;
 use League\Flysystem\SymbolicLinkEncountered;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use RuntimeException;
 use SplFileInfo;
+use UnexpectedValueException;
 
 /**
  * Symlink-confined decorator around Flysystem's LocalFilesystemAdapter.
@@ -36,7 +38,8 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
 
     public function __construct(string $rootLocation)
     {
-        $this->rootLocation = rtrim($rootLocation, '/\\');
+        $trimmed = rtrim($rootLocation, '/\\');
+        $this->rootLocation = ($trimmed === '' && $rootLocation !== '') ? DIRECTORY_SEPARATOR : $trimmed;
         $resolvedRoot = @realpath($this->rootLocation);
         $this->cachedRootReal = is_string($resolvedRoot) ? $resolvedRoot : null;
         $this->cachedNormalizedRoot = $this->cachedRootReal !== null
@@ -150,10 +153,6 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
     public function listContents(string $path, bool $deep): iterable
     {
         $fullPath = $this->assertPathConfined($path);
-        if (\PHP_OS_FAMILY !== 'Windows') {
-            return $this->inner->listContents($path, $deep);
-        }
-
         if (!is_dir($fullPath)) {
             return [];
         }
@@ -162,7 +161,7 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
             ?? $this->normalizeComparablePath((string) (realpath($this->rootLocation) ?: $this->rootLocation));
         $basePrefix = trim(str_replace('\\', '/', $path), '/');
 
-        return $this->walkWindowsDirectory($fullPath, $basePrefix, $normalizedRoot, $deep);
+        return $this->walkDirectory($fullPath, $basePrefix, $normalizedRoot, $deep);
     }
 
     public function move(string $source, string $destination, Config $config): void
@@ -297,47 +296,57 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
     }
 
     /**
-     * Windows-safe directory traversal that rejects NTFS directory junctions (mklink /J)
-     * before yielding or recursing, since SplFileInfo::isLink() returns false for junctions.
+     * Symlink- and unreadable-directory-safe traversal across POSIX and Windows.
+     * On Windows, rejects NTFS directory junctions (mklink /J) where SplFileInfo::isLink() returns false.
      *
      * @return iterable<StorageAttributes>
      */
-    private function walkWindowsDirectory(string $directory, string $relativePrefix, string $normalizedRoot, bool $deep): iterable
+    private function walkDirectory(string $directory, string $relativePrefix, string $normalizedRoot, bool $deep): iterable
     {
-        $iterator = new FilesystemIterator(
-            $directory,
-            FilesystemIterator::SKIP_DOTS | FilesystemIterator::CURRENT_AS_FILEINFO,
-        );
+        try {
+            $iterator = new FilesystemIterator(
+                $directory,
+                FilesystemIterator::SKIP_DOTS | FilesystemIterator::CURRENT_AS_FILEINFO,
+            );
+        } catch (UnexpectedValueException) {
+            return;
+        }
+
+        $isWindows = \PHP_OS_FAMILY === 'Windows';
 
         /** @var SplFileInfo $entry */
         foreach ($iterator as $entry) {
-            $entryPath = $entry->getPathname();
-            if ($entry->isLink() || is_link($entryPath)) {
-                continue;
-            }
-
-            $resolved = @realpath($entryPath);
-            if (
-                $resolved === false
-                || !$this->isWithinRoot($resolved, $normalizedRoot)
-                || $this->normalizeComparablePath($resolved) !== $this->normalizeComparablePath($entryPath)
-            ) {
-                continue;
-            }
-
-            $name = $entry->getFilename();
-            $relativePath = $relativePrefix === '' ? $name : $relativePrefix . '/' . $name;
-            $mtime = $entry->getMTime();
-            $lastModified = is_int($mtime) ? $mtime : null;
-
-            if ($entry->isDir()) {
-                yield new DirectoryAttributes($relativePath, null, $lastModified);
-                if ($deep) {
-                    yield from $this->walkWindowsDirectory($entryPath, $relativePath, $normalizedRoot, true);
+            try {
+                $entryPath = $entry->getPathname();
+                if ($entry->isLink() || is_link($entryPath)) {
+                    continue;
                 }
-            } elseif ($entry->isFile()) {
-                $size = $entry->getSize();
-                yield new FileAttributes($relativePath, is_int($size) ? $size : null, null, $lastModified);
+
+                $resolved = @realpath($entryPath);
+                if (
+                    $resolved === false
+                    || !$this->isWithinRoot($resolved, $normalizedRoot)
+                    || ($isWindows && $this->normalizeComparablePath($resolved) !== $this->normalizeComparablePath($entryPath))
+                ) {
+                    continue;
+                }
+
+                $name = $entry->getFilename();
+                $relativePath = $relativePrefix === '' ? $name : $relativePrefix . '/' . $name;
+                $mtime = $entry->getMTime();
+                $lastModified = is_int($mtime) ? $mtime : null;
+
+                if ($entry->isDir()) {
+                    yield new DirectoryAttributes($relativePath, null, $lastModified);
+                    if ($deep) {
+                        yield from $this->walkDirectory($entryPath, $relativePath, $normalizedRoot, true);
+                    }
+                } elseif ($entry->isFile()) {
+                    $size = $entry->getSize();
+                    yield new FileAttributes($relativePath, is_int($size) ? $size : null, null, $lastModified);
+                }
+            } catch (RuntimeException) {
+                continue;
             }
         }
     }
@@ -356,6 +365,6 @@ final readonly class ConfinedLocalFilesystemAdapter implements FilesystemAdapter
     {
         $forward = rtrim(str_replace('\\', '/', $path), '/');
 
-        return DIRECTORY_SEPARATOR === '\\' ? mb_convert_case($forward, MB_CASE_LOWER_SIMPLE, 'UTF-8') : $forward;
+        return (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') ? mb_convert_case($forward, MB_CASE_LOWER_SIMPLE, 'UTF-8') : $forward;
     }
 }

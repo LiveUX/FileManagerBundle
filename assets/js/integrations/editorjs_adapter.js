@@ -71,7 +71,7 @@ export async function openFileManagerForEditorJs(editor, options = {}) {
     const inserted = [];
 
     for (const file of effectiveFiles) {
-        const rawUrl = file.url || file.path || '';
+        const rawUrl = file?.url || file?.path || '';
         if (!isSafeUrl(rawUrl)) {
             continue;
         }

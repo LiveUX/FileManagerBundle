@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Controller;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\SymbolicLinkEncountered;
@@ -259,7 +260,7 @@ final readonly class ShareController
     private function validateShareRequest(Request $request): array
     {
         $q = $request->query->all();
-        $profileName = is_string($q['profile'] ?? null) ? $q['profile'] : 'default';
+        $profileName = is_string($q['profile'] ?? null) && $q['profile'] !== '' ? $q['profile'] : 'default';
         $rawPath = is_string($q['path'] ?? null) ? $q['path'] : '';
         $profile = null;
 
@@ -476,9 +477,9 @@ final readonly class ShareController
             return false;
         }
 
-        $ifRangeTs = strtotime($trimmed);
+        $ifRangeDt = DateTimeImmutable::createFromFormat('!D, d M Y H:i:s \G\M\T', $trimmed, new DateTimeZone('UTC'));
 
-        return $ifRangeTs !== false && $mtime === $ifRangeTs;
+        return $ifRangeDt !== false && $ifRangeDt->format('D, d M Y H:i:s \G\M\T') === $trimmed && $mtime === $ifRangeDt->getTimestamp();
     }
 
     private function resolveSafeLocalFilePath(VolumeConfig $volume, FilesystemOperator $filesystem, string $cleanPath): ?string

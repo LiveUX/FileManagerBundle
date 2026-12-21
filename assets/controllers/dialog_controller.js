@@ -128,18 +128,14 @@ export default class extends Controller {
             for (const link of links) {
                 const href = String(link.getAttribute?.('href') || link.href || '');
                 if (href.includes('file-manager-bundle/styles/core') || (href.includes('file-manager-bundle/styles/browser') && !href.includes('browser-overlays'))) {
-                    return true;
+                    if (link.sheet) {
+                        return true;
+                    }
+                    continue;
                 }
                 hasSplitBundleCss = true;
             }
             if (hasSplitBundleCss) {
-                return false;
-            }
-        } else if (typeof document.querySelector === 'function') {
-            if (document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/core"], link[rel="stylesheet"][href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"])')) {
-                return true;
-            }
-            if (document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/"]')) {
                 return false;
             }
         }
@@ -209,11 +205,11 @@ export default class extends Controller {
         const position = ALLOWED_POSITIONS.has(rawPos) ? rawPos : 'end';
         const explicitMobileMode = ALLOWED_MOBILE_MODES.has(rawMobileMode) ? rawMobileMode : '';
         const profile = String(detail.profile || this.profileValue || 'default');
-        const volume = String(detail.volume || '');
-        const path = String(detail.path || '');
+        const volume = String(detail.volume ?? '');
+        const path = String(detail.path ?? '');
         const multiple = Boolean(detail.multiple);
         const iconSet = String(detail.iconSet || '');
-        const locale = String(detail.locale || '');
+        const locale = String(detail.locale || '').trim();
         const theme = String(detail.theme || '');
         const type = this.resolveTypeFilter(detail.type, detail.filetype);
 
@@ -225,7 +221,7 @@ export default class extends Controller {
             }
             return;
         }
-        const browserCssAlreadyLoaded = this._browserCssPrewarmed ? true : this.isBrowserCssLoaded();
+        const cssOk = (this._browserCssPrewarmed && !this._browserCssPromise) || this.isBrowserCssLoaded();
         const openToken = (this._openToken = (this._openToken || 0) + 1);
         const dialog = this.dialogTarget;
         this._closeHandled = false;
@@ -265,8 +261,8 @@ export default class extends Controller {
             return;
         }
 
-        const shellKey = `${profile}|${iconSet}|${locale}|${theme}`;
-        const cacheKey = `${profile}|${volume}|${path}|${mode}|${multiple ? '1' : '0'}|${iconSet}|${locale}|${theme}|${type}`;
+        const shellKey = JSON.stringify([profile, iconSet, locale, theme]);
+        const cacheKey = JSON.stringify([profile, volume, path, mode, multiple ? 1 : 0, iconSet, locale, theme, type]);
         const innerBrowser = this.hasBodyTarget !== false
             ? this.bodyTarget?.querySelector?.('[data-controller~="liveux--file-manager-bundle--browser"]')
             : null;
@@ -287,7 +283,7 @@ export default class extends Controller {
                 mod?.syncDialogFromInnerBrowser(dialog, innerBrowser, explicitMobileMode, locale);
             }
             innerBrowser?.dispatchEvent?.(new CustomEvent('liveux:file-manager:dialog-opened', {
-                detail: { profile, volume, explicitVolume: volume !== '', path, type, multiple, mode, locale },
+                detail: { profile, volume, explicitVolume: volume !== '', path, explicitPath: detail.path !== undefined && detail.path !== null, type, multiple, mode, locale },
             }));
             this.focusDialogInitial();
             return;
@@ -330,14 +326,14 @@ export default class extends Controller {
             });
             try {
                 const shared = window.__liveuxFmSharedAssets;
-                const profDef = shared?.profileDefaults?.[profile];
+                const profDef = cachedProfDefaults;
                 const currentDocLang = typeof document !== 'undefined' ? String(document.documentElement?.lang || '').trim() : '';
-                const docLangMatches = Boolean(locale) || (currentDocLang !== '' && Boolean(profDef) && String(profDef.docLang || '').trim() === currentDocLang);
+                const docLangMatches = !!locale || (currentDocLang !== '' && !!profDef && String(profDef.docLang || '').trim() === currentDocLang);
                 const effLocale = locale || (docLangMatches ? (profDef?.locale || '') : '');
                 const effIconSet = iconSet || profDef?.iconSet || '';
                 const i18nSharedKey = `${profile}|${effLocale}`;
                 const cachedI18n = shared?.i18n?.[i18nSharedKey] || shared?.i18n?.[effLocale];
-                const hasModalSafeI18n = Boolean(
+                const hasModalSafeI18n = !!(
                     shared?.fullI18n?.[effLocale]
                     || (cachedI18n?.['footer.hint'] && (!type || type === 'all' || (cachedI18n?.['empty.filtered'] && cachedI18n?.['actions.clear_filters'])))
                 );
@@ -367,7 +363,7 @@ export default class extends Controller {
         }
         if (!this._browserCssPrewarmed) {
             this._browserCssPrewarmed = true;
-            if (!browserCssAlreadyLoaded) {
+            if (!cssOk) {
                 this._browserCssPromise = import('../styles/browser.css')
                     .then(() => waitForStylesheetLink(
                         (href) => href.includes('file-manager-bundle/styles/browser') && !href.includes('browser-overlays'),
@@ -388,7 +384,7 @@ export default class extends Controller {
             await mod.completeDialogResponse(this, res, {
                 dialog, controller, profile, volume, path, iconSet, locale, theme, type,
                 explicitMobileMode, cacheKey, shellKey, usedRememberedLocation, effectiveVolume,
-                buildDialogUrl, browserCssAlreadyLoaded, themeCssPromise,
+                buildDialogUrl, browserCssAlreadyLoaded: cssOk, themeCssPromise,
             });
         } catch (err) {
             const wasAborted = controller.signal.aborted;

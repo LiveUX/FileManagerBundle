@@ -34,26 +34,38 @@ export async function fetchTrash(ctrl, prefetched = null) {
                 locale: ctrl.localeValue || '',
             });
             const trashUrl = ctrl._getApiUrl?.('trashUrlValue') ?? ctrl.trashUrlValue;
-            res = await fetch(`${trashUrl}?${params.toString()}`, {
+            if (!trashUrl || (typeof ctrl.isSafeHttpOrPathUrl === 'function' && !ctrl.isSafeHttpOrPathUrl(trashUrl))) {
+                const msg = ctrl.t('errors.load_trash');
+                renderTrashError(ctrl, msg);
+                ctrl.showStatus(msg, 'danger');
+                return;
+            }
+            const trashSep = trashUrl.includes('?') ? '&' : '?';
+            res = await fetch(`${trashUrl}${trashSep}${params.toString()}`, {
                 signal: controller.signal,
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
             });
         }
-        const data = await res.json().catch(() => ({}));
+        const rawData = await res.json().catch(() => ({}));
+        const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
         if (ctrl.isDisconnected || !ctrl.trashMode || controller.signal.aborted || ctrl.trashAbortController !== controller) {
             return;
         }
         if (!res.ok || !data.ok) {
-            ctrl.showStatus(data.error || ctrl.t('errors.load_trash'), 'danger');
+            const msg = data.error || ctrl.t('errors.load_trash');
+            renderTrashError(ctrl, msg);
+            ctrl.showStatus(msg, 'danger');
             return;
         }
-        renderTrash(ctrl, data.entries || []);
+        renderTrash(ctrl, Array.isArray(data.entries) ? data.entries : []);
         if (data.quota) {
             ctrl.renderQuota(data.quota);
         }
     } catch (err) {
         if (err?.name !== 'AbortError' && !ctrl.isDisconnected && ctrl.trashMode && ctrl.trashAbortController === controller) {
-            ctrl.showStatus(ctrl.t('errors.network'), 'danger');
+            const msg = ctrl.t('errors.network');
+            renderTrashError(ctrl, msg);
+            ctrl.showStatus(msg, 'danger');
         }
     } finally {
         if (ctrl.trashAbortController === controller) {
@@ -83,6 +95,40 @@ function renderTrashRowHtml(ctrl, e, canRestore, canPurge, restoreArrow, restore
                 ${canPurge ? `<button type="button" class="liveux-fm-btn liveux-fm-btn-outline-danger liveux-fm-btn-xs" data-trash-id="${safeId}" data-fm-trash-action="purge">${purgeLabel}</button>` : ''}
             </div>
         </div>`;
+}
+
+function renderTrashError(ctrl, message) {
+    if (!ctrl.hasContentAreaTarget) {
+        return;
+    }
+    ctrl.ensureDelegatedSurfaceListeners?.();
+    ctrl.cancelPendingImages?.(ctrl.contentAreaTarget);
+    ctrl._cardDomByPath?.clear?.();
+    ctrl._lastTrashEntries = [];
+    ctrl._trashVisibleLimit = 0;
+    ctrl._lastPagerSig = null;
+    if (ctrl.hasTotalCountTarget) {
+        ctrl.totalCountTarget.textContent = ctrl.formatNumber(0);
+    }
+    const hadFocusInside = typeof document !== 'undefined'
+        && Boolean(document.activeElement && ctrl.contentAreaTarget.contains?.(document.activeElement));
+    const backArrow = ctrl.isRtl() ? '→' : '←';
+    ctrl.contentAreaTarget.innerHTML = `
+        <div class="liveux-fm-stack">
+            <div class="liveux-fm-row-between liveux-fm-row-wrap" style="padding: 8px 12px; background: var(--liveux-fm-surface-muted); border-radius: var(--liveux-fm-radius-md); border: 1px solid var(--liveux-fm-border);">
+                <div class="liveux-fm-row-sm"><button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-action="${CTRL}#toggleTrash">${backArrow} ${ctrl.escapeHtml(ctrl.t('trash.back'))}</button></div>
+            </div>
+            <div class="liveux-fm-empty" role="alert">${ctrl.escapeHtml(message)}</div>
+        </div>
+    `;
+    if (hadFocusInside) {
+        const backBtn = ctrl.contentAreaTarget.querySelector?.('[data-action*="#toggleTrash"]');
+        if (backBtn) {
+            backBtn.focus?.({ preventScroll: true });
+        } else {
+            ctrl.restoreRootFocus?.();
+        }
+    }
 }
 
 export function renderTrash(ctrl, entries, visibleLimit = TRASH_PAGE_CHUNK) {
@@ -119,7 +165,9 @@ export function renderTrash(ctrl, entries, visibleLimit = TRASH_PAGE_CHUNK) {
             if (remaining > 0) {
                 const moreBtn = moreWrap.querySelector?.('[data-fm-trash-action="more"]');
                 if (moreBtn) {
-                    moreBtn.textContent = `+${ctrl.formatNumber(remaining)}`;
+                    const fmtRem = ctrl.formatNumber(remaining);
+                    moreBtn.textContent = `+${fmtRem}`;
+                    moreBtn.setAttribute?.('aria-label', `${ctrl.t('actions.more')} (+${fmtRem})`);
                 }
             } else {
                 const hadFocusInMore = typeof document !== 'undefined'
@@ -168,7 +216,7 @@ export function renderTrash(ctrl, entries, visibleLimit = TRASH_PAGE_CHUNK) {
 
         const remaining = entries.length - slice.length;
         const moreBtn = remaining > 0
-            ? `<div data-fm-trash-more-wrap style="text-align:center;margin-top:12px;"><button type="button" class="liveux-fm-btn liveux-fm-btn-xs" data-fm-trash-action="more">+${ctrl.escapeHtml(ctrl.formatNumber(remaining))}</button></div>`
+            ? `<div data-fm-trash-more-wrap style="text-align:center;margin-top:12px;"><button type="button" class="liveux-fm-btn liveux-fm-btn-xs" aria-label="${ctrl.escapeAttr(`${ctrl.t('actions.more')} (+${ctrl.formatNumber(remaining)})`)}" data-fm-trash-action="more">+${ctrl.escapeHtml(ctrl.formatNumber(remaining))}</button></div>`
             : '';
 
         ctrl.contentAreaTarget.innerHTML = `${header}<div class="liveux-fm-list" data-fm-trash-list>${rows}</div>${moreBtn}`;
@@ -193,16 +241,23 @@ export async function restoreTrash(ctrl, eventOrPayload) {
     if (!trashId) {
         return;
     }
+    const sourceVolume = typeof eventOrPayload?.sourceVolume === 'string' ? eventOrPayload.sourceVolume : (ctrl.volumeValue || '');
+    const sourceProfile = typeof eventOrPayload?.sourceProfile === 'string' ? eventOrPayload.sourceProfile : (ctrl.profileValue || '');
     if (btn) {
         btn.disabled = true;
     }
     try {
-        if (await ctrl.callAction('restoreTrash', { trashId })) {
+        if (await ctrl.callAction('restoreTrash', { trashId, profile: sourceProfile, volume: sourceVolume })) {
+            if (ctrl.isDisconnected || (ctrl.profileValue || '') !== sourceProfile) {
+                return;
+            }
             ctrl.invalidateClientCaches();
-            if (!ctrl.isDisconnected && ctrl.trashMode) {
-                await Promise.all([fetchTrash(ctrl), ctrl.refreshFullTree(true)]);
-            } else if (!ctrl.isDisconnected) {
-                await ctrl.refreshDirectoryAndTree({ allowFallback: true });
+            if (ctrl.volumeValue === sourceVolume) {
+                if (ctrl.trashMode) {
+                    await Promise.all([fetchTrash(ctrl), ctrl.refreshFullTree(true)]);
+                } else {
+                    await ctrl.refreshDirectoryAndTree({ allowFallback: true });
+                }
             }
         }
     } finally {
@@ -217,10 +272,12 @@ export async function purgeTrash(ctrl, eventOrPayload) {
     if (!trashId) {
         return;
     }
+    const sourceVolume = typeof eventOrPayload?.sourceVolume === 'string' ? eventOrPayload.sourceVolume : (ctrl.volumeValue || '');
+    const sourceProfile = typeof eventOrPayload?.sourceProfile === 'string' ? eventOrPayload.sourceProfile : (ctrl.profileValue || '');
     const token = (ctrl._modalOpenToken = (ctrl._modalOpenToken || 0) + 1);
     const startNav = ctrl.navToken || 0;
     await ctrl.ensureOverlayCssLoaded?.();
-    if (ctrl.isDisconnected || !ctrl.trashMode || token !== ctrl._modalOpenToken || (ctrl.navToken || 0) !== startNav) {
+    if (ctrl.isDisconnected || !ctrl.trashMode || token !== ctrl._modalOpenToken || (ctrl.navToken || 0) !== startNav || ctrl.volumeValue !== sourceVolume || ctrl.profileValue !== sourceProfile) {
         return;
     }
     ctrl.openModal(ctrl.t('trash.confirm_purge_title'), `
@@ -238,20 +295,22 @@ export async function purgeTrash(ctrl, eventOrPayload) {
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-fm-confirm-purge]')?.addEventListener('click', async () => {
         ctrl.closeModal();
-        if (await ctrl.callAction('purgeTrash', { trashId })) {
+        if (await ctrl.callAction('purgeTrash', { trashId, profile: sourceProfile, volume: sourceVolume })) {
             // Purging from Trash does not modify live directories or sidebar folder trees.
-            if (!ctrl.isDisconnected && ctrl.trashMode) {
+            if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === sourceVolume && ctrl.profileValue === sourceProfile) {
                 await fetchTrash(ctrl);
             }
         }
     });
 }
 
-export async function emptyTrash(ctrl) {
+export async function emptyTrash(ctrl, eventOrPayload = null) {
+    const sourceVolume = typeof eventOrPayload?.sourceVolume === 'string' ? eventOrPayload.sourceVolume : (ctrl.volumeValue || '');
+    const sourceProfile = typeof eventOrPayload?.sourceProfile === 'string' ? eventOrPayload.sourceProfile : (ctrl.profileValue || '');
     const token = (ctrl._modalOpenToken = (ctrl._modalOpenToken || 0) + 1);
     const startNav = ctrl.navToken || 0;
     await ctrl.ensureOverlayCssLoaded?.();
-    if (ctrl.isDisconnected || !ctrl.trashMode || token !== ctrl._modalOpenToken || (ctrl.navToken || 0) !== startNav) {
+    if (ctrl.isDisconnected || !ctrl.trashMode || token !== ctrl._modalOpenToken || (ctrl.navToken || 0) !== startNav || ctrl.volumeValue !== sourceVolume || ctrl.profileValue !== sourceProfile) {
         return;
     }
     ctrl.openModal(ctrl.t('trash.confirm_empty_title'), `
@@ -269,9 +328,9 @@ export async function emptyTrash(ctrl) {
     ctrl.modalBodyTarget.querySelector('[data-fm-cancel]')?.addEventListener('click', () => ctrl.closeModal());
     ctrl.modalBodyTarget.querySelector('[data-fm-confirm-empty]')?.addEventListener('click', async () => {
         ctrl.closeModal();
-        if (await ctrl.callAction('emptyTrash')) {
+        if (await ctrl.callAction('emptyTrash', { profile: sourceProfile, volume: sourceVolume })) {
             // Emptying Trash does not modify live directories or sidebar folder trees.
-            if (!ctrl.isDisconnected && ctrl.trashMode) {
+            if (!ctrl.isDisconnected && ctrl.trashMode && ctrl.volumeValue === sourceVolume && ctrl.profileValue === sourceProfile) {
                 await fetchTrash(ctrl);
             }
         }
@@ -284,7 +343,10 @@ export async function enterTrashMode(ctrl, prefetched = null) {
     if (ctrl.abortController) {
         ctrl.abortController.abort();
         ctrl.abortController = null;
+        ctrl._activeDirFetchKey = null;
     }
+    ctrl._treeLoadToken = (ctrl._treeLoadToken || 0) + 1;
+    ctrl._activeTreeVol = null;
     if (ctrl.treeAbortController) {
         ctrl.treeAbortController.abort();
         ctrl.treeAbortController = null;
@@ -320,7 +382,7 @@ export async function enterTrashMode(ctrl, prefetched = null) {
             ctrl.volumeSelectTarget.value = rb.volume;
         }
     }
-    if (prefetched && prefetched.volume && prefetched.volume !== ctrl.volumeValue) {
+    if (prefetched && typeof prefetched.volume === 'string' && prefetched.volume !== ctrl.volumeValue) {
         if (prefetched.controller && ctrl.trashAbortController === prefetched.controller) {
             ctrl.trashAbortController = null;
         }

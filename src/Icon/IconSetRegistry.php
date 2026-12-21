@@ -171,7 +171,7 @@ final class IconSetRegistry implements ResetInterface
         $fallbackUiDir = $this->bundleIconsDir . DIRECTORY_SEPARATOR . '_ui';
         $fallbackBadgeDir = $this->bundleIconsDir . DIRECTORY_SEPARATOR . '_folder_badges';
 
-        $meta = $this->readMeta($dir, $fallbackFileDir);
+        $meta = $this->readMeta($dir, $fallbackFileDir, $isCustom);
         $icons = $this->loadIconMap(self::FILE_ICON_KEYS, $dir, $fallbackFileDir, $isCustom);
         $customUiKeys = [];
         $customBadgeKeys = [];
@@ -214,6 +214,12 @@ final class IconSetRegistry implements ResetInterface
                     unset($this->cache[$existingKey]);
                 }
             }
+            foreach (array_keys($this->metaCache) as $metaKey) {
+                if (str_starts_with($metaKey, 'custom:')) {
+                    unset($this->metaCache[$metaKey]);
+                }
+            }
+            $this->customOverrideKeysCache = [];
         }
 
         return $this->cache[$cacheKey] = $payload;
@@ -261,7 +267,7 @@ final class IconSetRegistry implements ResetInterface
         $dir = $this->bundleIconsDir . DIRECTORY_SEPARATOR . $normalized;
         $fallbackDir = $this->bundleIconsDir . DIRECTORY_SEPARATOR . 'classic';
 
-        return $this->readMeta($dir, $fallbackDir)['defaultFolderColor'];
+        return $this->readMeta($dir, $fallbackDir, false)['defaultFolderColor'];
     }
 
     /**
@@ -568,9 +574,6 @@ final class IconSetRegistry implements ResetInterface
                 $customKeysLower[strtolower($key)] = true;
             }
         }
-        if (!$isCustom || !is_dir($customSubDir)) {
-            return $map;
-        }
 
         $entries = @scandir($customSubDir);
         if (!is_array($entries)) {
@@ -641,10 +644,9 @@ final class IconSetRegistry implements ResetInterface
     /**
      * @return array{defaultFolderColor: string}
      */
-    private function readMeta(string $dir, string $fallbackDir): array
+    private function readMeta(string $dir, string $fallbackDir, bool $isCustom): array
     {
-        $isBuiltin = str_starts_with($dir, $this->bundleIconsDir . DIRECTORY_SEPARATOR) || $dir === $this->bundleIconsDir;
-        $metaKey = ($isBuiltin ? 'builtin:' : 'custom:') . $dir . "\0" . $fallbackDir;
+        $metaKey = ($isCustom ? 'custom:' : 'builtin:') . $dir . "\0" . $fallbackDir;
         if (isset($this->metaCache[$metaKey])) {
             return $this->metaCache[$metaKey];
         }
@@ -658,8 +660,9 @@ final class IconSetRegistry implements ResetInterface
 
         $resolved = ['defaultFolderColor' => '#2563eb'];
         if ($exists) {
-            $raw = file_get_contents($path);
-            $decoded = is_string($raw) ? json_decode($raw, true) : null;
+            $metaSize = @filesize($path);
+            $raw = (is_int($metaSize) && $metaSize > 0 && $metaSize <= 65536) ? @file_get_contents($path, false, null, 0, 65537) : false;
+            $decoded = (is_string($raw) && strlen($raw) <= 65536) ? json_decode($raw, true) : null;
             $color = is_array($decoded) && is_string($decoded['defaultFolderColor'] ?? null) ? trim($decoded['defaultFolderColor']) : '';
             if ($color !== '' && preg_match('/^#[0-9a-fA-F]{6}$/', $color) === 1) {
                 $resolved = ['defaultFolderColor' => $color];
@@ -766,6 +769,9 @@ final class IconSetRegistry implements ResetInterface
                     && !str_contains($lowerAttrs, 'height=')
                     && !str_contains($lowerAttrs, 'class=')
                     && !str_contains($lowerAttrs, 'aria-hidden=')
+                    && !str_contains($openTagAttrs, ' =')
+                    && !str_contains($openTagAttrs, "\t=")
+                    && preg_match('/(?:^|\s)(?:width|height|class|aria-hidden)\s*=/i', $openTagAttrs) !== 1
                     && !str_ends_with(rtrim($openTagAttrs), '/')
                 ) {
                     $cleanAttrs = str_replace(

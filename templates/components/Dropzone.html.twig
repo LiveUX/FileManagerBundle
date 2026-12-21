@@ -7,10 +7,12 @@
 {% set _inputAttrs = this.safeInputAttributes %}
 {% set _rootAttrs = attributes %}
 {% for _attrKey, _attrVal in attributes.all()|default({}) %}
-    {% if _attrKey starts with 'data-model' and _attrKey matches '/^data-model[a-zA-Z0-9_.:-]*$/' %}
+    {% set _attrLower = _attrKey|lower %}
+    {% if _attrLower matches '/^data-model(?::[a-z0-9_.:()-]+|-[a-z0-9_.:-]+)?$/' %}
         {% set _rootAttrs = _rootAttrs.without(_attrKey) %}
         {% if _attrVal is not same as(false) and _attrVal is not null %}
-            {% set _inputAttrs = _inputAttrs|merge({ (_attrKey): (_attrVal is same as(true) ? _attrKey : _attrVal) }) %}
+            {% set _isExactModel = _attrLower == 'data-model' or _attrLower starts with 'data-model:' %}
+            {% set _inputAttrs = _inputAttrs|merge({ (_attrKey): (_attrVal is same as(true) ? (_isExactModel ? '' : _attrKey) : _attrVal) }) %}
         {% endif %}
     {% endif %}
 {% endfor %}
@@ -18,9 +20,8 @@
 {% if not _canView %}
 <div
     {{ _rootAttrs.defaults({
-        class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
+        class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not same as('') ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
         'data-variant': _variant,
-        'data-fm-theme': this.resolvedTheme,
         'data-fm-color-scheme': this.resolvedColorScheme,
         lang: this.bcp47Locale,
         dir: this.isRtl ? 'rtl' : 'ltr',
@@ -29,7 +30,7 @@
     <input
         type="hidden"
         id="{{ _uid }}"
-        {% if this.name is not empty %}name="{{ this.name }}"{% endif %}
+        {% if this.name is not same as('') %}name="{{ this.name }}"{% endif %}
         value="{{ this.initialValueString }}"
         {% if this.disabled %}disabled{% endif %}
         {% if this.readonly %}data-fm-readonly="1"{% endif %}
@@ -47,12 +48,12 @@
 {% set _chunk = this.chunkConfig %}
 {% set _maxLabel = this.maxUploadLabel %}
 {% set _isReadonlyDisplay = this.readonly or (not _hasUploadPerm and not this.showLibrary) %}
-{% set _dropTitle = this.label is not empty
+{% set _dropTitle = (this.label is not same as(null) and this.label is not same as(''))
     ? this.label
     : (_isReadonlyDisplay
         ? _i18n['dropzone_widget.readonly_notice']
         : (this.multiple ? _i18n['dropzone_widget.drop_title_multi'] : _i18n['dropzone_widget.drop_title'])) %}
-{% set _libraryTabLabel = this.libraryLabel is not empty ? this.libraryLabel : _i18n['dropzone_widget.tab_library'] %}
+{% set _libraryTabLabel = (this.libraryLabel is not same as(null) and this.libraryLabel is not same as('')) ? this.libraryLabel : _i18n['dropzone_widget.tab_library'] %}
 {% set _tabUploadId = _uid ~ '-tab-upload' %}
 {% set _tabLibraryId = _uid ~ '-tab-library' %}
 {% set _panelUploadId = _uid ~ '-panel-upload' %}
@@ -60,10 +61,9 @@
 
 <div
     {{ _rootAttrs.defaults({
-        class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not empty ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
+        class: ('liveux-fm-dz liveux-fm-dz--' ~ _variant ~ (this.class is not same as('') ? ' ' ~ this.class : '') ~ (this.disabled ? ' is-disabled' : '') ~ (this.readonly ? ' is-readonly' : '')),
         'data-controller': 'liveux--file-manager-bundle--dropzone',
         'data-variant': _variant,
-        'data-fm-theme': this.resolvedTheme,
         'data-fm-color-scheme': this.resolvedColorScheme,
         lang: this.bcp47Locale,
         dir: this.isRtl ? 'rtl' : 'ltr',
@@ -96,7 +96,7 @@
     <input
         type="hidden"
         id="{{ _uid }}"
-        {% if this.name is not empty %}name="{{ this.name }}"{% endif %}
+        {% if this.name is not same as('') %}name="{{ this.name }}"{% endif %}
         value="{{ this.initialValueString }}"
         {% if this.disabled %}disabled{% endif %}
         {% if this.readonly %}data-fm-readonly="1"{% endif %}
@@ -107,7 +107,7 @@
     <div class="liveux-fm-dz-ui" data-live-ignore>
     {% if this.showLibrary %}
         <div class="liveux-fm-dz-tabs">
-            <div class="liveux-fm-dz-tablist" role="tablist">
+            <div class="liveux-fm-dz-tablist" role="tablist" aria-label="{{ _i18n['dropzone_widget.tab_upload'] ~ ' / ' ~ _libraryTabLabel }}">
                 <button
                     type="button"
                     id="{{ _tabUploadId }}"
@@ -183,7 +183,7 @@
             </div>
             <div class="liveux-fm-dz-copy">
                 <span class="liveux-fm-dz-title">{{ _dropTitle }}</span>
-                {% if _maxLabel is not empty %}
+                {% if _maxLabel is not same as('') %}
                     <span class="liveux-fm-dz-hint">{{ this.trans('dropzone_widget.drop_hint', {'%max%': _maxLabel}) }}</span>
                 {% endif %}
             </div>
@@ -218,7 +218,7 @@
         </div>
     {% endif %}
 
-    <div class="liveux-fm-dz-alert" role="alert" aria-live="polite" data-liveux--file-manager-bundle--dropzone-target="alert" hidden></div>
+    <div class="liveux-fm-dz-alert" role="alert" data-liveux--file-manager-bundle--dropzone-target="alert" hidden></div>
     <div class="liveux-fm-dz-selected" data-liveux--file-manager-bundle--dropzone-target="selectedList" hidden></div>
     </div>
 </div>

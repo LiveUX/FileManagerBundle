@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Config\ProfileConfig;
 use LiveUX\FileManagerBundle\Config\VolumeConfig;
@@ -66,12 +67,14 @@ final class ThumbnailWarmupCommand extends Command
         $limit = 0;
         if ($limitOpt !== null) {
             $rawLimit = is_string($limitOpt) ? trim($limitOpt) : '';
-            if (!ctype_digit($rawLimit) || (int) $rawLimit < 1) {
+            $limitDigits = ltrim($rawLimit, '0');
+            $parsedLimit = $limitDigits !== '' ? filter_var($limitDigits, FILTER_VALIDATE_INT) : false;
+            if (!ctype_digit($rawLimit) || $parsedLimit === false || $parsedLimit < 1) {
                 $io->error(sprintf('Invalid --limit value "%s". Expected a positive integer.', (string) $limitOpt));
 
                 return Command::FAILURE;
             }
-            $limit = (int) $rawLimit;
+            $limit = $parsedLimit;
         }
 
         try {
@@ -192,8 +195,9 @@ final class ThumbnailWarmupCommand extends Command
         int $limit,
         int &$processedGlobal,
     ): array {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $snapshotDate);
         $images = $this->scanner->iterateRasterImages($profile, $volume, $subPath);
         $resolvedLocalRoot = ($volume->isLocalFilesystem() && is_string($volume->path) && $volume->path !== '')
             ? (@realpath($volume->path) ?: null)

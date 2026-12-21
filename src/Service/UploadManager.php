@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Service;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\DynamicPathResolver;
@@ -78,18 +79,24 @@ final readonly class UploadManager
         int $chunkIndex = 0,
         int $totalChunks = 1,
         ?string $originalFilename = null,
+        ?DateTimeImmutable $fixedDate = null,
     ): array {
+        $fixedDate ??= new DateTimeImmutable();
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate);
         $this->assertUploadGranted($profile, $cleanDir, $volume->name);
-        $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir);
+        $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir, $fixedDate);
         if ($effectiveDir !== $cleanDir) {
             $this->assertUploadGranted($profile, $effectiveDir, $volume->name);
         }
 
         $clientName = $originalFilename ?? $uploadedFile->getClientOriginalName();
         $this->fileSecurityGuard->assertSafeFilename($clientName, strictOsChars: false);
+
+        if ($totalChunks < 1 || $chunkIndex < 0 || $chunkIndex >= $totalChunks) {
+            throw new UploadValidationException('Invalid upload chunk index.', 'errors.invalid_chunk_index');
+        }
 
         if ($totalChunks > 1) {
             if (($profile->chunkUpload['enabled'] ?? true) !== true) {
@@ -98,16 +105,16 @@ final readonly class UploadManager
             if ($uploadId === null || trim($uploadId) === '') {
                 throw new UploadValidationException('Invalid upload session identifier.', 'errors.invalid_upload_id');
             }
-            $this->filenameNormalizer->normalizeForUpload($clientName, $profile, PathNormalizer::basenameUtf8($effectiveDir));
+            $this->filenameNormalizer->normalizeForUpload($clientName, $profile, PathNormalizer::basenameUtf8($effectiveDir), $fixedDate);
 
-            return $this->handleChunk($profile, $uploadedFile, $cleanDir, $volume->name, $uploadId, $chunkIndex, $totalChunks, $clientName, $effectiveDir);
+            return $this->handleChunk($profile, $uploadedFile, $cleanDir, $volume->name, $uploadId, $chunkIndex, $totalChunks, $clientName, $effectiveDir, $fixedDate);
         }
 
-        $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volume->name);
-        $this->assertNoAncestorFileCollision($profile, $effectiveDir, $volume->name);
+        $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volume->name, $fixedDate);
+        $this->assertNoAncestorFileCollision($profile, $effectiveDir, $volume->name, $fixedDate);
         $localPath = $uploadedFile->getPathname();
 
-        return $this->finalizeFile($profile, $localPath, $clientName, $cleanDir, $volume->name, $effectiveDir);
+        return $this->finalizeFile($profile, $localPath, $clientName, $cleanDir, $volume->name, $effectiveDir, $fixedDate);
     }
 
     /**
@@ -123,32 +130,39 @@ final readonly class UploadManager
         string $clientName,
         string $targetDirectory = '',
         ?string $volumeName = null,
+        ?DateTimeImmutable $fixedDate = null,
     ): array {
+        $fixedDate ??= new DateTimeImmutable();
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $effectiveDir = $this->assertCanImportInto($profile, $cleanDir, $volume->name);
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate);
+        $effectiveDir = $this->assertCanImportInto($profile, $cleanDir, $volume->name, $fixedDate);
         $this->fileSecurityGuard->assertSafeFilename($clientName, strictOsChars: false);
 
-        return $this->finalizeFile($profile, $localTempPath, $clientName, $cleanDir, $volume->name, $effectiveDir);
+        return $this->finalizeFile($profile, $localTempPath, $clientName, $cleanDir, $volume->name, $effectiveDir, $fixedDate);
     }
 
     /**
      * Pre-authorizes upload + effective upload_subfolder + subfolder creation BEFORE
      * remote URL downloads execute so denied users cannot force outbound SSRF/bandwidth fetches.
      */
-    public function assertCanImportInto(ProfileConfig $profile, string $targetDirectory = '', ?string $volumeName = null): string
-    {
+    public function assertCanImportInto(
+        ProfileConfig $profile,
+        string $targetDirectory = '',
+        ?string $volumeName = null,
+        ?DateTimeImmutable $fixedDate = null,
+    ): string {
+        $fixedDate ??= new DateTimeImmutable();
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate);
         $this->assertUploadGranted($profile, $cleanDir, $volume->name);
-        $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir);
+        $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir, $fixedDate);
         if ($effectiveDir !== $cleanDir) {
             $this->assertUploadGranted($profile, $effectiveDir, $volume->name);
         }
-        $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volume->name);
-        $this->assertNoAncestorFileCollision($profile, $effectiveDir, $volume->name);
+        $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volume->name, $fixedDate);
+        $this->assertNoAncestorFileCollision($profile, $effectiveDir, $volume->name, $fixedDate);
 
         return $effectiveDir;
     }
@@ -158,9 +172,11 @@ final readonly class UploadManager
      *
      * @return array{bytes: int, label: string}
      */
-    private function resolveEffectiveUploadMaxSize(ProfileConfig $profile, ?string $volumeName): array
+    private function resolveEffectiveUploadMaxSize(ProfileConfig $profile, ?string $volumeName, ?DateTimeImmutable $fixedDate = null): array
     {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $fixedDate !== null
+            ? $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate)
+            : $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         if ($volume->uploadMaxSize !== null && trim($volume->uploadMaxSize) !== '') {
             $label = trim($volume->uploadMaxSize);
 
@@ -189,6 +205,7 @@ final readonly class UploadManager
         int $totalChunks,
         string $clientName,
         ?string $authorizedEffectiveDir = null,
+        ?DateTimeImmutable $fixedDate = null,
     ): array {
         if ($totalChunks > self::MAX_CHUNKS) {
             throw new UploadValidationException(sprintf('Maximum allowed chunks (%d) exceeded.', self::MAX_CHUNKS), 'errors.max_chunks_exceeded', ['%max%' => self::MAX_CHUNKS]);
@@ -203,7 +220,7 @@ final readonly class UploadManager
             throw new UploadValidationException('Invalid upload session identifier.', 'errors.invalid_upload_id');
         }
 
-        $effectiveLimit = $this->resolveEffectiveUploadMaxSize($profile, $volumeName);
+        $effectiveLimit = $this->resolveEffectiveUploadMaxSize($profile, $volumeName, $fixedDate);
         $maxBytes = $effectiveLimit['bytes'];
         $maxLabel = $effectiveLimit['label'];
         $chunkSize = (int) $chunkFile->getSize();
@@ -227,9 +244,9 @@ final readonly class UploadManager
         try {
             $createdChunkDir = false;
             if (!is_dir($chunkDir)) {
-                $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volumeName);
-                $chunkEffectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir);
-                $this->assertNoAncestorFileCollision($profile, $chunkEffectiveDir, $volumeName);
+                $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volumeName, $fixedDate);
+                $chunkEffectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir, $fixedDate);
+                $this->assertNoAncestorFileCollision($profile, $chunkEffectiveDir, $volumeName, $fixedDate);
                 $this->assertActiveChunkSessionCap(dirname($chunkDir), $chunkDir, $heldLockPath);
                 if (!@mkdir($chunkDir, 0750, true) && !is_dir($chunkDir)) {
                     throw new UploadValidationException('Unable to allocate temporary chunk storage.', 'errors.chunk_assemble_failed');
@@ -248,6 +265,8 @@ final readonly class UploadManager
                     $volumeName,
                     $clientName,
                     $authorizedEffectiveDir ?? $cleanDir,
+                    $totalChunks,
+                    $fixedDate,
                 );
             } catch (Throwable $e) {
                 if ($createdChunkDir) {
@@ -281,11 +300,11 @@ final readonly class UploadManager
         }
 
         try {
-            $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volumeName);
-            $finalEffectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir);
-            $this->assertNoAncestorFileCollision($profile, $finalEffectiveDir, $volumeName);
+            $this->assertSubfolderCreationAllowed($profile, $cleanDir, $volumeName, $fixedDate);
+            $finalEffectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir, $fixedDate);
+            $this->assertNoAncestorFileCollision($profile, $finalEffectiveDir, $volumeName, $fixedDate);
 
-            return $this->finalizeFile($profile, $assembledTempPath, $clientName, $cleanDir, $volumeName, $finalEffectiveDir);
+            return $this->finalizeFile($profile, $assembledTempPath, $clientName, $cleanDir, $volumeName, $finalEffectiveDir, $fixedDate);
         } finally {
             @unlink($assembledTempPath);
         }
@@ -477,9 +496,10 @@ final readonly class UploadManager
     ): bool {
         $cleanDir = $this->pathNormalizer->normalize($targetDirectory);
         $this->fileSecurityGuard->assertSafeDirectoryPath($cleanDir, $profile);
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $snapshotDate = new DateTimeImmutable();
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $snapshotDate);
         $this->assertUploadGranted($profile, $cleanDir, $volume->name);
-        $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir);
+        $effectiveDir = $this->resolveEffectiveUploadDir($profile, $cleanDir, $snapshotDate);
         if ($effectiveDir !== $cleanDir) {
             $this->assertUploadGranted($profile, $effectiveDir, $volume->name);
         }
@@ -693,10 +713,20 @@ final readonly class UploadManager
         ?string $volumeName,
         string $clientName,
         string $targetDir = '',
+        int $totalChunks = 1,
+        ?DateTimeImmutable $fixedDate = null,
     ): array {
         $partBase = sprintf('part_%05d', $chunkIndex);
         $partFile = $chunkDir . DIRECTORY_SEPARATOR . $partBase;
         $state = $this->readChunkState($chunkDir);
+        if ($state['totalChunks'] !== null && $state['totalChunks'] !== $totalChunks) {
+            throw new UploadValidationException('Upload chunk count does not match existing session.', 'errors.invalid_chunk_index');
+        }
+        // Reject mid-session filename changes for multi-chunk sessions while keeping defensive
+        // overwrite-size cache invalidation intact for legacy single-chunk direct calls.
+        if (($totalChunks > 1 || ($state['totalChunks'] !== null && $state['totalChunks'] > 1)) && $state['parts'] !== [] && $state['clientName'] !== null && $state['clientName'] !== $clientName) {
+            throw new UploadValidationException('Upload filename does not match existing session.', 'errors.invalid_upload_id');
+        }
         $prevPartSize = $state['parts'][$chunkIndex] ?? 0;
         $existingBytes = max(0, $state['totalBytes'] - $prevPartSize);
 
@@ -705,12 +735,15 @@ final readonly class UploadManager
         }
 
         $incomingBytes = $existingBytes + $chunkSize;
-        if ($state['clientName'] !== null && $state['clientName'] !== $clientName) {
+        if (
+            ($state['clientName'] !== null && $state['clientName'] !== $clientName)
+            || ($state['targetDir'] !== null && $state['targetDir'] !== $targetDir)
+        ) {
             $state['overwriteTargetSize'] = null;
         }
         if ($incomingBytes > 0 && $this->quotaChecker !== null && ByteSizeParser::parse($profile->storageQuota) > 0) {
             if ($state['overwriteTargetSize'] === null) {
-                $state['overwriteTargetSize'] = $this->resolveOverwriteTargetSize($profile, $volumeName, $targetDir, $clientName);
+                $state['overwriteTargetSize'] = $this->resolveOverwriteTargetSize($profile, $volumeName, $targetDir, $clientName, $fixedDate);
             }
             $deltaBytes = max(0, $incomingBytes - $state['overwriteTargetSize']);
             if ($deltaBytes > 0) {
@@ -729,13 +762,15 @@ final readonly class UploadManager
         $state['parts'][$chunkIndex] = $chunkSize;
         $state['totalBytes'] = $incomingBytes;
         $state['clientName'] = $clientName;
+        $state['totalChunks'] = $totalChunks;
+        $state['targetDir'] = $targetDir;
         $this->writeChunkState($chunkDir, $state);
 
         return ['exceededMax' => false, 'receivedCount' => count($state['parts'])];
     }
 
     /**
-     * @return array{parts: array<int, int>, totalBytes: int, overwriteTargetSize: ?int, clientName: ?string}
+     * @return array{parts: array<int, int>, totalBytes: int, overwriteTargetSize: ?int, clientName: ?string, totalChunks: ?int, targetDir: ?string}
      */
     private function readChunkState(string $chunkDir): array
     {
@@ -752,12 +787,16 @@ final readonly class UploadManager
                 }
                 $overwriteSize = is_int($decoded['overwriteTargetSize'] ?? null) ? $decoded['overwriteTargetSize'] : null;
                 $storedClientName = is_string($decoded['clientName'] ?? null) ? $decoded['clientName'] : null;
+                $storedTotalChunks = is_int($decoded['totalChunks'] ?? null) && $decoded['totalChunks'] > 1 ? $decoded['totalChunks'] : null;
+                $storedTargetDir = is_string($decoded['targetDir'] ?? null) ? $decoded['targetDir'] : null;
 
                 return [
                     'parts' => $parts,
                     'totalBytes' => max(0, $decoded['totalBytes']),
                     'overwriteTargetSize' => $overwriteSize,
                     'clientName' => $storedClientName,
+                    'totalChunks' => $storedTotalChunks,
+                    'targetDir' => $storedTargetDir,
                 ];
             }
         }
@@ -766,7 +805,7 @@ final readonly class UploadManager
     }
 
     /**
-     * @return array{parts: array<int, int>, totalBytes: int, overwriteTargetSize: ?int, clientName: ?string}
+     * @return array{parts: array<int, int>, totalBytes: int, overwriteTargetSize: ?int, clientName: ?string, totalChunks: ?int, targetDir: ?string}
      */
     private function rebuildChunkState(string $chunkDir): array
     {
@@ -785,19 +824,19 @@ final readonly class UploadManager
                 clearstatcache(true, $path);
                 $sz = max(0, (int) @filesize($path));
                 $parts[(int) $idxStr] = $sz;
-                $total += $sz;
+                $total = ($sz > PHP_INT_MAX - $total) ? PHP_INT_MAX : ($total + $sz);
             }
         }
 
-        return ['parts' => $parts, 'totalBytes' => $total, 'overwriteTargetSize' => null, 'clientName' => null];
+        return ['parts' => $parts, 'totalBytes' => $total, 'overwriteTargetSize' => null, 'clientName' => null, 'totalChunks' => null, 'targetDir' => null];
     }
 
     /**
-     * @param array{parts: array<int, int>, totalBytes: int, overwriteTargetSize: ?int, clientName: ?string} $state
+     * @param array{parts: array<int, int>, totalBytes: int, overwriteTargetSize: ?int, clientName: ?string, totalChunks: ?int, targetDir: ?string} $state
      */
     private function writeChunkState(string $chunkDir, array $state): void
     {
-        $json = json_encode($state);
+        $json = json_encode($state, JSON_INVALID_UTF8_SUBSTITUTE);
         if (!is_string($json)) {
             return;
         }
@@ -817,18 +856,21 @@ final readonly class UploadManager
         ?string $volumeName,
         string $targetDir,
         string $clientName,
+        ?DateTimeImmutable $fixedDate = null,
     ): int {
         if ($profile->overwritePolicy !== 'overwrite') {
             return 0;
         }
 
         try {
-            $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-            $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+            $fixedDate ??= new DateTimeImmutable();
+            $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate);
+            $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $fixedDate);
             $normalizedName = $this->filenameNormalizer->normalizeForUpload(
                 $clientName,
                 $profile,
                 PathNormalizer::basenameUtf8($targetDir),
+                $fixedDate,
             );
             $candidate = $this->pathNormalizer->join($targetDir, $normalizedName);
             $this->fileSecurityGuard->assertAccessiblePath($candidate, $profile);
@@ -962,10 +1004,12 @@ final readonly class UploadManager
         string $cleanDir,
         ?string $volumeName,
         ?string $authorizedEffectiveDir = null,
+        ?DateTimeImmutable $fixedDate = null,
     ): array {
+        $fixedDate ??= new DateTimeImmutable();
         clearstatcache(true, $localTempPath);
         $size = is_file($localTempPath) ? (int) filesize($localTempPath) : 0;
-        $effectiveLimit = $this->resolveEffectiveUploadMaxSize($profile, $volumeName);
+        $effectiveLimit = $this->resolveEffectiveUploadMaxSize($profile, $volumeName, $fixedDate);
         $maxBytes = $effectiveLimit['bytes'];
         $maxLabel = $effectiveLimit['label'];
 
@@ -973,10 +1017,10 @@ final readonly class UploadManager
             throw new UploadValidationException(sprintf('File "%s" exceeds maximum allowed size (%s).', $clientName, $maxLabel), 'errors.upload_too_large', ['%name%' => $clientName, '%max%' => $maxLabel]);
         }
 
-        $effectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir);
+        $effectiveDir = $authorizedEffectiveDir ?? $this->resolveEffectiveUploadDir($profile, $cleanDir, $fixedDate);
         // Normalize filename FIRST so MIME matching, SVG sanitization, and image optimization
         // inspect the exact final extension and basename that will be persisted.
-        $normalizedName = $this->filenameNormalizer->normalizeForUpload($clientName, $profile, PathNormalizer::basenameUtf8($effectiveDir));
+        $normalizedName = $this->filenameNormalizer->normalizeForUpload($clientName, $profile, PathNormalizer::basenameUtf8($effectiveDir), $fixedDate);
 
         $mimeType = $this->detectMimeType($localTempPath, $normalizedName);
         $this->validateMimeType($profile, $mimeType, $normalizedName);
@@ -1010,7 +1054,7 @@ final readonly class UploadManager
             }
         } else {
             $optimized = $this->imageOptimizer->optimizeIfEnabled($localTempPath, $normalizedName, $mimeType, $profile);
-            if ($optimized['filename'] !== $normalizedName) {
+            if ($optimized['optimized'] === true || $optimized['filename'] !== $normalizedName || $optimized['mime'] !== $mimeType) {
                 $normalizedName = $optimized['filename'];
                 $this->validateMimeType($profile, $optimized['mime'], $normalizedName);
             }
@@ -1022,8 +1066,8 @@ final readonly class UploadManager
             $this->validateImageConstraints($profile, $localTempPath, $mimeType, $normalizedName);
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $fixedDate);
 
         $dupEnabled = $this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile);
         $dupPolicy = $dupEnabled ? $this->duplicateDetector->getPolicy($profile) : 'warn';
@@ -1060,25 +1104,6 @@ final readonly class UploadManager
             &$createdParentDirectory,
             &$overwroteExisting,
         ): string {
-            if ($strictDuplicatePolicy && $this->duplicateDetector !== null) {
-                $candidateDup = $this->duplicateDetector->findDuplicate(
-                    $profile,
-                    $volume->name,
-                    $localTempPath,
-                    fn (string $candidate): bool => $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $candidate, $volume->name),
-                );
-                if ($candidateDup !== null) {
-                    if ($dupPolicy === 'reject') {
-                        throw new UploadValidationException(sprintf('Identical file already exists at "/%s".', $candidateDup), 'errors.duplicate_file_detected', ['%existing%' => '/' . $candidateDup]);
-                    }
-                    if ($dupPolicy === 'reuse') {
-                        $reusedDuplicate = $candidateDup;
-
-                        return '';
-                    }
-                }
-            }
-
             $canonicalDirKey = null;
             $reservedTargetPath = null;
             $ancestorDirLeases = [];
@@ -1120,6 +1145,29 @@ final readonly class UploadManager
                             ? $overwriteHead['exists']
                             : ($resolved['existedAsFile'] ?? $filesystem->fileExists($targetPath))
                     );
+
+                // Check duplicate policies after overwrite resolution so `overwrite_policy: 'reject'` runs first
+                // and `overwrite_policy: 'overwrite'` never treats the file being replaced as a duplicate of itself.
+                if ($strictDuplicatePolicy && $this->duplicateDetector !== null) {
+                    $candidateDup = $this->duplicateDetector->findDuplicate(
+                        $profile,
+                        $volume->name,
+                        $localTempPath,
+                        fn (string $candidate): bool => (!$isOverwritingExisting || $candidate !== $targetPath)
+                            && $this->authorizer->isPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $candidate, $volume->name),
+                    );
+                    if ($candidateDup !== null) {
+                        if ($dupPolicy === 'reject') {
+                            throw new UploadValidationException(sprintf('Identical file already exists at "/%s".', $candidateDup), 'errors.duplicate_file_detected', ['%existing%' => '/' . $candidateDup]);
+                        }
+                        if ($dupPolicy === 'reuse') {
+                            $reusedDuplicate = $candidateDup;
+
+                            return '';
+                        }
+                    }
+                }
+
                 if ($isOverwritingExisting) {
                     $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::VIEW, $targetPath, $volume->name);
                     $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::DELETE, $targetPath, $volume->name);
@@ -1208,7 +1256,7 @@ final readonly class UploadManager
         if ($overwroteExisting) {
             $response['overwritten'] = true;
         }
-        if ($duplicateOf !== null) {
+        if ($duplicateOf !== null && (!$overwroteExisting || $duplicateOf !== $targetPath)) {
             $response['duplicateOf'] = $duplicateOf;
         }
 
@@ -1241,7 +1289,7 @@ final readonly class UploadManager
                     $candidate = $resolved['path'];
                     $this->fileSecurityGuard->assertAccessiblePath($candidate, $profile);
                     $this->assertUploadGranted($profile, $candidate, $volume->name);
-                    $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
+                    $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 600;
 
                     return $candidate;
                 });
@@ -1308,7 +1356,7 @@ final readonly class UploadManager
                 $leaseId = CloudPathReservationStore::acquireDirectoryLease(
                     $canonicalParentKey,
                     $segment,
-                    120,
+                    600,
                     function (array $fileReserved) use ($filesystem, $volume, $segment, $normKey): bool {
                         $s3Head = $this->storageFactory?->headS3Object($volume, $segment, $filesystem);
                         $liveFileExists = $s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($segment);
@@ -1386,7 +1434,7 @@ final readonly class UploadManager
         $this->authorizer->assertPathAndAncestorsGranted($profile, FileManagerPermissions::UPLOAD, $cleanDir, $volumeName);
     }
 
-    private function assertSubfolderCreationAllowed(ProfileConfig $profile, string $cleanDir, string $volumeName): void
+    private function assertSubfolderCreationAllowed(ProfileConfig $profile, string $cleanDir, string $volumeName, ?DateTimeImmutable $fixedDate = null): void
     {
         if ($cleanDir === '') {
             return;
@@ -1400,7 +1448,9 @@ final readonly class UploadManager
             return;
         }
 
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
+        $filesystem = $fixedDate !== null
+            ? $this->volumeRegistry->getFilesystemWithContext($profile, $volumeName, $fixedDate)
+            : $this->volumeRegistry->getFilesystem($profile, $volumeName);
         if ($filesystem->directoryExists($cleanDir)) {
             return;
         }
@@ -1420,7 +1470,7 @@ final readonly class UploadManager
     /**
      * Prevents uploading beneath an existing file path (both local volumes and flat cloud namespaces).
      */
-    private function assertNoAncestorFileCollision(ProfileConfig $profile, string $dirPath, string $volumeName): void
+    private function assertNoAncestorFileCollision(ProfileConfig $profile, string $dirPath, string $volumeName, ?DateTimeImmutable $fixedDate = null): void
     {
         if ($dirPath === '') {
             return;
@@ -1439,8 +1489,8 @@ final readonly class UploadManager
             return;
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volumeName, $fixedDate);
+        $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $fixedDate);
         $prefetchedHeads = (
             !$volume->isLocalFilesystem()
             && count($prefixes) >= 2
@@ -1635,11 +1685,11 @@ final readonly class UploadManager
         try {
             $existing = [];
             foreach (array_keys($reservedLowerPaths) as $reservedPath) {
-                $existing[mb_strtolower(PathNormalizer::basenameUtf8((string) $reservedPath), 'UTF-8')] = true;
+                $existing[PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8((string) $reservedPath)))] = true;
             }
             $count = 0;
             foreach ($filesystem->listContents($cleanDir, false) as $attr) {
-                $existing[mb_strtolower(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8($attr->path())), 'UTF-8')] = true;
+                $existing[PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc(PathNormalizer::basenameUtf8($attr->path())))] = true;
                 if (++$count >= 5000) {
                     return null;
                 }
@@ -1650,28 +1700,28 @@ final readonly class UploadManager
 
         for ($counter = 1; $counter <= 500; ++$counter) {
             $nextName = $ext !== '' ? sprintf('%s-%d.%s', $base, $counter, $ext) : sprintf('%s-%d', $base, $counter);
-            if (!isset($existing[mb_strtolower(UnicodeHelper::toNfc($nextName), 'UTF-8')])) {
+            if (!isset($existing[PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($nextName))])) {
                 return $this->pathNormalizer->join($cleanDir, $nextName);
             }
         }
 
         $suffix = bin2hex(random_bytes(4));
         $fallbackName = $ext !== '' ? sprintf('%s-%s.%s', $base, $suffix, $ext) : sprintf('%s-%s', $base, $suffix);
-        if (!isset($existing[mb_strtolower($fallbackName, 'UTF-8')])) {
+        if (!isset($existing[PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($fallbackName))])) {
             return $this->pathNormalizer->join($cleanDir, $fallbackName);
         }
 
         return null;
     }
 
-    private function resolveEffectiveUploadDir(ProfileConfig $profile, string $cleanDir): string
+    private function resolveEffectiveUploadDir(ProfileConfig $profile, string $cleanDir, ?DateTimeImmutable $fixedDate = null): string
     {
         if ($profile->uploadSubfolder === null || trim($profile->uploadSubfolder) === '') {
             return $cleanDir;
         }
 
         $rawSub = $this->dynamicPathResolver !== null
-            ? $this->dynamicPathResolver->resolve($profile->uploadSubfolder)
+            ? $this->dynamicPathResolver->resolve($profile->uploadSubfolder, $fixedDate)
             : $profile->uploadSubfolder;
         $cleanSub = $this->pathNormalizer->normalize($rawSub);
         if ($cleanSub === '') {

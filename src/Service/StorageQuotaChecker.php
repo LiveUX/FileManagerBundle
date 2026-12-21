@@ -86,15 +86,16 @@ final class StorageQuotaChecker implements ResetInterface
         $this->adjustedEventCanonicals = [];
     }
 
-    public function assertHasQuota(ProfileConfig $profile, ?string $volumeName, int $incomingBytes): void
+    public function assertHasQuota(ProfileConfig $profile, ?string $volumeName, int $incomingBytes, ?VolumeConfig $resolvedVolume = null): void
     {
         $maxBytes = ByteSizeParser::parse($profile->storageQuota);
         if ($maxBytes <= 0) {
             return;
         }
 
-        $usage = $this->getUsedBytesState($profile, $volumeName);
-        if ($usage['capped'] || ($usage['bytes'] + max(0, $incomingBytes)) > $maxBytes) {
+        $safeIncoming = max(0, $incomingBytes);
+        $usage = $this->getUsedBytesState($profile, $volumeName, $resolvedVolume);
+        if ($usage['capped'] || $usage['bytes'] > $maxBytes || $safeIncoming > ($maxBytes - $usage['bytes'])) {
             $limitLabel = $profile->storageQuota ?? $this->formatBytes($maxBytes);
 
             throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
@@ -116,15 +117,16 @@ final class StorageQuotaChecker implements ResetInterface
      *     remainingFormatted: string
      * }
      */
-    public function assertAndGetQuotaSummary(ProfileConfig $profile, ?string $volumeName = null, int $incomingBytes = 0): array
+    public function assertAndGetQuotaSummary(ProfileConfig $profile, ?string $volumeName = null, int $incomingBytes = 0, ?VolumeConfig $resolvedVolume = null): array
     {
         $maxBytes = ByteSizeParser::parse($profile->storageQuota);
         if ($maxBytes <= 0) {
             return $this->buildSummaryFromUsedBytes($profile, 0);
         }
 
-        $usage = $this->getUsedBytesState($profile, $volumeName);
-        if ($usage['capped'] || ($usage['bytes'] + max(0, $incomingBytes)) > $maxBytes) {
+        $safeIncoming = max(0, $incomingBytes);
+        $usage = $this->getUsedBytesState($profile, $volumeName, $resolvedVolume);
+        if ($usage['capped'] || $usage['bytes'] > $maxBytes || $safeIncoming > ($maxBytes - $usage['bytes'])) {
             $limitLabel = $profile->storageQuota ?? $this->formatBytes($maxBytes);
 
             throw new UploadValidationException(sprintf('Storage quota exceeded (limit: %s).', $limitLabel), 'errors.storage_quota_exceeded', ['%limit%' => $limitLabel]);
@@ -152,13 +154,14 @@ final class StorageQuotaChecker implements ResetInterface
         callable $callback,
         bool $forceLock = false,
         ?string $collisionScope = null,
+        ?VolumeConfig $resolvedVolume = null,
     ): mixed {
         $maxQuotaBytes = ByteSizeParser::parse($profile->storageQuota);
         if (!$forceLock && $maxQuotaBytes <= 0) {
             return $callback();
         }
 
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $volumeScope = $this->resolvePhysicalLockScope($profile, $volume);
         $isDirScoped = $maxQuotaBytes <= 0 && $collisionScope !== null;
 
@@ -378,7 +381,7 @@ final class StorageQuotaChecker implements ResetInterface
         if (str_starts_with($rootScope, 'local|') && str_starts_with($dirScope, 'local|')) {
             $rootPath = substr($rootScope, 6);
             $dirPath = substr($dirScope, 6);
-            $basePrefix = 'local|' . $rootPath;
+            $basePrefix = 'local|' . ($rootPath === '' ? '/' : $rootPath);
             $tail = ltrim(substr($dirPath, strlen($rootPath)), '/');
         } elseif (str_starts_with($rootScope, 's3|') && str_starts_with($dirScope, 's3|')) {
             $rParts = explode('|', $rootScope, 4);
@@ -425,7 +428,7 @@ final class StorageQuotaChecker implements ResetInterface
         if (str_starts_with($ancestorScope, 'local|') && str_starts_with($targetScope, 'local|')) {
             $ancPath = substr($ancestorScope, 6);
             $tgtPath = substr($targetScope, 6);
-            $prefix = $ancPath === '' ? '/' : $ancPath . '/';
+            $prefix = ($ancPath === '' || $ancPath === '/') ? '/' : $ancPath . '/';
 
             return str_starts_with($tgtPath, $prefix);
         }
@@ -508,7 +511,7 @@ final class StorageQuotaChecker implements ResetInterface
                 $normalized .= '/' . $cleanScope;
             }
             if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
-                $normalized = mb_strtolower($normalized, 'UTF-8');
+                $normalized = PathNormalizer::foldCaseInsensitivePath($normalized);
             }
 
             return 'local|' . $normalized;
@@ -541,7 +544,7 @@ final class StorageQuotaChecker implements ResetInterface
         if ($volume->isLocalFilesystem() && $volume->path !== null) {
             $normalized = $this->resolveNearestExistingPhysicalPath($volume->path);
             if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
-                $normalized = mb_strtolower($normalized, 'UTF-8');
+                $normalized = PathNormalizer::foldCaseInsensitivePath($normalized);
             }
 
             return 'local|' . $normalized;
@@ -647,9 +650,9 @@ final class StorageQuotaChecker implements ResetInterface
      * Immediately invalidates cached quota summaries for the target volume so subsequent locked writes
      * observe newly committed bytes even before asynchronous/deferred listeners execute.
      */
-    public function invalidateQuotaCache(ProfileConfig $profile, ?string $volumeName = null): void
+    public function invalidateQuotaCache(ProfileConfig $profile, ?string $volumeName = null, ?VolumeConfig $resolvedVolume = null): void
     {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $this->cacheManager->invalidateBatch([
             $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath),
             $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_DETAIL_CACHE_KEY, $profile->basePath),
@@ -666,6 +669,7 @@ final class StorageQuotaChecker implements ResetInterface
         ?string $volumeName,
         int $deltaBytes,
         ?string $eventCanonicalPath = null,
+        ?VolumeConfig $resolvedVolume = null,
     ): bool {
         if (ByteSizeParser::parse($profile->storageQuota) <= 0) {
             // `getQuotaSummary()` never reads `__quota__` when `storage_quota` is unset;
@@ -676,7 +680,7 @@ final class StorageQuotaChecker implements ResetInterface
                 && ($profile->ui['show_quota'] ?? true) !== false
                 && ($profile->ui['show_quota_details'] ?? true) !== false
             ) {
-                $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+                $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
                 $detailKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_DETAIL_CACHE_KEY, $profile->basePath);
                 $this->cacheManager->invalidateDirectory($detailKey);
             }
@@ -689,7 +693,10 @@ final class StorageQuotaChecker implements ResetInterface
         return $this->withQuotaLock(
             $profile,
             $volumeName,
-            fn (): bool => $this->applyCachedUsedBytesDelta($profile, $volumeName, $deltaBytes, $eventCanonicalPath),
+            fn (): bool => $this->applyCachedUsedBytesDelta($profile, $volumeName, $deltaBytes, $eventCanonicalPath, $resolvedVolume),
+            false,
+            null,
+            $resolvedVolume,
         );
     }
 
@@ -698,8 +705,9 @@ final class StorageQuotaChecker implements ResetInterface
         ?string $volumeName,
         int $deltaBytes,
         ?string $eventCanonicalPath,
+        ?VolumeConfig $resolvedVolume = null,
     ): bool {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $quotaKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath);
         $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot(
             $this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath),
@@ -724,8 +732,13 @@ final class StorageQuotaChecker implements ResetInterface
                     return null;
                 }
 
+                $currentBytes = max(0, (int) ($current['bytes'] ?? 0));
+                $nextBytes = ($deltaBytes > 0 && $deltaBytes > PHP_INT_MAX - $currentBytes)
+                    ? PHP_INT_MAX
+                    : max(0, $currentBytes + $deltaBytes);
+
                 return [
-                    'bytes' => max(0, (int) ($current['bytes'] ?? 0) + $deltaBytes),
+                    'bytes' => $nextBytes,
                     'capped' => false,
                 ];
             },
@@ -988,16 +1001,16 @@ final class StorageQuotaChecker implements ResetInterface
     /**
      * @return array{bytes: int, capped: bool}
      */
-    private function getUsedBytesState(ProfileConfig $profile, ?string $volumeName = null): array
+    private function getUsedBytesState(ProfileConfig $profile, ?string $volumeName = null, ?VolumeConfig $resolvedVolume = null): array
     {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
         $canonicalKey = $this->pathNormalizer->buildCanonicalKey($volume, self::QUOTA_CACHE_KEY, $profile->basePath);
 
         $volumeScope = $this->cacheManager->resolveVolumeScopeForRoot($this->pathNormalizer->buildCanonicalKey($volume, '', $profile->basePath));
         $cached = $this->cacheManager->remember(
             $profile,
             $canonicalKey,
-            fn (): array => $this->scanVolumeBytesState($profile, $volume->name),
+            fn (): array => $this->scanVolumeBytesState($profile, $volume->name, $volume),
             $volume->cacheTtl,
             $volumeScope,
         );
@@ -1011,10 +1024,12 @@ final class StorageQuotaChecker implements ResetInterface
     /**
      * @return array{bytes: int, capped: bool}
      */
-    private function scanVolumeBytesState(ProfileConfig $profile, string $volumeName): array
+    private function scanVolumeBytesState(ProfileConfig $profile, string $volumeName, ?VolumeConfig $resolvedVolume = null): array
     {
-        $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volumeName);
+        $volume = $resolvedVolume ?? $this->volumeRegistry->getVolumeForProfile($profile, $volumeName);
+        $filesystem = $resolvedVolume !== null
+            ? $this->volumeRegistry->getStorageFactory()->create($resolvedVolume)
+            : $this->volumeRegistry->getFilesystem($profile, $volumeName);
         $trashDir = $this->resolveTrashDirectory($profile);
         $total = 0;
         $countedFiles = 0;
@@ -1032,7 +1047,7 @@ final class StorageQuotaChecker implements ResetInterface
             $filesystem,
             '',
             function (string $relPath, string $name) use ($trashDir, $trashFirstSegment, $profile): bool {
-                $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($relPath)));
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
                 $isTrashAncestor = $trashFirstSegment !== null && str_starts_with($trashDir, $lowerPath . '/');
                 if ($inTrash || $isTrashAncestor) {
@@ -1050,7 +1065,7 @@ final class StorageQuotaChecker implements ResetInterface
                     return true;
                 }
                 if ($trashFirstSegment !== null) {
-                    $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                    $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($relPath)));
                     if ($lowerPath === $trashFirstSegment || str_starts_with($lowerPath, $trashFirstSegment . '/')) {
                         $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
                         if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
@@ -1064,7 +1079,7 @@ final class StorageQuotaChecker implements ResetInterface
 
                     return false;
                 }
-                $total += $size;
+                $total = ($size > PHP_INT_MAX - $total) ? PHP_INT_MAX : ($total + $size);
 
                 return true;
             },
@@ -1090,7 +1105,7 @@ final class StorageQuotaChecker implements ResetInterface
             if ($rawPath === null || $rawPath === '') {
                 continue;
             }
-            $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+            $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($rawPath)));
             $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
             if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
                 continue;
@@ -1100,7 +1115,8 @@ final class StorageQuotaChecker implements ResetInterface
                 $capped = true;
                 break;
             }
-            $total += (int) ($attr->fileSize() ?? 0);
+            $cloudSize = max(0, (int) ($attr->fileSize() ?? 0));
+            $total = ($cloudSize > PHP_INT_MAX - $total) ? PHP_INT_MAX : ($total + $cloudSize);
         }
 
         return ['bytes' => $total, 'capped' => $capped];
@@ -1159,7 +1175,7 @@ final class StorageQuotaChecker implements ResetInterface
             &$folderTotals,
             $topFilesHeap,
         ): bool {
-            $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+            $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($rawPath)));
             $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
 
             if ($isDir) {
@@ -1178,8 +1194,8 @@ final class StorageQuotaChecker implements ResetInterface
             }
 
             if ($inTrash) {
-                $totalBytes += $size;
-                $trashBytes += $size;
+                $totalBytes = ($size > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $size);
+                $trashBytes = ($size > PHP_INT_MAX - $trashBytes) ? PHP_INT_MAX : ($trashBytes + $size);
                 if ($name !== '.meta.json') {
                     ++$trashFiles;
                 }
@@ -1198,14 +1214,14 @@ final class StorageQuotaChecker implements ResetInterface
                 $ancestor = $nextAncestor;
             }
 
-            $totalBytes += $size;
+            $totalBytes = ($size > PHP_INT_MAX - $totalBytes) ? PHP_INT_MAX : ($totalBytes + $size);
             ++$fileCount;
             $ext = PathNormalizer::extensionUtf8($name);
             $cat = $this->classifyCategory($ext);
             if (!isset($categories[$cat])) {
                 $categories[$cat] = ['bytes' => 0, 'count' => 0];
             }
-            $categories[$cat]['bytes'] += $size;
+            $categories[$cat]['bytes'] = ($size > PHP_INT_MAX - $categories[$cat]['bytes']) ? PHP_INT_MAX : ($categories[$cat]['bytes'] + $size);
             ++$categories[$cat]['count'];
 
             $firstSlash = strpos($rawPath, '/');
@@ -1213,7 +1229,7 @@ final class StorageQuotaChecker implements ResetInterface
             if (!isset($folderTotals[$bucket])) {
                 $folderTotals[$bucket] = ['path' => $bucket, 'bytes' => 0, 'fileCount' => 0];
             }
-            $folderTotals[$bucket]['bytes'] += $size;
+            $folderTotals[$bucket]['bytes'] = ($size > PHP_INT_MAX - $folderTotals[$bucket]['bytes']) ? PHP_INT_MAX : ($folderTotals[$bucket]['bytes'] + $size);
             ++$folderTotals[$bucket]['fileCount'];
 
             if ($topFilesHeap->count() < $topFilesLimit || $size > $topFilesHeap->top()['bytes']) {
@@ -1246,7 +1262,7 @@ final class StorageQuotaChecker implements ResetInterface
             $filesystem,
             '',
             function (string $relPath, string $name) use ($trashDir, $trashFirstSegment, $profile): bool {
-                $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($relPath)));
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
                 $isTrashAncestor = $trashFirstSegment !== null && str_starts_with($trashDir, $lowerPath . '/');
                 if ($inTrash || $isTrashAncestor) {
@@ -1260,7 +1276,7 @@ final class StorageQuotaChecker implements ResetInterface
             },
             function (string $relPath, string $name, bool $isDir, int $size) use ($trashDir, $trashFirstSegment, $profile, $recordEntry): bool {
                 if ($trashFirstSegment !== null) {
-                    $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : mb_strtolower($relPath, 'UTF-8');
+                    $lowerPath = UnicodeHelper::isPrintableAscii($relPath) ? strtolower($relPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($relPath)));
                     if ($lowerPath === $trashFirstSegment || str_starts_with($lowerPath, $trashFirstSegment . '/')) {
                         $inTrash = $lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/');
                         if (!$inTrash && $this->isHiddenOrExcludedPath($relPath, $profile)) {
@@ -1289,7 +1305,7 @@ final class StorageQuotaChecker implements ResetInterface
                     continue;
                 }
 
-                $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : mb_strtolower($rawPath, 'UTF-8');
+                $lowerPath = UnicodeHelper::isPrintableAscii($rawPath) ? strtolower($rawPath) : str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($rawPath)));
                 $inTrash = $trashDir !== '' && ($lowerPath === $trashDir || str_starts_with($lowerPath, $trashDir . '/'));
                 if (!$inTrash && $this->isHiddenOrExcludedPath($rawPath, $profile)) {
                     continue;
@@ -1304,7 +1320,7 @@ final class StorageQuotaChecker implements ResetInterface
                     continue;
                 }
 
-                if (!$recordEntry($rawPath, PathNormalizer::basenameUtf8($rawPath), false, (int) ($attr->fileSize() ?? 0))) {
+                if (!$recordEntry($rawPath, PathNormalizer::basenameUtf8($rawPath), false, max(0, (int) ($attr->fileSize() ?? 0)))) {
                     break;
                 }
             }
@@ -1351,8 +1367,11 @@ final class StorageQuotaChecker implements ResetInterface
         $raw = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
         try {
             $normalized = $this->pathNormalizer->normalize($raw);
+            if ($normalized === '') {
+                return '.trash';
+            }
 
-            return mb_strtolower($normalized, 'UTF-8');
+            return str_replace("i\u{0307}", 'i', PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($normalized)));
         } catch (Throwable) {
             return '.trash';
         }

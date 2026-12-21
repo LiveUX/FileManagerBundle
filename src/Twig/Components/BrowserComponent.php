@@ -280,6 +280,7 @@ final class BrowserComponent
     private ?string $cachedActiveVolumeKey = null;
     private ?DirectoryListing $cachedListing = null;
     private ?DirectoryListing $cachedFullListing = null;
+    private ?string $cachedFullListingVolume = null;
     private ?string $initialStorageError = null;
     private ?string $cachedResolvedLocale = null;
     private ?string $cachedResolvedLocaleKey = null;
@@ -361,7 +362,6 @@ final class BrowserComponent
 
     private readonly FileManagerAuthorizer $authorizer;
 
-    private ?ThumbnailManager $resolvedThumbnailManager = null;
     private ?StorageQuotaChecker $resolvedQuotaChecker = null;
     private bool $quotaCheckerResolved = false;
     private ?ShareLinkService $resolvedShareLinkService = null;
@@ -371,9 +371,6 @@ final class BrowserComponent
     private ?AssetUsageGuardService $resolvedUsageGuardService = null;
     private bool $usageGuardServiceResolved = false;
     private ?CloudErrorClassifier $resolvedCloudErrorClassifier = null;
-
-    private static int $instanceCounter = 0;
-    private ?int $instanceId = null;
 
     /**
      * Worker/request-scoped bundle route URL cache keyed by UrlGeneratorInterface instance and RequestContext base/locale,
@@ -393,6 +390,7 @@ final class BrowserComponent
         private readonly VolumeRegistry $volumeRegistry,
         private readonly DirectoryLister $directoryLister,
         private readonly ?TrashManager $trashManager,
+        // @phpstan-ignore property.onlyWritten (retained for constructor BC)
         private readonly ?ThumbnailManager $thumbnailManager,
         private readonly ?ZipArchiveService $zipArchiveService,
         private readonly PathNormalizer $pathNormalizer,
@@ -421,13 +419,6 @@ final class BrowserComponent
             : (($config->trash['enabled'] ?? true) === true);
     }
 
-    private function isZipExtensionAvailable(): bool
-    {
-        return $this->zipArchiveService !== null
-            ? $this->zipArchiveService->isZipArchiveAvailable()
-            : class_exists(ZipArchive::class);
-    }
-
     private function isZipDownloadAvailableForProfile(ProfileConfig $config): bool
     {
         return $this->zipArchiveService !== null
@@ -440,19 +431,6 @@ final class BrowserComponent
         return $this->zipArchiveService !== null
             ? $this->zipArchiveService->isExtractAvailableForProfile($config)
             : ((($config->zip['allow_extract'] ?? false) === true) && class_exists(ZipArchive::class));
-    }
-
-    private function getThumbnailManager(): ?ThumbnailManager
-    {
-        if ($this->thumbnailManager !== null) {
-            return $this->thumbnailManager;
-        }
-        if ($this->resolvedThumbnailManager === null && $this->lazyServices !== null && $this->lazyServices->has('thumbnailManager')) {
-            $svc = $this->lazyServices->get('thumbnailManager');
-            $this->resolvedThumbnailManager = $svc instanceof ThumbnailManager ? $svc : null;
-        }
-
-        return $this->resolvedThumbnailManager;
     }
 
     private function getQuotaChecker(): ?StorageQuotaChecker
@@ -559,6 +537,7 @@ final class BrowserComponent
         $this->cachedActiveVolumeKey = null;
         $this->cachedListing = null;
         $this->cachedFullListing = null;
+        $this->cachedFullListingVolume = null;
         $this->cachedInitialTree = null;
         $this->cachedInitialFolderBadgeKeysAll = null;
         $this->cachedInitialFolderBadgeKeysBuiltin = null;
@@ -602,6 +581,8 @@ final class BrowserComponent
 
         $activeVol = $this->volumeRegistry->getVolumeForProfile($config, $volume);
         $this->volume = $activeVol->name;
+        $this->cachedActiveVolume = $activeVol;
+        $this->cachedActiveVolumeKey = $this->profile . '|' . $activeVol->name;
         $this->path = $this->pathNormalizer->normalize($path);
         $this->fileSecurityGuard->assertAccessiblePath($this->path, $config);
         $this->authorizer->assertPathAndAncestorsGranted($config, FileManagerPermissions::VIEW, $this->path, $this->volume);
@@ -1376,11 +1357,6 @@ final class BrowserComponent
         return $result;
     }
 
-    public function getInstanceId(): int
-    {
-        return $this->instanceId ??= ++self::$instanceCounter;
-    }
-
     public function getCsrfToken(): string
     {
         if (($this->getProfileConfig()->security['csrf_protection'] ?? true) !== true) {
@@ -1890,7 +1866,8 @@ final class BrowserComponent
             $options = [24 => 24, 48 => 48, 96 => 96];
         }
 
-        $options[$this->perPage] = $this->perPage;
+        $safePerPage = max(1, min(500, $this->perPage));
+        $options[$safePerPage] = $safePerPage;
         ksort($options);
 
         $this->cachedPerPageOptionsKey = $cacheKey;
@@ -2431,14 +2408,14 @@ final class BrowserComponent
         $profile = $this->getProfileConfig();
         if (
             ($profile->ui['show_folder_tree'] ?? true) === false
-            || !$this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $this->volume)
+            || !$this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $this->getActiveVolume()->name)
         ) {
             return [];
         }
 
         if ($this->cachedInitialTree === null) {
             try {
-                $rawTree = $this->directoryLister->listFullTree($profile, $this->volume);
+                $rawTree = $this->directoryLister->listFullTree($profile, $this->getActiveVolume()->name);
                 $compact = [];
                 foreach ($rawTree as $node) {
                     if ($node['color'] === null && $node['icon'] === null && !$node['pinned'] && $node['itemCount'] === null) {
@@ -2478,10 +2455,11 @@ final class BrowserComponent
 
     private function getFullInitialDirectoryListing(?string $volumeName = null): DirectoryListing
     {
-        if ($this->cachedFullListing === null) {
+        $targetVolumeName = $volumeName ?? $this->volume;
+        if ($this->cachedFullListing === null || $this->cachedFullListingVolume !== $targetVolumeName) {
             $profile = $this->getProfileConfig();
-            $targetVolumeName = $volumeName ?? $this->volume;
             $targetVolume = $this->volumeRegistry->getVolumeForProfile($profile, $targetVolumeName);
+            $this->cachedFullListingVolume = $targetVolumeName;
 
             // On cloud volumes, warm the single-pass tree scan FIRST so __tree__, __quota__,
             // and up to 250 subfolder listings are populated in 1 ListObjectsV2 call instead of 2.
@@ -2549,14 +2527,6 @@ final class BrowserComponent
                 $classified['fallbackMessage'],
             );
         }
-    }
-
-    /**
-     * @return list<FolderItem>
-     */
-    public function getRootFolders(?string $volumeName = null): array
-    {
-        return $this->directoryLister->listSubfolders($this->getProfileConfig(), $volumeName ?? $this->volume, '');
     }
 
     /**
@@ -2685,23 +2655,6 @@ final class BrowserComponent
     }
 
     /**
-     * @return array{activeDriver: string, imagick: bool, gd: bool, webp: bool, zip: bool, php: string}
-     */
-    public function getDiagnostics(): array
-    {
-        $thumbManager = $this->getThumbnailManager();
-        $thumb = $thumbManager !== null
-            ? $thumbManager->getDiagnostics()
-            : ['activeDriver' => 'none', 'imagick' => false, 'gd' => false, 'webp' => false];
-
-        return [
-            ...$thumb,
-            'zip' => $this->isZipExtensionAvailable(),
-            'php' => PHP_VERSION,
-        ];
-    }
-
-    /**
      * @return list<array{label: string, path: string}>
      */
     public function getBreadcrumbs(): array
@@ -2735,7 +2688,7 @@ final class BrowserComponent
 
     /**
      * Computes a safe chunk size automatically bounded by PHP's upload_max_filesize and post_max_size
-     * (85% headroom for multipart overhead) so large files never fail on low PHP limits.
+     * (80% headroom for multipart overhead) so large files never fail on low PHP limits.
      */
     public function getEffectiveChunkSizeBytes(): int
     {
@@ -2756,7 +2709,9 @@ final class BrowserComponent
 
         $safeServerChunk = (int) floor(min($serverLimits) * 0.80);
 
-        return max(262144, min($configured, $safeServerChunk));
+        return $safeServerChunk >= 262144
+            ? max(262144, min($configured, $safeServerChunk))
+            : max(1, min($configured, $safeServerChunk));
     }
 
     public function getUploadAcceptAttribute(): string
@@ -2792,7 +2747,7 @@ final class BrowserComponent
             : null;
         if (
             $quotaChecker === null
-            || !$this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $this->volume)
+            || !$this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $this->getActiveVolume()->name)
         ) {
             $empty = [
                 'enabled' => false,
@@ -2810,7 +2765,7 @@ final class BrowserComponent
         }
 
         try {
-            $summary = $quotaChecker->getQuotaSummary($profile, $this->volume);
+            $summary = $quotaChecker->getQuotaSummary($profile, $this->getActiveVolume()->name);
         } catch (FileManagerException $e) {
             throw $e;
         } catch (FilesystemException|RuntimeException $e) {
@@ -2835,15 +2790,11 @@ final class BrowserComponent
     {
         $path = $this->directoryLister->hasExternalVoters() ? $this->path : '';
 
-        return $this->authorizer->isPathAndAncestorsGranted($this->getProfileConfig(), $attribute, $path, $this->volume);
+        return $this->authorizer->isPathAndAncestorsGranted($this->getProfileConfig(), $attribute, $path, $this->getActiveVolume()->name);
     }
 
     private function isVolumeViewGranted(ProfileConfig $profile, string $volumeName): bool
     {
-        if ($this->volume !== null && $volumeName === $this->volume) {
-            return true;
-        }
-
         return $this->authorizer->isGranted($profile, FileManagerPermissions::VIEW, '', $volumeName);
     }
 }

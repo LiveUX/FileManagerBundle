@@ -18,6 +18,7 @@ export function isImageUrl(url) {
     }
     const qIdx = s.indexOf('?');
     if (qIdx >= 0) {
+        const pathMatches = [];
         for (const pair of s.slice(qIdx + 1).split('&')) {
             const eq = pair.indexOf('=');
             if (eq <= 0) {
@@ -31,11 +32,17 @@ export function isImageUrl(url) {
                 dk = decodeURIComponent(k.replace(/\+/g, '%20'));
                 dv = decodeURIComponent(v.replace(/\+/g, '%20'));
             } catch (_) {
+                if (k.trimStart().toLowerCase() === 'path') {
+                    return false;
+                }
                 continue;
             }
-            if ((k.trimStart().toLowerCase() === 'path' || dk.trimStart().toLowerCase() === 'path') && IMAGE_EXT_REGEX.test(dv.split('?')[0])) {
-                return true;
+            if (k.trimStart().toLowerCase() === 'path' || dk.trimStart().toLowerCase() === 'path') {
+                pathMatches.push(dv.split('?')[0].split('#')[0]);
             }
+        }
+        if (pathMatches.length === 1 && IMAGE_EXT_REGEX.test(pathMatches[0])) {
+            return true;
         }
     }
     return false;

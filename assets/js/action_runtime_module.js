@@ -13,6 +13,14 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
     }
     try {
         const actionUrl = ctrl._getApiUrl?.('actionUrlValue') ?? ctrl.actionUrlValue;
+        if (!actionUrl || (typeof ctrl.isSafeHttpOrPathUrl === 'function' && !ctrl.isSafeHttpOrPathUrl(actionUrl))) {
+            const msg = ctrl.t?.('errors.action_failed') || 'Action failed.';
+            ctrl.lastActionError = msg;
+            if (!silent && !ctrl.isDisconnected) {
+                ctrl.showStatus?.(msg, 'danger');
+            }
+            return options.returnError ? { ok: false, error: msg } : null;
+        }
         const res = await fetch(actionUrl, {
             method: 'POST',
             headers: ctrl.csrfHeaders({ 'Content-Type': 'application/json' }),
@@ -28,7 +36,8 @@ export async function callActionJson(ctrl, action, extra = {}, options = {}) {
         if (ctrl.isDisconnected || signal?.aborted) {
             return null;
         }
-        const data = await res.json().catch(() => ({}));
+        const rawData = await res.json().catch(() => ({}));
+        const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
         if (ctrl.isDisconnected || signal?.aborted) {
             return null;
         }
@@ -68,8 +77,8 @@ export async function ensureFullI18nLoaded(ctrl, url) {
     if (ctrl._fullI18nFailedAt && (Date.now() - ctrl._fullI18nFailedAt) < 30000) {
         return;
     }
-    const localeKey = (ctrl.localeValue || 'en').trim();
-    const profileKey = (ctrl.profileValue || 'default').trim();
+    const localeKey = String(ctrl.localeValue ?? '').trim() || 'en';
+    const profileKey = String(ctrl.profileValue ?? '').trim() || 'default';
     const shared = typeof window !== 'undefined'
         ? (window.__liveuxFmSharedAssets || (window.__liveuxFmSharedAssets = { i18n: Object.create(null), iconSets: Object.create(null), profileDefaults: Object.create(null), fullI18n: Object.create(null) }))
         : null;
@@ -111,10 +120,12 @@ export async function ensureFullI18nLoaded(ctrl, url) {
     }
     try {
         const data = await fetchPromise;
-        if (!ctrl.isDisconnected && data && typeof data === 'object' && !Array.isArray(data)) {
+        const stillSameScope = (String(ctrl.localeValue ?? '').trim() || 'en') === localeKey
+            && (String(ctrl.profileValue ?? '').trim() || 'default') === profileKey;
+        if (!ctrl.isDisconnected && stillSameScope && data && typeof data === 'object' && !Array.isArray(data)) {
             ctrl._fullI18nFailedAt = 0;
             applyCatalog(data);
-        } else {
+        } else if (!ctrl.isDisconnected && stillSameScope) {
             ctrl._fullI18nFailedAt = Date.now();
         }
     } finally {

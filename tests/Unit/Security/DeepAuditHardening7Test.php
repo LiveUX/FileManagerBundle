@@ -594,10 +594,10 @@ final class DeepAuditHardening7Test extends TestCase
         foreach (['ApiController.php', 'PresignedUploadController.php', 'ZipDownloadController.php'] as $file) {
             $src = (string) file_get_contents($ctrlDir . $file);
             $clPos = strpos($src, "get('Content-Length')");
-            $bodyPos = strpos($src, '$request->getContent()');
+            $bodyPos = strpos($src, '$request->getContent(true)');
             self::assertIsInt($clPos, $file . ' must check Content-Length header');
-            self::assertIsInt($bodyPos, $file . ' must read request body');
-            self::assertLessThan($bodyPos, $clPos, $file . ' must check Content-Length BEFORE calling $request->getContent()');
+            self::assertIsInt($bodyPos, $file . ' must read request body as bounded stream');
+            self::assertLessThan($bodyPos, $clPos, $file . ' must check Content-Length BEFORE calling $request->getContent(true)');
         }
     }
 
@@ -965,7 +965,7 @@ final class DeepAuditHardening7Test extends TestCase
 
         $src = (string) file_get_contents(dirname(__DIR__, 3) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Thumbnail' . DIRECTORY_SEPARATOR . 'ThumbnailManager.php');
         self::assertSame(2, substr_count($src, '$file->isLink() || !$file->isFile()'));
-        self::assertStringContainsString('if ($file->isFile() && !$file->isLink() && $this->isManagedCacheFile($file))', $src);
+        self::assertStringContainsString('if (!$file->isLink() && $file->isFile() && $this->isManagedCacheFile($file))', $src);
     }
 
     public function testTrashManagerFailsClosedOnOrphanEntriesWhenVoterEnabled(): void
@@ -2933,7 +2933,7 @@ final class DeepAuditHardening7Test extends TestCase
 
         // 5. ZipArchiveService::extractArchive passes null (volume-wide) collision scope to withQuotaLock
         $zipSrc = (string) file_get_contents(dirname(__DIR__, 3) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Service' . DIRECTORY_SEPARATOR . 'ZipArchiveService.php');
-        self::assertStringContainsString('withQuotaLock($profile, $volume->name, $extractUnderLock, true, null)', $zipSrc);
+        self::assertStringContainsString('withQuotaLock($profile, $volume->name, $extractUnderLock, true, null, $volume)', $zipSrc);
     }
 
     public function testCacheableVoterDetectionRoleMemoizationAndScopedDirectoryCounts(): void
@@ -8424,7 +8424,7 @@ final class DeepAuditHardening7Test extends TestCase
             $s3Provider = new YamlConfigProvider(
                 defaults: ['base_path' => $workDir, 'metadata' => ['driver' => 'null']],
                 volumes: [
-                    's3_vol' => ['driver' => 'AwsS3', 'driver_options' => ['bucket' => 'bkt60', 'region' => 'us-east-1']],
+                    's3_vol' => ['driver' => 'AwsS3', 'driver_options' => ['bucket' => 'bkt60-' . substr(basename($workDir), -8), 'region' => 'us-east-1']],
                     'local_root' => ['driver' => 'LocalFileSystem', 'path' => $workDir . DIRECTORY_SEPARATOR . 'local_root'],
                     'local_sub' => ['driver' => 'LocalFileSystem', 'path' => $workDir . DIRECTORY_SEPARATOR . 'local_root' . DIRECTORY_SEPARATOR . 'sub'],
                 ],
@@ -8709,6 +8709,7 @@ final class DeepAuditHardening7Test extends TestCase
             $heldDirRes = [];
             $reserveZipDirRef->invokeArgs($zipSvc, [$cloudFs, $ovProf, $s3Vol, 'dest/deferred', &$heldDirRes]);
             $destCanonDir = $normalizer->buildCanonicalKey($s3Vol, 'dest', $workDir);
+            $reservationsToRelease[] = [$destCanonDir, 'dest/late.txt'];
             self::assertTrue(CloudPathReservationStore::isReserved($destCanonDir, 'dest/deferred'));
             self::assertTrue(CloudPathReservationStore::isDirectoryReserved($destCanonDir, 'dest/deferred'));
             self::assertFalse(CloudPathReservationStore::isFileReserved($destCanonDir, 'dest/deferred'));
@@ -8724,15 +8725,27 @@ final class DeepAuditHardening7Test extends TestCase
             // 4. StorageQuotaChecker overlapping volume lock chains (sub_local acquires BOTH root + sub volume locks; root exclusive acquires BOTH in sorted order)
             $freeLocalProf = $s3Provider->getProfile('local_free');
             $cappedLocalProf = $s3Provider->getProfile('local_capped');
-            $subSharedCount = $localQuotaChecker->withQuotaLock($freeLocalProf, 'local_sub', static function () use ($heldSharedProp, $heldLocksProp): int {
+            $stripeFor = static function (string $dir): string {
+                $norm = rtrim(str_replace('\\', '/', (string) (realpath($dir) ?: $dir)), '/');
+                if (DIRECTORY_SEPARATOR === '\\') {
+                    $norm = strtolower($norm);
+                }
+
+                return 'quota_' . substr(hash('sha256', 'local|' . $norm), 0, 3);
+            };
+            $rootStripe = $stripeFor($workDir . DIRECTORY_SEPARATOR . 'local_root');
+            $subStripe = $stripeFor($workDir . DIRECTORY_SEPARATOR . 'local_root' . DIRECTORY_SEPARATOR . 'sub');
+            $subSharedKeys = $localQuotaChecker->withQuotaLock($freeLocalProf, 'local_sub', static function () use ($heldSharedProp, $heldLocksProp): array {
                 self::assertCount(1, $heldLocksProp->getValue());
 
-                return count($heldSharedProp->getValue());
+                return array_keys($heldSharedProp->getValue());
             }, true, 'leaf');
-            self::assertSame(2, $subSharedCount, 'Dir-scoped op on local_sub must hold LOCK_SH on both root_local and local_sub volume locks');
+            self::assertContains($rootStripe, $subSharedKeys, 'Dir-scoped op on local_sub must hold LOCK_SH on root_local');
+            self::assertContains($subStripe, $subSharedKeys, 'Dir-scoped op on local_sub must hold LOCK_SH on local_sub');
 
             $rootExclKeys = $localQuotaChecker->withQuotaLock($cappedLocalProf, 'local_root', static fn (): array => array_keys($heldLocksProp->getValue()));
-            self::assertCount(2, $rootExclKeys, 'Exclusive op on root_local must hold LOCK_EX on both root_local and overlapping local_sub');
+            self::assertContains($rootStripe, $rootExclKeys, 'Exclusive op on root_local must hold LOCK_EX on root_local');
+            self::assertContains($subStripe, $rootExclKeys, 'Exclusive op on root_local must hold LOCK_EX on overlapping local_sub');
             $sortedExcl = $rootExclKeys;
             sort($sortedExcl, SORT_STRING);
             self::assertSame($sortedExcl, $rootExclKeys);
@@ -8900,13 +8913,20 @@ final class DeepAuditHardening7Test extends TestCase
             // Implicit profile "shared" (name collides with global volume "shared" & points to non-existent child)
             // must lock BOTH physical roots hierarchically: LOCK_EX on its own child root and LOCK_SH on the
             // strict ancestor root (allowing sibling tenants to run in parallel while excluding parent LOCK_EX).
+            $parentRealNorm = rtrim(str_replace('\\', '/', (string) (realpath($sharedUploadsDir) ?: $sharedUploadsDir)), '/');
+            $childNorm = $parentRealNorm . '/nonexistent_sub/nested';
+            if (DIRECTORY_SEPARATOR === '\\') {
+                $parentRealNorm = strtolower($parentRealNorm);
+                $childNorm = strtolower($childNorm);
+            }
+            $parentStripe = 'quota_' . substr(hash('sha256', 'local|' . $parentRealNorm), 0, 3);
+            $childStripe = 'quota_' . substr(hash('sha256', 'local|' . $childNorm), 0, 3);
             $sharedHeld = $overlapQuotaChecker->withQuotaLock($sharedImplicitProf, 'shared', static fn (): array => [
                 'ex' => array_keys($heldLocksProp->getValue()),
                 'sh' => array_keys($heldSharedProp->getValue()),
             ]);
-            self::assertCount(1, $sharedHeld['ex'], 'Implicit child profile must hold LOCK_EX on its own physical root');
-            self::assertCount(1, $sharedHeld['sh'], 'Implicit child profile must hold LOCK_SH on its strict ancestor physical root');
-            self::assertCount(2, array_unique(array_merge($sharedHeld['ex'], $sharedHeld['sh'])), 'Implicit child profile colliding on name with global parent volume must lock both physical roots');
+            self::assertContains($childStripe, $sharedHeld['ex'], 'Implicit child profile must hold LOCK_EX on its own physical root');
+            self::assertContains($parentStripe, $sharedHeld['sh'], 'Implicit child profile must hold LOCK_SH on its strict ancestor physical root');
 
             $sharedDirHeld = $overlapQuotaChecker->withQuotaLock($sharedFreeImplicitProf, 'shared_free', static function () use ($heldLocksProp, $heldSharedProp): array {
                 return [
@@ -8915,10 +8935,12 @@ final class DeepAuditHardening7Test extends TestCase
                 ];
             }, true, 'avatars');
             self::assertCount(1, $sharedDirHeld['dir']);
-            self::assertCount(2, $sharedDirHeld['shared'], 'Dir-scoped lock on implicit quota-free child must hold LOCK_SH on both child and implicit/named parent volume locks');
+            self::assertContains($childStripe, $sharedDirHeld['shared'], 'Dir-scoped lock on implicit quota-free child must hold LOCK_SH on child volume lock');
+            self::assertContains($parentStripe, $sharedDirHeld['shared'], 'Dir-scoped lock on implicit quota-free child must hold LOCK_SH on parent volume lock');
 
             $parentExclKeys = $overlapQuotaChecker->withQuotaLock($implicitParentProf, 'implicit_parent', static fn (): array => array_keys($heldLocksProp->getValue()));
-            self::assertCount(2, $parentExclKeys, 'Exclusive lock on implicit parent must lock overlapping implicit child volume');
+            self::assertContains($parentStripe, $parentExclKeys, 'Exclusive lock on implicit parent must lock parent volume');
+            self::assertContains($childStripe, $parentExclKeys, 'Exclusive lock on implicit parent must lock overlapping implicit child volume');
 
             // 2. ImageEditorController::save() acquires local overwrite lock (storage_quota=null) and aborts if original image disappears before write
             $imgFs = new Filesystem(new LocalFilesystemAdapter($imgRootDir));

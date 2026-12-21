@@ -109,7 +109,7 @@ final readonly class ProfileFileScanner
     ): Generator {
         $cleanSubPath = $this->pathNormalizer->normalize($subPath);
         $this->fileSecurityGuard->assertAccessiblePath($cleanSubPath, $profile);
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getStorageFactory()->create($volume);
         $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $allowedExtMap = array_fill_keys($allowedExtensions, true);
 
@@ -181,7 +181,7 @@ final readonly class ProfileFileScanner
         ?callable $onImage = null,
         array $allowedExtensions = FileSecurityGuard::SAFE_THUMBNAIL_EXTENSIONS,
     ): array {
-        $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+        $filesystem = $this->volumeRegistry->getStorageFactory()->create($volume);
         $rootPrefix = $this->pathNormalizer->resolveRootPrefix($volume, $profile->basePath);
         $allowedExtMap = $onImage !== null ? array_fill_keys($allowedExtensions, true) : [];
         $files = 0;
@@ -212,7 +212,8 @@ final readonly class ProfileFileScanner
                     return true;
                 }
                 ++$files;
-                $bytes += $size;
+                $safeSize = max(0, $size);
+                $bytes = ($safeSize > PHP_INT_MAX - $bytes) ? PHP_INT_MAX : ($bytes + $safeSize);
                 if ($onImage !== null) {
                     $ext = PathNormalizer::extensionUtf8($name);
                     if ($ext !== '' && isset($allowedExtMap[$ext])) {
@@ -250,8 +251,8 @@ final readonly class ProfileFileScanner
 
                 if ($attr instanceof FileAttributes) {
                     ++$files;
-                    $size = (int) ($attr->fileSize() ?? 0);
-                    $bytes += $size;
+                    $size = max(0, (int) ($attr->fileSize() ?? 0));
+                    $bytes = ($size > PHP_INT_MAX - $bytes) ? PHP_INT_MAX : ($bytes + $size);
                     $this->registerVirtualAncestors($relPath, $seenFolders);
                     if ($onImage !== null) {
                         $ext = PathNormalizer::extensionUtf8($relPath);

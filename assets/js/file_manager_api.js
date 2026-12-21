@@ -31,8 +31,8 @@ export function openFileManager(options = {}) {
             cancelable: true,
             detail: {
                 profile: opts.profile || 'default',
-                volume: opts.volume || null,
-                path: opts.path || '',
+                volume: opts.volume ?? null,
+                path: opts.path ?? '',
                 mode: opts.mode || 'modal',
                 position: opts.position || 'end',
                 mobileMode: opts.mobileMode || '',
@@ -104,26 +104,25 @@ export function openFileManager(options = {}) {
             };
             pendingOpenWaiter = waiter;
             window.addEventListener('liveux:file-manager:dialog-ready', onReady);
-            if (passiveToPromote) {
-                const existingCtrl = (passiveToPromote.getAttribute('data-controller') || '').trim();
-                const nextCtrl = existingCtrl
-                    ? `${existingCtrl} liveux--file-manager-bundle--dialog`
-                    : 'liveux--file-manager-bundle--dialog';
-                passiveToPromote.setAttribute('data-controller', nextCtrl);
-            }
+            promotePassiveHost(passiveToPromote);
             return;
         }
-        if (passiveToPromote) {
-            const existingCtrl = (passiveToPromote.getAttribute('data-controller') || '').trim();
-            const nextCtrl = existingCtrl
-                ? `${existingCtrl} liveux--file-manager-bundle--dialog`
-                : 'liveux--file-manager-bundle--dialog';
-            passiveToPromote.setAttribute('data-controller', nextCtrl);
-        }
+        promotePassiveHost(passiveToPromote);
 
         console.warn('[LiveUX FileManager] No DialogHost controller is mounted on this page.');
         resolve([]);
     });
+}
+
+function promotePassiveHost(el) {
+    if (!el) {
+        return;
+    }
+    const existingCtrl = (el.getAttribute('data-controller') || '').trim();
+    const nextCtrl = existingCtrl
+        ? `${existingCtrl} liveux--file-manager-bundle--dialog`
+        : 'liveux--file-manager-bundle--dialog';
+    el.setAttribute('data-controller', nextCtrl);
 }
 
 export function ensureFileManagerGlobal() {

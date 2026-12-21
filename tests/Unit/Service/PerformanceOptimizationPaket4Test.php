@@ -233,28 +233,36 @@ final class PerformanceOptimizationPaket4Test extends TestCase
         file_put_contents($o0Path, str_repeat('a', 20));
         file_put_contents($o1Path, str_repeat('b', 20));
 
-        $uploadManager->handleUpload(
-            $profile,
-            new UploadedFile($o0Path, 'big.txt', 'text/plain', null, true),
-            '',
-            'local',
-            $overId,
-            0,
-            2,
-            'big.txt',
-        );
+        try {
+            $uploadManager->handleUpload(
+                $profile,
+                new UploadedFile($o0Path, 'big.txt', 'text/plain', null, true),
+                '',
+                'local',
+                $overId,
+                0,
+                2,
+                'big.txt',
+            );
 
-        $this->expectException(UploadValidationException::class);
-        $uploadManager->handleUpload(
-            $profile,
-            new UploadedFile($o1Path, 'big.txt', 'text/plain', null, true),
-            '',
-            'local',
-            $overId,
-            1,
-            2,
-            'big.txt',
-        );
+            try {
+                $uploadManager->handleUpload(
+                    $profile,
+                    new UploadedFile($o1Path, 'big.txt', 'text/plain', null, true),
+                    '',
+                    'local',
+                    $overId,
+                    1,
+                    2,
+                    'big.txt',
+                );
+                self::fail('Expected UploadValidationException for oversized chunked upload.');
+            } catch (UploadValidationException) {
+                self::addToAssertionCount(1);
+            }
+        } finally {
+            $uploadManager->abortChunkedUpload($profile, $overId, 'local');
+        }
     }
 
     public function testConfinedLocalFilesystemAdapterBlocksTraversalAndSymlinksWithSingleRealpath(): void

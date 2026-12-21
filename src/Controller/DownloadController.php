@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LiveUX\FileManagerBundle\Controller;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\SymbolicLinkEncountered;
@@ -95,7 +96,7 @@ final readonly class DownloadController
         ) {
             throw new BadRequestHttpException('Invalid query parameter.');
         }
-        $profileName = is_string($q['profile'] ?? null) ? $q['profile'] : 'default';
+        $profileName = is_string($q['profile'] ?? null) && $q['profile'] !== '' ? $q['profile'] : 'default';
         $volumeName = $q['volume'] ?? null;
         $rawPath = is_string($q['path'] ?? null) ? $q['path'] : '';
         $inline = filter_var($q['inline'] ?? false, FILTER_VALIDATE_BOOL);
@@ -117,10 +118,11 @@ final readonly class DownloadController
 
         $locale = $this->messageTranslator->resolveLocale($request, $profile);
 
+        $requestDate = new DateTimeImmutable();
         try {
             $volStr = is_string($volumeName) && $volumeName !== '' ? $volumeName : null;
             $rawVolume = $this->volumeRegistry->getRawVolumeForProfile($profile, $volStr);
-            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume, $profile);
+            $volume = $this->volumeRegistry->resolveRawVolume($rawVolume, $profile, $requestDate);
         } catch (AccessDeniedException $e) {
             throw new AccessDeniedHttpException($this->messageTranslator->translateException($e, $locale), $e);
         } catch (FileManagerException $e) {
@@ -143,12 +145,12 @@ final readonly class DownloadController
         SessionLockReleaser::release($request, $this->tokenStorage);
 
         $filesystem = null;
-        $getFilesystem = function () use ($profile, $volume, $locale, &$filesystem): FilesystemOperator {
+        $getFilesystem = function () use ($profile, $volume, $locale, $requestDate, &$filesystem): FilesystemOperator {
             if ($filesystem !== null) {
                 return $filesystem;
             }
             try {
-                return $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+                return $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $requestDate);
             } catch (FileManagerException $e) {
                 throw new BadRequestHttpException($this->messageTranslator->translateException($e, $locale), $e);
             }
@@ -401,9 +403,9 @@ final readonly class DownloadController
             return false;
         }
 
-        $ifRangeTs = strtotime($trimmed);
+        $ifRangeDt = DateTimeImmutable::createFromFormat('!D, d M Y H:i:s \G\M\T', $trimmed, new DateTimeZone('UTC'));
 
-        return $ifRangeTs !== false && $mtime === $ifRangeTs;
+        return $ifRangeDt !== false && $ifRangeDt->format('D, d M Y H:i:s \G\M\T') === $trimmed && $mtime === $ifRangeDt->getTimestamp();
     }
 
     private function resolveSafeLocalFilePath(VolumeConfig $volume, FilesystemOperator $filesystem, string $cleanPath): ?string
@@ -442,9 +444,11 @@ final readonly class DownloadController
         }
 
         $redirect = new RedirectResponse($url, Response::HTTP_FOUND);
+        $redirect->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $redirect->headers->set('Cache-Control', 'private, no-store, max-age=0');
         $redirect->headers->set('Referrer-Policy', 'no-referrer');
         $redirect->headers->set('X-Content-Type-Options', 'nosniff');
+        $redirect->headers->set('X-Robots-Tag', 'noindex, nofollow');
 
         return $redirect;
     }

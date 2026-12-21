@@ -35,6 +35,15 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     ) {
     }
 
+    public function evict(string $canonicalKey): void
+    {
+        $nfc = UnicodeHelper::toNfc($canonicalKey);
+        unset($this->hydratedCache[$canonicalKey], $this->hydratedCache[$nfc]);
+        $this->rawCache = null;
+        $this->allHydrated = false;
+        $this->rawHasNonAsciiKeys = false;
+    }
+
     public function reset(): void
     {
         $this->rawCache = null;
@@ -679,7 +688,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
     private function mutateLocked(callable $mutator): void
     {
         $dir = \dirname($this->filePath);
-        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
             throw new RuntimeException(sprintf('Unable to create metadata directory "%s".', $dir));
         }
 
@@ -707,7 +716,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
             }
 
             // Compact JSON (no pretty-print) shrinks metadata.json writes/reads; legacy pretty files still decode.
-            $json = json_encode($next, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            $json = json_encode($next, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
             if (!is_string($json)) {
                 throw new RuntimeException('Failed to encode metadata JSON payload.');
             }
@@ -787,6 +796,7 @@ final class JsonFileMetadataStorage implements FolderMetadataStorageInterface, R
 
             throw new RuntimeException(sprintf('Unable to write metadata temporary file "%s".', $tmpPath));
         }
+        @chmod($tmpPath, 0600);
 
         if (!@rename($tmpPath, $this->filePath)) {
             // Windows fallback when target is transiently read-locked by another process.

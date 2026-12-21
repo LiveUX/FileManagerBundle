@@ -279,6 +279,11 @@ export default class extends Controller {
         for (const k of 'expandedFolders _prevSelectedPaths _prevCutPaths'.split(' ')) {
             this[k] = new Set();
         }
+        this._bgTreeAbortControllers = new Map();
+        this._bgTreeSeq = 0;
+        this._treeLoadToken = 0;
+        this._activeTreeVol = null;
+        this._bgTreeLoadTokens = new Map();
         for (const k of 'serverSearchTimer treeByParentCache _activeItemsSourceRef _viewFilterCache _lastPagerSig _boundPagerGroupEl _pagerHandlers _formatBytesCache _formatDateCache _disconnectCleanups _recursiveSearchCache _clientSearchTimer _activeTreeRow _activePinnedRow _modalActionAbortController _boundContentEl _contentHandlers _boundTreeEl _treeHandlers _boundPinnedEl _pinnedHandlers clipboard lastSelectedPath dragging recursiveItems recursiveTimer _collator _collatorLocale lastActionError abortController _activeDirFetchKey searchAbortController navRollbackBase lightboxAbortController imageDimsCache _inspectorImageProbe _searchRenderRaf _treeRenderRaf _editorRenderRaf togglingPinPaths _hoverPrefetchTimer _treeSearchTimer _lightboxNextPreloadImg _activeDropOverlayKey _prefetchControllers _itemSizeRaf _itemSizeSaveTimer _treeScrollRaf _modalCloseCleanups _visibleTreeRowsCache _visibleTreeRowsTree _boundExternalDragCleanup prevBodyOverflow mobileBreakpointMql inspectorBreakpointMql _idlePrewarmHandle boundPaste boundOutsideClick boundContextMenu boundBeforeCache _keydownTarget boundDialogDocKeydown'.split(' ')) {
             this[k] = null;
         }
@@ -994,7 +999,7 @@ export default class extends Controller {
             this._idlePrewarmHandle = null;
         }
         this.cancelSearchTimers();
-        for (const t of 'recursiveTimer _treeSearchTimer statusTimer _itemSizeSaveTimer _hoverPrefetchTimer'.split(' ')) {
+        for (const t of 'recursiveTimer _treeSearchTimer statusTimer _itemSizeSaveTimer _hoverPrefetchTimer _marqueeResetTimer'.split(' ')) {
             clearTimeout(this[t]);
             this[t] = null;
         }
@@ -1030,7 +1035,8 @@ export default class extends Controller {
         this.runActiveDragCleanup();
         this.dragging = null;
         this.hideDropOverlay();
-        for (const k of 'abortController trashAbortController treeAbortController searchAbortController zipAbortController'.split(' ')) {
+        this._abortTreeFetches();
+        for (const k of 'abortController trashAbortController searchAbortController zipAbortController'.split(' ')) {
             if (this[k]) {
                 try { this[k].abort(); } catch (_) { }
                 this[k] = null;
@@ -1190,7 +1196,7 @@ export default class extends Controller {
                     ? trackPromise(waitForStylesheetLink((href) => href.includes('file-manager-bundle/styles/core') || href.includes('file-manager-bundle/styles/browser-overlays'), 200))
                     : Promise.resolve();
             }
-            if (!document.querySelector('link[href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[href*="file-manager-bundle/styles/picker"], link[href*="file-manager-bundle/styles/dialog"]')) {
+            if (!document.querySelector('link[rel="stylesheet"][href*="file-manager-bundle/styles/browser"]:not([href*="browser-overlays"]), link[rel="stylesheet"][href*="file-manager-bundle/styles/picker"], link[rel="stylesheet"][href*="file-manager-bundle/styles/dialog"]')) {
                 try {
                     const cs = win?.getComputedStyle && document.documentElement ? win.getComputedStyle(document.documentElement) : null;
                     if (cs && (cs.getPropertyValue('--liveux-fm-core-css').trim() === '1' || cs.getPropertyValue('--liveux-fm-overlays-css').trim() === '1')) {
@@ -1340,12 +1346,7 @@ export default class extends Controller {
             } catch (_) { }
             this.abortController = null;
         }
-        if (this.treeAbortController) {
-            try {
-                this.treeAbortController.abort();
-            } catch (_) { }
-            this.treeAbortController = null;
-        }
+        this._abortTreeFetches();
         if (!this.isDisconnected) {
             this.setLoading(false, 'dir');
         }
@@ -1358,6 +1359,7 @@ export default class extends Controller {
         // Perform synchronous visual cleanup immediately before awaiting the lazy module so stale
         // modals, lightboxes, menus, or selections never flash on reopen or steal dialog focus.
         this.cancelSearchTimers();
+        this.cancelRecursiveSearch();
         clearTimeout(this._treeSearchTimer);
         this._treeSearchTimer = null;
         this.cancelScheduledRender?.('_treeRenderRaf');
@@ -2484,12 +2486,7 @@ export default class extends Controller {
             } catch (_) { }
             this.abortController = null;
         }
-        if (this.treeAbortController) {
-            try {
-                this.treeAbortController.abort();
-            } catch (_) { }
-            this.treeAbortController = null;
-        }
+        this._abortTreeFetches();
         if (!this.isDisconnected) {
             this.setLoading(false, 'dir');
         }
@@ -2511,6 +2508,10 @@ export default class extends Controller {
         this._treeSearchTimer = null;
         this.cancelScheduledRender?.('_searchRenderRaf');
         this.cancelScheduledRender?.('_treeRenderRaf');
+        this.cancelScheduledRender?.('_itemSizeRaf');
+        this.cancelScheduledRender?.('_treeScrollRaf');
+        clearTimeout(this._itemSizeSaveTimer);
+        this._itemSizeSaveTimer = null;
         this._prefetchControllers?.forEach?.((c) => { try { c.abort(); } catch (_) { } });
         this._prefetchControllers?.clear?.();
         this._prefetchInFlight?.clear?.();
@@ -2799,7 +2800,7 @@ export default class extends Controller {
                 parentItem.focus?.();
             } else if (li) {
                 const volRoot = this.hasTreeTarget
-                    ? this.findTreeNodeRow(this.treeTarget, row.dataset?.volume || this.volumeValue || '', '')
+                    ? this.findTreeNodeRow(this.treeTarget, typeof row.dataset?.volume === 'string' ? row.dataset.volume : (this.volumeValue || ''), '')
                     : null;
                 if (volRoot && volRoot !== row) {
                     volRoot.focus?.();
@@ -2862,7 +2863,8 @@ export default class extends Controller {
     }
 
     toggleFolderPin(path, targetVolume = null) {
-        return this._callLazy('loadClipboardBulkModule', 'toggleFolderPin', path, targetVolume);
+        const vol = typeof targetVolume === 'string' ? targetVolume : (this.volumeValue || '');
+        return this._callLazy('loadClipboardBulkModule', 'toggleFolderPin', path, vol);
     }
 
     renderQuota(quota) {
@@ -2935,7 +2937,7 @@ export default class extends Controller {
         }
         const list = rawList;
 
-        const targetVol = volume || this.volumeValue;
+        const targetVol = typeof volume === 'string' ? volume : this.volumeValue;
         const safeVol = this.escapeAttr(targetVol);
         const rows = list.map((f) => {
             const hasChildren = (byParent.get(f.path) || []).length > 0;
@@ -2984,9 +2986,11 @@ export default class extends Controller {
         this._invalidateTreeRowsCache();
         const btn = event.currentTarget;
         const folderPath = btn?.dataset?.folderPath || '';
-        const rowVol = btn?.closest?.('[data-tree-node]')?.dataset?.volume
-            || btn?.closest?.('[data-volume-tree-container]')?.dataset?.volumeTreeContainer
-            || this.volumeValue;
+        const rawNodeVol = btn?.closest?.('[data-tree-node]')?.dataset?.volume;
+        const rawContainerVol = btn?.closest?.('[data-volume-tree-container]')?.dataset?.volumeTreeContainer;
+        const rowVol = typeof rawNodeVol === 'string'
+            ? rawNodeVol
+            : (typeof rawContainerVol === 'string' ? rawContainerVol : this.volumeValue);
         const key = `${rowVol}::${folderPath}`;
         let nowExpanded;
         if (this.expandedFolders.has(key)) {
@@ -3036,7 +3040,8 @@ export default class extends Controller {
         if (this.hasTreeTarget) {
             const chevrons = this.treeTarget.querySelectorAll('.liveux-fm-tree-chevron');
             for (const chev of chevrons) {
-                const chevVol = chev.closest?.('[data-tree-node]')?.dataset?.volume || this.volumeValue;
+                const rawChevVol = chev.closest?.('[data-tree-node]')?.dataset?.volume;
+                const chevVol = typeof rawChevVol === 'string' ? rawChevVol : this.volumeValue;
                 if ((chev.dataset?.folderPath || '') === folderPath && chevVol === rowVol) {
                     (chev.closest?.('[role="treeitem"]') || chev).focus?.();
                     break;
@@ -3114,29 +3119,97 @@ export default class extends Controller {
             this.treeAbortController = null;
             return;
         }
-        const hasExplicitTargetVol = typeof targetVolume === 'string' && targetVolume !== '';
+        const hasExplicitTargetVol = typeof targetVolume === 'string';
         const requestedVol = hasExplicitTargetVol ? targetVolume : this.volumeValue;
-        const loadToken = (this._treeLoadToken = (this._treeLoadToken || 0) + 1);
+        const isBackgroundVol = hasExplicitTargetVol && requestedVol !== this.volumeValue;
+        let loadToken;
+        if (isBackgroundVol) {
+            if (!(this._bgTreeLoadTokens instanceof Map)) {
+                this._bgTreeLoadTokens = new Map();
+            }
+            loadToken = (this._bgTreeLoadTokens.get(requestedVol) || 0) + 1;
+            this._bgTreeLoadTokens.set(requestedVol, loadToken);
+            if (this._activeTreeVol === requestedVol) {
+                this._treeLoadToken = (this._treeLoadToken || 0) + 1;
+                if (this.treeAbortController) {
+                    try { this.treeAbortController.abort(); } catch (_) { }
+                    this.treeAbortController = null;
+                }
+                this._activeTreeVol = null;
+            }
+        } else {
+            loadToken = (this._treeLoadToken = (this._treeLoadToken || 0) + 1);
+            this._activeTreeVol = requestedVol;
+            if (this._bgTreeLoadTokens instanceof Map && this._bgTreeLoadTokens.has(requestedVol)) {
+                this._bgTreeLoadTokens.set(requestedVol, (this._bgTreeLoadTokens.get(requestedVol) || 0) + 1);
+            }
+            const staleBgCtrl = this._bgTreeAbortControllers?.get?.(requestedVol);
+            if (staleBgCtrl) {
+                try { staleBgCtrl.abort(); } catch (_) { }
+                this._bgTreeAbortControllers.delete(requestedVol);
+            }
+        }
         if (!allowHidden && (this.showTreeValue === false || this.hasSidebarTarget === false)) {
+            if (isBackgroundVol && this._bgTreeLoadTokens?.get?.(requestedVol) === loadToken) {
+                this._bgTreeLoadTokens.delete(requestedVol);
+            } else if (!isBackgroundVol && this._activeTreeVol === requestedVol) {
+                this._activeTreeVol = null;
+            }
             if (force || serverRefresh) {
                 this.treeCache.delete(requestedVol);
             }
             return;
         }
         if (!force && !serverRefresh && this.treeCache.has(requestedVol)) {
+            if (isBackgroundVol && this._bgTreeLoadTokens?.get?.(requestedVol) === loadToken) {
+                this._bgTreeLoadTokens.delete(requestedVol);
+            } else if (!isBackgroundVol && this._activeTreeVol === requestedVol) {
+                this._activeTreeVol = null;
+            }
             if (requestedVol === this.volumeValue) {
                 this.renderSidebarTree();
             }
             return;
         }
         if (!this._getApiUrl('treeUrlValue')) {
+            if (isBackgroundVol && this._bgTreeLoadTokens?.get?.(requestedVol) === loadToken) {
+                this._bgTreeLoadTokens.delete(requestedVol);
+            } else if (!isBackgroundVol && this._activeTreeVol === requestedVol) {
+                this._activeTreeVol = null;
+            }
             return;
         }
         const mod = await this._tryLoad('loadSidebarAsyncModule', true);
-        if (!mod || this.isDisconnected || this._treeLoadToken !== loadToken || (!hasExplicitTargetVol && this.volumeValue !== requestedVol)) {
+        const tokenMatches = isBackgroundVol
+            ? (this._bgTreeLoadTokens?.get?.(requestedVol) === loadToken)
+            : (this._treeLoadToken === loadToken);
+        if (!mod || this.isDisconnected || !tokenMatches || (!hasExplicitTargetVol && this.volumeValue !== requestedVol)) {
+            if (isBackgroundVol && this._bgTreeLoadTokens?.get?.(requestedVol) === loadToken) {
+                this._bgTreeLoadTokens.delete(requestedVol);
+            } else if (!isBackgroundVol && this._activeTreeVol === requestedVol) {
+                this._activeTreeVol = null;
+            }
             return;
         }
-        return mod.refreshFullTree(this, force, serverRefresh, allowHidden, requestedVol, loadToken, hasExplicitTargetVol);
+        return mod.refreshFullTree(this, force, serverRefresh, allowHidden, requestedVol, loadToken, hasExplicitTargetVol, isBackgroundVol);
+    }
+
+    _abortTreeFetches() {
+        this._treeLoadToken = (this._treeLoadToken || 0) + 1;
+        this._activeTreeVol = null;
+        if (this._bgTreeLoadTokens instanceof Map) {
+            this._bgTreeLoadTokens.clear();
+        }
+        if (this.treeAbortController) {
+            try { this.treeAbortController.abort(); } catch (_) { }
+            this.treeAbortController = null;
+        }
+        if (this._bgTreeAbortControllers instanceof Map) {
+            for (const c of this._bgTreeAbortControllers.values()) {
+                try { c.abort(); } catch (_) { }
+            }
+            this._bgTreeAbortControllers.clear();
+        }
     }
 
     // =========================================================================
@@ -3145,7 +3218,7 @@ export default class extends Controller {
     async navigate(event) {
         const el = event.currentTarget;
         const targetPath = el.dataset.path ?? el.dataset.folderPath ?? '';
-        const targetVolume = el.dataset.volume || this.volumeValue;
+        const targetVolume = typeof el.dataset.volume === 'string' ? el.dataset.volume : this.volumeValue;
         if (this.isMobileSidebarOpen()) {
             this.closeMobileSidebar();
         }
@@ -3450,7 +3523,7 @@ export default class extends Controller {
     }
 
     _commitDirectoryData(data, res, { fallbackVol, activeType, activeSearch, sortBy, sortDir, perPage }) {
-        const resolvedVol = data.volume || fallbackVol;
+        const resolvedVol = typeof data.volume === 'string' ? data.volume : fallbackVol;
         const resolvedPath = data.path || '';
         const resolvedItems = this.expandCompactItems(data.items || [], data.urlBases || null, resolvedVol);
         if (!data.serverPaginated && resolvedItems.length > 1) {
@@ -3462,6 +3535,8 @@ export default class extends Controller {
         const nextEtag = res.headers?.get?.('ETag');
         if (nextEtag && this.dirEtags) {
             this.dirEtags.set(resolvedKey, nextEtag);
+        } else {
+            this.dirEtags?.delete?.(resolvedKey);
         }
         const appliedServerFilter = Boolean(data.serverPaginated && data.filterApplied);
         const pageNum = Number(data.page || 1);
@@ -3527,7 +3602,8 @@ export default class extends Controller {
         if (cachedEtag) {
             reqHeaders['If-None-Match'] = cachedEtag;
         }
-        const fetchPromise = fetch(`${this.listUrlValue}?${listMeta.params.toString()}`, { signal: controller.signal, headers: reqHeaders });
+        const listSep = this.listUrlValue.includes('?') ? '&' : '?';
+        const fetchPromise = fetch(`${this.listUrlValue}${listSep}${listMeta.params.toString()}`, { signal: controller.signal, headers: reqHeaders });
         fetchPromise.catch(() => {});
         let mod = this._navigationAsyncModule;
         if (!mod) {
@@ -3604,10 +3680,10 @@ export default class extends Controller {
                         const baseDir = typeof urlBases?.dir === 'string' ? urlBases.dir : '';
                         const publicPrefix = typeof urlBases?.publicPrefix === 'string' && urlBases.publicPrefix !== '' ? urlBases.publicPrefix : null;
                         const profile = this.profileValue || 'default';
-                        const vol = volume || this.volumeValue || '';
+                        const vol = typeof volume === 'string' ? volume : (this.volumeValue || '');
                         const basePrefix = new URLSearchParams({ profile, volume: vol }).toString();
-                        const downloadPrefix = downloadBase ? `${downloadBase}?${basePrefix}&path=` : null;
-                        const thumbPrefix = thumbBase ? `${thumbBase}?${basePrefix}&path=` : null;
+                        const downloadPrefix = downloadBase ? `${downloadBase}${downloadBase.includes('?') ? '&' : '?'}${basePrefix}&path=` : null;
+                        const thumbPrefix = thumbBase ? `${thumbBase}${thumbBase.includes('?') ? '&' : '?'}${basePrefix}&path=` : null;
                         const fileProto = this.getCompactFileProto();
                         const encodeRfc3986 = (seg) => encodeURIComponent(seg).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
                         const encBaseParam = baseDir ? encodeRfc3986(baseDir) : '';
@@ -4400,7 +4476,7 @@ export default class extends Controller {
                             const safeColor = this.sanitizeHexColor(item.color);
                             const accentStripe = safeColor ? `border-inline-start: 3px solid ${safeColor};` : '';
                             const pinStar = item.pinned
-                                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style="color:var(--liveux-fm-warning);flex-shrink:0;"><path d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg>'
+                                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="color:var(--liveux-fm-warning);flex-shrink:0;"><path d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg>'
                                 : '';
                             const folderAttrs = this._folderAttrs(allowDrag, safePath, safeNameAttr, safeColor, item, safeVol);
                             if (this.activeFolderStyle === 'card') {
@@ -4881,6 +4957,7 @@ export default class extends Controller {
                             this._editorCleanup = null;
                         }
                         this.cancelScheduledRender?.('_editorRenderRaf');
+                        this.cancelScheduledRender?.('_colorPreviewRaf');
                         if (this._editorImage) {
                             this._editorImage.onload = this._editorImage.onerror = null;
                             this._editorImage = null;
@@ -4988,16 +5065,19 @@ export default class extends Controller {
                         return this._loadLazy('_imageEditorModulePromise', () => import('../js/image_editor_module.js'));
                     }
 
-                    openImageEditorModal(path, name, url, downloadUrl = null) {
-                        const foundItem = this._activeItemsByPath?.get?.(path)
+                    openImageEditorModal(path, name, url, downloadUrl = null, volume = null) {
+                        const targetVol = typeof volume === 'string' && volume !== '' ? volume : this.volumeValue;
+                        const cachedByPath = this._activeItemsByPath?.get?.(path) || null;
+                        const matchesTargetVol = (it) => Boolean(it) && ((typeof it.volume === 'string' && it.volume !== '' ? it.volume : this.volumeValue) === targetVol);
+                        const foundItem = (matchesTargetVol(cachedByPath) ? cachedByPath : null)
                             || ((this.dirCache && typeof this.getActiveItemList === 'function')
-                                ? this.getActiveItemList().find((i) => i.path === path) || null
+                                ? this.getActiveItemList().find((i) => i.path === path && matchesTargetVol(i)) || null
                                 : null);
                         const ext = String(foundItem?.extension || (name || path || '').split('.').pop() || '').toLowerCase();
                         if (!this.isEditableRasterExtension(ext)) {
                             return;
                         }
-                        return this._callLazyModal('loadImageEditorModule', 'openImageEditorModal', path, name, url, downloadUrl);
+                        return this._callLazyModal('loadImageEditorModule', 'openImageEditorModal', path, name, url, downloadUrl, targetVol);
                     }
 
                     loadCrudModalsModule() {
@@ -5020,8 +5100,8 @@ export default class extends Controller {
                         return this._callLazyModal('loadCrudModalsModule', 'openRenameModal', path, currentName, targetVolume);
                     }
 
-                    openCloneModal(path, currentName) {
-                        return this._callLazyModal('loadCrudModalsModule', 'openCloneModal', path, currentName);
+                    openCloneModal(path, currentName, targetVolume = null) {
+                        return this._callLazyModal('loadCrudModalsModule', 'openCloneModal', path, currentName, targetVolume);
                     }
 
                     async openFolderColorModal(path, name, currentColor, currentIcon = '', targetVolume = null) {
@@ -5033,8 +5113,10 @@ export default class extends Controller {
                         return this._callLazyModal('loadSecondaryModals', 'openFileMetadataModal', item);
                     }
 
-                    extractZipArchive(path) {
-                        return this._callLazy('loadClipboardBulkModule', 'extractZipArchive', path);
+                    extractZipArchive(path, scope = null) {
+                        const sourceVolume = typeof scope?.sourceVolume === 'string' ? scope.sourceVolume : (this.volumeValue || '');
+                        const sourceProfile = typeof scope?.sourceProfile === 'string' ? scope.sourceProfile : (this.profileValue || '');
+                        return this._callLazy('loadClipboardBulkModule', 'extractZipArchive', path, { sourceVolume, sourceProfile });
                     }
 
                     openShareLinkModal(item) {
@@ -5082,9 +5164,18 @@ export default class extends Controller {
                         this._sessionTreePersistTimers.clear();
                     }
 
+                    _getSessionStorage() {
+                        try {
+                            return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+                        } catch (_) {
+                            return null;
+                        }
+                    }
+
                     _flushPendingSessionTrees() {
                         const pending = this._pendingSessionTrees;
-                        if (!pending || pending.size === 0 || !this.profileValue || typeof sessionStorage === 'undefined') {
+                        const storage = this._getSessionStorage();
+                        if (!pending || pending.size === 0 || !this.profileValue || !storage) {
                             return;
                         }
                         const now = Date.now();
@@ -5115,7 +5206,7 @@ export default class extends Controller {
                     }
 
                     persistSessionTree(volume, folders, etag = '') {
-                        if (!this.profileValue || !volume || !Array.isArray(folders) || typeof sessionStorage === 'undefined') {
+                        if (!this.profileValue || !volume || !Array.isArray(folders) || !this._getSessionStorage()) {
                             return;
                         }
                         if (typeof this.getAvailableVolumeNames === 'function' && this.getAvailableVolumeNames().size <= 1) {
@@ -5144,7 +5235,7 @@ export default class extends Controller {
                                 return { folders: pending.folders, etag: pending.etag || '' };
                             }
                         }
-                        if (typeof sessionStorage === 'undefined') {
+                        if (!this._getSessionStorage()) {
                             return null;
                         }
                         try {
@@ -5166,10 +5257,13 @@ export default class extends Controller {
                     clearSessionTrees() {
                         this._pendingSessionTrees?.clear?.();
                         this._cancelSessionTreePersistTimer();
-                        if (!this.profileValue || typeof sessionStorage === 'undefined' || sessionStorage.length === 0) {
+                        if (!this.profileValue) {
                             return;
                         }
                         try {
+                            if (typeof sessionStorage === 'undefined' || sessionStorage.length === 0) {
+                                return;
+                            }
                             const prefix = `liveux_fm_swr_tree:${this.profileValue}:`;
                             for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
                                 const k = sessionStorage.key(i);
@@ -5195,7 +5289,7 @@ export default class extends Controller {
                     }
 
                     invalidateScope(volume, dirs = [], { tree = false, keepDirCache = false, keepTreeCache = false } = {}) {
-                        const targetVol = volume || this.volumeValue || '';
+                        const targetVol = typeof volume === 'string' ? volume : (this.volumeValue || '');
                         for (const dir of dirs) {
                             const key = this.cacheKey(targetVol, dir || '');
                             if (!keepDirCache) {
@@ -5212,6 +5306,22 @@ export default class extends Controller {
                             }
                         }
                         if (tree) {
+                            if (targetVol === this.volumeValue || targetVol === this._activeTreeVol) {
+                                this._treeLoadToken = (this._treeLoadToken || 0) + 1;
+                                this._activeTreeVol = null;
+                                if (this.treeAbortController) {
+                                    try { this.treeAbortController.abort(); } catch (_) { }
+                                    this.treeAbortController = null;
+                                }
+                            }
+                            if (this._bgTreeLoadTokens instanceof Map) {
+                                this._bgTreeLoadTokens.set(targetVol, (this._bgTreeLoadTokens.get(targetVol) || 0) + 1);
+                            }
+                            const bgCtrl = this._bgTreeAbortControllers?.get?.(targetVol);
+                            if (bgCtrl) {
+                                try { bgCtrl.abort(); } catch (_) { }
+                                this._bgTreeAbortControllers.delete(targetVol);
+                            }
                             if (!keepTreeCache) {
                                 this.treeCache?.delete?.(targetVol);
                                 this.treeByParentCache?.clear?.();
@@ -5219,8 +5329,12 @@ export default class extends Controller {
                             this.treeEtags?.delete?.(targetVol);
                             this._pendingSessionTrees?.delete?.(targetVol);
                             this._cancelSessionTreePersistTimer(targetVol);
-                            if (this.profileValue && targetVol && typeof sessionStorage !== 'undefined') {
-                                try { sessionStorage.removeItem(`liveux_fm_swr_tree:${this.profileValue}:${targetVol}`); } catch (_) { }
+                            if (this.profileValue && targetVol) {
+                                try {
+                                    if (typeof sessionStorage !== 'undefined') {
+                                        sessionStorage.removeItem(`liveux_fm_swr_tree:${this.profileValue}:${targetVol}`);
+                                    }
+                                } catch (_) { }
                             }
                         } else if (keepTreeCache) {
                             this.treeEtags?.delete?.(targetVol);
@@ -5236,6 +5350,7 @@ export default class extends Controller {
                     }
 
                     invalidateClientCaches() {
+                        this._abortTreeFetches();
                         clearTimeout(this._hoverPrefetchTimer);
                         this._hoverPrefetchTimer = null;
                         this._prefetchControllers?.forEach?.((c) => {
@@ -5321,7 +5436,8 @@ export default class extends Controller {
                                 volume: trashVolume,
                                 locale: this.localeValue || '',
                             });
-                            const p = fetch(`${trashUrl}?${params.toString()}`, {
+                            const trashSep = trashUrl.includes('?') ? '&' : '?';
+                            const p = fetch(`${trashUrl}${trashSep}${params.toString()}`, {
                                 signal: ac?.signal,
                                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
                             });
@@ -5372,22 +5488,22 @@ export default class extends Controller {
                     restoreTrash(event) {
                         const btn = event?.currentTarget || null;
                         const trashId = event?.trashId || btn?.dataset?.trashId || '';
-                        return this._callLazy('loadTrashModule', 'restoreTrash', { currentTarget: btn, trashId });
+                        return this._callLazy('loadTrashModule', 'restoreTrash', { currentTarget: btn, trashId, sourceVolume: this.volumeValue || '', sourceProfile: this.profileValue || '' });
                     }
 
                     purgeTrash(event) {
                         const btn = event?.currentTarget || null;
                         const trashId = event?.trashId || btn?.dataset?.trashId || '';
-                        return this._callLazy('loadTrashModule', 'purgeTrash', { currentTarget: btn, trashId });
+                        return this._callLazy('loadTrashModule', 'purgeTrash', { currentTarget: btn, trashId, sourceVolume: this.volumeValue || '', sourceProfile: this.profileValue || '' });
                     }
 
-                    emptyTrash() { return this._callLazy('loadTrashModule', 'emptyTrash'); }
+                    emptyTrash() { return this._callLazy('loadTrashModule', 'emptyTrash', { sourceVolume: this.volumeValue || '', sourceProfile: this.profileValue || '' }); }
 
                     clearCache(event) {
                         const scope = typeof event === 'string'
                             ? (event || 'dir')
                             : (event?.scope || event?.currentTarget?.dataset?.scope || 'dir');
-                        return this._callLazy('loadClipboardBulkModule', 'clearCache', { scope });
+                        return this._callLazy('loadClipboardBulkModule', 'clearCache', { scope, sourceVolume: this.volumeValue || '', sourceProfile: this.profileValue || '', sourcePath: this.pathValue || '' });
                     }
 
                     csrfHeaders(extra = {}) {
@@ -5404,11 +5520,12 @@ export default class extends Controller {
                     }
 
     async callActionJson(action, extra = {}, options = {}) {
+                        const scope = { profile: this.profileValue, volume: this.volumeValue, locale: this.localeValue || '' };
                         const mod = this._actionRuntimeModule || await this.loadActionRuntime().catch(() => null);
                         if (!mod || this.isDisconnected) {
                             return null;
                         }
-                        return mod.callActionJson(this, action, extra, options);
+                        return mod.callActionJson(this, action, { ...scope, ...extra }, options);
                     }
 
                     // =========================================================================
@@ -5599,7 +5716,7 @@ export default class extends Controller {
                             return;
                         }
                         const targetPath = target.dataset?.path ?? '';
-                        const targetVol = target.dataset?.volume || this.volumeValue || '';
+                        const targetVol = typeof target.dataset?.volume === 'string' ? target.dataset.volume : (this.volumeValue || '');
                         if (!targetVol || (targetVol === this.volumeValue && targetPath === this.pathValue)) {
                             return;
                         }
@@ -5653,7 +5770,8 @@ export default class extends Controller {
                                     allowFallback,
                                     includeTree: Boolean(this.showTreeValue && !this.treeCache?.has?.(volume)),
                                 });
-                                const res = await fetch(`${this.listUrlValue}?${params.toString()}`, {
+                                const prefetchListSep = this.listUrlValue.includes('?') ? '&' : '?';
+                                const res = await fetch(`${this.listUrlValue}${prefetchListSep}${params.toString()}`, {
                                     signal: controller?.signal,
                                     priority: reqPriority,
                                     headers: { 'X-Requested-With': 'XMLHttpRequest' },
@@ -5764,7 +5882,8 @@ export default class extends Controller {
                         this.navToken = (this.navToken || 0) + 1;
                         this.dirRequestToken = (this.dirRequestToken || 0) + 1;
                         this._refreshToken = (this._refreshToken || 0) + 1;
-                        for (const k of ['abortController', 'treeAbortController', 'trashAbortController', 'zipAbortController']) {
+                        this._abortTreeFetches();
+                        for (const k of ['abortController', 'trashAbortController', 'zipAbortController', 'searchAbortController']) {
                             if (this[k]) {
                                 try { this[k].abort(); } catch (_) { }
                                 this[k] = null;
@@ -5775,6 +5894,7 @@ export default class extends Controller {
                         this._prefetchControllers?.forEach?.((c) => { try { c.abort(); } catch (_) { } });
                         this._prefetchControllers?.clear?.();
                         this._prefetchInFlight?.clear?.();
+                        this._prefetchMeta?.clear?.();
                         if (this.navRollbackBase) {
                             this._restoreNavRollbackBase?.(false, false);
                         }
@@ -5798,6 +5918,9 @@ export default class extends Controller {
                         if (this.isMobileViewport()) {
                             this.closeMobileSidebar();
                         }
+                        this._flushPendingSessionTrees?.();
+                        this._cancelSessionTreePersistTimer?.();
+                        this._statusBannerToken = (this._statusBannerToken || 0) + 1;
                         clearTimeout(this.statusTimer);
                         this.statusTimer = null;
                         if (this.hasStatusBannerTarget) {
@@ -5818,6 +5941,7 @@ export default class extends Controller {
                             || this._prevCutPaths?.size > 0
                             || this.clipboard?.paths?.length > 0,
                         );
+                        this.cancelInspectorImageProbe?.();
                         this.clipboard = null;
                         this.lastSelectedPath = null;
                         if (this.selectedMap) {
@@ -5829,7 +5953,6 @@ export default class extends Controller {
                                 this.inspectorTarget.innerHTML = '';
                             }
                         } else if (this.hasInspectorTarget && this.inspectorModeValue === 'on_select') {
-                            this.cancelInspectorImageProbe?.();
                             this.releaseMediaElements?.(this.inspectorTarget);
                             this.inspectorTarget.hidden = true;
                             this.inspectorTarget.classList?.add?.('liveux-fm-hidden');
@@ -5851,9 +5974,23 @@ export default class extends Controller {
                         );
                         this.cancelSearchTimers?.();
                         this.cancelRecursiveSearch?.();
+                        if (this._idlePrewarmHandle !== null && this._idlePrewarmHandle !== undefined) {
+                            if (this._idlePrewarmUsesRic && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+                                window.cancelIdleCallback(this._idlePrewarmHandle);
+                            } else {
+                                clearTimeout(this._idlePrewarmHandle);
+                            }
+                            this._idlePrewarmHandle = null;
+                        }
                         clearTimeout(this._treeSearchTimer);
                         this._treeSearchTimer = null;
-                        this.cancelScheduledRender?.('_treeRenderRaf');
+                        clearTimeout(this._itemSizeSaveTimer);
+                        this._itemSizeSaveTimer = null;
+                        clearTimeout(this._marqueeResetTimer);
+                        this._marqueeResetTimer = null;
+                        for (const r of '_treeScrollRaf _treeRenderRaf _itemSizeRaf _colorPreviewRaf _editorRenderRaf'.split(' ')) {
+                            this.cancelScheduledRender?.(r);
+                        }
                         this.recursiveSearch = false;
                         this.searchQuery = '';
                         this.rawSearchQuery = '';
@@ -5867,19 +6004,53 @@ export default class extends Controller {
                         this._pendingTrashEnter = false;
                         this._trashToggleToken = (this._trashToggleToken || 0) + 1;
                         const wasTrash = Boolean(this.trashMode);
-                        if (wasTrash) {
-                            this.trashMode = false;
-                            this.syncTrashButton();
-                            this.syncTrashToolbarState();
-                            const curKey = this.cacheKey(this.volumeValue, this.pathValue);
-                            if (this.dirCache?.has?.(curKey)) {
-                                this.applyClientView();
-                            } else if (this.hasContentAreaTarget) {
+                        const curKey = this.cacheKey?.(this.volumeValue, this.pathValue);
+                        const invalidateServerFilteredView = () => {
+                            if (curKey) {
+                                this.dirCache?.delete?.(curKey);
+                                this.dirMeta?.delete?.(curKey);
+                                this.dirEtags?.delete?.(curKey);
+                            }
+                            this.pageValue = 1;
+                            this._lastPagerSig = null;
+                            if (this.hasPagerGroupTarget) {
+                                this.pagerGroupTarget.innerHTML = '';
+                            }
+                        };
+                        const clearContentDom = () => {
+                            if (this.hasContentAreaTarget) {
+                                this.cancelPendingImages?.(this.contentAreaTarget);
+                                this._cardDomByPath?.clear?.();
                                 this.contentAreaTarget.innerHTML = '';
                             }
-                        } else if (hadActiveSearch && !this.isServerPaginatedDirectory?.()) {
-                            const curKey = this.cacheKey?.(this.volumeValue, this.pathValue);
-                            if (curKey && this.dirCache?.has?.(curKey) && this.hasContentAreaTarget) {
+                        };
+                        if (wasTrash) {
+                            this.trashMode = false;
+                            this._lastTrashEntries = null;
+                            this.syncTrashButton();
+                            this.syncTrashToolbarState();
+                            if (hadActiveSearch && this.isServerPaginatedDirectory?.()) {
+                                invalidateServerFilteredView();
+                            }
+                            if (curKey && this.dirCache?.has?.(curKey)) {
+                                this.applyClientView();
+                            } else {
+                                clearContentDom();
+                            }
+                        } else if (hadActiveSearch) {
+                            if (this.isServerPaginatedDirectory?.()) {
+                                if (curKey) {
+                                    this.dirCache?.delete?.(curKey);
+                                    this.dirMeta?.delete?.(curKey);
+                                    this.dirEtags?.delete?.(curKey);
+                                }
+                                this.pageValue = 1;
+                                this._lastPagerSig = null;
+                                if (this.hasPagerGroupTarget) {
+                                    this.pagerGroupTarget.innerHTML = '';
+                                }
+                                clearContentDom();
+                            } else if (curKey && this.dirCache?.has?.(curKey) && this.hasContentAreaTarget) {
                                 this.applyClientView?.();
                             }
                         }
@@ -6070,7 +6241,7 @@ export default class extends Controller {
                         if (files.length > 0 && this.getCapabilities().upload) {
                             event.preventDefault();
                             const pasteDir = isUploadModal && typeof this.uploadTargetDir === 'string' ? this.uploadTargetDir : this.pathValue;
-                            const pasteVol = isUploadModal && typeof this.uploadTargetVolume === 'string' && this.uploadTargetVolume !== ''
+                            const pasteVol = isUploadModal && typeof this.uploadTargetVolume === 'string'
                                 ? this.uploadTargetVolume
                                 : this.volumeValue;
                             this.enqueueFiles(files, pasteDir, pasteVol);
@@ -6081,9 +6252,10 @@ export default class extends Controller {
                     }
 
                     _toSelectionEntry(item, path = item.path) {
+                        const vol = typeof item.volume === 'string' ? item.volume : this.volumeValue;
                         return item.kind === 'folder'
-                            ? { kind: 'folder', path, name: item.name, volume: this.volumeValue }
-                            : { kind: 'file', path, url: item.url || '', name: item.name };
+                            ? { kind: 'folder', path, name: item.name, volume: vol }
+                            : { kind: 'file', path, url: item.url || '', name: item.name, volume: vol };
                     }
 
                     selectRangeTo(targetPath) {
@@ -6128,7 +6300,8 @@ export default class extends Controller {
                         if (this._clipboardBulkModule) {
                             return this._clipboardBulkModule.copyToClipboard(this, mode, explicitPaths, null, targetVolume);
                         }
-                        const vol = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : this.volumeValue;
+                        const vol = typeof targetVolume === 'string' ? targetVolume : this.volumeValue;
+                        const profileSnapshot = this.profileValue || '';
                         const pathsSnapshot = Array.isArray(explicitPaths) ? explicitPaths.slice() : Array.from(this.selectedMap?.keys?.() || []);
                         const activeMap = vol === this.volumeValue ? this.getActiveItemsByPathMap?.() : null;
                         const kindsSnapshot = Object.create(null);
@@ -6140,7 +6313,7 @@ export default class extends Controller {
                                 kindsSnapshot[p] = 'folder';
                             }
                         }
-                        const snapshot = { volume: vol, paths: pathsSnapshot, kinds: kindsSnapshot };
+                        const snapshot = { profile: profileSnapshot, volume: vol, paths: pathsSnapshot, kinds: kindsSnapshot };
                         return this.loadClipboardBulkModule().then((mod) => {
                             if (!this.isDisconnected && this._clipboardToken === token) {
                                 mod.copyToClipboard(this, mode, pathsSnapshot, snapshot, vol);
@@ -6154,11 +6327,11 @@ export default class extends Controller {
                         this.syncSelectionUi();
                     }
 
-                    pruneClipboardPaths(affectedPaths, volume = this.volumeValue) {
+                    pruneClipboardPaths(affectedPaths, volume = this.volumeValue, profile = this.profileValue) {
                         if (!this.clipboard || !Array.isArray(this.clipboard.paths) || this.clipboard.paths.length === 0) {
                             return;
                         }
-                        return this._callMod('_clipboardBulkModule', 'loadClipboardBulkModule', 'pruneClipboardPaths', affectedPaths, volume);
+                        return this._callMod('_clipboardBulkModule', 'loadClipboardBulkModule', 'pruneClipboardPaths', affectedPaths, volume, profile);
                     }
 
     async pasteHere() {
@@ -6188,7 +6361,9 @@ export default class extends Controller {
                     }
 
                     pasteClipboard(overrideTargetDir = null, overrideTargetVolume = null) {
-                        return this._callLazy('loadClipboardBulkModule', 'pasteClipboard', overrideTargetDir, overrideTargetVolume);
+                        const targetDir = typeof overrideTargetDir === 'string' ? overrideTargetDir : (this.pathValue || '');
+                        const targetVol = typeof overrideTargetVolume === 'string' ? overrideTargetVolume : (this.volumeValue || '');
+                        return this._callLazy('loadClipboardBulkModule', 'pasteClipboard', targetDir, targetVol);
                     }
 
                     _applySelectionClick(event, path, entry) {
@@ -6220,7 +6395,7 @@ export default class extends Controller {
                         }
                         const ds = event.currentTarget.dataset;
                         const path = ds.path || ds.folderPath || '';
-                        this._applySelectionClick(event, path, { kind: 'folder', path, name: ds.name || '', volume: ds.volume || this.volumeValue });
+                        this._applySelectionClick(event, path, { kind: 'folder', path, name: ds.name || '', volume: typeof ds.volume === 'string' ? ds.volume : this.volumeValue });
                     }
 
                     onFolderDblClick(event) {
@@ -6269,7 +6444,7 @@ export default class extends Controller {
                             const dblPath = event.currentTarget?.dataset?.path;
                             if (dblPath && !this.selectedMap.has(dblPath)) {
                                 const ds = event.currentTarget.dataset;
-                                this.selectedMap.set(dblPath, { kind: 'file', path: dblPath, url: ds.url || '', name: ds.name || '' });
+                                this.selectedMap.set(dblPath, { kind: 'file', path: dblPath, url: ds.url || '', name: ds.name || '', volume: ds.volume || this.volumeValue || '' });
                                 this.lastSelectedPath = dblPath;
                                 this.syncSelectionUi();
                             }
@@ -6321,7 +6496,11 @@ export default class extends Controller {
 
                     syncSelectionUi(skipInspector = false, skipCardSync = false) {
                         if (!skipCardSync) {
-                            const cutSet = (this.clipboard?.mode === 'move' && this.clipboard.volume === this.volumeValue) ? new Set(this.clipboard.paths) : null;
+                            const cutSet = (
+            this.clipboard?.mode === 'move'
+            && this.clipboard.volume === this.volumeValue
+            && (typeof this.clipboard.profile !== 'string' || this.clipboard.profile === (this.profileValue || ''))
+        ) ? new Set(this.clipboard.paths) : null;
                             if (this._cardDomByPath?.size > 0) {
                                 const diffSet = (prev, next, cls, withCb) => {
                                     for (const p of prev) {
@@ -6434,8 +6613,7 @@ export default class extends Controller {
                                 }).catch(() => tracker.cancel(null));
                             },
                             () => {
-                                this.activeDragCleanup = null;
-                                if (document.body?.style?.userSelect === 'none' && !this._dragDropModule) {
+                                if (document.body?.style?.userSelect === 'none' && !this.activeDragCleanup) {
                                     document.body.style.userSelect = '';
                                 }
                             },
@@ -6593,7 +6771,7 @@ export default class extends Controller {
                         const files = Array.from(event.target.files || []);
                         if (files.length > 0) {
                             const target = typeof this.uploadTargetDir === 'string' ? this.uploadTargetDir : this.pathValue;
-                            const targetVol = (typeof this.uploadTargetVolume === 'string' && this.uploadTargetVolume !== '')
+                            const targetVol = typeof this.uploadTargetVolume === 'string'
                                 ? this.uploadTargetVolume
                                 : this.volumeValue;
                             if (!this.isModalOpen()) {
@@ -6630,7 +6808,7 @@ export default class extends Controller {
                         if (!this.hasDropOverlayTarget) {
                             return;
                         }
-                        const volName = targetVolume || this.volumeValue;
+                        const volName = typeof targetVolume === 'string' ? targetVolume : this.volumeValue;
                         const overlayKey = `${volName || ''}::${targetDir || ''}`;
                         this._toggleExtDragWin(true);
                         if (this._activeDropOverlayKey === overlayKey && !this.dropOverlayTarget.hidden) {
@@ -6780,14 +6958,14 @@ export default class extends Controller {
                                 continue;
                             }
                             const directToken = job.directMultipart?.completionToken || job.directSingle?.completionToken;
-                            if (directToken && presignAbortUrl) {
+                            if (directToken && presignAbortUrl && this.isSafeHttpOrPathUrl(presignAbortUrl)) {
                                 fetch(presignAbortUrl, {
                                     method: 'POST',
                                     keepalive: true,
                                     headers: { 'Content-Type': 'application/json', ...csrf },
                                     body: JSON.stringify({
-                                        profile: this.profileValue,
-                                        volume: job.volume || this.volumeValue || '',
+                                        profile: typeof job.profile === 'string' ? job.profile : (this.profileValue || ''),
+                                        volume: typeof job.volume === 'string' ? job.volume : (this.volumeValue || ''),
                                         completionToken: directToken,
                                     }),
                                 }).catch(() => {});
@@ -6795,9 +6973,10 @@ export default class extends Controller {
                             if (shouldCleanupServer && actionUrl) {
                                 const payload = {
                                     action: 'abortUpload',
-                                    profile: this.profileValue,
-                                    volume: job.volume || this.volumeValue || '',
+                                    profile: typeof job.profile === 'string' ? job.profile : (this.profileValue || ''),
+                                    volume: typeof job.volume === 'string' ? job.volume : (this.volumeValue || ''),
                                     uploadId: job.id,
+                                    locale: typeof job.locale === 'string' ? job.locale : (this.localeValue || ''),
                                 };
                                 if (job.targetDir) {
                                     payload.path = job.targetDir;
@@ -6836,7 +7015,10 @@ export default class extends Controller {
 
                     getEffectiveMaxUploadForVolume(volumeName, isDirectUpload = false) {
                         const directCfg = this.getDirectUpload();
-                        const volOverride = directCfg.volumeMaxSizes?.[volumeName || this.volumeValue || ''];
+                        const volKey = typeof volumeName === 'string' ? volumeName : (this.volumeValue || '');
+                        const volOverride = directCfg.volumeMaxSizes && Object.prototype.hasOwnProperty.call(directCfg.volumeMaxSizes, volKey)
+                            ? directCfg.volumeMaxSizes[volKey]
+                            : null;
                         if (volOverride && Number(volOverride.bytes) > 0) {
                             return {
                                 bytes: Number(volOverride.bytes),
@@ -7004,7 +7186,7 @@ export default class extends Controller {
                             return;
                         }
                         const targetFolder = event.currentTarget.dataset.folderPath ?? event.currentTarget.dataset.path ?? '';
-                        const targetVol = event.currentTarget.dataset.volume || this.volumeValue;
+                        const targetVol = typeof event.currentTarget.dataset.volume === 'string' ? event.currentTarget.dataset.volume : this.volumeValue;
                         if (this.dragging) {
                             const caps = this.getCapabilities();
                             const isCopyDrag = Boolean((event.ctrlKey || event.altKey) && caps.copy !== false);
@@ -7082,7 +7264,7 @@ export default class extends Controller {
                         const startNav = this.navToken || 0;
                         const dropCtx = {
                             targetDir: event.currentTarget.dataset.folderPath ?? event.currentTarget.dataset.path ?? '',
-                            targetVolume: event.currentTarget.dataset.volume || null,
+                            targetVolume: typeof event.currentTarget.dataset.volume === 'string' ? event.currentTarget.dataset.volume : null,
                             sourceVolume: this.volumeValue,
                             ctrlKey: Boolean(event.ctrlKey),
                             altKey: Boolean(event.altKey),

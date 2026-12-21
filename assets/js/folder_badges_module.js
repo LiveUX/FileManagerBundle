@@ -30,10 +30,10 @@ export function renderBuiltinFolderBadgeSvg(key, size = 15) {
 }
 
 export function patchPendingFolderBadges(ctrl, extraFolderBadgePaths) {
-    ctrl.registerFolderBadgeFallbacks?.(BUILTIN_FOLDER_BADGE_PATHS);
     if (!ctrl || ctrl.isDisconnected) {
         return;
     }
+    ctrl.registerFolderBadgeFallbacks?.(BUILTIN_FOLDER_BADGE_PATHS);
     const pending = ctrl.element?.querySelectorAll?.('[data-pending-badge]');
     if (!pending || pending.length === 0) {
         return;
@@ -41,7 +41,7 @@ export function patchPendingFolderBadges(ctrl, extraFolderBadgePaths) {
     pending.forEach((slot) => {
         const key = slot.dataset?.pendingBadge || slot.getAttribute?.('data-pending-badge') || '';
         const px = Math.max(8, Math.min(64, parseInt(slot.dataset?.badgePx || slot.getAttribute?.('data-badge-px') || '12', 10) || 12));
-        if (key && Object.prototype.hasOwnProperty.call(extraFolderBadgePaths, key)) {
+        if (key && extraFolderBadgePaths && Object.prototype.hasOwnProperty.call(extraFolderBadgePaths, key)) {
             slot.innerHTML = `<svg width="${px}" height="${px}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true">${extraFolderBadgePaths[key]}</svg>`;
         }
         slot.removeAttribute?.('data-pending-badge');

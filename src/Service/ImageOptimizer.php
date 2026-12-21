@@ -157,6 +157,7 @@ final readonly class ImageOptimizer
         }
 
         $imagick = null;
+        $tmpInput = null;
         $tmpTarget = null;
         $previousLimits = [];
         try {
@@ -171,19 +172,28 @@ final readonly class ImageOptimizer
                 }
             }
             if ($this->hasUnsafeImagickPathChars($localTempPath)) {
-                $sourceBytes = @filesize($localTempPath);
-                if (!is_int($sourceBytes) || $sourceBytes <= 0 || $sourceBytes > self::MAX_IN_MEMORY_FALLBACK_BYTES) {
-                    return null;
-                }
-                $rawSource = @file_get_contents($localTempPath);
-                if (!is_string($rawSource) || $rawSource === '') {
-                    return null;
-                }
-                $imagick->setFormat($coder);
-                $imagick->readImageBlob($rawSource);
-                unset($rawSource);
-                if ($imagick->getNumberImages() > 1) {
-                    $imagick->setIteratorIndex(0);
+                $allocatedInput = PrivateTempDirectory::createTempFile('liveux_imk_opt_');
+                if ($allocatedInput !== false && !$this->hasUnsafeImagickPathChars($allocatedInput) && @copy($localTempPath, $allocatedInput)) {
+                    $tmpInput = $allocatedInput;
+                    $imagick->readImage($coder . ':' . $tmpInput . '[0]');
+                } else {
+                    if ($allocatedInput !== false) {
+                        @unlink($allocatedInput);
+                    }
+                    $sourceBytes = @filesize($localTempPath);
+                    if (!is_int($sourceBytes) || $sourceBytes <= 0 || $sourceBytes > self::MAX_IN_MEMORY_FALLBACK_BYTES) {
+                        return null;
+                    }
+                    $rawSource = @file_get_contents($localTempPath);
+                    if (!is_string($rawSource) || $rawSource === '') {
+                        return null;
+                    }
+                    $imagick->setFormat($coder);
+                    $imagick->readImageBlob($rawSource);
+                    unset($rawSource);
+                    if ($imagick->getNumberImages() > 1) {
+                        $imagick->setIteratorIndex(0);
+                    }
                 }
             } else {
                 $imagick->readImage($coder . ':' . $localTempPath . '[0]');
@@ -237,7 +247,7 @@ final readonly class ImageOptimizer
                 $imagick->setImageFormat('png');
             }
 
-            $imagick->setImageCompressionQuality($opt['quality']);
+            $imagick->setImageCompressionQuality($targetMime === 'image/png' ? 75 : $opt['quality']);
             $allocated = PrivateTempDirectory::createTempFile('liveux_opt_');
             if ($allocated === false) {
                 return null;
@@ -284,6 +294,9 @@ final readonly class ImageOptimizer
 
             return null;
         } finally {
+            if (is_string($tmpInput) && is_file($tmpInput)) {
+                @unlink($tmpInput);
+            }
             if ($imagick instanceof Imagick) {
                 $this->restoreImagickResourceLimits($imagick, $previousLimits);
                 $imagick->clear();
@@ -672,7 +685,7 @@ final readonly class ImageOptimizer
 
     private function supportsGdWebp(): bool
     {
-        return $this->isGdAvailable() && function_exists('imagewebp');
+        return $this->isGdAvailable() && function_exists('imagewebp') && ((imagetypes() & \IMG_WEBP) !== 0);
     }
 
     private function isAnimatedWebp(string $localTempPath, string $mimeType): bool

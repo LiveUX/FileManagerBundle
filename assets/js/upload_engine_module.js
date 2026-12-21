@@ -22,32 +22,34 @@ export const DEFAULT_UPLOAD_DENY = Object.freeze([
     'application/x-elf', 'application/x-msi',
 ]);
 
-function markPostUploadScope(ctrl, volume, targetDir) {
+function markPostUploadScope(ctrl, volume, targetDir, profile = undefined) {
     ctrl.needsPostUploadRefresh = true;
     if (!ctrl._postUploadScopes) {
         ctrl._postUploadScopes = new Map();
     }
-    const vol = String(volume || ctrl.volumeValue || '');
+    const prof = typeof profile === 'string' ? profile : String(ctrl.profileValue || '');
+    const vol = typeof volume === 'string' ? volume : String(ctrl.volumeValue || '');
+    const scopeKey = `${prof}\0${vol}`;
     const dir = String(targetDir || '');
-    let dirs = ctrl._postUploadScopes.get(vol);
+    let dirs = ctrl._postUploadScopes.get(scopeKey);
     if (!dirs) {
         dirs = new Set();
-        ctrl._postUploadScopes.set(vol, dirs);
+        ctrl._postUploadScopes.set(scopeKey, dirs);
     }
     dirs.add(dir);
 }
 
-function abortPresignedMultipartUpload(ctrl, completionToken, volume = '', keepalive = false, explicitAbortUrl = '') {
+function abortPresignedMultipartUpload(ctrl, completionToken, volume = '', keepalive = false, explicitAbortUrl = '', profile = undefined) {
     const presignAbortUrl = explicitAbortUrl || (ctrl._getApiUrl?.('presignAbortUrlValue') ?? ctrl.presignAbortUrlValue);
-    if (!completionToken || !presignAbortUrl || typeof fetch !== 'function') {
+    if (!completionToken || !presignAbortUrl || typeof fetch !== 'function' || (typeof ctrl.isSafeHttpOrPathUrl === 'function' && !ctrl.isSafeHttpOrPathUrl(presignAbortUrl))) {
         return;
     }
     const fetchOpts = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...ctrl.csrfHeaders() },
         body: JSON.stringify({
-            profile: ctrl.profileValue,
-            volume: volume || ctrl.volumeValue || '',
+            profile: typeof profile === 'string' ? profile : (ctrl.profileValue || ''),
+            volume: typeof volume === 'string' ? volume : (ctrl.volumeValue || ''),
             completionToken,
         }),
     };
@@ -97,7 +99,8 @@ function uploadPartViaPresignedPut(uploadUrl, blob, headers, onProgress, onRegis
 }
 
 async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
-    const jobVolume = job.volume || ctrl.volumeValue || '';
+    const jobVolume = typeof job.volume === 'string' ? job.volume : (ctrl.volumeValue || '');
+    const jobProfile = typeof job.profile === 'string' ? job.profile : (ctrl.profileValue || '');
     const parts = Array.isArray(presignData.parts) ? presignData.parts : [];
     const partSize = Number(presignData.partSize || 10485760);
     const totalBytes = Math.max(1, job.file.size);
@@ -129,8 +132,11 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
 
     let completedBytes = 0;
     for (const p of state.parts) {
-        if (state.completedParts.has(p.partNumber)) {
-            completedBytes += p.size;
+        if (state.completedParts.has(Number(p.partNumber))) {
+            const pSize = Number(p.size);
+            if (Number.isFinite(pSize) && pSize > 0) {
+                completedBytes += pSize;
+            }
         }
     }
 
@@ -153,7 +159,7 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
         }
     };
 
-    const pending = state.parts.filter((p) => !state.completedParts.has(p.partNumber));
+    const pending = state.parts.filter((p) => !state.completedParts.has(Number(p.partNumber)));
     let cursor = 0;
     let fatalError = null;
     let fatalFallbackEligible = false;
@@ -177,12 +183,18 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
             }
             const part = pending[cursor];
             cursor += 1;
-            if (!isSafePresignedUploadUrl(part.uploadUrl)) {
+            if (!(typeof ctrl.isSafePresignedUploadUrl === 'function' ? ctrl.isSafePresignedUploadUrl(part.uploadUrl) : isSafePresignedUploadUrl(part.uploadUrl))) {
                 failFatal(ctrl.t('errors.upload_failed'));
                 return;
             }
-            const start = (part.partNumber - 1) * state.partSize;
-            const end = Math.min(job.file.size, start + part.size);
+            const partNum = Number(part.partNumber);
+            const partSize = Number(part.size);
+            const start = (partNum - 1) * state.partSize;
+            if (!Number.isInteger(partNum) || partNum < 1 || !Number.isFinite(state.partSize) || state.partSize <= 0 || !Number.isFinite(partSize) || partSize <= 0 || !Number.isFinite(start) || start < 0 || start >= job.file.size) {
+                failFatal(ctrl.t('errors.upload_failed'));
+                return;
+            }
+            const end = Math.min(job.file.size, start + partSize);
             const blob = job.file.slice(start, end);
 
             let attempt = 0;
@@ -196,12 +208,12 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
                     const res = await uploadPartViaPresignedPut(
                         part.uploadUrl,
                         blob,
-                        {},
+                        part.headers || {},
                         (loaded) => {
                             if (ctrl.isDisconnected || job.cancelled || job.paused || job.runToken !== runToken || fatalError) {
                                 return;
                             }
-                            state.inFlightBytes.set(part.partNumber, Math.min(part.size, loaded));
+                            state.inFlightBytes.set(partNum, Math.min(partSize, loaded));
                             updateProgress(false);
                         },
                         (fn) => {
@@ -213,25 +225,25 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
                         activeAborts.delete(abortFn);
                     }
                     if (res.aborted || ctrl.isDisconnected || job.cancelled || job.paused || job.runToken !== runToken || fatalError) {
-                        state.inFlightBytes.delete(part.partNumber);
+                        state.inFlightBytes.delete(partNum);
                         return;
                     }
                     if (!res.etag) {
                         failFatal(ctrl.t('errors.cloud_cors_failed'), true);
                         return;
                     }
-                    state.inFlightBytes.delete(part.partNumber);
-                    if (!state.completedParts.has(part.partNumber)) {
-                        completedBytes += part.size;
+                    state.inFlightBytes.delete(partNum);
+                    if (!state.completedParts.has(partNum)) {
+                        completedBytes += partSize;
                     }
-                    state.completedParts.set(part.partNumber, res.etag);
+                    state.completedParts.set(partNum, res.etag);
                     partDone = true;
                     updateProgress(true);
                 } catch (err) {
                     if (abortFn) {
                         activeAborts.delete(abortFn);
                     }
-                    state.inFlightBytes.delete(part.partNumber);
+                    state.inFlightBytes.delete(partNum);
                     if (ctrl.isDisconnected || job.cancelled || job.paused || job.runToken !== runToken || fatalError) {
                         return;
                     }
@@ -277,7 +289,7 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
     }
     if (fatalError) {
         if (state.completionToken) {
-            abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume);
+            abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume, false, '', jobProfile);
         }
         job.directMultipart = null;
         const fallbackEnabled = (ctrl.getDirectUpload?.() ?? ctrl.directUploadValue)?.fallbackToServer !== false;
@@ -312,26 +324,32 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...ctrl.csrfHeaders() },
             body: JSON.stringify({
-                profile: ctrl.profileValue,
+                profile: jobProfile,
                 volume: jobVolume,
                 completionToken: state.completionToken,
                 parts: completedList,
             }),
             signal: completeAbort ? completeAbort.signal : undefined,
         });
-        const completeData = await completeRes.json().catch(() => ({}));
+        let jsonValid = true;
+        const rawComplete = await completeRes.json().catch(() => {
+            jsonValid = false;
+            return null;
+        });
+        const isCompObj = Boolean(rawComplete && typeof rawComplete === 'object' && !Array.isArray(rawComplete));
+        const completeData = isCompObj ? rawComplete : {};
         if (ctrl.isDisconnected || job.cancelled || job.runToken !== runToken) {
             return true;
         }
-        if (completeRes.ok && completeData.ok) {
+        if (completeRes.ok && jsonValid && isCompObj && completeData.ok === true) {
             ctrl.uploadJobs = ctrl.uploadJobs.filter((j) => j.id !== job.id);
-            markPostUploadScope(ctrl, jobVolume, job.targetDir);
+            markPostUploadScope(ctrl, jobVolume, job.targetDir, jobProfile);
             ctrl.renderUploadQueue();
             return true;
         }
-        if (completeRes.status < 500) {
+        if (completeRes.status < 500 && !(completeRes.ok && (!jsonValid || !isCompObj))) {
             if (state.completionToken) {
-                abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume);
+                abortPresignedMultipartUpload(ctrl, state.completionToken, jobVolume, false, '', jobProfile);
             }
             job.directMultipart = null;
         }
@@ -356,6 +374,7 @@ async function processDirectMultipartJob(ctrl, job, presignData, runToken) {
 }
 
 async function completeDirectSingleUpload(ctrl, job, completionToken, jobVolume, runToken) {
+    const jobProfile = typeof job.profile === 'string' ? job.profile : (ctrl.profileValue || '');
     job.directProgress = 99;
     job.completing = true;
     ctrl.renderUploadQueue();
@@ -367,25 +386,31 @@ async function completeDirectSingleUpload(ctrl, job, completionToken, jobVolume,
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...ctrl.csrfHeaders() },
             body: JSON.stringify({
-                profile: ctrl.profileValue,
+                profile: jobProfile,
                 volume: jobVolume,
                 completionToken,
             }),
             signal: completeAbort ? completeAbort.signal : undefined,
         });
-        const completeData = await completeRes.json().catch(() => ({}));
+        let jsonValid = true;
+        const rawComplete = await completeRes.json().catch(() => {
+            jsonValid = false;
+            return null;
+        });
+        const isCompObj = Boolean(rawComplete && typeof rawComplete === 'object' && !Array.isArray(rawComplete));
+        const completeData = isCompObj ? rawComplete : {};
         if (ctrl.isDisconnected || job.cancelled || job.runToken !== runToken) {
             return true;
         }
-        if (completeRes.ok && completeData.ok) {
+        if (completeRes.ok && jsonValid && isCompObj && completeData.ok === true) {
             job.directSingle = null;
             ctrl.uploadJobs = ctrl.uploadJobs.filter((j) => j.id !== job.id);
-            markPostUploadScope(ctrl, jobVolume, job.targetDir);
+            markPostUploadScope(ctrl, jobVolume, job.targetDir, jobProfile);
             ctrl.renderUploadQueue();
             return true;
         }
-        if (completeRes.status < 500 && completionToken) {
-            abortPresignedMultipartUpload(ctrl, completionToken, jobVolume);
+        if (completeRes.status < 500 && !(completeRes.ok && (!jsonValid || !isCompObj)) && completionToken) {
+            abortPresignedMultipartUpload(ctrl, completionToken, jobVolume, false, '', jobProfile);
             job.directSingle = null;
         }
         job.status = 'error';
@@ -409,7 +434,8 @@ async function completeDirectSingleUpload(ctrl, job, completionToken, jobVolume,
 }
 
 async function processDirectUploadJob(ctrl, job, runToken) {
-    const jobVolume = job.volume || ctrl.volumeValue || '';
+    const jobVolume = typeof job.volume === 'string' ? job.volume : (ctrl.volumeValue || '');
+    const jobProfile = typeof job.profile === 'string' ? job.profile : (ctrl.profileValue || '');
     const fallbackEnabled = (ctrl.getDirectUpload?.() ?? ctrl.directUploadValue)?.fallbackToServer !== false;
 
     if (job.directMultipart) {
@@ -433,7 +459,7 @@ async function processDirectUploadJob(ctrl, job, runToken) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...ctrl.csrfHeaders() },
             body: JSON.stringify({
-                profile: ctrl.profileValue,
+                profile: jobProfile,
                 volume: jobVolume,
                 path: job.targetDir || '',
                 filename: job.file.name,
@@ -445,7 +471,7 @@ async function processDirectUploadJob(ctrl, job, runToken) {
         presignData = await initRes.json().catch(() => ({}));
         if (ctrl.isDisconnected || job.cancelled || job.runToken !== runToken) {
             if (presignData?.completionToken) {
-                abortPresignedMultipartUpload(ctrl, presignData.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl);
+                abortPresignedMultipartUpload(ctrl, presignData.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl, jobProfile);
             }
             return true;
         }
@@ -487,12 +513,18 @@ async function processDirectUploadJob(ctrl, job, runToken) {
     }
 
     if (presignData.mode === 'multipart' && Array.isArray(presignData.parts) && presignData.parts.length > 0) {
+        if (!presignData.completionToken) {
+            job.status = 'error';
+            job.error = ctrl.t('errors.upload_failed');
+            ctrl.renderUploadQueue();
+            return true;
+        }
         return processDirectMultipartJob(ctrl, job, presignData, runToken);
     }
 
-    if (!ctrl.isSafePresignedUploadUrl(presignData.uploadUrl)) {
+    if (!(typeof ctrl.isSafePresignedUploadUrl === 'function' ? ctrl.isSafePresignedUploadUrl(presignData.uploadUrl) : isSafePresignedUploadUrl(presignData.uploadUrl))) {
         if (presignData.completionToken) {
-            abortPresignedMultipartUpload(ctrl, presignData.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl);
+            abortPresignedMultipartUpload(ctrl, presignData.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl, jobProfile);
         }
         job.status = 'error';
         job.error = ctrl.t('errors.upload_failed');
@@ -500,9 +532,14 @@ async function processDirectUploadJob(ctrl, job, runToken) {
         return true;
     }
 
-    job.directSingle = presignData.completionToken
-        ? { completionToken: presignData.completionToken, completedPut: false }
-        : null;
+    if (!presignData.completionToken) {
+        job.status = 'error';
+        job.error = ctrl.t('errors.upload_failed');
+        ctrl.renderUploadQueue();
+        return true;
+    }
+
+    job.directSingle = { completionToken: presignData.completionToken, completedPut: false };
     job.totalChunks = 1;
     job.chunkIndex = 0;
     ctrl.renderUploadQueue();
@@ -542,10 +579,12 @@ async function processDirectUploadJob(ctrl, job, runToken) {
             return true;
         }
         if (job.directSingle?.completionToken) {
-            abortPresignedMultipartUpload(ctrl, job.directSingle.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl);
+            abortPresignedMultipartUpload(ctrl, job.directSingle.completionToken, jobVolume, ctrl.isDisconnected, presignAbortUrl, jobProfile);
         }
         job.directSingle = null;
-        const serverMaxBytes = ctrl.getEffectiveMaxUploadForVolume(jobVolume, false).bytes;
+        const serverMaxBytes = typeof ctrl.getEffectiveMaxUploadForVolume === 'function'
+            ? (ctrl.getEffectiveMaxUploadForVolume(jobVolume, false)?.bytes ?? 0)
+            : 0;
         if (fallbackEnabled && err?.message === 'network_or_cors' && (serverMaxBytes <= 0 || job.file.size <= serverMaxBytes)) {
             job.directUpload = false;
             job.directProgress = null;
@@ -562,9 +601,11 @@ async function processDirectUploadJob(ctrl, job, runToken) {
     return completeDirectSingleUpload(ctrl, job, presignData.completionToken, jobVolume, runToken);
 }
 
-export function matchesMimePatternList(mime, patterns) {
+export function matchesMimePatternList(mime, patterns, filename = '') {
     const normalizedMime = String(mime ?? '').split(';')[0].trim().toLowerCase();
-    if (!normalizedMime || !Array.isArray(patterns) || patterns.length === 0) {
+    const dotIdx = String(filename ?? '').lastIndexOf('.');
+    const ext = dotIdx > -1 ? String(filename).slice(dotIdx + 1).trim().toLowerCase() : '';
+    if (!Array.isArray(patterns) || patterns.length === 0) {
         return false;
     }
     for (const rawPattern of patterns) {
@@ -572,11 +613,24 @@ export function matchesMimePatternList(mime, patterns) {
         if (!pattern) {
             continue;
         }
-        if (pattern === '*/*' || pattern === normalizedMime) {
+        if (pattern === '*' || pattern === '*/*') {
             return true;
         }
-        if (pattern.endsWith('/*') && normalizedMime.startsWith(pattern.slice(0, -1))) {
-            return true;
+        if (pattern.includes('/')) {
+            if (!normalizedMime) {
+                continue;
+            }
+            if (pattern === normalizedMime) {
+                return true;
+            }
+            if (pattern.endsWith('/*') && normalizedMime.startsWith(pattern.slice(0, -1))) {
+                return true;
+            }
+        } else if (ext) {
+            const normPatExt = pattern.startsWith('.') ? pattern.slice(1) : pattern;
+            if (normPatExt !== '' && normPatExt === ext) {
+                return true;
+            }
         }
     }
     return false;
@@ -590,7 +644,9 @@ export async function enqueueFiles(ctrl, files, targetDir, targetVolume = ctrl.v
     if (list.length === 0) {
         return;
     }
-    const jobVolume = targetVolume || ctrl.volumeValue || '';
+    const jobVolume = typeof targetVolume === 'string' ? targetVolume : (ctrl.volumeValue || '');
+    const jobProfile = ctrl.profileValue || '';
+    const jobLocale = ctrl.localeValue || '';
     const results = new Array(list.length);
     let cursor = 0;
     const workerCount = Math.min(4, list.length);
@@ -630,7 +686,7 @@ export async function enqueueFiles(ctrl, files, targetDir, targetVolume = ctrl.v
                 });
                 results[idx] = {
                     job: {
-                        id: jobId, file, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks: 1,
+                        id: jobId, file, profile: jobProfile, locale: jobLocale, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks: 1,
                         status: 'error', retryCount: 0, retrying: false,
                         paused: false, cancelled: false, error: msg, preFlightError: true,
                     },
@@ -639,15 +695,15 @@ export async function enqueueFiles(ctrl, files, targetDir, targetVolume = ctrl.v
                 continue;
             }
 
-            // Instant 0ms client-side MIME hint check (server still enforces magic bytes)
-            if (file.type) {
-                const denied = matchesMimePatternList(file.type, denyList);
-                const notAllowed = allowList.length > 0 && !matchesMimePatternList(file.type, allowList);
+            // Instant 0ms client-side MIME/extension hint check (server still enforces magic bytes)
+            if (file.type || file.name) {
+                const denied = matchesMimePatternList(file.type, denyList, file.name);
+                const notAllowed = allowList.length > 0 && !matchesMimePatternList(file.type, allowList, file.name);
                 if (denied || notAllowed) {
-                    const msg = ctrl.t('errors.file_type_denied', { name: file.name, type: file.type });
+                    const msg = ctrl.t('errors.file_type_denied', { name: file.name, type: file.type || String(file.name || '').split('.').pop() || '' });
                     results[idx] = {
                         job: {
-                            id: jobId, file, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks: 1,
+                            id: jobId, file, profile: jobProfile, locale: jobLocale, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks: 1,
                             status: 'error', retryCount: 0, retrying: false,
                             paused: false, cancelled: false, error: msg, preFlightError: true,
                         },
@@ -665,7 +721,7 @@ export async function enqueueFiles(ctrl, files, targetDir, targetVolume = ctrl.v
             if (imgErr) {
                 results[idx] = {
                     job: {
-                        id: jobId, file, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks: 1,
+                        id: jobId, file, profile: jobProfile, locale: jobLocale, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks: 1,
                         status: 'error', retryCount: 0, retrying: false,
                         paused: false, cancelled: false, error: imgErr, preFlightError: true,
                     },
@@ -679,7 +735,7 @@ export async function enqueueFiles(ctrl, files, targetDir, targetVolume = ctrl.v
             results[idx] = {
                 job: {
                     id: jobId,
-                    file, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks, chunkSize: effectiveChunk,
+                    file, profile: jobProfile, locale: jobLocale, volume: jobVolume, targetDir, chunkIndex: 0, totalChunks, chunkSize: effectiveChunk,
                     status: 'queued', retryCount: 0, retrying: false,
                     paused: false, cancelled: false, abortController: null,
                     error: null, preFlightError: false,
@@ -729,7 +785,10 @@ export async function processUploadJob(ctrl, job) {
         if (ctrl.isDisconnected || job.cancelled || job.paused || job.runToken !== runToken) {
             return;
         }
-        if (!job.directUploadFallback && ctrl.shouldUseDirectUpload(job.file, job.volume || ctrl.volumeValue)) {
+        const resolvedJobVolume = typeof job.volume === 'string' ? job.volume : (ctrl.volumeValue || '');
+        const resolvedJobProfile = typeof job.profile === 'string' ? job.profile : (ctrl.profileValue || '');
+        const resolvedJobLocale = typeof job.locale === 'string' ? job.locale : (ctrl.localeValue || '');
+        if (job.directMultipart || job.directSingle?.completedPut || (!job.directUploadFallback && ctrl.shouldUseDirectUpload(job.file, resolvedJobVolume))) {
             const handledDirectly = await processDirectUploadJob(ctrl, job, runToken);
             if (handledDirectly) {
                 return;
@@ -743,15 +802,15 @@ export async function processUploadJob(ctrl, job) {
                 : 1;
         }
         while (job.chunkIndex < job.totalChunks) {
-            if (job.cancelled || job.paused || job.runToken !== runToken) {
+            if (ctrl.isDisconnected || job.cancelled || job.paused || job.runToken !== runToken) {
                 return;
             }
             const start = job.chunkIndex * chunkBytes;
             const end = job.totalChunks === 1 ? job.file.size : Math.min(job.file.size, start + chunkBytes);
             const formData = new FormData();
-            formData.append('profile', ctrl.profileValue);
-            formData.append('volume', job.volume || ctrl.volumeValue || '');
-            formData.append('locale', ctrl.localeValue || '');
+            formData.append('profile', resolvedJobProfile);
+            formData.append('volume', resolvedJobVolume);
+            formData.append('locale', resolvedJobLocale);
             formData.append('path', job.targetDir || '');
             formData.append('uploadId', job.id);
             formData.append('chunkIndex', String(job.chunkIndex));
@@ -771,7 +830,8 @@ export async function processUploadJob(ctrl, job) {
                     body: formData,
                     signal: abortController ? abortController.signal : undefined,
                 });
-                const data = await res.json().catch(() => ({}));
+                const rawData = await res.json().catch(() => ({}));
+                const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
                 if (ctrl.isDisconnected || job.cancelled || job.runToken !== runToken) {
                     return;
                 }
@@ -794,7 +854,7 @@ export async function processUploadJob(ctrl, job) {
                         job.retrying = false;
                         if (data.completed === true || job.chunkIndex >= job.totalChunks) {
                             ctrl.uploadJobs = ctrl.uploadJobs.filter((j) => j.id !== job.id);
-                            markPostUploadScope(ctrl, job.volume || ctrl.volumeValue, job.targetDir);
+                            markPostUploadScope(ctrl, resolvedJobVolume, job.targetDir, resolvedJobProfile);
                             ctrl.renderUploadQueue();
                             return;
                         }
@@ -858,7 +918,7 @@ export async function processUploadJob(ctrl, job) {
             return;
         }
         ctrl.uploadJobs = ctrl.uploadJobs.filter((j) => j.id !== job.id);
-        markPostUploadScope(ctrl, job.volume || ctrl.volumeValue, job.targetDir);
+        markPostUploadScope(ctrl, resolvedJobVolume, job.targetDir, resolvedJobProfile);
         ctrl.renderUploadQueue();
     } finally {
         if (job.runToken === runToken) {
@@ -900,9 +960,21 @@ export async function maybeFlushPostUploadRefresh(ctrl) {
             && typeof ctrl.invalidateScope === 'function',
         );
         if (canScopedInvalidate) {
+            const activeProfile = ctrl.profileValue || '';
             let activeDirAffected = false;
             let activeVolAffected = false;
-            for (const [vol, dirs] of scopes.entries()) {
+            let deferredForeignScopes = null;
+            for (const [scopeKey, dirs] of scopes.entries()) {
+                const sepIdx = scopeKey.indexOf('\0');
+                const scopeProf = sepIdx >= 0 ? scopeKey.slice(0, sepIdx) : activeProfile;
+                const vol = sepIdx >= 0 ? scopeKey.slice(sepIdx + 1) : scopeKey;
+                if (scopeProf !== activeProfile) {
+                    if (!deferredForeignScopes) {
+                        deferredForeignScopes = new Map();
+                    }
+                    deferredForeignScopes.set(scopeKey, dirs);
+                    continue;
+                }
                 const dirList = Array.from(dirs);
                 ctrl.invalidateScope(vol, dirList, { tree: false });
                 if (vol === activeVol) {
@@ -911,6 +983,10 @@ export async function maybeFlushPostUploadRefresh(ctrl) {
                         activeDirAffected = true;
                     }
                 }
+            }
+            if (deferredForeignScopes) {
+                ctrl._postUploadScopes = deferredForeignScopes;
+                ctrl.needsPostUploadRefresh = true;
             }
             if (activeDirAffected || (quotaActive && activeVolAffected)) {
                 if (!activeDirAffected) {
@@ -975,9 +1051,9 @@ function isDirectUploadEligibleForPreflight(ctrl, file, volumeName = ctrl.volume
     if (isRasterImage && (cfg.serverSideImages === true || hasActiveImageConstraints(ctrl))) {
         return false;
     }
-    const vol = volumeName || ctrl.volumeValue || '';
+    const vol = typeof volumeName === 'string' ? volumeName : (ctrl.volumeValue || '');
     const drivers = cfg.volumeDrivers && typeof cfg.volumeDrivers === 'object' ? cfg.volumeDrivers : {};
-    if (drivers[vol] !== 'AwsS3') {
+    if (!Object.prototype.hasOwnProperty.call(drivers, vol) || drivers[vol] !== 'AwsS3') {
         return false;
     }
     const minSize = Number(cfg.minSize || 0);
@@ -1080,15 +1156,18 @@ function stopAndNotifyCancelledJob(ctrl, job) {
 
     const directToken = job.directMultipart?.completionToken || job.directSingle?.completionToken;
     if (directToken) {
-        abortPresignedMultipartUpload(ctrl, directToken, job.volume || ctrl.volumeValue || '');
+        abortPresignedMultipartUpload(ctrl, directToken, typeof job.volume === 'string' ? job.volume : (ctrl.volumeValue || ''), Boolean(ctrl.isDisconnected), '', typeof job.profile === 'string' ? job.profile : (ctrl.profileValue || ''));
     }
     job.directSingle = null;
+    job.directMultipart = null;
 
     if (shouldCleanupServer && (ctrl._getApiUrl?.('actionUrlValue') ?? ctrl.actionUrlValue)) {
-        const abortPayload = { uploadId: job.id };
-        if (job.volume && job.volume !== ctrl.volumeValue) {
-            abortPayload.volume = job.volume;
-        }
+        const abortPayload = {
+            uploadId: job.id,
+            profile: typeof job.profile === 'string' ? job.profile : (ctrl.profileValue || ''),
+            volume: typeof job.volume === 'string' ? job.volume : (ctrl.volumeValue || ''),
+            locale: typeof job.locale === 'string' ? job.locale : (ctrl.localeValue || ''),
+        };
         if (job.targetDir) {
             abortPayload.path = job.targetDir;
         }

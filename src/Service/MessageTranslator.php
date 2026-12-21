@@ -99,12 +99,14 @@ final class MessageTranslator implements ResetInterface
      */
     public function resolveLocale(Request $request, ?ProfileConfig $profile = null, array $payload = []): string
     {
-        $postParams = $request->request->all();
-        $queryParams = $request->query->all();
+        $payloadLocale = $payload['locale'] ?? null;
+        if (is_string($payloadLocale) && self::isValidLocaleString($payloadLocale)) {
+            return trim($payloadLocale);
+        }
+
         $candidates = [
-            $payload['locale'] ?? null,
-            $postParams['locale'] ?? null,
-            $queryParams['locale'] ?? null,
+            $request->request->all()['locale'] ?? null,
+            $request->query->all()['locale'] ?? null,
             $profile?->locale,
             $request->getLocale(),
         ];

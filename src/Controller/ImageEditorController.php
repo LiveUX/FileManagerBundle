@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Controller;
 
+use DateTimeImmutable;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use LiveUX\FileManagerBundle\Config\ConfigProviderInterface;
@@ -36,6 +37,7 @@ use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
@@ -83,6 +85,9 @@ final readonly class ImageEditorController
         $files = $request->files->all();
         $file = $files['file'] ?? null;
         $profile = null;
+        $volume = null;
+        $volumeNameLog = is_string($post['volume'] ?? null) && $post['volume'] !== '' ? $post['volume'] : null;
+        $volumeDriverLog = null;
 
         // Detect PHP post_max_size overflow BEFORE profile/CSRF checks because PHP empties $_POST & $_FILES on overflow.
         if (!$file instanceof UploadedFile && $this->isPostMaxSizeExceeded($request)) {
@@ -96,6 +101,7 @@ final readonly class ImageEditorController
                     $this->messageTranslator->resolveLocale($request),
                     'Upload request exceeds PHP post_max_size (%limit%).',
                 ),
+                'code' => 'errors.php_post_max_size',
             ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
@@ -109,9 +115,10 @@ final readonly class ImageEditorController
                 return $this->privateJsonResponse([
                     'ok' => false,
                     'error' => $this->messageTranslator->trans('errors.invalid_json', [], $this->messageTranslator->resolveLocale($request), 'Invalid request parameter.'),
+                    'code' => 'errors.invalid_json',
                 ], Response::HTTP_BAD_REQUEST);
             }
-            $profileName = is_string($post['profile'] ?? null) ? $post['profile'] : 'default';
+            $profileName = is_string($post['profile'] ?? null) && $post['profile'] !== '' ? $post['profile'] : 'default';
             $volumeName = $post['volume'] ?? null;
             $sourcePath = is_string($post['path'] ?? null) ? $post['path'] : '';
             $saveMode = is_string($post['saveMode'] ?? null) ? $post['saveMode'] : 'copy';
@@ -131,6 +138,7 @@ final readonly class ImageEditorController
                 return $this->privateJsonResponse([
                     'ok' => false,
                     'error' => $this->messageTranslator->trans('errors.no_edited_image', [], $locale, 'No edited image uploaded.'),
+                    'code' => 'errors.no_edited_image',
                 ], Response::HTTP_BAD_REQUEST);
             }
 
@@ -152,10 +160,13 @@ final readonly class ImageEditorController
             if (!in_array($sourceExt, FileSecurityGuard::SAFE_RASTER_EXTENSIONS, true)) {
                 throw new FileManagerException('Image editor only supports raster image files.', 'errors.overwrite_raster_only');
             }
-            $volume = $this->volumeRegistry->getVolumeForProfile($profile, $volStr);
+            $requestDate = new DateTimeImmutable();
+            $volume = $this->volumeRegistry->getVolumeForProfileWithContext($profile, $volStr, $requestDate);
+            $volumeNameLog = $volume->name;
+            $volumeDriverLog = $volume->driver;
             $this->assertAuthorized($profile, $cleanPath, $volume->name, $saveMode);
 
-            $filesystem = $this->volumeRegistry->getFilesystem($profile, $volume->name);
+            $filesystem = $this->volumeRegistry->getFilesystemWithContext($profile, $volume->name, $requestDate);
             $s3Head = $this->storageFactory?->headS3Object($volume, $cleanPath, $filesystem);
             $sourceExists = $s3Head !== null ? $s3Head['exists'] : $filesystem->fileExists($cleanPath);
             if (!$sourceExists) {
@@ -192,6 +203,7 @@ final readonly class ImageEditorController
                     $binarySize,
                     $profile,
                     $volume,
+                    $requestDate,
                     $strictDuplicateReject,
                     &$targetPath,
                     &$canonical,
@@ -209,8 +221,8 @@ final readonly class ImageEditorController
                             $canonicalDirKey = $this->pathNormalizer->buildCanonicalKey($volume, $cleanDir, $profile->basePath);
                             $targetPath = CloudPathReservationStore::withLockedReservations(
                                 $canonicalDirKey,
-                                function (array &$reserved, int $now) use ($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, &$reservedTargetPath): string {
-                                    $candidate = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, $reserved);
+                                function (array &$reserved, int $now) use ($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, $requestDate, &$reservedTargetPath): string {
+                                    $candidate = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, $reserved, $requestDate);
                                     $reservedTargetPath = $candidate;
                                     $reserved[CloudPathReservationStore::normalizeEntryKey($candidate)] = $now + 120;
 
@@ -233,11 +245,14 @@ final readonly class ImageEditorController
                                             return 'reserved';
                                         }
 
-                                        return 'ok';
+                                        return 'busy';
                                     },
                                 );
                                 if ($overwriteStatus === 'dir_exists') {
                                     throw new FileManagerException('Cannot overwrite an existing folder.', 'errors.destination_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
+                                }
+                                if ($overwriteStatus === 'busy') {
+                                    throw new FileManagerException('Target file is currently locked by another operation. Please retry.', 'errors.destination_exists', ['%name%' => PathNormalizer::basenameUtf8($cleanPath)]);
                                 }
                                 if ($overwriteStatus === 'reserved') {
                                     $reservedTargetPath = $cleanPath;
@@ -247,9 +262,9 @@ final readonly class ImageEditorController
                             if ($overwriteS3Head !== null && !$overwriteS3Head['exists']) {
                                 throw new FileManagerException('Original image does not exist to overwrite.', 'errors.overwrite_missing');
                             }
-                            $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, $overwriteS3Head !== null);
+                            $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, $overwriteS3Head !== null, [], $requestDate);
                         } else {
-                            $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true);
+                            $targetPath = $this->resolveTargetPath($filesystem, $volume, $cleanPath, $saveMode, $mime, $profile, true, [], $requestDate);
                         }
 
                         $this->fileSecurityGuard->assertAccessiblePath($targetPath, $profile);
@@ -266,7 +281,7 @@ final readonly class ImageEditorController
                             : 0;
                         $netDelta = $binarySize - $existingSize;
                         if ($hasQuota && $netDelta > 0) {
-                            $this->quotaChecker->assertHasQuota($profile, $volume->name, $netDelta);
+                            $this->quotaChecker->assertHasQuota($profile, $volume->name, $netDelta, $volume);
                         }
 
                         $stream = @fopen($workPath, 'rb');
@@ -278,7 +293,7 @@ final readonly class ImageEditorController
                         } finally {
                             fclose($stream);
                         }
-                        $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, $netDelta, $canonical);
+                        $this->quotaChecker?->adjustCachedUsedBytes($profile, $volume->name, $netDelta, $canonical, $volume);
                         if ($strictDuplicateReject && $this->duplicateDetector !== null && $this->duplicateDetector->isEnabled($profile)) {
                             $this->duplicateDetector->recordUploadedFile($profile, $volume->name, $targetPath, $binarySize, $canonical);
                             $duplicateRecorded = true;
@@ -292,7 +307,7 @@ final readonly class ImageEditorController
 
                 if ($this->quotaChecker !== null) {
                     $lockScope = $strictDuplicateReject ? null : $cleanDir;
-                    $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, true, $lockScope);
+                    $this->quotaChecker->withQuotaLock($profile, $volume->name, $commitWrite, true, $lockScope, $volume);
                 } else {
                     $commitWrite();
                 }
@@ -323,6 +338,7 @@ final readonly class ImageEditorController
             return $this->privateJsonResponse([
                 'ok' => false,
                 'error' => $this->messageTranslator->translateException($e, $locale),
+                'code' => $e->getTranslationKey(),
             ], Response::HTTP_FORBIDDEN);
         } catch (FileManagerException $e) {
             $locale = $this->messageTranslator->resolveLocale($request, $profile);
@@ -330,10 +346,11 @@ final readonly class ImageEditorController
             return $this->privateJsonResponse([
                 'ok' => false,
                 'error' => $this->messageTranslator->translateException($e, $locale),
+                'code' => $e->getTranslationKey(),
             ], Response::HTTP_UNPROCESSABLE_ENTITY);
         } catch (FilesystemException|RuntimeException $e) {
             $locale = $this->messageTranslator->resolveLocale($request, $profile);
-            $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'image_edit');
+            $classified = $this->cloudErrorClassifier->classifyAndLog($e, 'image_edit', $volumeNameLog, $volumeDriverLog);
             $body = [
                 'ok' => false,
                 'error' => $this->messageTranslator->trans($classified['translationKey'], [], $locale, $classified['fallbackMessage']),
@@ -356,6 +373,7 @@ final readonly class ImageEditorController
     private function privateJsonResponse(array $data, int $statusCode = Response::HTTP_OK): JsonResponse
     {
         $response = new JsonResponse($data, $statusCode);
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
         $response->headers->set('Cache-Control', 'private, no-store, max-age=0');
         $response->headers->set('X-Content-Type-Options', 'nosniff');
 
@@ -365,7 +383,8 @@ final readonly class ImageEditorController
     private function assertValidUpload(UploadedFile $file, ProfileConfig $profile, string $maxSizeLabel): string
     {
         $maxBytes = ByteSizeParser::parse($maxSizeLabel);
-        if ($maxBytes > 0 && $file->getSize() > $maxBytes) {
+        $size = $file->getSize();
+        if ($maxBytes > 0 && is_int($size) && $size > $maxBytes) {
             throw new FileManagerException(sprintf('Edited image exceeds maximum allowed size (%s).', $maxSizeLabel), 'errors.edited_image_too_large', ['%max%' => $maxSizeLabel]);
         }
 
@@ -656,6 +675,7 @@ final readonly class ImageEditorController
         ProfileConfig $profile,
         bool $sourceVerified = false,
         array $reservedLowerPaths = [],
+        ?DateTimeImmutable $requestDate = null,
     ): string {
         $isLocalFilesystem = $volume->isLocalFilesystem();
         if ($saveMode === 'overwrite') {
@@ -690,7 +710,7 @@ final readonly class ImageEditorController
         $sanitizedBase = UnicodeHelper::truncateStemBytes($sanitizedBase, 190);
         $base = $sanitizedBase !== '' ? $sanitizedBase : 'image';
 
-        $normalizedSeed = $this->filenameNormalizer->normalizeForUpload($base . '.' . $ext, $profile, PathNormalizer::basenameUtf8($dir));
+        $normalizedSeed = $this->filenameNormalizer->normalizeForUpload($base . '.' . $ext, $profile, PathNormalizer::basenameUtf8($dir), $requestDate);
         $seedStem = UnicodeHelper::truncateStemBytes(PathNormalizer::stemUtf8($normalizedSeed), 185);
         if ($seedStem === '') {
             $seedStem = 'image';
@@ -722,7 +742,7 @@ final readonly class ImageEditorController
             if (isset($reservedLowerPaths[CloudPathReservationStore::normalizeEntryKey($candidate)])) {
                 return true;
             }
-            $normalizedLower = mb_strtolower(UnicodeHelper::toNfc($candidate), 'UTF-8');
+            $normalizedLower = PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc($candidate));
             if ($existingEntries !== null) {
                 return isset($existingEntries[$normalizedLower]);
             }
@@ -761,7 +781,7 @@ final readonly class ImageEditorController
             $existing = [];
             $count = 0;
             foreach ($filesystem->listContents($dir, false) as $item) {
-                $existing[mb_strtolower(UnicodeHelper::toNfc(ltrim($item->path(), '/')), 'UTF-8')] = true;
+                $existing[PathNormalizer::foldCaseInsensitivePath(UnicodeHelper::toNfc(ltrim($item->path(), '/')))] = true;
                 if (++$count >= $maxEntries) {
                     return null;
                 }
@@ -786,12 +806,14 @@ final readonly class ImageEditorController
                     $locale,
                     'Upload chunk exceeds PHP upload_max_filesize (%limit%).',
                 ),
-            ], Response::HTTP_UNPROCESSABLE_ENTITY);
+                'code' => 'errors.php_upload_max_filesize',
+            ], Response::HTTP_REQUEST_ENTITY_TOO_LARGE);
         }
 
         return $this->privateJsonResponse([
             'ok' => false,
             'error' => $this->messageTranslator->trans('errors.no_edited_image', [], $locale, 'No edited image uploaded.'),
+            'code' => 'errors.no_edited_image',
         ], Response::HTTP_BAD_REQUEST);
     }
 

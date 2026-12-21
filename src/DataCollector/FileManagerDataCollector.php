@@ -35,7 +35,7 @@ final class FileManagerDataCollector extends AbstractDataCollector
         try {
             foreach ($this->configProvider->getProfileNames() as $name) {
                 $cfg = $this->configProvider->getProfile($name);
-                $rawIconSet = (string) ($cfg->ui['icon_set'] ?? 'classic');
+                $rawIconSet = is_string($cfg->ui['icon_set'] ?? null) ? $cfg->ui['icon_set'] : 'classic';
                 $safeIconSet = (str_contains($rawIconSet, '/') || str_contains($rawIconSet, '\\'))
                     ? 'custom:' . PathNormalizer::basenameUtf8(str_replace('\\', '/', rtrim($rawIconSet, '/\\')))
                     : $rawIconSet;

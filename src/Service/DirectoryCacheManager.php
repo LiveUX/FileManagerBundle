@@ -280,6 +280,9 @@ final class DirectoryCacheManager implements ResetInterface
 
         $effectiveVolumeScope = $volumeScope ?? $this->extractVolumeScope($canonicalDirPath);
         $writeToken = $this->captureWriteToken($profile, $effectiveVolumeScope, $overrideTtl);
+        if (isset($writeToken['values']['__read_error__'])) {
+            return false;
+        }
 
         if ($this->resolvedTagAwareCache !== null) {
             if (!$this->resolvedTagAwareCache instanceof CacheItemPoolInterface) {
@@ -308,9 +311,8 @@ final class DirectoryCacheManager implements ResetInterface
                 }
                 $item->tag($tags);
             }
-            $this->resolvedTagAwareCache->save($item);
 
-            return true;
+            return $this->resolvedTagAwareCache->save($item);
         }
 
         if ($this->cachePool === null) {
@@ -330,9 +332,8 @@ final class DirectoryCacheManager implements ResetInterface
 
         $item->set($next);
         $item->expiresAfter($ttl);
-        $this->cachePool->save($item);
 
-        return true;
+        return $this->cachePool->save($item);
     }
 
     /**
@@ -765,15 +766,13 @@ final class DirectoryCacheManager implements ResetInterface
         $rawTrashDir = is_string($profile->trash['directory'] ?? null) ? $profile->trash['directory'] : '.trash';
         $trashDir = trim(str_replace('\\', '/', $rawTrashDir), '/');
         $locale = is_string($profile->locale) ? trim($profile->locale) : '';
-        $maxScanFiles = max(100, (int) ($profile->duplicateDetection['max_scan_files'] ?? 5000));
 
         $seed = json_encode([
             $profile->ignoreDotFiles,
             $patterns,
             $trashDir !== '' ? $trashDir : '.trash',
             $locale,
-            $maxScanFiles,
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 
         $fingerprint = substr(md5(is_string($seed) ? $seed : ''), 0, 10);
         $this->policyFingerprintCache ??= new WeakMap();
@@ -845,7 +844,12 @@ final class DirectoryCacheManager implements ResetInterface
             // an invalidation affected this volume, profile, or global scope while the loader was running.
             $epochBefore = $this->readTagEpochsForScope($profile->name, $volumeScope);
             $result = $loader();
-            if ($this->readTagEpochsForScope($profile->name, $volumeScope) !== $epochBefore) {
+            $epochAfter = $this->readTagEpochsForScope($profile->name, $volumeScope);
+            if (
+                isset($epochBefore['__read_error__'])
+                || isset($epochAfter['__read_error__'])
+                || $epochAfter !== $epochBefore
+            ) {
                 $save = false;
             }
 
@@ -877,12 +881,20 @@ final class DirectoryCacheManager implements ResetInterface
             return false;
         }
 
+        if (isset($expected['__read_error__'])) {
+            return false;
+        }
+
         if ($mode === 'tags') {
-            return $this->readTagEpochsForScope($profileName, $volumeScope) === $expected;
+            $current = $this->readTagEpochsForScope($profileName, $volumeScope);
+
+            return !isset($current['__read_error__']) && $current === $expected;
         }
 
         if ($mode === 'gen') {
-            return $this->readGenerationWriteGuards($profileName, $volumeScope) === $expected;
+            $current = $this->readGenerationWriteGuards($profileName, $volumeScope);
+
+            return !isset($current['__read_error__']) && $current === $expected;
         }
 
         return $mode === 'none';
@@ -909,7 +921,7 @@ final class DirectoryCacheManager implements ResetInterface
                 $result[$strKey] = is_string($value) ? $value : '';
             }
         } catch (Throwable) {
-            return $result;
+            return ['__read_error__' => bin2hex(random_bytes(8))];
         }
 
         return $result;
@@ -952,7 +964,7 @@ final class DirectoryCacheManager implements ResetInterface
                 $result[$strKey] = $resolved;
             }
         } catch (Throwable) {
-            return $result;
+            return ['__read_error__' => bin2hex(random_bytes(8))];
         }
 
         return $result;

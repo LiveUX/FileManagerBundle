@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Command;
 
-use League\Flysystem\FilesystemException;
 use LiveUX\FileManagerBundle\Exception\FileManagerException;
 use LiveUX\FileManagerBundle\Security\FileSecurityGuard;
 use LiveUX\FileManagerBundle\Service\CloudErrorClassifier;
@@ -19,6 +18,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
+use Throwable;
 
 #[AsCommand(
     name: 'file-manager:stats',
@@ -53,7 +53,7 @@ final class StorageStatsCommand extends Command
             $profiles = $this->scanner->resolveTargetProfiles($profileName);
         } catch (FileManagerException $e) {
             if ($asJson) {
-                $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+                $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR));
             } else {
                 $io->error($e->getMessage());
             }
@@ -84,7 +84,8 @@ final class StorageStatsCommand extends Command
                             foreach ($this->thumbnailManager->getCandidateCachedPaths($profile, $img['canonical']) as $cachedPath) {
                                 if (is_file($cachedPath)) {
                                     ++$thumbFiles;
-                                    $thumbBytes += (int) @filesize($cachedPath);
+                                    $cachedSize = max(0, (int) @filesize($cachedPath));
+                                    $thumbBytes = ($cachedSize > PHP_INT_MAX - $thumbBytes) ? PHP_INT_MAX : ($thumbBytes + $cachedSize);
                                     break;
                                 }
                             }
@@ -102,10 +103,15 @@ final class StorageStatsCommand extends Command
                         : [];
                     $trashBytes = 0;
                     foreach ($trashEntries as $entry) {
-                        $trashBytes += $entry->size;
+                        $trashBytes = ($entry->size > PHP_INT_MAX - $trashBytes)
+                            ? PHP_INT_MAX
+                            : ($trashBytes + $entry->size);
                     }
+                    $usedTotalBytes = ($trashBytes > PHP_INT_MAX - $storage['bytes'])
+                        ? PHP_INT_MAX
+                        : ($storage['bytes'] + $trashBytes);
                     // Reuse already-scanned active + trash bytes to avoid a second full recursive storage scan on cold cache.
-                    $quota = $this->quotaChecker->buildSummaryFromUsedBytes($profile, $storage['bytes'] + $trashBytes);
+                    $quota = $this->quotaChecker->buildSummaryFromUsedBytes($profile, $usedTotalBytes);
 
                     $report[] = [
                         'profile' => $profile->name,
@@ -143,10 +149,10 @@ final class StorageStatsCommand extends Command
                     ];
                 }
             }
-        } catch (FileManagerException|FilesystemException $e) {
+        } catch (Throwable $e) {
             $safeMessage = (new CloudErrorClassifier())->sanitizeDiagnosticText($e->getMessage());
             if ($asJson) {
-                $output->writeln(json_encode(['error' => $safeMessage], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+                $output->writeln(json_encode(['error' => $safeMessage], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR));
             } else {
                 $io->error($safeMessage);
             }
@@ -155,7 +161,7 @@ final class StorageStatsCommand extends Command
         }
 
         if ($asJson) {
-            $output->writeln(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+            $output->writeln(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR));
 
             return Command::SUCCESS;
         }

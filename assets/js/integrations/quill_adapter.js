@@ -48,7 +48,7 @@ export async function openFileManagerForQuill(quill, options = {}) {
     const hasDomQuery = Boolean(quill.root && typeof quill.root.querySelectorAll === 'function');
     const prevImgs = hasDomQuery ? new Set(quill.root.querySelectorAll('img')) : null;
     for (const file of effectiveFiles) {
-        const rawUrl = file.url || file.path || '';
+        const rawUrl = file?.url || file?.path || '';
         if (!isSafeUrl(rawUrl)) {
             continue;
         }

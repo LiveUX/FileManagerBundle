@@ -74,16 +74,17 @@ function ensureInspectorDelegation(container, ctrl, activeItem) {
         if (!item) {
             return;
         }
+        const itemVol = typeof item.volume === 'string' ? item.volume : curCtrl.volumeValue;
         if (trigger.hasAttribute('data-insp-open-folder')) {
-            curCtrl.navigateTo(item.path);
+            curCtrl.navigateTo(item.path, itemVol);
         } else if (trigger.hasAttribute('data-inspector-preview')) {
             curCtrl.openPreview(item);
         } else if (trigger.hasAttribute('data-insp-edit-image')) {
-            curCtrl.openImageEditorModal(item.path, item.name, item.url, item.downloadUrl);
+            curCtrl.openImageEditorModal(item.path, item.name, item.url, item.downloadUrl, itemVol);
         } else if (trigger.hasAttribute('data-insp-edit-meta')) {
             curCtrl.openFileMetadataModal(item);
         } else if (trigger.hasAttribute('data-insp-extract-zip')) {
-            curCtrl.extractZipArchive(item.path);
+            curCtrl.extractZipArchive(item.path, { sourceVolume: itemVol, sourceProfile: curCtrl.profileValue || '' });
         } else if (trigger.hasAttribute('data-insp-filter-tag')) {
             if ((curCtrl.getCapabilities?.() ?? curCtrl.capabilitiesValue ?? {}).showSearch === false) {
                 return;
@@ -112,6 +113,7 @@ function ensureInspectorDelegation(container, ctrl, activeItem) {
                         curCtrl.abortController.abort();
                     } catch (_) { }
                     curCtrl.abortController = null;
+                    curCtrl._activeDirFetchKey = null;
                     curCtrl.dirRequestToken = (curCtrl.dirRequestToken || 0) + 1;
                     if (!curCtrl.isDisconnected) {
                         curCtrl.setLoading?.(false, 'dir');
@@ -135,15 +137,15 @@ function ensureInspectorDelegation(container, ctrl, activeItem) {
         } else if (trigger.hasAttribute('data-insp-share-link')) {
             curCtrl.openShareLinkModal(item);
         } else if (trigger.hasAttribute('data-insp-rename')) {
-            curCtrl.openRenameModal(item.path, item.name);
+            curCtrl.openRenameModal(item.path, item.name, itemVol);
         } else if (trigger.hasAttribute('data-insp-move')) {
-            curCtrl.openMoveModal(item.path, item.name, item.kind === 'folder');
+            curCtrl.openMoveModal(item.path, item.name, item.kind === 'folder', itemVol);
         } else if (trigger.hasAttribute('data-insp-pin')) {
-            curCtrl.toggleFolderPin(item.path);
+            curCtrl.toggleFolderPin(item.path, itemVol);
         } else if (trigger.hasAttribute('data-insp-color')) {
-            curCtrl.openFolderColorModal(item.path, item.name, item.color || '', item.icon || '');
+            curCtrl.openFolderColorModal(item.path, item.name, item.color || '', item.icon || '', itemVol);
         } else if (trigger.hasAttribute('data-insp-delete')) {
-            curCtrl.openDeleteModal([item.path], item.name);
+            curCtrl.openDeleteModal([item.path], item.name, itemVol);
         }
     };
     state.handler = handler;
@@ -236,7 +238,8 @@ function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirP
     const previewKind = ctrl.getPreviewKind(activeItem);
     const fileMeta = activeItem.meta || null;
     const rawFocal = fileMeta?.focalPoint || null;
-    const focal = (rawFocal && Number.isFinite(Number(rawFocal.x)) && Number.isFinite(Number(rawFocal.y)))
+    const isFocalCoord = (v) => (typeof v === 'number' || (typeof v === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(v.trim()))) && Number.isFinite(Number(v));
+    const focal = (rawFocal && isFocalCoord(rawFocal.x) && isFocalCoord(rawFocal.y))
         ? { x: ctrl.clampUnit(rawFocal.x), y: ctrl.clampUnit(rawFocal.y) }
         : null;
     const focalPctX = focal ? ctrl.formatNumber(Math.round(focal.x * 100)) : '';
@@ -250,8 +253,9 @@ function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirP
         stage = `<div class="liveux-fm-stage ${ctrl.supportsAlpha(activeItem.extension) ? 'is-checker' : ''}" data-fit="contain" style="cursor:zoom-in;position:relative;" data-inspector-preview><span class="liveux-fm-stage-img-wrap"><img src="${ctrl.escapeAttr(activeItem.thumbUrl)}" alt="${ctrl.escapeAttr(fileMeta?.alt || activeItem.name)}" decoding="async">${focalDotHtml}</span></div>`;
     } else if (previewKind === 'video' && ctrl.isSafeHttpOrPathUrl(activeItem.url)) {
         const safeVideoUrl = ctrl.escapeAttr(activeItem.url);
+        const videoPreviewSrc = activeItem.url.includes('#') ? safeVideoUrl : `${safeVideoUrl}#t=0.5`;
         stage = `<div class="liveux-fm-stage is-media">
-                <video src="${safeVideoUrl}#t=0.5" class="liveux-fm-inspector-video" preload="metadata" controls playsinline></video>
+                <video src="${videoPreviewSrc}" class="liveux-fm-inspector-video" preload="metadata" controls playsinline></video>
                 <button type="button" class="liveux-fm-stage-expand" data-inspector-preview title="${ctrl.escapeAttr(ctrl.t('actions.preview'))}" aria-label="${ctrl.escapeAttr(ctrl.t('actions.preview'))}">${ctrl.ctxIcon('fullscreen', 13)}</button>
             </div>`;
     }
@@ -297,7 +301,7 @@ function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirP
     }
 
     const dimKey = activeItem.isImage
-        ? `${activeItem.volume || ctrl.volumeValue || ''}::${activeItem.path}::${activeItem.lastModified || 0}::${activeItem.size ?? ''}`
+        ? `${ctrl.profileValue || ''}::${typeof activeItem.volume === 'string' ? activeItem.volume : (ctrl.volumeValue || '')}::${activeItem.path}::${activeItem.lastModified || 0}::${activeItem.size ?? ''}`
         : '';
     const cachedDimText = (dimKey && ctrl.imageDimsCache?.has(dimKey)) ? ctrl.imageDimsCache.get(dimKey) : null;
     const isTooLargeToProbe = typeof activeItem.size === 'number' && activeItem.size > MAX_IMAGE_PROBE_BYTES;
@@ -327,16 +331,16 @@ function renderFileInspector(ctrl, activeItem, caps, closeBtn, fmtDateTime, dirP
             ${caps.download && ctrl.isSafeHttpOrPathUrl(activeItem.downloadUrl) ? `<a href="${ctrl.escapeAttr(activeItem.downloadUrl)}" data-turbo="false" download class="liveux-fm-btn liveux-fm-btn-primary liveux-fm-btn-xs liveux-fm-w-full">${ctrl.escapeHtml(ctrl.t('actions.download'))}</a>` : ''}
         `;
 
-    if (thumbsEnabled) {
-        scheduleImageDimensionProbe(ctrl, activeItem, dimKey);
+    if (showDimsRow && thumbsEnabled) {
+        scheduleImageDimensionProbe(ctrl, activeItem, dimKey, probeSrc, cachedDimText !== null);
     }
 }
 
-function scheduleImageDimensionProbe(ctrl, activeItem, dimKey) {
+function scheduleImageDimensionProbe(ctrl, activeItem, dimKey, resolvedProbeSrc = null, hasCachedOverride = null) {
     if (ctrl.thumbnailsEnabledValue === false) {
         return;
     }
-    const hasCachedDim = Boolean(ctrl.imageDimsCache?.has(dimKey));
+    const hasCachedDim = hasCachedOverride !== null ? hasCachedOverride : Boolean(ctrl.imageDimsCache?.has(dimKey));
     if (
         !activeItem.isImage
         || (typeof activeItem.size === 'number' && activeItem.size > MAX_IMAGE_PROBE_BYTES && !hasCachedDim)
@@ -346,7 +350,7 @@ function scheduleImageDimensionProbe(ctrl, activeItem, dimKey) {
     if (Boolean(ctrl.isConstrainedNetwork?.()) && !hasCachedDim) {
         return;
     }
-    const probeSrc = ctrl.resolveInlineImageUrl(activeItem);
+    const probeSrc = resolvedProbeSrc !== null ? resolvedProbeSrc : ctrl.resolveInlineImageUrl(activeItem);
     if (!probeSrc) {
         return;
     }
@@ -359,12 +363,17 @@ function scheduleImageDimensionProbe(ctrl, activeItem, dimKey) {
         return;
     }
     const expectedPath = activeItem.path;
-    const expectedVolume = activeItem.volume || ctrl.volumeValue || '';
+    const expectedProfile = ctrl.profileValue || '';
+    const expectedVolume = typeof activeItem.volume === 'string' ? activeItem.volume : (ctrl.volumeValue || '');
     const isStillShowing = () => !ctrl.isInspectorHidden()
+        && expectedProfile === (ctrl.profileValue || '')
         && expectedVolume === (ctrl.volumeValue || '')
         && (!ctrl.selectedMap || (ctrl.selectedMap.size === 1 && ctrl.selectedMap.has(expectedPath)));
 
     const applyMeasuredDims = (w, h) => {
+        if (ctrl.isDisconnected) {
+            return;
+        }
         if (w > 0 && h > 0) {
             const dimText = `${ctrl.formatNumber(w)} × ${ctrl.formatNumber(h)} px`;
             if (!ctrl.imageDimsCache) {

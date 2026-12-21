@@ -114,7 +114,7 @@ final class FileManagerVoter extends Voter implements ResetInterface
             return false;
         }
 
-        $memoKey = $token->getUserIdentifier() . "\0" . implode(',', $token->getRoleNames()) . "\0" . $role;
+        $memoKey = $token->getUserIdentifier() . "\0" . implode("\0", $token->getRoleNames()) . "\0" . $role;
         $tokenMemo = $this->roleMemo[$token] ?? [];
         if (isset($tokenMemo[$memoKey])) {
             return $tokenMemo[$memoKey];

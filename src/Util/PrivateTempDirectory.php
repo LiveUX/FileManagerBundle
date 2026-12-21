@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LiveUX\FileManagerBundle\Util;
 
+use LiveUX\FileManagerBundle\Security\PathNormalizer;
+
 /**
  * Allocates and validates UID-scoped `0700` temporary subdirectories under `sys_get_temp_dir()`.
  * Guards against symlink attacks and shared-host `/tmp` directory squatting by verifying ownership
@@ -117,7 +119,7 @@ final class PrivateTempDirectory
         $normActual = rtrim(str_replace('\\', '/', $realParent !== false ? $realParent : dirname($filePath)), '/');
 
         if (DIRECTORY_SEPARATOR === '\\' || PHP_OS_FAMILY === 'Darwin') {
-            return strcasecmp($normActual, $normExpected) === 0;
+            return PathNormalizer::foldCaseInsensitivePath($normActual) === PathNormalizer::foldCaseInsensitivePath($normExpected);
         }
 
         return $normActual === $normExpected;

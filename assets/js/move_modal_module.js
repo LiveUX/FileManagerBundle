@@ -8,7 +8,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
     if (paths.length === 0) {
         return;
     }
-    const sourceVolume = (typeof targetVolume === 'string' && targetVolume !== '') ? targetVolume : ctrl.volumeValue;
+    const sourceVolume = typeof targetVolume === 'string' ? targetVolume : ctrl.volumeValue;
+    const sourceProfile = ctrl.profileValue || '';
+    const sourceLocale = ctrl.localeValue || '';
     const sourceVolumeLabel = (() => {
         if (!sourceVolume || sourceVolume === ctrl.volumeValue) {
             return ctrl.volumeLabelValue || sourceVolume || '';
@@ -108,6 +110,19 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
     let searchTimer = null;
     const MAX_MOVE_SEARCH_RESULTS = 150;
 
+    const setTabFocusRow = (row) => {
+        if (!row) {
+            return;
+        }
+        treeBox.querySelectorAll?.('[role="treeitem"][tabindex="0"]')?.forEach?.((el) => {
+            if (el !== row) {
+                el.setAttribute?.('tabindex', '-1');
+            }
+        });
+        row.setAttribute?.('tabindex', '0');
+        row.focus?.();
+    };
+
     const selectRowElement = (row) => {
         if (!row) {
             return;
@@ -118,12 +133,18 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
                 ? `/${selectedTarget}`
                 : `/ (${sourceVolumeLabel})`;
         }
+        treeBox.querySelectorAll?.('[role="treeitem"][tabindex="0"]')?.forEach?.((el) => {
+            if (el !== row) {
+                el.setAttribute?.('tabindex', '-1');
+            }
+        });
         if (activeRowEl && activeRowEl !== row) {
             activeRowEl.classList.remove('is-active');
             activeRowEl.setAttribute?.('aria-selected', 'false');
         }
         row.classList.add('is-active');
         row.setAttribute?.('aria-selected', 'true');
+        row.setAttribute?.('tabindex', '0');
         activeRowEl = row;
     };
 
@@ -145,7 +166,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
                 : '<span style="width:16px;display:inline-block;flex-shrink:0;"></span>';
 
             return `<li role="none">
-                <div class="liveux-fm-tree-row ${active ? 'is-active' : ''}" role="treeitem" tabindex="0" aria-selected="${active ? 'true' : 'false'}"${hasKids ? ` aria-expanded="${open ? 'true' : 'false'}"` : ''} data-mp-pick="${ctrl.escapeAttr(f.path)}">
+                <div class="liveux-fm-tree-row ${active ? 'is-active' : ''}" role="treeitem" tabindex="${active ? '0' : '-1'}" aria-selected="${active ? 'true' : 'false'}"${hasKids ? ` aria-expanded="${open ? 'true' : 'false'}"` : ''} data-mp-pick="${ctrl.escapeAttr(f.path)}">
                     ${chevron}
                     ${ctrl.renderFolderSvg(15, f.color, false, f.icon || null)}
                     <span class="liveux-fm-truncate liveux-fm-grow">${ctrl.escapeHtml(f.name)}</span>
@@ -187,10 +208,10 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
 
         const rootActive = selectedTarget === '';
         const moreHint = truncatedExtra > 0
-            ? `<div class="liveux-fm-muted liveux-fm-text-xs" style="padding: 4px 8px;">+${ctrl.escapeHtml(ctrl.formatNumber(truncatedExtra))}</div>`
+            ? `<div class="liveux-fm-muted liveux-fm-text-xs" role="note" aria-label="${ctrl.escapeAttr(`+${ctrl.formatNumber(truncatedExtra)}`)}" style="padding: 4px 8px;">+${ctrl.escapeHtml(ctrl.formatNumber(truncatedExtra))}</div>`
             : '';
         treeBox.innerHTML = `
-            <div class="liveux-fm-tree-row ${rootActive ? 'is-active' : ''}" role="treeitem" tabindex="0" aria-selected="${rootActive ? 'true' : 'false'}" data-mp-pick="">
+            <div class="liveux-fm-tree-row ${rootActive ? 'is-active' : ''}" role="treeitem" tabindex="${rootActive ? '0' : '-1'}" aria-selected="${rootActive ? 'true' : 'false'}" data-mp-pick="">
                 ${ctrl.renderFolderSvg(15, null, false)}
                 <span class="liveux-fm-truncate liveux-fm-grow liveux-fm-strong">${ctrl.escapeHtml(sourceVolumeLabel)} (${ctrl.escapeHtml(ctrl.t('volumes.root_suffix'))})</span>
             </div>
@@ -198,6 +219,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
             ${moreHint}
         `;
         activeRowEl = treeBox.querySelector?.('.liveux-fm-tree-row.is-active') || null;
+        if (!treeBox.querySelector?.('[role="treeitem"][tabindex="0"]')) {
+            treeBox.querySelector?.('[role="treeitem"]')?.setAttribute?.('tabindex', '0');
+        }
     };
 
     const toggleMoveTreeBranch = (toggleBtn) => {
@@ -226,6 +250,10 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
                         const newActive = li.querySelector?.('.liveux-fm-tree-row.is-active');
                         if (newActive) {
                             activeRowEl = newActive;
+                            const existingTab0 = Array.from(treeBox.querySelectorAll?.('[role="treeitem"][tabindex="0"]') || []);
+                            if (existingTab0.length > 1) {
+                                newActive.setAttribute?.('tabindex', '-1');
+                            }
                         }
                     }
                 }
@@ -234,6 +262,9 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
                     activeRowEl = null;
                 }
                 existingUl.remove();
+                if (!treeBox.querySelector?.('[role="treeitem"][tabindex="0"]')) {
+                    row.setAttribute?.('tabindex', '0');
+                }
             }
             return;
         }
@@ -275,15 +306,15 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
             if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Home' || e.key === 'End') {
                 const rows = Array.from(treeBox.querySelectorAll?.('[role="treeitem"]') || []);
                 if (e.key === 'Home') {
-                    rows[0]?.focus?.();
+                    setTabFocusRow(rows[0]);
                     return;
                 }
                 if (e.key === 'End') {
-                    rows[rows.length - 1]?.focus?.();
+                    setTabFocusRow(rows[rows.length - 1]);
                     return;
                 }
                 const idx = rows.indexOf(row);
-                rows[idx + (e.key === 'ArrowDown' ? 1 : -1)]?.focus?.();
+                setTabFocusRow(rows[idx + (e.key === 'ArrowDown' ? 1 : -1)]);
                 return;
             }
             const isExpandKey = (e.key === 'ArrowRight') !== Boolean(ctrl.isRtl?.());
@@ -291,20 +322,20 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
             const toggleBtn = row.querySelector?.('[data-mp-toggle]');
             if (toggleBtn && ((isExpandKey && expanded === 'false') || (!isExpandKey && expanded === 'true'))) {
                 toggleMoveTreeBranch(toggleBtn);
-                row.focus?.();
+                setTabFocusRow(row);
                 return;
             }
             const li = row.closest?.('li');
             if (isExpandKey && expanded === 'true') {
-                li?.querySelector?.('ul [role="treeitem"]')?.focus?.();
+                setTabFocusRow(li?.querySelector?.('ul [role="treeitem"]'));
             } else if (!isExpandKey) {
                 const parentItem = li?.parentElement?.closest?.('li')?.querySelector?.('[role="treeitem"]');
                 if (parentItem) {
-                    parentItem.focus?.();
+                    setTabFocusRow(parentItem);
                 } else if (li) {
                     const rootRow = treeBox.querySelector?.('[data-mp-pick=""]');
                     if (rootRow && rootRow !== row) {
-                        rootRow.focus?.();
+                        setTabFocusRow(rootRow);
                     }
                 }
             }
@@ -323,7 +354,7 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
             treeBox.appendChild(loadEl);
         }
         ctrl.refreshFullTree(false, false, true, sourceVolume).then(() => {
-            if (ctrl.isDisconnected || !ctrl.isModalOpen() || !treeBox || treeBox.isConnected === false) {
+            if (ctrl.isDisconnected || !ctrl.isModalOpen() || (ctrl.profileValue || '') !== sourceProfile || !treeBox || treeBox.isConnected === false) {
                 return;
             }
             candidates = buildCandidates(ctrl.treeCache.get(sourceVolume) || []);
@@ -332,7 +363,31 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
             if (loadedRoots.length <= 24) {
                 loadedRoots.forEach((f) => pickerExpanded.add(f.path));
             }
+            const hadFocusInTree = Boolean(typeof document !== 'undefined' && document.activeElement && treeBox.contains?.(document.activeElement));
+            const focusedPickPath = hadFocusInTree ? (document.activeElement?.closest?.('[data-mp-pick]')?.dataset?.mpPick ?? null) : null;
             renderPickerTree();
+            if (!ctrl.treeCache.has(sourceVolume) && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+                const errEl = document.createElement('div');
+                errEl.className = 'liveux-fm-muted';
+                errEl.setAttribute('role', 'alert');
+                errEl.style.padding = '6px 8px';
+                errEl.textContent = ctrl.t('errors.network');
+                treeBox.appendChild(errEl);
+            }
+            if (hadFocusInTree) {
+                let targetRow = null;
+                if (focusedPickPath !== null) {
+                    const pickRows = treeBox.querySelectorAll?.('[data-mp-pick]') || [];
+                    for (const cand of pickRows) {
+                        if (cand?.dataset?.mpPick === focusedPickPath) {
+                            targetRow = cand;
+                            break;
+                        }
+                    }
+                }
+                const fallbackRow = targetRow || treeBox.querySelector?.('[role="treeitem"][tabindex="0"]');
+                fallbackRow?.focus?.({ preventScroll: true });
+            }
         }).catch(() => {
             treeBox?.querySelector?.('[data-move-tree-loading]')?.remove?.();
         });
@@ -427,11 +482,14 @@ export function openMoveModal(ctrl, sourcePathsInput, name, isFolder, targetVolu
         }
         ctrl.closeModal();
         const ok = paths.length > 1
-            ? await ctrl.callAction('bulkMove', { paths, targetDir: selectedTarget, isCopy: mode === 'copy', volume: sourceVolume })
-            : await ctrl.callAction('move', { sourcePath: paths[0], targetDir: selectedTarget, isCopy: mode === 'copy', volume: sourceVolume });
+            ? await ctrl.callAction('bulkMove', { profile: sourceProfile, locale: sourceLocale, paths, targetDir: selectedTarget, isCopy: mode === 'copy', volume: sourceVolume })
+            : await ctrl.callAction('move', { profile: sourceProfile, locale: sourceLocale, sourcePath: paths[0], targetDir: selectedTarget, isCopy: mode === 'copy', volume: sourceVolume });
         if (ok) {
             if (mode !== 'copy') {
-                ctrl.pruneClipboardPaths(paths, sourceVolume);
+                ctrl.pruneClipboardPaths(paths, sourceVolume, sourceProfile);
+            }
+            if ((ctrl.profileValue || '') !== sourceProfile) {
+                return;
             }
             if (!ctrl.isDisconnected && !ctrl.trashMode && ctrl.volumeValue === sourceVolume) {
                 ctrl.clearSelection();
